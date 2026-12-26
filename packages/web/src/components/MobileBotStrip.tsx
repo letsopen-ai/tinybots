@@ -1,4 +1,4 @@
-import { avatarForTheme } from "@/lib/theme";
+import { getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import type { Bot } from "@/lib/api";
 
@@ -13,9 +13,7 @@ export const BOT_TILE: Record<Bot["theme"], string> = {
 };
 
 export function botArt(bot: Bot): { src: string; cutout: boolean } {
-  if (bot.theme === "blossom") return { src: "/assets/poses/blossom-solo.webp", cutout: true };
-  if (bot.theme === "obsidian") return { src: "/assets/poses/obsidian-solo.webp", cutout: true };
-  return { src: avatarForTheme(bot.theme), cutout: false };
+  return { src: `/assets/bots/${getBotTheme(bot.theme).id}/idle-static.webp`, cutout: true };
 }
 
 export function MobileBotStrip({

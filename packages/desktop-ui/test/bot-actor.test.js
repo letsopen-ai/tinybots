@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   BOT_ANIM_MANIFEST,
   BOT_IDS,
+  BOT_MODES,
   buildBotActor,
 } from "../../../crates/tinybots-node/ui/bot-actor.js";
 import { HOLD_MS, IDLE_SCENE, actorScene } from "../../../crates/tinybots-node/ui/state.js";
@@ -16,33 +17,39 @@ const webBots = path.join(root, "packages/web/public/assets/bots");
 const bot = (id, extra = {}) => ({ id, name: id, avatar: "mint-deep", busy: true, idle_ms: 0, ...extra });
 
 describe("character manifest", () => {
-  it("has all seven files for every bot, identical in the web and desktop copies", () => {
+  it("has all five animated states and static posters for every bot, identical in web and desktop", () => {
     expect(Object.keys(BOT_ANIM_MANIFEST).sort()).toEqual([...BOT_IDS].sort());
+    expect(BOT_MODES).toEqual(["idle", "working", "searching", "waiting", "done"]);
     for (const id of BOT_IDS) {
       const pack = BOT_ANIM_MANIFEST[id];
-      const files = [...Object.values(pack.idle), ...Object.values(pack.working)].filter((value) =>
-        value.endsWith(".webp"),
-      );
-      expect(files).toHaveLength(7);
+      const files = BOT_MODES.flatMap((mode) => [pack[mode].animWebp, pack[mode].staticWebp]);
+      expect(files).toHaveLength(10);
       for (const file of files) {
         const desktop = fs.readFileSync(path.join(ui, "assets/bots", id, file));
+        expect(desktop.subarray(8, 12).toString("latin1"), `${id}/${file}`).toBe("WEBP");
         expect(desktop.equals(fs.readFileSync(path.join(webBots, id, file))), `${id}/${file}`).toBe(true);
       }
     }
   });
 
-  it("draws the idle layers and the working loop with a reduced-motion frame", () => {
-    const idle = buildBotActor(document, { botId: "mint-deep" });
-    expect(idle.dataset.mode).toBe("idle");
-    expect(idle.querySelectorAll("img")).toHaveLength(5);
-    expect(idle.style.getPropertyValue("--ba-ankle")).toBe("73.05%");
-
-    const working = buildBotActor(document, { botId: "mint-deep", mode: "working" });
-    expect(working.querySelector("source").getAttribute("srcset")).toBe(
-      "assets/bots/mint-deep/work-static.webp",
-    );
-    expect(working.querySelector("img").getAttribute("src")).toBe("assets/bots/mint-deep/work.webp");
+  it("wires all five states with reduced-motion and paused static fallbacks", () => {
+    for (const mode of BOT_MODES) {
+      const actor = buildBotActor(document, { botId: "mint-deep", mode });
+      expect(actor.dataset.bot).toBe("mint-deep");
+      expect(actor.dataset.mode).toBe(mode);
+      expect(actor.style.getPropertyValue("--ba-sole")).toBe("89.84%");
+      expect(actor.querySelector("source").getAttribute("srcset")).toBe(
+        `assets/bots/mint-deep/${mode}-static.webp`,
+      );
+      expect(actor.querySelector("picture img").getAttribute("src")).toBe(
+        `assets/bots/mint-deep/${mode}.webp`,
+      );
+      expect(actor.querySelector("img.baStill").getAttribute("src")).toBe(
+        `assets/bots/mint-deep/${mode}-static.webp`,
+      );
+    }
     expect(buildBotActor(document, { botId: "something-new" }).dataset.bot).toBe("obsidian");
+    expect(buildBotActor(document, { botId: "mint-deep", mode: "unknown" }).dataset.mode).toBe("idle");
   });
 
   it("starts every bot at its own point in the cycle", () => {

@@ -1462,24 +1462,6 @@ ul.replyList {
   width: 120px;
   height: 120px;
 }
-/* Obsidian's black fur vanishes into a dark surface, so dark scheme gives it a
- * solid disc. The Deck's stage takes the colour instead. */
-:root[data-scheme="dark"] .botActor[data-bot="obsidian"]::before {
-  content: "";
-  position: absolute;
-  inset: 4%;
-  border-radius: 50%;
-  background: var(--obsidian-backing);
-}
-/* The working bar is dark in light scheme too. There the backing stays inside
- * the bar, so the half of the character above it keeps the crisp white page. */
-:root:not([data-scheme="dark"]) .activityMascot .botActor[data-bot="obsidian"]::before {
-  content: "";
-  position: absolute;
-  inset: calc(100% - 58px) 4px 4px;
-  border-radius: 16px;
-  background: var(--obsidian-backing);
-}
 /* Friendly empty states: a big plush moment instead of a bare line of text. */
 .mascotMoment {
   display: flex;
@@ -6429,9 +6411,9 @@ html:where([data-scheme="dark"]),
   .mh-bot-art.mh-cutout {
     position: absolute;
     left: 50%;
-    bottom: -2px;
+    bottom: -9%;
     transform: translateX(-50%);
-    height: 98%;
+    height: 112%;
     width: auto;
     max-width: none;
     object-fit: contain;

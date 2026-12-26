@@ -172,7 +172,7 @@ describe("ActivityPanel pop-out bar", () => {
     const panel = screen.getByLabelText("Task progress");
     expect(panel.getAttribute("data-actor-paused")).toBe("true");
     expect(view.container.querySelector(".activityMascot .botActor")?.getAttribute("data-mode")).toBe(
-      "idle",
+      "waiting",
     );
     expect(screen.getByText("Paused")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Resume" }).getAttribute("title")).toBe("Resume");
@@ -237,7 +237,7 @@ describe("ActivityPanel pop-out bar", () => {
     expect(screen.getByText("Waiting for you")).toBeTruthy();
     expect(screen.getByText("Docs search · search")).toBeTruthy();
     expect(view.container.querySelector(".activityMascot .botActor")?.getAttribute("data-mode")).toBe(
-      "idle",
+      "waiting",
     );
 
     await user.click(screen.getByRole("button", { name: "Open approval" }));
@@ -271,6 +271,15 @@ describe("ActivityPanel pop-out bar", () => {
     expect(screen.getByText("Selecting window seat 14A")).toBeTruthy();
     expect(screen.queryByText(/^\d\/\d$/)).toBeNull();
     expect(view.container.querySelector(".activityMascot .botActor")).toBeTruthy();
+  });
+
+  it("wires searching mode when a run searches files or runs a CLI tool", () => {
+    const run = makeRun({ mode: "folder", currentTool: "fs_list" });
+    const session = makeSession({ run });
+    const { view } = renderPanel({ run, activeSession: session });
+    expect(view.container.querySelector(".activityMascot .botActor")?.getAttribute("data-mode")).toBe(
+      "searching",
+    );
   });
 
   it("shows active time and the backend's action, and stops the clock while paused", () => {
