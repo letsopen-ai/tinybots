@@ -26,12 +26,12 @@ export interface LineupSlice {
  * slice never clips a neighbour's ear, bow, arm, prop or boot.
  */
 export const LINEUP_SLICES: readonly LineupSlice[] = [
-  { id: "mint-deep", x0: 0, x1: 307, center: 175, cue: "Emerald goggles, up for anything" },
-  { id: "obsidian", x0: 307, x1: 573, center: 442, cue: "Midnight plush, cool and deadpan" },
-  { id: "citron", x0: 573, x1: 820, center: 695, cue: "Lime headphones, upbeat helper" },
-  { id: "apricot", x0: 820, x1: 1076, center: 948, cue: "Tangerine planner, cosy and kind" },
-  { id: "honey", x0: 1076, x1: 1328, center: 1201, cue: "Golden shades, easy-going" },
-  { id: "blossom", x0: 1328, x1: 1672, center: 1465, cue: "Pink bows, sparkles and heart" },
+  { id: "mint-deep", x0: 0, x1: 312, center: 177, cue: "Emerald goggles, up for anything" },
+  { id: "obsidian", x0: 312, x1: 580, center: 448, cue: "Midnight plush, cool and deadpan" },
+  { id: "citron", x0: 580, x1: 825, center: 702, cue: "Lime headphones, upbeat helper" },
+  { id: "apricot", x0: 825, x1: 1079, center: 953, cue: "Tangerine planner, cosy and kind" },
+  { id: "honey", x0: 1079, x1: 1335, center: 1207, cue: "Golden shades, easy-going" },
+  { id: "blossom", x0: 1335, x1: 1672, center: 1469, cue: "Pink bows, sparkles and heart" },
 ] as const;
 
 const LINEUP_ORDER = LINEUP_SLICES.map((slice) => slice.id);

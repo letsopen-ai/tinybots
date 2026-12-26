@@ -51,17 +51,17 @@ describe("LineupBotPicker", () => {
       "blossom",
     ]);
     expect(LINEUP_SLICES.map((slice) => [slice.x0, slice.x1])).toEqual([
-      [0, 307],
-      [307, 573],
-      [573, 820],
-      [820, 1076],
-      [1076, 1328],
-      [1328, 1672],
+      [0, 312],
+      [312, 580],
+      [580, 825],
+      [825, 1079],
+      [1079, 1335],
+      [1335, 1672],
     ]);
     // Spotlight centres sit on each character's body, not just the slice box,
     // so Mint Deep and Blossom's wide end slices still align dead-centre.
     expect(LINEUP_SLICES.map((slice) => slice.center)).toEqual([
-      175, 442, 695, 948, 1201, 1465,
+      177, 448, 702, 953, 1207, 1469,
     ]);
     for (const slice of LINEUP_SLICES) {
       expect(slice.center).toBeGreaterThan(slice.x0);

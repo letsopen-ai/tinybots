@@ -6,6 +6,7 @@ import { selectInboxCount, selectWork, workActionText } from "@/lib/deck";
 import { deckAccent, getBotTheme } from "@/lib/theme";
 import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { ChromeIcon } from "../Art";
+import type { BotActorMode } from "../../../../../crates/tinybots-node/ui/bot-actor.js";
 import { BotActor } from "../BotActor";
 import { ComposerBox } from "../Composer";
 import { Icon } from "../Icon";
@@ -18,12 +19,16 @@ import { DeckSectionBox, isOffline, useMore, useOffline } from "./parts";
 
 const CHAT_ROWS = 8;
 
-/** What the bot is doing, in one line. `working` also picks the animation. */
-export function deckStatus(state: AppState, bot: Bot): { text: string; working: boolean } {
+/** What the bot is doing, in one line. `mode` picks the matching character animation. */
+export function deckStatus(
+  state: AppState,
+  bot: Bot,
+): { text: string; working: boolean; mode: BotActorMode } {
   const { active, finished, loaded } = selectWork(state, bot.id);
   const running = active.filter((item) => item.state === "running" || item.state === "stopping");
   const count = selectInboxCount(state, bot.id);
-  const text = isOffline(state)
+  const offline = isOffline(state);
+  const text = offline
     ? state.online === false
       ? "You’re offline"
       : "Reconnecting…"
@@ -44,7 +49,10 @@ export function deckStatus(state: AppState, bot: Bot): { text: string; working: 
               : loaded
                 ? "All caught up"
                 : "Ready";
-  return { text, working: running.length > 0 && !isOffline(state) };
+  const working = running.length > 0 && !offline;
+  const waiting = !offline && !working && (count > 0 || active.length > 0);
+  const mode: BotActorMode = working ? "working" : waiting ? "waiting" : "idle";
+  return { text, working, mode };
 }
 
 function DeckChats({ bot }: { bot: Bot }) {
@@ -187,7 +195,7 @@ export function Deck({ bot }: { bot: Bot }) {
             <span>{status.text}</span>
           </div>
           <div className="dkActor">
-            <BotActor botId={theme.id} mode={status.working ? "working" : "idle"} />
+            <BotActor botId={theme.id} mode={status.mode} />
           </div>
         </div>
         <div className="dkGrid">

@@ -66,7 +66,7 @@ export function MascotMoment({
   );
 }
 
-/** The animated character for a bot's state. Waiting and done rest in idle. */
+/** The animated character for a bot's state across all five v10 poses. */
 export function StateMascot({
   bot,
   state,
@@ -79,7 +79,7 @@ export function StateMascot({
   return (
     <BotActor
       botId={getBotTheme(bot.theme).id}
-      mode={state === "idle" || state === "waiting" || state === "done" ? "idle" : "working"}
+      mode={state}
       className={cn("stateMascotActor", className)}
     />
   );

@@ -33,7 +33,7 @@ function Computer({ art, bots, off = false }: { art: ComputerArt; bots: Bot[]; o
           const theme = getBotTheme(bot.theme).id;
           return (
             <span key={bot.id} style={{ background: deckAccent(theme, scheme).fill }}>
-              <img src={`/assets/bots/${theme}/idle-upper-open.webp`} alt="" loading="lazy" decoding="async" />
+              <img src={`/assets/bots/${theme}/idle-static.webp`} alt="" loading="lazy" decoding="async" />
             </span>
           );
         })}
