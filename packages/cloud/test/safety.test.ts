@@ -230,14 +230,22 @@ describe("unattended safety ceilings", () => {
     expect(text).toContain("per-run cost limit ($1.00)");
   });
 
-  it("has the token cap on by default for routine runs", async () => {
-    const s = await setupBot("routine-cap");
+  it("does not apply old default token, money, or 20-turn caps to routine runs", async () => {
+    // Old default routine spending caps ($2 / 250k tokens / 20 turns) were
+    // removed per owner decision; `routineCaps` stays stored for backward compat
+    // only, while explicit manual bot limits still apply.
+    const s = await setupBot("routine-no-default-caps", { routineCaps: true });
+    await s.hub.saveUsageSettings({
+      prices: {
+        ai_gateway: { inputPerMillion: 20, outputPerMillion: 20 },
+      },
+    });
     const routine = await s.hub.createRoutine({
-      id: "rt_safety_cap",
+      id: "rt_safety_uncapped_default",
       botId: s.botId,
       sessionId: s.sessionId,
-      name: "Expensive routine",
-      prompt: "Summarize the day.",
+      name: "Big default routine",
+      prompt: "Run beyond old default routine caps.",
       schedule: { kind: "daily", time: "08:00" },
       timezone: "UTC",
     });
@@ -247,7 +255,46 @@ describe("unattended safety ceilings", () => {
         name: "current_time",
         args: {},
         id: "call_routine_big",
-        usage: { input: 200_000, output: 60_000 },
+        // 300k tokens & $6 cost (> old 250k / $2 defaults).
+        usage: { input: 200_000, output: 100_000 },
+      },
+      ...Array.from({ length: 21 }, (_, index) => ({
+        kind: "toolCall",
+        name: "current_time",
+        args: {},
+        id: `call_routine_turn_${index}`,
+      })),
+      { kind: "text", text: "Finished without old routine default caps." },
+    ]);
+    const started = await s.hub.runRoutineNow(routine.id);
+    expect(started.started).toBe(true);
+    const finish = await waitFinished(s, started.runId, 12_000);
+    expect(finish.type === "run.finished" && finish.status).toBe("done");
+    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
+    expect(history.messages.at(-1)?.text).toBe("Finished without old routine default caps.");
+  });
+
+  it("still enforces explicit manual bot limits on routine runs", async () => {
+    const s = await setupBot("routine-manual-cap", {
+      runTokenLimit: 1000,
+      maxTurns: 3,
+    });
+    const routine = await s.hub.createRoutine({
+      id: "rt_safety_manual_cap",
+      botId: s.botId,
+      sessionId: s.sessionId,
+      name: "Manually capped routine",
+      prompt: "Respect manual bot limits.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+    });
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "current_time",
+        args: {},
+        id: "call_routine_manual_big",
+        usage: { input: 900, output: 300 },
       },
       { kind: "text", text: "This answer must not appear." },
     ]);
@@ -256,38 +303,10 @@ describe("unattended safety ceilings", () => {
     const finish = await waitFinished(s, started.runId);
     expect(finish.type === "run.finished" && finish.status).toBe("failed");
     const text = finish.type === "run.finished" ? finish.text ?? "" : "";
-    expect(text).toContain("per-run token limit (250,000 tokens)");
+    expect(text).toContain("per-run token limit (1,000 tokens)");
   });
 
-  it("uses the lower default turn ceiling for routines", async () => {
-    const s = await setupBot("routine-turns");
-    const routine = await s.hub.createRoutine({
-      id: "rt_safety_turns",
-      botId: s.botId,
-      sessionId: s.sessionId,
-      name: "Many turns",
-      prompt: "Keep trying.",
-      schedule: { kind: "daily", time: "08:00" },
-      timezone: "UTC",
-    });
-    await s.stub.scriptTurns([
-      ...Array.from({ length: 22 }, (_, index) => ({
-        kind: "toolCall",
-        name: "current_time",
-        args: {},
-        id: `call_routine_turn_${index}`,
-      })),
-      { kind: "text", text: "This answer must not appear." },
-    ]);
-    const started = await s.hub.runRoutineNow(routine.id);
-    expect(started.started).toBe(true);
-    const finish = await waitFinished(s, started.runId, 12_000);
-    expect(finish.type === "run.finished" && finish.status).toBe("failed");
-    const text = finish.type === "run.finished" ? finish.text ?? "" : "";
-    expect(text).toContain("turn limit (20 turns)");
-  });
-
-  it("lets the owner turn off the built-in routine run defaults", async () => {
+  it("keeps routineCaps: false accepted for backward compatibility", async () => {
     const s = await setupBot("routine-caps-off", { routineCaps: false });
     const routine = await s.hub.createRoutine({
       id: "rt_safety_caps_off",
@@ -306,20 +325,14 @@ describe("unattended safety ceilings", () => {
         id: "call_routine_uncapped_0",
         usage: { input: 200_000, output: 100_000 },
       },
-      ...Array.from({ length: 21 }, (_, index) => ({
-        kind: "toolCall",
-        name: "current_time",
-        args: {},
-        id: `call_routine_uncapped_${index + 1}`,
-      })),
-      { kind: "text", text: "Finished without the routine cap." },
+      { kind: "text", text: "Finished with routineCaps false." },
     ]);
     const started = await s.hub.runRoutineNow(routine.id);
     expect(started.started).toBe(true);
     const finish = await waitFinished(s, started.runId, 12_000);
     expect(finish.type === "run.finished" && finish.status).toBe("done");
     const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    expect(history.messages.at(-1)?.text).toBe("Finished without the routine cap.");
+    expect(history.messages.at(-1)?.text).toBe("Finished with routineCaps false.");
   });
 
   it("keeps the daily limit soft unless the hard stop switch is on", async () => {
