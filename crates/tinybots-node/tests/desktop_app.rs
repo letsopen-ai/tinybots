@@ -1515,6 +1515,7 @@ async fn each_setting_is_saved_by_atomic_writer_and_takes_effect() {
             timeout_min: 30,
             ..Default::default()
         },
+        ..Default::default()
     };
     app.save_settings(&first, false)
         .expect("save first settings");

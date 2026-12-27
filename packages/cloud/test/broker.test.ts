@@ -1389,7 +1389,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     );
   });
 
-  it("allows at most four calls in flight per bot", async () => {
+  it("allows at most sixteen active synchronous RPC calls per bot", async () => {
     const s = await setupBot("inflight");
     const macId = await generateIdentity();
     const winId = await generateIdentity();
@@ -1411,38 +1411,37 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         }
       }
     };
+    const calls = Array.from({ length: 17 }, (_, i) => ({
+      name: "fs_read",
+      args: { machine: i % 2 === 0 ? mac.name : win.name, path: `a:/${i + 1}` },
+      id: `call_if_${i + 1}`,
+    }));
     await s.stub.scriptTurns([
       {
         kind: "toolCalls",
-        calls: [
-          { name: "fs_read", args: { machine: mac.name, path: "a:/1" }, id: "call_if_1" },
-          { name: "fs_read", args: { machine: mac.name, path: "a:/2" }, id: "call_if_2" },
-          { name: "fs_read", args: { machine: mac.name, path: "a:/3" }, id: "call_if_3" },
-          { name: "fs_read", args: { machine: win.name, path: "a:/4" }, id: "call_if_4" },
-          { name: "fs_read", args: { machine: win.name, path: "a:/5" }, id: "call_if_5" },
-        ],
+        calls,
       },
-      { kind: "text", text: "All five done." },
+      { kind: "text", text: "All seventeen done." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Five calls",
+      text: "Seventeen calls",
     });
     expect(result.accepted).toBe(true);
-    await waitUntil(async () => totalCalls() >= 4);
+    await waitUntil(async () => totalCalls() >= 16);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(totalCalls()).toBe(4);
+    expect(totalCalls()).toBe(16);
     respondAll();
-    await waitUntil(async () => totalCalls() >= 5);
+    await waitUntil(async () => totalCalls() >= 17);
     respondAll();
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId, 0)).some(
         (event) => event.type === "run.finished" && event.status === "done",
       ),
     );
-    expect(totalCalls()).toBe(5);
+    expect(totalCalls()).toBe(17);
   });
 
   it("returns a screenshot image to the model without storing its base64 in the database", async () => {
@@ -1764,8 +1763,8 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         calls: [
           { name: "fs_read", args: { path: "a:/x" }, id: "call_dl_1" },
           { name: "cua_click", args: { x: 1 }, id: "call_dl_2" },
-          { name: "run_exec", args: { cmd: "echo", args: [], cwd: "a:/" }, id: "call_dl_3" },
-          { name: "agent_codex", args: { task: "hi", cwd: "a:/" }, id: "call_dl_4" },
+          { name: "run_exec", args: { cmd: "echo", args: [], cwd: "a:/run" }, id: "call_dl_3" },
+          { name: "agent_codex", args: { task: "hi", cwd: "a:/agent" }, id: "call_dl_4" },
         ],
       },
       { kind: "text", text: "Measured." },
@@ -2410,11 +2409,12 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect((await s.stub.getDebugState(s.botId)).asyncJobs).toHaveLength(0);
   });
 
-  it("keeps the computer write reservation while a long job is parked", async () => {
+  it("keeps the folder write reservation while a long job is parked without blocking other folders or screen actions", async () => {
     const s = await setupBot("async-reservation");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let runFrame: CallFrame | null = null;
+    let otherRunFrame: CallFrame | null = null;
     let clickFrame: CallFrame | null = null;
     const node = await connectNode(
       identity,
@@ -2422,10 +2422,16 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       { tools: [RUN_EXEC, CLICK] },
       (frame) => {
         if (frame.mcp.params.name === "run_exec") {
-          runFrame = frame;
+          const cwd = (frame.mcp.params.arguments as { cwd?: string } | undefined)?.cwd;
+          if (cwd === "a:/repo") {
+            runFrame = frame;
+          } else {
+            otherRunFrame = frame;
+            node.ok(frame.id, "ran in other folder");
+          }
         } else if (frame.mcp.params.name === "click") {
           clickFrame = frame;
-          node.ok(frame.id, "clicked after command");
+          node.ok(frame.id, "clicked concurrently");
         }
       },
     );
@@ -2434,24 +2440,27 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         kind: "toolCalls",
         calls: [
           { name: "run_exec", args: { cmd: "make", args: [], cwd: "a:/repo" }, id: "call_res_long" },
+          { name: "run_exec", args: { cmd: "test", args: [], cwd: "a:/repo" }, id: "call_res_conflict" },
+          { name: "run_exec", args: { cmd: "pwd", args: [], cwd: "a:/other" }, id: "call_res_other" },
           { name: "cua_click", args: { x: 1 }, id: "call_res_click" },
         ],
       },
-      { kind: "text", text: "Permission that waited." },
+      { kind: "text", text: "Handled concurrently." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Run then click",
+      text: "Run in repo, conflict, other repo, and click",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
     await waitUntil(async () => runFrame !== null);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(clickFrame).toBeNull();
+    // Different folder and screen action run immediately while a:/repo is parked.
+    await waitUntil(async () => otherRunFrame !== null && clickFrame !== null);
+    // Same-folder chat write was rejected immediately without dispatching to the node.
+    expect(node.calls().filter((call) => call.id.endsWith("call_res_conflict"))).toHaveLength(0);
     node.ok(runFrame!.id, "command done");
-    await waitUntil(async () => clickFrame !== null);
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId, 0)).some(
         (event) =>
@@ -2461,7 +2470,12 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       ),
       8000,
     );
-    expect(node.calls().map((call) => call.mcp.params.name)).toEqual(["run_exec", "click"]);
+    const conflictCall = (await s.stub.getToolCalls(s.botId, result.run.id)).find(
+      (call) => call.call_id === "call_res_conflict" && call.status === "error",
+    );
+    expect(conflictCall?.output).toContain("a:/repo");
+    expect(conflictCall?.output).toContain("run_exec");
+    expect(node.calls().map((call) => call.id)).not.toContain(`${result.run.id}:call_res_conflict`);
   });
 
   it("caps stored long-job results, clears them on ack, and prunes old rows", async () => {
@@ -2699,31 +2713,34 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(node.calls()).toHaveLength(1);
   });
 
-  it("restores the per-machine reservation for a parked job after a Bot DO restart", async () => {
+  it("restores the per-folder reservation for a parked job after a Bot DO restart", async () => {
     const s = await setupBot("reservation-restart");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let firstFrame: CallFrame | null = null;
-    let secondFrame: CallFrame | null = null;
+    const otherFrames: CallFrame[] = [];
     const node = await connectNode(identity, pair.machine_id, { tools: [RUN_EXEC] }, (frame) => {
-      if (frame.id.endsWith("call_res_a")) firstFrame = frame;
-      else secondFrame = frame;
+      if (frame.id.endsWith("call_res_a")) {
+        firstFrame = frame;
+      } else {
+        otherFrames.push(frame);
+        node.ok(frame.id, "other done");
+      }
     });
     await s.stub.scriptTurns([
       {
-        kind: "toolCalls",
-        calls: [
-          { name: "run_exec", args: { cmd: "a", args: [], cwd: "a:/repo" }, id: "call_res_a" },
-          { name: "run_exec", args: { cmd: "b", args: [], cwd: "a:/repo" }, id: "call_res_b" },
-        ],
+        kind: "toolCall",
+        name: "run_exec",
+        args: { cmd: "a", args: [], cwd: "a:/repo" },
+        id: "call_res_a",
       },
-      { kind: "text", text: "Both commands ran in order." },
+      { kind: "text", text: "A done." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Run A then B",
+      text: "Run A",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
@@ -2733,20 +2750,61 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     // release it when startup clears the stale job.
     await runInDurableObject(s.rawStub as never, async (_bot, state) => {
       state.storage.sql.exec(
-        `INSERT INTO bot_async_jobs (call_id, run_id, task_id, machine_id, tool_name, created_at)
-         VALUES ('stale:call', 'run_stale_inactive', 999998, ?, 'run_exec', 1)`,
+        `INSERT INTO bot_async_jobs (call_id, run_id, task_id, machine_id, tool_name, folder_key, created_at)
+         VALUES ('stale:call', 'run_stale_inactive', 999998, ?, 'run_exec', 'a:/other', 1)`,
         pair.machine_id,
       );
     });
     const freshRaw = await restartBotDo(s.rawStub, s.botId);
     const fresh = freshRaw as unknown as BotRpc;
     await runDurableObjectAlarm(freshRaw as never).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    // B must still wait for A after the restart instead of dispatching beside it.
-    expect(secondFrame).toBeNull();
+
+    // Start a second chat session after restart:
+    // - write in a:/repo must be rejected immediately as busy (reservation survived restart!)
+    // - write in a:/other must succeed immediately (stale row cleared & different folder!)
+    const session2 = await s.hub.createSession({
+      id: `${s.sessionId}_2`,
+      botId: s.botId,
+      title: "Chat 2",
+    });
+    await fresh.ensureSession(s.botId, session2.id, session2.title);
+    await fresh.scriptTurns([
+      {
+        kind: "toolCalls",
+        calls: [
+          { name: "run_exec", args: { cmd: "b", args: [], cwd: "a:/repo" }, id: "call_res_b" },
+          { name: "run_exec", args: { cmd: "c", args: [], cwd: "a:/other" }, id: "call_res_c" },
+        ],
+      },
+      { kind: "text", text: "Checked after restart." },
+    ]);
+    const res2 = await fresh.sendMessage({
+      botId: s.botId,
+      sessionId: session2.id,
+      sessionTitle: session2.title,
+      text: "Run B and C",
+    });
+    expect(res2.accepted).toBe(true);
+    if (!res2.accepted) return;
+    await waitUntil(async () =>
+      (await fresh.listEvents(s.botId, 0)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === res2.run.id &&
+          event.status === "done",
+      ),
+      8000,
+    );
+    expect(otherFrames.map((f) => f.id)).toEqual([`${res2.run.id}:call_res_c`]);
+    const bCall = (await fresh.getToolCalls(s.botId, res2.run.id)).find(
+      (call) => call.call_id === "call_res_b" && call.status === "error",
+    );
+    expect(bCall?.output).toContain("a:/repo");
+    expect(bCall?.output).toContain("run_exec");
+
+    // Finish A; reservation releases cleanly (re-script A's completion turn since res2 replaced the script queue).
+    await fresh.scriptTurns([{ kind: "text", text: "A done." }]);
     node.ok(firstFrame!.id, "A done");
-    await waitUntil(async () => secondFrame !== null, 5000);
-    node.ok(secondFrame!.id, "B done");
     await waitUntil(async () =>
       (await fresh.listEvents(s.botId, 0)).some(
         (event) =>
@@ -2758,9 +2816,8 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     );
     expect(node.calls().map((call) => call.id)).toEqual([
       firstFrame!.id,
-      secondFrame!.id,
+      `${res2.run.id}:call_res_c`,
     ]);
-    expect(node.calls()).toHaveLength(2);
   });
 
   it("acks a missing-row delivery and prunes old rows on ack without an alarm", async () => {
@@ -2895,16 +2952,19 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     let firstFrame: CallFrame | null = null;
     let secondFrame: CallFrame | null = null;
     const node = await connectNode(identity, pair.machine_id, { tools: [RUN_EXEC] }, (frame) => {
-      if (frame.id.endsWith("call_closed_a")) firstFrame = frame;
-      else secondFrame = frame;
+      if (frame.id.endsWith("call_closed_a")) {
+        firstFrame = frame;
+      } else {
+        secondFrame = frame;
+        node.ok(frame.id, "B ran after closed signal cleared A");
+      }
     });
     await s.stub.scriptTurns([
       {
-        kind: "toolCalls",
-        calls: [
-          { name: "run_exec", args: { cmd: "a", args: [], cwd: "a:/repo" }, id: "call_closed_a" },
-          { name: "run_exec", args: { cmd: "b", args: [], cwd: "a:/repo" }, id: "call_closed_b" },
-        ],
+        kind: "toolCall",
+        name: "run_exec",
+        args: { cmd: "a", args: [], cwd: "a:/repo" },
+        id: "call_closed_a",
       },
       { kind: "text", text: "Done." },
     ]);
@@ -2912,7 +2972,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Run A and B",
+      text: "Run A",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
@@ -2931,7 +2991,42 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     });
     const outcome = await s.stub.deliverAsyncJob(job!.callId);
     expect(outcome).not.toBe("delivered");
+    expect((await s.stub.getDebugState(s.botId)).asyncJobs).toHaveLength(0);
+
+    // Now that the closed signal cleared the row and released the folder reservation,
+    // a new run_exec in a:/repo must dispatch and succeed immediately.
+    const session2 = await s.hub.createSession({
+      id: `${s.sessionId}_2`,
+      botId: s.botId,
+      title: "Chat 2",
+    });
+    await s.stub.ensureSession(s.botId, session2.id, session2.title);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "run_exec",
+        args: { cmd: "b", args: [], cwd: "a:/repo" },
+        id: "call_closed_b",
+      },
+      { kind: "text", text: "B done." },
+    ]);
+    const res2 = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: session2.id,
+      sessionTitle: session2.title,
+      text: "Run B",
+    });
+    expect(res2.accepted).toBe(true);
+    if (!res2.accepted) return;
     await waitUntil(async () => secondFrame !== null, 5000);
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId, 0)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === res2.run.id &&
+          event.status === "done",
+      ),
+    );
     await s.stub.stop(s.botId, s.sessionId);
     node.ok(firstFrame!.id, "late A");
     await waitUntil(async () =>

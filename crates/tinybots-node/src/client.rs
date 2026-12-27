@@ -1265,7 +1265,7 @@ fn handle_call(
     }
 
     let limit = ctx.policy.concurrency();
-    if limit == 0 || in_flight.len() >= limit {
+    if limit == 0 || in_flight.len() >= limit.min(crate::permissions::settings::MAX_CONCURRENCY) {
         ctx.metrics.calls_busy.fetch_add(1, Ordering::SeqCst);
         let error = "Local concurrency limit reached".to_string();
         write_audit(
