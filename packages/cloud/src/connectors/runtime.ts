@@ -103,6 +103,18 @@ export interface ConnectorRuntimeDeps {
   shouldHoldTool(runId: string): boolean;
   verifyRunToken(runId: string, toolName?: string): Promise<boolean>;
   checkCeiling?(runId: string): Promise<string | null>;
+  checkExternalToolBudget?(input: {
+    runId: string;
+    callId: string;
+    toolName: string;
+    source: "computer" | "connector";
+    resuming?: boolean;
+  }): Promise<string | null>;
+  finishExternalToolBudget?(input: {
+    runId: string;
+    callId: string;
+    fallbackDurationMs?: number;
+  }): void;
   parkTool(input: { runId: string; taskId: number; callId: string; toolName: string }): void;
   clearParkedTool(runId: string, callId: string): void;
   /** Called when a run parks for an approval so held screen leases release. */
@@ -716,12 +728,35 @@ export class ConnectorRuntime {
       });
       return { isError: true, output: [{ type: "text", text: ceiling }] };
     }
+    const checkpoint = api.checkpoint as { stage?: string } | undefined;
+    const budgetError = await this.deps.checkExternalToolBudget?.({
+      runId: run.id,
+      callId: api.callId,
+      toolName: audit.toolName,
+      source: "connector",
+      resuming: checkpoint?.stage === "approval",
+    });
+    if (budgetError) {
+      this.deps.recordToolCall({
+        runId: run.id,
+        callId: api.callId,
+        toolName: audit.toolName,
+        status: "error",
+        output: budgetError,
+        machineName: audit.machineName,
+      });
+      return { isError: true, output: [{ type: "text", text: budgetError }] };
+    }
 
     const args =
       rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
         ? (rawArgs as Record<string, unknown>)
         : {};
-    return this.#executeInner(prepared, spec, args, api, context, run, mode);
+    try {
+      return await this.#executeInner(prepared, spec, args, api, context, run, mode);
+    } finally {
+      this.deps.finishExternalToolBudget?.({ runId: run.id, callId: api.callId });
+    }
   }
 
   #boundedText(prepared: PreparedConnectorRun, label: string, text: string): string {

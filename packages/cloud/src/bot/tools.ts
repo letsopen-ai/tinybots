@@ -173,6 +173,24 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   asyncJobGraceMs?: () => number;
   /** Returns a plain ceiling message and stops the run if the per-run cap was hit. */
   checkCeiling(runId: string): Promise<string | null>;
+  /**
+   * Pre-dispatch step/time budget gate for external (`computer` / `connector`)
+   * calls on main chat when `workEnabled` is on. Returns an error message to
+   * refuse the call before dispatch without aborting the run, or null to allow.
+   */
+  checkExternalToolBudget?(input: {
+    runId: string;
+    callId: string;
+    toolName: string;
+    source: "computer" | "connector";
+    resuming?: boolean;
+  }): Promise<string | null>;
+  /** Stops the external-work clock for one admitted call when it finishes or parks. */
+  finishExternalToolBudget?(input: {
+    runId: string;
+    callId: string;
+    fallbackDurationMs?: number;
+  }): void;
   recordToolCall(input: {
     runId: string | null;
     callId: string;

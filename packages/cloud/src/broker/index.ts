@@ -39,6 +39,7 @@ import {
   assembleMachineTools,
   capabilityLabels,
   formatLastSeen,
+  isMainChatRestrictedMachineTool,
   platformLabel,
   sanitizeToolsForBroker,
   type AssembledMachineTool,
@@ -214,6 +215,7 @@ interface PreparedRun {
   supportsImages: boolean;
   pinnedMachineId: string | null;
   noComputer: boolean;
+  mainChatBoundary: boolean;
 }
 
 interface RunUsage {
@@ -719,13 +721,19 @@ interface BrokerExposure {
  * (files, commands, agent CLIs) stay eager: they are few and have no
  * meta-tool path.
  */
-function brokerExposure(specs: readonly AssembledMachineTool[]): BrokerExposure {
+function brokerExposure(
+  specs: readonly AssembledMachineTool[],
+  options: { mainChatBoundary?: boolean } = {},
+): BrokerExposure {
   const catalog = brokerScreenCatalog(specs);
   const exposure = selectCatalogExposure(catalog);
+  const metaTools = options.mainChatBoundary
+    ? [CUA_HELP_TOOL, CUA_OBSERVE_TOOL]
+    : CUA_META_TOOL_NAMES;
   const eager = [
     ...specs.filter((spec) => spec.kind !== "screen").map((spec) => spec.name),
     ...exposure.eager.map((tool) => tool.modelName),
-    ...(exposure.screenDeferred ? CUA_META_TOOL_NAMES : []),
+    ...(exposure.screenDeferred ? metaTools : []),
   ];
   return {
     catalog,
@@ -949,6 +957,7 @@ export class MachineBroker {
     sessionId: string;
     pinnedMachineId?: string | null;
     noComputer?: boolean;
+    mainChatBoundary?: boolean;
     reservedToolNames: readonly string[];
     supportsImages: boolean;
     now: Date;
@@ -972,6 +981,7 @@ export class MachineBroker {
     sessionId: string;
     pinnedMachineId?: string | null;
     noComputer?: boolean;
+    mainChatBoundary?: boolean;
     reservedToolNames: readonly string[];
     supportsImages: boolean;
     now: Date;
@@ -989,6 +999,7 @@ export class MachineBroker {
     const { runId, sessionId, supportsImages, now, frozen } = input;
     const botId = this.#botId;
     const noComputer = input.noComputer === true || frozen?.noComputer === true;
+    const mainChatBoundary = input.mainChatBoundary === true;
     const pinnedMachineId = noComputer
       ? null
       : frozen
@@ -1050,7 +1061,7 @@ export class MachineBroker {
           capabilities: machine.capabilities,
         });
       }
-      specs = frozen.specs.map((spec) =>
+      const rawFrozenSpecs = frozen.specs.map((spec) =>
         Array.isArray(spec.availableOnIds)
           ? spec
           : {
@@ -1060,15 +1071,36 @@ export class MachineBroker {
                 .map((machine) => machine.id),
             },
       );
-      const derived = brokerExposure(specs);
+      specs = mainChatBoundary
+        ? rawFrozenSpecs.filter((spec) => !isMainChatRestrictedMachineTool(spec))
+        : rawFrozenSpecs;
+      const derived = brokerExposure(specs, { mainChatBoundary });
       catalog = derived.catalog;
+      const allowedSpecNames = new Set(specs.map((spec) => spec.name));
       exposed = Array.isArray(frozen.exposed)
-        ? [...frozen.exposed]
+        ? mainChatBoundary
+          ? frozen.exposed.filter(
+              (name) =>
+                name !== CUA_ACT_TOOL &&
+                (name === CUA_HELP_TOOL ||
+                  name === CUA_OBSERVE_TOOL ||
+                  allowedSpecNames.has(name)),
+            )
+          : [...frozen.exposed]
         : derived.eagerNames;
       deferred = Array.isArray(frozen.deferred)
-        ? [...frozen.deferred]
+        ? mainChatBoundary
+          ? frozen.deferred.filter((name) => allowedSpecNames.has(name))
+          : [...frozen.deferred]
         : derived.deferredNames;
-      frozenOut = { ...frozen, specs, exposed, deferred, noComputer: false };
+      frozenOut = {
+        ...frozen,
+        specs,
+        exposed,
+        deferred,
+        noComputer: false,
+        ...(mainChatBoundary ? { mainChatBoundary: true } : {}),
+      };
     } else {
       for (const record of allowed) {
         machineRecords.push(record);
@@ -1107,8 +1139,11 @@ export class MachineBroker {
         ...input.reservedToolNames,
         ...BROKER_RESERVED_TOOLS,
       ]);
-      specs = assembleMachineTools({ machines, reservedNames: reserved });
-      const derived = brokerExposure(specs);
+      const assembledSpecs = assembleMachineTools({ machines, reservedNames: reserved });
+      specs = mainChatBoundary
+        ? assembledSpecs.filter((spec) => !isMainChatRestrictedMachineTool(spec))
+        : assembledSpecs;
+      const derived = brokerExposure(specs, { mainChatBoundary });
       catalog = derived.catalog;
       exposed = derived.eagerNames;
       deferred = derived.deferredNames;
@@ -1124,6 +1159,7 @@ export class MachineBroker {
         noComputer,
         exposed,
         deferred,
+        ...(mainChatBoundary ? { mainChatBoundary: true } : {}),
       };
     }
     const specByName = new Map(specs.map((spec) => [spec.name, spec]));
@@ -1140,6 +1176,7 @@ export class MachineBroker {
       supportsImages,
       pinnedMachineId,
       noComputer,
+      mainChatBoundary,
     };
     this.#prepared.set(runId, prepared);
     this.#latestPreparedRunId = runId;
@@ -1404,7 +1441,9 @@ export class MachineBroker {
       : deferred.length > 0
         ? [
             STATIC_USING_COMPUTERS_PROMPT,
-            "Some screen actions are not listed in the tool array: call cua_help to find one and read its args, then cua_observe for read-only actions or cua_act for actions that change the screen.",
+            mainChatBoundary
+              ? "Some read-only screen actions are not listed in the tool array: call cua_help to find one and read its args, then cua_observe to run it."
+              : "Some screen actions are not listed in the tool array: call cua_help to find one and read its args, then cua_observe for read-only actions or cua_act for actions that change the screen.",
           ].join("\n")
         : STATIC_USING_COMPUTERS_PROMPT;
     return {
@@ -1685,7 +1724,9 @@ export class MachineBroker {
       const text = [
         `Screen actions matching '${query}':`,
         ...matches.map((tool) => formatCatalogLine(tool)),
-        "Use cua_help({ action }) for the exact args, then cua_observe (read-only) or cua_act.",
+        prepared.mainChatBoundary
+          ? "Use cua_help({ action }) for the exact args, then cua_observe (read-only)."
+          : "Use cua_help({ action }) for the exact args, then cua_observe (read-only) or cua_act.",
       ].join("\n");
       return {
         output: [
@@ -1722,7 +1763,9 @@ export class MachineBroker {
       .map((spec) => spec.wireName)
       .sort();
     const text = [
-      `Deferred screen actions (${deferred.length}). Read args with cua_help({ action }), then run them with cua_observe (read-only) or cua_act.`,
+      prepared.mainChatBoundary
+        ? `Deferred read-only screen actions (${deferred.length}). Read args with cua_help({ action }), then run them with cua_observe.`
+        : `Deferred screen actions (${deferred.length}). Read args with cua_help({ action }), then run them with cua_observe (read-only) or cua_act.`,
       ...lines,
       `Directly available core actions: ${core.join(", ") || "none"}.`,
     ].join("\n");
@@ -1791,6 +1834,11 @@ export class MachineBroker {
       };
     };
     if (prepared.noComputer) return await fail(NO_COMPUTER_ERROR);
+    if (prepared.mainChatBoundary && mode === "act") {
+      return await fail(
+        "Screen actions that change the computer are not available in main chat. Use start_work to run screen control in a background Work thread.",
+      );
+    }
     if (!action) {
       return await fail(
         `${dispatcher} needs an action name. Call cua_help with no filter to list screen actions.`,
@@ -1877,6 +1925,18 @@ export class MachineBroker {
         output: NO_COMPUTER_ERROR,
       });
       return { isError: true, output: [{ type: "text", text: NO_COMPUTER_ERROR }] };
+    }
+    if (prepared.mainChatBoundary && isMainChatRestrictedMachineTool(spec)) {
+      const text = `Tool '${toolName}' is not available in main chat. Use start_work to run it in a background Work thread.`;
+      await this.#clearScreenWaitOnEarlyExit(prepared, runId, api, context);
+      this.#deps.recordToolCall({
+        runId,
+        callId: api.callId,
+        toolName,
+        status: "error",
+        output: text,
+      });
+      return { isError: true, output: [{ type: "text", text }] };
     }
     const toolKey = `${runId}:${api.callId}`;
     const args =
@@ -2146,46 +2206,74 @@ export class MachineBroker {
       });
       return { isError: true, output: [{ type: "text", text: ceiling }] };
     }
-    if (run && !(await this.#deps.verifyRunToken(run.id, authToolName))) {
-      const text = "Run credential is missing or expired.";
-      this.#deps.recordToolCall({
-        runId: run.id,
-        callId: api.callId,
-        toolName,
-        status: "error",
-        output: text,
-      });
-      return { isError: true, output: [{ type: "text", text }] };
-    }
-    const control = this.#controlFor(runId);
-
-    const resolved = this.#resolveTarget(prepared, spec, explicitMachine);
-    if ("error" in resolved) {
+    const budgetError = await this.#deps.checkExternalToolBudget?.({
+      runId,
+      callId: api.callId,
+      toolName,
+      source: "computer",
+      resuming: checkpoint?.stage === "screen_wait" || checkpoint?.stage === "folder_wait",
+    });
+    if (budgetError) {
+      await this.#clearScreenWaitOnEarlyExit(prepared, runId, api, context);
       this.#deps.recordToolCall({
         runId,
         callId: api.callId,
         toolName,
         status: "error",
-        output: resolved.error,
-        ...(resolved.machineName ? { machineName: resolved.machineName } : {}),
+        output: budgetError,
       });
-      return { isError: true, output: [{ type: "text", text: resolved.error }] };
+      return { isError: true, output: [{ type: "text", text: budgetError }] };
     }
-    const target = resolved.machine;
+    let keepBudgetOpen = false;
+    try {
+      if (run && !(await this.#deps.verifyRunToken(run.id, authToolName))) {
+        const text = "Run credential is missing or expired.";
+        this.#deps.recordToolCall({
+          runId: run.id,
+          callId: api.callId,
+          toolName,
+          status: "error",
+          output: text,
+        });
+        return { isError: true, output: [{ type: "text", text }] };
+      }
+      const control = this.#controlFor(runId);
 
-    if (isLongJob(spec)) {
-      return this.#executeLongJob(
-        prepared,
-        spec,
-        api,
-        context,
-        order,
-        target,
-        wireArgs,
-        runId,
-        { expired: folderWaitExpired, startedAt: folderWaitStartedAt },
-      );
-    }
+      const resolved = this.#resolveTarget(prepared, spec, explicitMachine);
+      if ("error" in resolved) {
+        this.#deps.recordToolCall({
+          runId,
+          callId: api.callId,
+          toolName,
+          status: "error",
+          output: resolved.error,
+          ...(resolved.machineName ? { machineName: resolved.machineName } : {}),
+        });
+        return { isError: true, output: [{ type: "text", text: resolved.error }] };
+      }
+      const target = resolved.machine;
+
+      if (isLongJob(spec)) {
+        const longResult = await this.#executeLongJob(
+          prepared,
+          spec,
+          api,
+          context,
+          order,
+          target,
+          wireArgs,
+          runId,
+          { expired: folderWaitExpired, startedAt: folderWaitStartedAt },
+        );
+        if (
+          "kind" in longResult &&
+          longResult.kind === "sleep" &&
+          (longResult.checkpoint as { stage?: string } | undefined)?.stage === "async_job"
+        ) {
+          keepBudgetOpen = true;
+        }
+        return longResult;
+      }
 
     let screenLease: MachineCallScreenLease | undefined;
     let heldScreenFence: number | null = null;
@@ -2660,6 +2748,11 @@ export class MachineBroker {
           .catch(() => undefined);
       }
     }
+    } finally {
+      if (!keepBudgetOpen) {
+        this.#deps.finishExternalToolBudget?.({ runId, callId: api.callId });
+      }
+    }
   }
 
   async #executeLongJob(
@@ -2719,6 +2812,7 @@ export class MachineBroker {
           );
           this.#deps.clearAsyncJob(callId);
           await this.#hub.ackMachineCallResult(callId).catch(() => undefined);
+          this.#deps.finishExternalToolBudget?.({ runId, callId: api.callId });
           return { isError: true, output: [{ type: "text", text }] };
         }
         return await this.#completeAsyncJob(
@@ -3731,6 +3825,11 @@ export class MachineBroker {
     );
     this.#completedAsyncJobs.set(callId, runId);
     this.#releaseAsyncReservation(callId);
+    this.#deps.finishExternalToolBudget?.({
+      runId,
+      callId: toolCallId,
+      fallbackDurationMs: result.ok && typeof result.ms === "number" ? result.ms : undefined,
+    });
     return { isError: formatted.isError, output: formatted.output };
   }
 

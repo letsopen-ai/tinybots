@@ -174,7 +174,7 @@ export function computeBoundaryFingerprint(input: PrefixBoundaryInput): string {
       autoMemory: input.bot.autoMemory,
       computerMode: input.bot.computerMode ?? "auto",
       pinnedMachineId: input.bot.pinnedMachineId ?? null,
-      ...(input.bot.workEnabled ? { workEnabled: true } : {}),
+      ...(input.bot.workEnabled ? { workEnabled: true, workBoundaryVersion: 1 } : {}),
     },
     machines: [...input.machines]
       .sort((a, b) => a.id.localeCompare(b.id))

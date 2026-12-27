@@ -135,10 +135,23 @@ import {
 } from "./bot/tools";
 import { ensureWorkSchema } from "./work/schema";
 import {
+  admitMainChatExternalCall,
+  createMainChatBudgetState,
+  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
+  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
+  finishMainChatExternalCall,
+  type MainChatBudgetState,
+} from "./work/budget";
+import {
+  buildLocalAgentCandidatesFromMachines,
+  resolveWorkExecutor,
+} from "./work/executor";
+import {
   DEFAULT_MAX_ACTIVE_WORKS,
   DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK,
   DEFAULT_WORK_MAX_TOOL_ROUNDS,
   formatBatchedWorkWakeMessage,
+  formatLiveWorksContext,
   formatWorkFollowUpPrompt,
   formatWorkGuidance,
   formatWorkInitialPrompt,
@@ -712,6 +725,7 @@ export class BotDO extends DurableObject<Env> {
   readonly #runByProviderSession = new Map<string, string>();
   readonly #runCaps = new Map<string, RunCaps>();
   readonly #ceilingReasons = new Map<string, string>();
+  readonly #mainChatBudgets = new Map<string, MainChatBudgetState>();
   readonly #ceilingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #ceilingChecks = new Map<string, Promise<void>>();
   readonly #ceilingRerun = new Set<string>();
@@ -821,6 +835,18 @@ export class BotDO extends DurableObject<Env> {
         return Number.isFinite(value) && value >= 0 ? value : 15_000;
       },
       checkCeiling: (runId: string) => this.#checkRunCeiling(runId),
+      checkExternalToolBudget: (input: {
+        runId: string;
+        callId: string;
+        toolName: string;
+        source: "computer" | "connector";
+        resuming?: boolean;
+      }) => this.#checkExternalToolBudget(input),
+      finishExternalToolBudget: (input: {
+        runId: string;
+        callId: string;
+        fallbackDurationMs?: number;
+      }) => this.#finishExternalToolBudget(input),
       recordToolCall: (input: {
         runId: string | null;
         callId: string;
@@ -2538,9 +2564,27 @@ export class BotDO extends DurableObject<Env> {
       : DEFAULT_WORK_MAX_TOOL_ROUNDS;
   }
 
+  #mainChatMaxExternalRounds(): number {
+    const raw = this.#getKv("test_main_chat_max_external_rounds");
+    const value = raw ? Number(raw) : NaN;
+    return Number.isFinite(value) && value >= 1
+      ? Math.floor(value)
+      : DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS;
+  }
+
+  #mainChatMaxExternalMs(): number {
+    const raw = this.#getKv("test_main_chat_max_external_ms");
+    const value = raw ? Number(raw) : NaN;
+    return Number.isFinite(value) && value >= 1
+      ? Math.floor(value)
+      : DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS;
+  }
+
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
     maxToolRounds?: number | null;
+    mainChatMaxExternalRounds?: number | null;
+    mainChatMaxExternalMs?: number | null;
   }): void {
     if (input.maxActiveWorks !== undefined) {
       if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
@@ -2549,6 +2593,26 @@ export class BotDO extends DurableObject<Env> {
     if (input.maxToolRounds !== undefined) {
       if (input.maxToolRounds === null) this.#deleteKv("test_work_max_tool_rounds");
       else this.#setKv("test_work_max_tool_rounds", String(Math.max(1, Math.floor(input.maxToolRounds))));
+    }
+    if (input.mainChatMaxExternalRounds !== undefined) {
+      if (input.mainChatMaxExternalRounds === null) {
+        this.#deleteKv("test_main_chat_max_external_rounds");
+      } else {
+        this.#setKv(
+          "test_main_chat_max_external_rounds",
+          String(Math.max(1, Math.floor(input.mainChatMaxExternalRounds))),
+        );
+      }
+    }
+    if (input.mainChatMaxExternalMs !== undefined) {
+      if (input.mainChatMaxExternalMs === null) {
+        this.#deleteKv("test_main_chat_max_external_ms");
+      } else {
+        this.#setKv(
+          "test_main_chat_max_external_ms",
+          String(Math.max(1, Math.floor(input.mainChatMaxExternalMs))),
+        );
+      }
     }
   }
 
@@ -3228,6 +3292,137 @@ export class BotDO extends DurableObject<Env> {
       }
     }
     return reason;
+  }
+
+  #findAssistantTurnKey(
+    entries: readonly EntryRecord[],
+    since: number,
+    callId: string,
+  ): string {
+    for (let eIdx = entries.length - 1; eIdx >= 0; eIdx -= 1) {
+      const model = entries[eIdx]?.model;
+      if (!model) continue;
+      for (let mIdx = model.length - 1; mIdx >= 0; mIdx -= 1) {
+        const message = model[mIdx];
+        if (!message || message.role !== "assistant") continue;
+        if (message.timestamp < since) return `call:${callId}`;
+        if (
+          message.content.some(
+            (block) => block.type === "toolCall" && block.id === callId,
+          )
+        ) {
+          return `turn:${eIdx}:${mIdx}:${message.timestamp}`;
+        }
+      }
+    }
+    return `call:${callId}`;
+  }
+
+  async #checkExternalToolBudget(input: {
+    runId: string;
+    callId: string;
+    toolName: string;
+    source: "computer" | "connector";
+    resuming?: boolean;
+  }): Promise<string | null> {
+    const run = this.#runRow(input.runId);
+    if (!run) return null;
+    if (run.work_id || this.#isWorkSession(run.session_id) || run.origin === "routine") {
+      return null;
+    }
+    const bot = await this.#hub().getBot(this.botId).catch(() => null);
+    if (!bot || !bot.workEnabled) return null;
+
+    const piSession = this.#piSession(run.session_id);
+    const entries = piSession ? await piSession.messages().catch(() => []) : [];
+    const roundKey = this.#findAssistantTurnKey(entries, run.started_at, input.callId);
+
+    let state = this.#mainChatBudgets.get(run.id);
+    if (!state) {
+      const priorCallIds = this.ctx.storage.sql
+        .exec<{ call_id: string }>(
+          `SELECT DISTINCT call_id FROM bot_tool_calls
+            WHERE run_id = ? AND target IN ('computer', 'connector') AND status = 'started'`,
+          run.id,
+        )
+        .toArray();
+      const priorRounds: string[] = [];
+      for (const row of priorCallIds) {
+        if (row.call_id === input.callId) continue;
+        priorRounds.push(this.#findAssistantTurnKey(entries, run.started_at, row.call_id));
+      }
+      state = createMainChatBudgetState(priorRounds);
+      this.#mainChatBudgets.set(run.id, state);
+    }
+
+    return admitMainChatExternalCall(
+      state,
+      {
+        callId: input.callId,
+        roundKey,
+        nowMs: this.#now(),
+        resuming: input.resuming,
+      },
+      {
+        maxRounds: this.#mainChatMaxExternalRounds(),
+        maxExternalMs: this.#mainChatMaxExternalMs(),
+      },
+    );
+  }
+
+  #finishExternalToolBudget(input: {
+    runId: string;
+    callId: string;
+    fallbackDurationMs?: number;
+  }): void {
+    const state = this.#mainChatBudgets.get(input.runId);
+    if (!state) return;
+    finishMainChatExternalCall(state, {
+      callId: input.callId,
+      nowMs: this.#now(),
+      fallbackDurationMs: input.fallbackDurationMs,
+    });
+  }
+
+  #formatLiveWorksNote(): string {
+    const active = this.ctx.storage.sql
+      .exec<WorkRow>(
+        `SELECT * FROM bot_work
+          WHERE state IN ('running', 'needs_you', 'paused', 'queued')
+          ORDER BY COALESCE(started_at, created_at) DESC, id DESC
+          LIMIT 10`,
+      )
+      .toArray();
+    const recentLimit = active.length === 0 ? 5 : 3;
+    const recent = this.ctx.storage.sql
+      .exec<WorkRow>(
+        `SELECT * FROM bot_work
+          WHERE state NOT IN ('running', 'needs_you', 'paused', 'queued')
+          ORDER BY COALESCE(finished_at, started_at, created_at) DESC, id DESC
+          LIMIT ?`,
+        recentLimit,
+      )
+      .toArray();
+    return formatLiveWorksContext([...active, ...recent]);
+  }
+
+  #buildRuntimeBaseBody(
+    now: Date,
+    timeZone: string,
+    volatilePrompt: string,
+    origin: Origin,
+    routineName: string | undefined,
+    includeLiveWorks: boolean,
+  ): string {
+    const routineLine = routineContextLine(origin, routineName);
+    const liveWorks = includeLiveWorks ? this.#formatLiveWorksNote() : "";
+    const baseLines = [
+      currentDateLine(now, timeZone),
+      ...volatilePrompt.split("\n"),
+      ...(routineLine ? [routineLine] : []),
+      ...(liveWorks ? [liveWorks] : []),
+    ];
+    return baseLines.join("\n");
   }
 
   #scheduleCeilingCheck(runId: string): void {
@@ -5482,6 +5677,7 @@ export class BotDO extends DurableObject<Env> {
     workId?: string | null,
   ): Promise<{ modelToolNames: string[]; contextNote: string | null }> {
     const isWorkThread = Boolean(workId) || this.#isWorkSession(sessionId);
+    const mainChatBoundary = bot.workEnabled && !isWorkThread && origin !== "routine";
     const hub = this.#hub();
     const now = new Date();
     const supportsImages = this.#modelSupportsImages(modelRef.provider, modelRef.id);
@@ -5509,6 +5705,9 @@ export class BotDO extends DurableObject<Env> {
       prefix = null;
     }
     if (prefix && prefix.broker.noComputer !== (bot.computerMode === "none")) {
+      prefix = null;
+    }
+    if (prefix && Boolean(prefix.broker.mainChatBoundary) !== mainChatBoundary) {
       prefix = null;
     }
 
@@ -5565,6 +5764,7 @@ export class BotDO extends DurableObject<Env> {
         sessionId,
         pinnedMachineId: prefix.broker.pinnedMachineId,
         noComputer: bot.computerMode === "none",
+        mainChatBoundary,
         reservedToolNames,
         supportsImages,
         now,
@@ -5603,14 +5803,14 @@ export class BotDO extends DurableObject<Env> {
             newMemories.push(memory);
           }
         }
-        const baseLines = [
-          currentDateLine(now, timeZone),
-          ...setup.volatilePrompt.split("\n"),
-          ...(routineContextLine(origin, routineName)
-            ? [routineContextLine(origin, routineName)]
-            : []),
-        ];
-        const baseBody = baseLines.join("\n");
+        const baseBody = this.#buildRuntimeBaseBody(
+          now,
+          timeZone,
+          setup.volatilePrompt,
+          origin,
+          routineName,
+          mainChatBoundary,
+        );
         const baseChanged = baseBody !== prefix.lastBaseNote;
         if (baseChanged || newMemories.length > 0) {
           contextNote = composeRuntimeContextNote(
@@ -5630,6 +5830,7 @@ export class BotDO extends DurableObject<Env> {
         sessionId,
         pinnedMachineId: bot.pinnedMachineId,
         noComputer: bot.computerMode === "none",
+        mainChatBoundary,
         reservedToolNames,
         supportsImages,
         now,
@@ -5672,6 +5873,8 @@ export class BotDO extends DurableObject<Env> {
         computerPrompt: [setup.promptText, connectorSetup.promptText]
           .filter(Boolean)
           .join("\n"),
+        workEnabled: bot.workEnabled,
+        isWorkThread,
       });
       const allowedBotNames = new Set<string>(
         this.#allowedBotToolNames(bot, isWorkThread),
@@ -5691,14 +5894,14 @@ export class BotDO extends DurableObject<Env> {
             ),
         ),
       ).sort();
-      const baseLines = [
-        currentDateLine(now, timeZone),
-        ...setup.volatilePrompt.split("\n"),
-        ...(routineContextLine(origin, routineName)
-          ? [routineContextLine(origin, routineName)]
-          : []),
-      ];
-      const baseBody = baseLines.join("\n");
+      const baseBody = this.#buildRuntimeBaseBody(
+        now,
+        timeZone,
+        setup.volatilePrompt,
+        origin,
+        routineName,
+        mainChatBoundary,
+      );
       const baseNote = composeRuntimeContextNote(baseBody, []);
       contextNote = [baseNote, memoryUpdateNote].filter(Boolean).join("\n\n") || null;
       prefix = {
@@ -5737,6 +5940,7 @@ export class BotDO extends DurableObject<Env> {
         sessionId,
         pinnedMachineId: prefix.broker.pinnedMachineId,
         noComputer: bot.computerMode === "none",
+        mainChatBoundary,
         reservedToolNames,
         supportsImages,
         now,
@@ -5766,14 +5970,14 @@ export class BotDO extends DurableObject<Env> {
           newMemories.push(memory);
         }
       }
-      const baseLines = [
-        currentDateLine(now, timeZone),
-        ...setup.volatilePrompt.split("\n"),
-        ...(routineContextLine(origin, routineName)
-          ? [routineContextLine(origin, routineName)]
-          : []),
-      ];
-      const baseBody = baseLines.join("\n");
+      const baseBody = this.#buildRuntimeBaseBody(
+        now,
+        timeZone,
+        setup.volatilePrompt,
+        origin,
+        routineName,
+        mainChatBoundary,
+      );
       const baseChanged = baseBody !== prefix.lastBaseNote;
       if (baseChanged || newMemories.length > 0) {
         contextNote = composeRuntimeContextNote(
@@ -6975,6 +7179,7 @@ export class BotDO extends DurableObject<Env> {
         });
         this.#runTokens.delete(runId);
         this.#runCaps.delete(runId);
+        this.#mainChatBudgets.delete(runId);
         await this.#broker.endRun(runId, input.sessionId).catch(() => undefined);
         this.#connectors.endRun(runId);
         this.#uninstallRunExtensions(runId);
@@ -7054,6 +7259,7 @@ export class BotDO extends DurableObject<Env> {
     this.#runCaps.delete(runId);
     this.#ceilingReasons.delete(runId);
     this.#ceilingRerun.delete(runId);
+    this.#mainChatBudgets.delete(runId);
     this.#loops.delete(runId);
   }
 
@@ -8450,9 +8656,67 @@ export class BotDO extends DurableObject<Env> {
       };
     }
 
-    const executor: WorkExecutor = input.executor ?? "auto";
-    const executorLocked = executor !== "auto" ? 1 : 0;
+    const requestedExecutor: WorkExecutor = input.executor ?? "auto";
     const whenDone: WorkWhenDone = input.whenDone ?? "continue";
+
+    const [allowedMachines, allMachineInfo] =
+      bot.computerMode === "none"
+        ? [[], []]
+        : await Promise.all([
+            hub.listMachinesForBot(this.botId).catch(() => []),
+            hub.listMachineInfo().catch(() => []),
+          ]);
+    const infoById = new Map(allMachineInfo.map((info) => [info.id, info]));
+    const machineNamesById = new Map<string, string>();
+    const routingMachines = allowedMachines
+      .filter((machine) => machine.state === "active")
+      .map((machine) => {
+        machineNamesById.set(machine.id, machine.name);
+        const info = infoById.get(machine.id);
+        return {
+          id: machine.id,
+          name: machine.name,
+          online: info?.online ?? false,
+          paused: info?.paused ?? machine.paused,
+          capabilities: machine.capabilities,
+        };
+      });
+    const lastUsedRows = this.ctx.storage.sql
+      .exec<{ machine_id: string; agent_id: string; last_started_at: number }>(
+        `SELECT machine_id, agent_id, MAX(started_at) AS last_started_at
+           FROM bot_work_jobs
+           GROUP BY machine_id, agent_id`,
+      )
+      .toArray();
+    const lastUsedByMachineAgent = new Map<string, number>();
+    for (const entry of lastUsedRows) {
+      lastUsedByMachineAgent.set(`${entry.machine_id}:${entry.agent_id}`, entry.last_started_at);
+    }
+    const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
+      pinnedMachineId: bot.pinnedMachineId,
+      lastUsedByMachineAgent,
+    });
+    const resolvedExecutor = resolveWorkExecutor({
+      requestedExecutor,
+      candidates,
+      source: originRun.origin === "routine" ? "schedule" : "chat",
+      machineNamesById,
+    });
+    if (resolvedExecutor.executor === "needs_you") {
+      return {
+        ok: false,
+        text: JSON.stringify({
+          executor: "needs_you",
+          requested_executor: requestedExecutor,
+          executor_locked: true,
+          why: resolvedExecutor.why,
+        }),
+      };
+    }
+
+    const executor: WorkExecutor = resolvedExecutor.executor;
+    const executorLocked = resolvedExecutor.locked ? 1 : 0;
+    const targetMachineId = resolvedExecutor.machineId;
     const originMessage = this.ctx.storage.sql
       .exec<{ id: string }>(
         "SELECT id FROM bot_messages WHERE run_id = ? AND role = 'user' LIMIT 1",
@@ -8488,8 +8752,8 @@ export class BotDO extends DurableObject<Env> {
         `INSERT INTO bot_work (
            id, title, brief, source, origin_session_id, origin_run_id, origin_call_id,
            origin_message_id, thread_session_id, state, needs, when_done, executor,
-           executor_locked, tool_rounds, chain_depth, created_at
-         ) VALUES (?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, 0, ?, ?)`,
+           executor_locked, target_machine_id, tool_rounds, chain_depth, created_at
+         ) VALUES (?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 0, ?, ?)`,
         workId,
         title,
         brief,
@@ -8501,6 +8765,7 @@ export class BotDO extends DurableObject<Env> {
         whenDone,
         executor,
         executorLocked,
+        targetMachineId,
         originRun.chain_depth ?? 0,
         createdAt,
       );
@@ -8519,6 +8784,7 @@ export class BotDO extends DurableObject<Env> {
           state: dup.state,
           executor: dup.executor,
           executor_locked: dup.executor_locked === 1,
+          ...(dup.target_machine_id ? { machine_id: dup.target_machine_id } : {}),
           when_done: dup.when_done,
         }),
       };
@@ -8535,6 +8801,9 @@ export class BotDO extends DurableObject<Env> {
         state: row.state,
         executor: row.executor,
         executor_locked: row.executor_locked === 1,
+        ...(row.target_machine_id ? { machine_id: row.target_machine_id } : {}),
+        ...(resolvedExecutor.machineName ? { machine_name: resolvedExecutor.machineName } : {}),
+        why: resolvedExecutor.why,
         when_done: row.when_done,
       }),
     };
@@ -9434,11 +9703,18 @@ export class BotDO extends DurableObject<Env> {
             workOwnerWords.push(ownerMessage.text);
           }
         }
+        const targetMachineName = fresh.target_machine_id
+          ? ((await this.#hub().getMachineInfo(fresh.target_machine_id).catch(() => null))?.name ??
+            null)
+          : null;
         text = formatWorkInitialPrompt({
           title: fresh.title,
           brief: fresh.brief,
           ownerMessageText: ownerExactText,
           guidance: waitingMessages,
+          executor: fresh.executor as WorkExecutor,
+          executorLocked: fresh.executor_locked === 1,
+          targetMachineName,
         });
       }
 

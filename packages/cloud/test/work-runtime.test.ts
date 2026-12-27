@@ -373,7 +373,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     expect(work.title).toBe("Audit logs");
     expect(work.state).toBe("done");
     expect(work.whenDone).toBe("continue");
-    expect(work.executor).toBe("auto");
+    expect(work.executor).toBe("cloud_pi");
     expect(work.executorLocked).toBe(false);
     expect(work.resultSummary).toContain("Deploy logs look clean");
     expect(work.reportedAt).not.toBeNull();

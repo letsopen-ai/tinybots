@@ -1,4 +1,4 @@
-import type { WorkExecutor, WorkLocalAgent } from "@tinybots/protocol";
+import type { WorkExecutor, WorkLocalAgent, WorkSource } from "@tinybots/protocol";
 
 export type AgentAllowanceStatus = "ok" | "unknown" | "low" | "exhausted";
 export type AgentReadyState = "yes" | "not_installed" | "signed_out" | "unknown";
@@ -10,6 +10,77 @@ export interface LocalAgentCandidate {
   status: AgentAllowanceStatus;
   /** Timestamp this agent was last used in the target folder, if known. */
   lastUsedAtInFolder?: number | null;
+}
+
+export interface RoutingMachineCapabilities {
+  id: string;
+  name: string;
+  online: boolean;
+  paused: boolean;
+  capabilities: {
+    agentCodex: boolean;
+    agentClaude: boolean;
+    agentAntigravity: boolean;
+    agentOpencode: boolean;
+    agentPi: boolean;
+  };
+}
+
+export interface ResolvedWorkExecutor {
+  executor: WorkLocalAgent | "cloud_pi" | "needs_you";
+  machineId: string | null;
+  machineName: string | null;
+  locked: boolean;
+  why: string;
+}
+
+const CAPABILITY_AGENT_ENTRIES: readonly {
+  key: keyof RoutingMachineCapabilities["capabilities"];
+  agentId: WorkLocalAgent;
+}[] = [
+  { key: "agentCodex", agentId: "codex" },
+  { key: "agentClaude", agentId: "claude" },
+  { key: "agentAntigravity", agentId: "antigravity" },
+  { key: "agentOpencode", agentId: "opencode" },
+  { key: "agentPi", agentId: "pi" },
+];
+
+/**
+ * Builds flat local-agent routing candidates from currently known online,
+ * unpaused machines allowed for a bot. Uses `status: "unknown"` until PR 7
+ * adds real `machine_agent_usage` tracking; no Codex allowance probing.
+ */
+export function buildLocalAgentCandidatesFromMachines(
+  machines: readonly RoutingMachineCapabilities[],
+  options: {
+    pinnedMachineId?: string | null;
+    /** Keyed by `${machineId}:${agentId}` -> latest job start timestamp. */
+    lastUsedByMachineAgent?: ReadonlyMap<string, number>;
+  } = {},
+): LocalAgentCandidate[] {
+  const eligible = machines.filter((machine) => machine.online && !machine.paused);
+  const ordered = [...eligible].sort((a, b) => {
+    const aPinned = options.pinnedMachineId && a.id === options.pinnedMachineId ? 0 : 1;
+    const bPinned = options.pinnedMachineId && b.id === options.pinnedMachineId ? 0 : 1;
+    if (aPinned !== bPinned) return aPinned - bPinned;
+    return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+  });
+
+  const candidates: LocalAgentCandidate[] = [];
+  for (const machine of ordered) {
+    for (const entry of CAPABILITY_AGENT_ENTRIES) {
+      if (!machine.capabilities[entry.key]) continue;
+      const lastUsed = options.lastUsedByMachineAgent?.get(`${machine.id}:${entry.agentId}`) ?? null;
+      candidates.push({
+        agentId: entry.agentId,
+        machineId: machine.id,
+        ready: "yes",
+        status: "unknown",
+        lastUsedAtInFolder: lastUsed,
+      });
+    }
+  }
+  return candidates;
 }
 
 export interface SelectLocalAgentInput {
@@ -176,5 +247,89 @@ export function selectLimitFallback(input: {
       next.executor === "cloud_pi"
         ? `${input.failedAgent} hit its limit; falling back to cloud Pi.`
         : `${input.failedAgent} hit its limit; switching to ${next.executor}.`,
+  };
+}
+
+/**
+ * Resolves the initial executor for `start_work` (chat or scheduled) using
+ * `selectWorkExecutor()` and produces an honest `why` explanation for main chat.
+ *
+ * - Flat priority (`ok > unknown > low`, owner `preferredOrder` if configured,
+ *   then `lastUsedAtInFolder`).
+ * - Claude IS allowed in both chat and scheduled (`source: "schedule"`) auto mode.
+ * - Locked explicit executors (`executorLocked = true`) are NEVER silently swapped.
+ */
+export function resolveWorkExecutor(input: {
+  requestedExecutor: WorkExecutor;
+  candidates: readonly LocalAgentCandidate[];
+  preferredOrder?: readonly WorkLocalAgent[];
+  excludeAgents?: ReadonlySet<WorkLocalAgent>;
+  sameMachineId?: string | null;
+  source?: WorkSource;
+  machineNamesById?: ReadonlyMap<string, string>;
+}): ResolvedWorkExecutor {
+  const locked = input.requestedExecutor !== "auto";
+  const selection = selectWorkExecutor({
+    requestedExecutor: input.requestedExecutor,
+    executorLocked: locked,
+    candidates: input.candidates,
+    preferredOrder: input.preferredOrder,
+    excludeAgents: input.excludeAgents,
+    sameMachineId: input.sameMachineId,
+  });
+
+  const machineName = selection.machineId
+    ? (input.machineNamesById?.get(selection.machineId) ?? null)
+    : null;
+  const targetLabel = machineName ? ` on ${machineName}` : "";
+
+  if (selection.executor === "needs_you") {
+    return {
+      executor: "needs_you",
+      machineId: selection.machineId,
+      machineName,
+      locked: true,
+      why:
+        selection.note ??
+        `Requested agent '${input.requestedExecutor}' is unavailable and executor is locked.`,
+    };
+  }
+
+  if (selection.executor === "cloud_pi") {
+    return {
+      executor: "cloud_pi",
+      machineId: null,
+      machineName: null,
+      locked,
+      why: locked
+        ? "cloud_pi was explicitly requested."
+        : "No online local agent is available; using cloud_pi.",
+    };
+  }
+
+  if (locked) {
+    return {
+      executor: selection.executor,
+      machineId: selection.machineId,
+      machineName,
+      locked: true,
+      why: `Requested ${selection.executor}${targetLabel} (locked).`,
+    };
+  }
+
+  const chosen = input.candidates.find(
+    (c) => c.agentId === selection.executor && c.machineId === selection.machineId,
+  );
+  const statusNote = chosen ? `allowance ${chosen.status}` : "allowance unknown";
+  const recentNote =
+    chosen?.lastUsedAtInFolder !== null && chosen?.lastUsedAtInFolder !== undefined
+      ? "; last used in folder"
+      : "";
+  return {
+    executor: selection.executor,
+    machineId: selection.machineId,
+    machineName,
+    locked: false,
+    why: `Selected ${selection.executor}${targetLabel} (${statusNote}${recentNote}).`,
   };
 }
