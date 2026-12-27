@@ -29,6 +29,7 @@ import type {
   ApiScreenLeaseHolder,
   McpSetupProviderId,
   ApiWorkWaiting,
+  SessionKind,
 } from "@tinybots/protocol";
 import type { ReplyBlock } from "@tinybots/protocol";
 import type { DeckData } from "./deck";
@@ -104,6 +105,8 @@ export interface Bot {
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
   routineCaps?: boolean;
+  /** First-class background Work runtime switch for this bot. */
+  workEnabled?: boolean;
   delegateToCodex: boolean;
   pin: string | null;
   lastUsed: Record<string, number>;
@@ -179,6 +182,8 @@ export interface Session {
   id: string;
   botId: string;
   title: string;
+  /** Normal sidebar chat or hidden background Work thread. */
+  kind?: SessionKind;
   messages: Message[];
   draft: string;
   blocked: boolean;
@@ -334,7 +339,8 @@ export type Screen =
   | { name: "session" }
   | { name: "devices" }
   | { name: "routineEdit"; botId: string; routineId?: string }
-  | { name: "usage" };
+  | { name: "usage" }
+  | { name: "workThread"; botId: string; workId: string; focusGuidance?: boolean };
 
 export interface PairingMachineSummary {
   id: string;
@@ -1028,7 +1034,7 @@ export function hasCliAccess(machine: Machine): boolean {
 export function sortedSessionsForBot(sessions: readonly Session[], botId: string): Session[] {
   return sessions
     .map((session, index) => ({ session, index }))
-    .filter(({ session }) => session.botId === botId)
+    .filter(({ session }) => session.botId === botId && session.kind !== "work")
     .sort((a, b) => {
       const delta = b.session.lastOpenedAt - a.session.lastOpenedAt;
       return delta !== 0 ? delta : a.index - b.index;

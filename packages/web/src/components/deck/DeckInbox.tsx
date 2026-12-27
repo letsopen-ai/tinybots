@@ -8,10 +8,19 @@ import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { ApiApproval, Bot } from "@/lib/api";
 import type { InboxCallDetails } from "@/lib/live-deck";
 import { agoLabel } from "@/lib/when";
-import { type InboxRow, selectDeckRead, selectInbox, selectInboxCount, serverNow } from "@/lib/deck";
+import {
+  type InboxRow,
+  selectDeckRead,
+  selectInbox,
+  selectInboxCount,
+  selectWorksV2,
+  serverNow,
+} from "@/lib/deck";
 import { ApprovalActions, finalLabel, prettyArguments } from "../ApprovalCard";
+import { ChromeIcon } from "../Art";
 import { Icon } from "../Icon";
-import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
+import { SecretCard } from "../SecretCard";
+import { DeckBody, useFocusNext, useMore, useNow, useOffline } from "./parts";
 
 const ROWS = 5;
 const MAX_FACTS = 8;
@@ -25,6 +34,7 @@ function inWords(name: string): string {
 }
 
 function rowTitle(row: InboxRow): string {
+  if (row.type === "secret") return `Secret needed: ${row.request.target.label}`;
   if (row.type === "unknown" && row.status === "already_ran") return `${row.summary}: already done`;
   if (row.type === "unknown") return `${row.summary}: did it happen?`;
   if (row.kind === "step") {
@@ -145,8 +155,10 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
   const store = useAppStore();
   const offline = useOffline();
   const now = serverNow(state, useNow(60_000));
+  const read = selectDeckRead(state, bot.id, "inbox");
   const inbox = selectInbox(state, bot.id);
   const pending = selectInboxCount(state, bot.id);
+  const works = selectWorksV2(state, bot.id).all;
   const [openId, setOpenId] = useState<string | null>(null);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -167,6 +179,8 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
   const { shown, button } = useMore(rows, ROWS, inbox.hasMore, () =>
     store.loadMoreDeck(bot.id, "inbox"),
   );
+
+  const collapsed = read.loaded && !read.failed && rows.length === 0;
 
   function settle(row: InboxRow, answer: string): void {
     const title = rowTitle(row);
@@ -202,13 +216,51 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
     else settle(row, `${bot.name} can’t find exactly what was sent. Say it again in the chat`);
   }
 
-  function card(row: InboxRow) {
-    const approval = row.type === "approval" ? row.approval : null;
-    const openChat = (
-      <button type="button" className="dkText" onClick={() => store.selectSession(row.sessionId)}>
+  function openSourceButton(sessionId: string) {
+    const matchingWork = works.find((work) => work.threadSessionId === sessionId);
+    if (matchingWork) {
+      return (
+        <button
+          type="button"
+          className="dkText"
+          onClick={() => store.openWorkThread(bot.id, matchingWork.id)}
+        >
+          Open Work
+        </button>
+      );
+    }
+    return (
+      <button type="button" className="dkText" onClick={() => store.selectSession(sessionId)}>
         Open chat
       </button>
     );
+  }
+
+  function card(row: InboxRow) {
+    const openSource = openSourceButton(row.sessionId);
+
+    if (row.type === "secret") {
+      return (
+        <article className="dkAsk dkAskSecret" key={row.id} data-inbox-id={row.id}>
+          <div className="dkSecretCardHead">
+            <h3 tabIndex={-1} data-focus={`ask:${row.id}`}>
+              {rowTitle(row)}
+            </h3>
+            {openSource}
+          </div>
+          {row.sessionTitle ? (
+            <p className="dkWhy">
+              {[agoLabel(row.createdAt, now), row.sessionTitle].filter(Boolean).join(" · ")}
+            </p>
+          ) : null}
+          <div className="dkSecretCardWrap">
+            <SecretCard request={row.request} />
+          </div>
+        </article>
+      );
+    }
+
+    const approval = row.type === "approval" ? row.approval : null;
     return (
       <article className="dkAsk" key={row.id} data-inbox-id={row.id}>
         <h3 tabIndex={-1} data-focus={`ask:${row.id}`}>
@@ -258,7 +310,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
             >
               Got it
             </button>
-            {openChat}
+            {openSource}
           </div>
         ) : row.type === "unknown" ? (
           <div className="approvalActions">
@@ -278,7 +330,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
             >
               It didn’t, try again
             </button>
-            {openChat}
+            {openSource}
           </div>
         ) : approval ? (
           <ApprovalActions
@@ -286,10 +338,10 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
             isDisabled={offline}
             onAnswered={() => approvalAnswered(row)}
           >
-            {openChat}
+            {openSource}
           </ApprovalActions>
         ) : (
-          <div className="approvalActions">{openChat}</div>
+          <div className="approvalActions">{openSource}</div>
         )}
         {problem?.id === row.id ? (
           <p className="dkError" role="alert">
@@ -301,54 +353,78 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
   }
 
   return (
-    <DeckSectionBox
-      icon="inbox"
-      title="Inbox"
-      note={pending ? `${pending} waiting for you` : undefined}
-      sectionRef={root}
+    <section
+      id="dk-inbox"
+      className={collapsed ? "dkSection dkInbox isCollapsed" : "dkSection dkInbox"}
+      aria-label="Inbox"
+      ref={root}
     >
-      <DeckBody
-        read={selectDeckRead(state, bot.id, "inbox")}
-        botId={bot.id}
-        isEmpty={rows.length === 0}
-        empty="Nothing needs you."
-      >
-        <div className="dkRows">
-          {shown.map(({ item, receipt }) =>
-            receipt ? (
-              <div className="dkRow dkDone" key={receipt.id}>
-                <span className="dkTick">
-                  <Icon name="check" size={18} />
-                </span>
-                <span className="grow">
-                  <b>{receipt.title}</b>
-                  <small>{receipt.answer}</small>
-                </span>
-              </div>
-            ) : item && item.id === open?.id ? (
-              card(item)
-            ) : item ? (
-              <button
-                type="button"
-                className="dkRow"
-                key={item.id}
-                aria-expanded={false}
-                onClick={() => {
-                  setOpenId(item.id);
-                  focusNext(`ask:${item.id}`);
-                }}
-              >
-                <span className="grow">
-                  <b>{rowTitle(item)}</b>
-                  {item.type === "unknown" ? <small>{agoLabel(item.createdAt, now)}</small> : null}
-                </span>
-                <Icon name="down" size={18} />
-              </button>
-            ) : null,
-          )}
+      {collapsed ? (
+        <div className="dkInboxBar">
+          <ChromeIcon name="inbox" size={24} />
+          <h2 tabIndex={-1} data-focus="heading">
+            Inbox
+          </h2>
+          <span className="dkInboxQuiet">Nothing needs you.</span>
         </div>
-        {button}
-      </DeckBody>
-    </DeckSectionBox>
+      ) : (
+        <>
+          <div className="dkHead">
+            <ChromeIcon name="inbox" size={32} />
+            <h2 tabIndex={-1} data-focus="heading">
+              Inbox
+            </h2>
+            {pending ? <small>{`${pending} waiting for you`}</small> : null}
+          </div>
+          <DeckBody
+            read={read}
+            botId={bot.id}
+            isEmpty={rows.length === 0}
+            empty="Nothing needs you."
+          >
+            <div className="dkRows">
+              {shown.map(({ item, receipt }) =>
+                receipt ? (
+                  <div className="dkRow dkDone" key={receipt.id}>
+                    <span className="dkTick">
+                      <Icon name="check" size={18} />
+                    </span>
+                    <span className="grow">
+                      <b>{receipt.title}</b>
+                      <small>{receipt.answer}</small>
+                    </span>
+                  </div>
+                ) : item && item.id === open?.id ? (
+                  card(item)
+                ) : item ? (
+                  <button
+                    type="button"
+                    className="dkRow"
+                    key={item.id}
+                    aria-expanded={false}
+                    onClick={() => {
+                      setOpenId(item.id);
+                      focusNext(`ask:${item.id}`);
+                    }}
+                  >
+                    <span className="grow">
+                      <b>{rowTitle(item)}</b>
+                      {item.type === "unknown" || item.type === "secret" ? (
+                        <small>
+                          {item.type === "secret" ? <span className="dkTag isWarn">Secret</span> : null}
+                          {agoLabel(item.createdAt, now)}
+                        </small>
+                      ) : null}
+                    </span>
+                    <Icon name="down" size={18} />
+                  </button>
+                ) : null,
+              )}
+            </div>
+            {button}
+          </DeckBody>
+        </>
+      )}
+    </section>
   );
 }

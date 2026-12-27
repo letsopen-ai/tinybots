@@ -7,7 +7,7 @@ The Deck is one bot's home page: Work, Inbox, Learned and Scheduled. This is the
 | List | Source of truth | Read | Live updates |
 | --- | --- | --- | --- |
 | Work | the Bot DO's `bot_runs` | `GET /api/bots/:id/work` | `work.changed`, `work.removed` |
-| Inbox | the Hub's `approvals` and `unknown_results` | `GET /api/bots/:id/inbox` | `inbox.changed`, and counts in `app.state` |
+| Inbox | the Hub's `approvals`, `unknown_results` and `credential_requests` | `GET /api/bots/:id/inbox` | `inbox.changed`, and counts in `app.state` |
 | Learned | the Hub's `memories` and `soul_changes` | `GET /api/bots/:id/learned` | `memory.changed`, `soul.changed` |
 | Scheduled | the Hub's `routines` | `GET /api/routines` | `routine.changed`, `routine.fired` |
 
@@ -19,7 +19,7 @@ Work, Inbox and Learned pages hold 20 rows, 50 at most, with a `(time, id)` curs
 
 There are no steps or percentages. A run has active time and a current action.
 
-- The clock is `active_ms` plus the time since `clock_started_at`. Pausing banks the time and stops the clock. Both are stored, so a restart changes nothing. Waiting still counts as active.
+- The clock is `active_ms` plus the time since `clock_started_at`. Pausing or waiting (for an approval, screen lease, or busy computer) banks the time and stops the clock; resuming starts it again. Both are stored, so a restart changes nothing.
 - The action comes from a fixed list keyed by tool name. A connector shows only its own name. Arguments, paths, addresses and page titles never reach it.
 - A run says it is waiting only for a parked approval, or for a computer that answered "busy" to that run.
 - The result is the first line of the reply. It is left out when it looks like it holds a credential.

@@ -1,16 +1,30 @@
-import { type ApiWorkItem, workElapsedMs } from "@tinybots/protocol";
+import { useState } from "react";
+import { type ApiWorkItem, type ApiWorkV2, workElapsedMs } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot } from "@/lib/api";
-import { selectDeckRead, selectWork, serverNow, workActionText } from "@/lib/deck";
+import {
+  selectDeckRead,
+  selectWork,
+  selectWorksV2,
+  serverNow,
+  workActionText,
+} from "@/lib/deck";
 import { finishedLabel } from "@/lib/when";
 import { cn } from "@/lib/utils";
 import { formatElapsed } from "../ActivityPanel";
 import { Icon } from "../Icon";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
+import {
+  executorLabel,
+  workDurationLabel,
+  workNeedsInbox,
+  workStateLabel,
+} from "./work-format";
 
 const FINISHED_ROWS = 3;
+const FINISHED_V2_ROWS = 5;
 
-/** Clock and step. No live region: a ticking clock must stay quiet. */
+/** Clock and step for legacy runs. No live region: a ticking clock must stay quiet. */
 function RunLine({ item, retrying }: { item: ApiWorkItem; retrying: boolean }) {
   const state = useAppState();
   const now = useNow(1000, item.clockStartedAt !== null);
@@ -33,6 +47,198 @@ function finishedText(item: ApiWorkItem): string {
   return item.state === "failed" ? "Did not finish" : "Done";
 }
 
+function finishedV2Summary(item: ApiWorkV2): string {
+  if (item.resultSummary) return item.resultSummary;
+  if (item.state === "stopped") return "Stopped";
+  return item.state === "failed" ? "Did not finish" : "Done";
+}
+
+function jumpToInbox(): void {
+  const inbox = document.getElementById("dk-inbox");
+  if (!inbox) return;
+  inbox.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  const heading = inbox.querySelector<HTMLElement>("[data-focus='heading'], h3");
+  heading?.focus({ preventScroll: true });
+}
+
+function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => void }) {
+  const state = useAppState();
+  const store = useAppStore();
+  const offline = useOffline();
+  const hasRunning = selectWorksV2(state, bot.id).active.some((item) => item.state === "running");
+  const now = serverNow(state, useNow(hasRunning ? 1000 : 60_000));
+  const works = selectWorksV2(state, bot.id);
+  const [root, focusNext] = useFocusNext<HTMLElement>();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const { shown, button } = useMore(works.finished, FINISHED_V2_ROWS);
+  const runningCount = works.active.filter((item) => item.state === "running").length;
+
+  async function control(item: ApiWorkV2, action: "pause" | "resume" | "stop"): Promise<void> {
+    if (busyId || offline) return;
+    setBusyId(item.id);
+    const result = await store.controlWork(bot.id, item.id, action);
+    setBusyId(null);
+    if (result.ok) {
+      announce(
+        action === "pause"
+          ? `Paused ${item.title}`
+          : action === "resume"
+            ? `Resumed ${item.title}`
+            : `Stopping ${item.title}`,
+      );
+      if (action === "stop") focusNext("heading");
+    }
+  }
+
+  function activeRow(item: ApiWorkV2) {
+    const paused = item.state === "paused";
+    const needsInbox = workNeedsInbox(item);
+    const duration = workDurationLabel(item, now);
+    return (
+      <div
+        className={cn("dkRow dkWorkRow", paused && "isPaused", item.state === "needs_you" && "isNeedsYou")}
+        key={item.id}
+        data-work-id={item.id}
+      >
+        <span
+          className={cn(
+            "workingDot",
+            item.state !== "running" && "isStill",
+            item.state === "needs_you" && "isWarn",
+          )}
+          aria-hidden="true"
+        />
+        <button
+          type="button"
+          className="grow dkOpen"
+          onClick={() => store.openWorkThread(bot.id, item.id)}
+        >
+          <span className="wkRowTop">
+            <b>{item.title}</b>
+            <span className={cn("wkStateBadge", `is-${item.state}`)}>
+              {workStateLabel(item.state, item.needs)}
+            </span>
+          </span>
+          <small className="wkRowMeta">
+            <span className="wkExecBadge">{executorLabel(item.executor)}</span>
+            {item.switchedFrom ? (
+              <span className="wkSwitchNote">Switched from {executorLabel(item.switchedFrom)}</span>
+            ) : null}
+            {item.toolRounds > 0 ? (
+              <span>
+                {item.toolRounds} {item.toolRounds === 1 ? "round" : "rounds"}
+              </span>
+            ) : null}
+            {duration ? <span className="dkNum">{duration}</span> : null}
+          </small>
+        </button>
+        {needsInbox ? (
+          <button
+            type="button"
+            className="dkText wkInboxLink"
+            onClick={jumpToInbox}
+          >
+            Handle in Inbox ↑
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="dkIcon"
+              aria-label={`${paused ? "Resume" : "Pause"} ${item.title}`}
+              disabled={offline || busyId === item.id}
+              onClick={() => void control(item, paused ? "resume" : "pause")}
+            >
+              <Icon name={paused ? "play" : "pause"} size={17} />
+            </button>
+            <button
+              type="button"
+              className="dkIcon"
+              aria-label={`Stop ${item.title}`}
+              disabled={offline || busyId === item.id}
+              onClick={() => void control(item, "stop")}
+            >
+              <Icon name="stop" size={16} />
+            </button>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <DeckSectionBox
+      icon="work"
+      title="Work"
+      className="dkWork"
+      note={
+        runningCount > 1
+          ? `${runningCount} running`
+          : works.active.length > 0
+            ? `${works.active.length} active`
+            : undefined
+      }
+      sectionRef={root}
+    >
+      <DeckBody
+        read={selectDeckRead(state, bot.id, "works")}
+        botId={bot.id}
+        isEmpty={works.active.length + works.finished.length === 0}
+        empty={`No Work yet. Ask ${bot.name} for a task below.`}
+      >
+        {works.active.length > 0 ? <div className="dkRows">{works.active.map(activeRow)}</div> : null}
+        {shown.length > 0 ? (
+          <div className="dkRows isPlain">
+            {shown.map((item) => {
+              const duration = workDurationLabel(item, now);
+              return (
+                <button
+                  type="button"
+                  className="dkRow dkWorkRow"
+                  key={item.id}
+                  data-work-id={item.id}
+                  onClick={() => store.openWorkThread(bot.id, item.id)}
+                >
+                  <span className={cn("dkTick", item.state !== "done" && "isOff")}>
+                    <Icon
+                      name={item.state === "done" ? "check" : item.state === "failed" ? "x" : "stop"}
+                      size={item.state === "stopped" ? 13 : 18}
+                    />
+                  </span>
+                  <span className="grow">
+                    <span className="wkRowTop">
+                      <b>{item.title}</b>
+                      <span className="wkExecBadge">{executorLabel(item.executor)}</span>
+                      {item.switchedFrom ? (
+                        <span className="wkSwitchNote">
+                          Switched from {executorLabel(item.switchedFrom)}
+                        </span>
+                      ) : null}
+                    </span>
+                    <small className="dkClamp">{finishedV2Summary(item)}</small>
+                  </span>
+                  <span className="wkRowRight">
+                    {item.toolRounds > 0 ? (
+                      <small className="dkWhen">
+                        {item.toolRounds} {item.toolRounds === 1 ? "round" : "rounds"}
+                      </small>
+                    ) : null}
+                    {duration ? <small className="dkWhen dkNum">{duration}</small> : null}
+                    {item.finishedAt ? (
+                      <small className="dkWhen">{finishedLabel(item.finishedAt, now)}</small>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+        {button}
+      </DeckBody>
+    </DeckSectionBox>
+  );
+}
+
 export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string) => void }) {
   const state = useAppState();
   const store = useAppStore();
@@ -43,6 +249,11 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
   const { shown, button } = useMore(work.finished, FINISHED_ROWS, work.hasMore, () =>
     store.loadMoreDeck(bot.id, "work"),
   );
+
+  if (bot.workEnabled) {
+    return <DeckWorkV2 bot={bot} announce={announce} />;
+  }
+
   const isRunning = (item: ApiWorkItem): boolean => item.state === "running";
   const running = work.active.filter(isRunning).length;
   // What moves comes before what waits or is paused.
@@ -53,6 +264,7 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
     // The controls act on the chat's run, so they need it to be this one.
     const controls = run?.id === item.runId && item.state !== "stopping";
     const paused = item.state === "paused";
+    const needsInbox = item.state === "waiting" && item.waitingOn?.kind === "approval";
     return (
       <div className={cn("dkRow", paused && "isPaused")} key={item.runId} data-run-id={item.runId}>
         <span
@@ -67,7 +279,11 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
           <b>{item.sessionTitle}</b>
           <RunLine item={item} retrying={run?.retrying === true} />
         </button>
-        {controls ? (
+        {needsInbox ? (
+          <button type="button" className="dkText wkInboxLink" onClick={jumpToInbox}>
+            Handle in Inbox ↑
+          </button>
+        ) : controls ? (
           <>
             <button
               type="button"
@@ -105,6 +321,7 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
     <DeckSectionBox
       icon="work"
       title="Work"
+      className="dkWork"
       note={running > 1 ? `${running} at once` : undefined}
       sectionRef={root}
     >

@@ -718,9 +718,19 @@ function LimitsPage({ bot }: { bot: Bot }) {
   const [tokenLimit, setTokenLimit] = useState("");
   const [moneyLimit, setMoneyLimit] = useState("");
   const [routineCaps, setRoutineCaps] = useState(bot.routineCaps !== false);
+  const [workBusy, setWorkBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+
+  async function toggleWorkEnabled(): Promise<void> {
+    if (workBusy) return;
+    setWorkBusy(true);
+    setError("");
+    const failure = await store.setWorkEnabled(bot.id, !(bot.workEnabled === true));
+    setWorkBusy(false);
+    if (failure) setError(failure);
+  }
 
   const savedKey = `${bot.id}:${bot.maxTurns ?? ""}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}:${bot.routineCaps !== false}`;
   useEffect(() => {
@@ -840,6 +850,23 @@ function LimitsPage({ bot }: { bot: Bot }) {
         <span className="grow">
           <b>Routine defaults</b>
           <small>250,000 tokens and $2 per routine run.</small>
+        </span>
+        <span className="switch" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="botPageSwitchRow"
+        role="switch"
+        aria-checked={bot.workEnabled === true}
+        aria-label="Background Work"
+        disabled={workBusy}
+        onClick={() => void toggleWorkEnabled()}
+      >
+        <span className="grow">
+          <b>
+            Background Work <span className="botPageChip">Beta</span>
+          </b>
+          <small>Run multi-step tasks in separate Work threads while chat stays responsive.</small>
         </span>
         <span className="switch" aria-hidden="true" />
       </button>

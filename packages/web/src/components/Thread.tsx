@@ -13,6 +13,7 @@ import {
   type Message,
 } from "@/lib/api";
 import { createDraftSuggester } from "@/lib/artifact-bridge";
+import { selectWorksV2 } from "@/lib/deck";
 import { getActiveBot, getActiveSession, getPinnedMachine, memoryById } from "@/lib/store";
 import { ActivityPanel } from "./ActivityPanel";
 import { Markdown } from "./Markdown";
@@ -24,6 +25,7 @@ import { Icon } from "./Icon";
 import { ApprovalCard } from "./ApprovalCard";
 import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
+import { WorkResultCard } from "./WorkResultCard";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const state = useAppState();
@@ -393,9 +395,28 @@ export function Thread() {
     tie: session.messages.length + approvalEntries.length + index,
     request,
   }));
-  const orderedEntries = [...messageEntries, ...approvalEntries, ...secretEntries].sort(
-    (a, b) => a.at - b.at || a.tie - b.tie,
-  );
+  const originWorks = bot.workEnabled
+    ? selectWorksV2(state, bot.id).all.filter((work) => work.originSessionId === session.id)
+    : [];
+  const workEntries = originWorks.map((work, index) => {
+    const originMsg = work.originMessageId
+      ? messageEntries.find((entry) => entry.message.id === work.originMessageId)
+      : undefined;
+    return {
+      kind: "work" as const,
+      at: originMsg ? originMsg.at : work.createdAt,
+      tie: originMsg
+        ? originMsg.tie + 0.5 + index * 0.001
+        : session.messages.length + approvalEntries.length + secretEntries.length + index,
+      work,
+    };
+  });
+  const orderedEntries = [
+    ...messageEntries,
+    ...approvalEntries,
+    ...secretEntries,
+    ...workEntries,
+  ].sort((a, b) => a.at - b.at || a.tie - b.tie);
 
   const sampleLabel = bot.delegateToCodex
     ? "Ask Codex to review my project"
@@ -454,6 +475,7 @@ export function Thread() {
     session.taskReceipts.length === 0 &&
     (session.approvals?.length ?? 0) === 0 &&
     (session.secretRequests?.length ?? 0) === 0 &&
+    workEntries.length === 0 &&
     (session.queuedMessages?.length ?? 0) === 0 &&
     (session.liveImages?.length ?? 0) === 0 &&
     !session.streamText &&
@@ -535,6 +557,13 @@ export function Thread() {
             return (
               <div className="entry approvalEntry" key={entry.request.id}>
                 <SecretCard request={entry.request} />
+              </div>
+            );
+          }
+          if (entry.kind === "work") {
+            return (
+              <div className="entry workCardEntry" key={`work-${entry.work.id}`}>
+                <WorkResultCard work={entry.work} />
               </div>
             );
           }

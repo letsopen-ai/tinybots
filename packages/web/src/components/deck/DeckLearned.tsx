@@ -62,7 +62,20 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
   }
 
   return (
-    <DeckSectionBox icon="learned" title="Learned" sectionRef={root}>
+    <DeckSectionBox
+      icon="learned"
+      title="Learned"
+      sectionRef={root}
+      action={
+        <button
+          type="button"
+          className="dkText"
+          onClick={() => store.openBots("bot", bot.id, "memory")}
+        >
+          Manage
+        </button>
+      }
+    >
       <DeckBody
         read={selectDeckRead(state, bot.id, "learned")}
         botId={bot.id}
@@ -70,9 +83,9 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
         empty={`Nothing yet. ${bot.name} learns as you chat.`}
       >
         <div className="dkRows isPlain">
-          {shown.map(({ item, isGone }) => (
-            <div className={isGone ? "dkRow isGone" : "dkRow"} key={item.id} data-learned-id={item.id}>
-              <span className="grow">
+          {shown.map(({ item, isGone }) => {
+            const body = (
+              <>
                 <b>{isGone ? (item.type === "soul" ? "Undone" : "Forgotten") : item.text}</b>
                 <small>
                   {isGone ? (
@@ -91,45 +104,60 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
                     {problem.text}
                   </small>
                 ) : null}
-              </span>
-              {item.type === "memory" ? (
-                isGone ? (
+              </>
+            );
+            return (
+              <div className={isGone ? "dkRow isGone" : "dkRow"} key={item.id} data-learned-id={item.id}>
+                {!isGone && item.sessionId ? (
+                  <button
+                    type="button"
+                    className="grow dkOpen"
+                    onClick={() => store.selectSession(item.sessionId!)}
+                  >
+                    {body}
+                  </button>
+                ) : (
+                  <span className="grow">{body}</span>
+                )}
+                {item.type === "memory" ? (
+                  isGone ? (
+                    <button
+                      type="button"
+                      className="pill"
+                      data-focus={item.id}
+                      aria-label={`Undo, remember again: ${item.text}`}
+                      disabled={offline}
+                      onClick={() => bringBack(item)}
+                    >
+                      Undo
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dkIcon"
+                      data-focus={item.id}
+                      aria-label={`Forget: ${item.text}`}
+                      title="Forget"
+                      disabled={offline}
+                      onClick={() => forget(item)}
+                    >
+                      <Icon name="x" size={16} />
+                    </button>
+                  )
+                ) : !isGone && item.canUndo ? (
                   <button
                     type="button"
                     className="pill"
-                    data-focus={item.id}
-                    aria-label={`Undo, remember again: ${item.text}`}
-                    disabled={offline}
-                    onClick={() => bringBack(item)}
+                    aria-label={`Undo the soul change: ${item.text}`}
+                    disabled={offline || busyId === item.id}
+                    onClick={() => void undoSoul(item)}
                   >
                     Undo
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="dkIcon"
-                    data-focus={item.id}
-                    aria-label={`Forget: ${item.text}`}
-                    title="Forget"
-                    disabled={offline}
-                    onClick={() => forget(item)}
-                  >
-                    <Icon name="x" size={16} />
-                  </button>
-                )
-              ) : !isGone && item.canUndo ? (
-                <button
-                  type="button"
-                  className="pill"
-                  aria-label={`Undo the soul change: ${item.text}`}
-                  disabled={offline || busyId === item.id}
-                  onClick={() => void undoSoul(item)}
-                >
-                  Undo
-                </button>
-              ) : null}
-            </div>
-          ))}
+                ) : null}
+              </div>
+            );
+          })}
         </div>
         {button}
       </DeckBody>

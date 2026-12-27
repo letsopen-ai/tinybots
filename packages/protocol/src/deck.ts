@@ -3,8 +3,10 @@
  * Scheduled reuses `ApiRoutine`. Worker-free so the cloud Worker and the web
  * app can both import them. See docs/decisions/deck-data.md.
  */
+import type { ArtifactKind } from "./artifact";
 import type { StepKind } from "./ask-first";
 import type { ApiMemoryScope } from "./memory";
+import type { ApiSecretRequest } from "./secrets";
 
 /** Page sizes shared by every Deck list. */
 export const DECK_PAGE_DEFAULT = 20;
@@ -151,8 +153,17 @@ export interface ApiInboxUnknown extends ApiInboxBase {
   resolvedAt: number | null;
 }
 
+/**
+ * A pending secret request (`request_secret`). Carries only the Hub-authored
+ * metadata and target — never a secret value.
+ */
+export interface ApiInboxSecret extends ApiInboxBase {
+  type: "secret";
+  request: ApiSecretRequest;
+}
+
 /** Discriminated by `type` so new kinds (such as questions) can be added. */
-export type ApiInboxItem = ApiInboxApproval | ApiInboxUnknown;
+export type ApiInboxItem = ApiInboxApproval | ApiInboxUnknown | ApiInboxSecret;
 
 export interface ApiInboxPage {
   /** Pending items, newest first. */
@@ -218,4 +229,44 @@ export type ApiLearnedItem = ApiLearnedMemory | ApiLearnedSoul;
 export interface ApiLearnedPage {
   items: ApiLearnedItem[];
   nextCursor: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Outputs
+// ---------------------------------------------------------------------------
+
+/** Metadata for one stored artifact shown on the Deck. Never holds HTML/source. */
+export interface ApiOutputArtifact {
+  type: "artifact";
+  id: string;
+  botId: string;
+  sessionId: string;
+  sessionTitle: string;
+  messageId: string;
+  kind: ArtifactKind;
+  title: string;
+  createdAt: number;
+}
+
+/** Metadata for one stored image shown on the Deck. Never holds raw bytes. */
+export interface ApiOutputImage {
+  type: "image";
+  id: string;
+  botId: string;
+  sessionId: string;
+  sessionTitle: string;
+  messageId: string | null;
+  mimeType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  width: number;
+  height: number;
+  caption?: string;
+  source: "computer" | "connector";
+  sourceLabel: string;
+  createdAt: number;
+}
+
+export type ApiOutputItem = ApiOutputArtifact | ApiOutputImage;
+
+export interface ApiOutputsResponse {
+  items: ApiOutputItem[];
 }
