@@ -13,6 +13,7 @@ export interface RoutineToolRun {
   sessionId: string;
   timeZone: string;
   origin: Origin;
+  workId?: string | null;
 }
 
 export interface RoutineToolDeps {
@@ -110,6 +111,11 @@ async function runTool(
   const runId = run?.id ?? null;
   if (!run) {
     const text = "No active run.";
+    deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
+    return { isError: true, output: [{ type: "text", text }] };
+  }
+  if (run.workId) {
+    const text = "Routine tools are not available inside a Work thread.";
     deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
     return { isError: true, output: [{ type: "text", text }] };
   }

@@ -1,0 +1,129 @@
+/**
+ * Shared types for the first-class Work runtime.
+ *
+ * Worker-free so the cloud Worker and web app can both import them.
+ * Additive alongside legacy run-based `ApiWorkItem` while `workEnabled`
+ * defaults to false per bot.
+ */
+
+export const SESSION_KINDS = ["chat", "work"] as const;
+export type SessionKind = (typeof SESSION_KINDS)[number];
+
+export const WORK_STATES = [
+  "queued",
+  "running",
+  "paused",
+  "needs_you",
+  "done",
+  "failed",
+  "stopped",
+] as const;
+export type WorkState = (typeof WORK_STATES)[number];
+
+export const WORK_NEEDS = ["approval", "secret", "question"] as const;
+export type WorkNeeds = (typeof WORK_NEEDS)[number];
+
+export const WORK_EXECUTORS = [
+  "auto",
+  "cloud_pi",
+  "codex",
+  "claude",
+  "antigravity",
+  "opencode",
+  "pi",
+] as const;
+export type WorkExecutor = (typeof WORK_EXECUTORS)[number];
+
+export const WORK_LOCAL_AGENTS = [
+  "codex",
+  "claude",
+  "antigravity",
+  "opencode",
+  "pi",
+] as const;
+export type WorkLocalAgent = (typeof WORK_LOCAL_AGENTS)[number];
+
+export const WORK_WHEN_DONE = ["card", "continue"] as const;
+export type WorkWhenDone = (typeof WORK_WHEN_DONE)[number];
+
+export const WORK_SOURCES = ["chat", "schedule", "owner"] as const;
+export type WorkSource = (typeof WORK_SOURCES)[number];
+
+export const WORK_MESSAGE_AUTHORS = ["owner", "bot"] as const;
+export type WorkMessageAuthor = (typeof WORK_MESSAGE_AUTHORS)[number];
+
+export const WORK_MESSAGE_MODES = ["next_step", "now"] as const;
+export type WorkMessageMode = (typeof WORK_MESSAGE_MODES)[number];
+
+export const WORK_MESSAGE_STATUSES = ["waiting", "delivered", "withdrawn"] as const;
+export type WorkMessageStatus = (typeof WORK_MESSAGE_STATUSES)[number];
+
+export const WORK_JOB_STATES = [
+  "running",
+  "done",
+  "failed",
+  "limit_hit",
+  "cancelled",
+  "unknown",
+] as const;
+export type WorkJobState = (typeof WORK_JOB_STATES)[number];
+
+export interface ApiWorkV2 {
+  id: string;
+  botId: string;
+  title: string;
+  brief: string;
+  source: WorkSource;
+  originSessionId: string | null;
+  originRunId: string | null;
+  originCallId: string | null;
+  originMessageId: string | null;
+  routineId: string | null;
+  occurrenceKey: string | null;
+  threadSessionId: string;
+  state: WorkState;
+  needs: WorkNeeds | null;
+  whenDone: WorkWhenDone;
+  executor: WorkExecutor;
+  executorLocked: boolean;
+  targetMachineId: string | null;
+  targetCwd: string | null;
+  currentRunId: string | null;
+  resultSummary: string | null;
+  resultMessageId: string | null;
+  toolRounds: number;
+  chainDepth: number;
+  reportedAt: number | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export interface ApiWorkMessage {
+  id: string;
+  workId: string;
+  author: WorkMessageAuthor;
+  text: string;
+  ownerMessageId: string | null;
+  mode: WorkMessageMode;
+  status: WorkMessageStatus;
+  createdAt: number;
+  deliveredAt: number | null;
+}
+
+export interface ApiWorkJob {
+  callId: string;
+  workId: string;
+  runId: string;
+  agentId: string;
+  machineId: string;
+  cwd: string;
+  state: WorkJobState;
+  usedTokens: number | null;
+  startedAt: number;
+  endedAt: number | null;
+}
+
+export function isTerminalWorkState(state: WorkState): boolean {
+  return state === "done" || state === "failed" || state === "stopped";
+}

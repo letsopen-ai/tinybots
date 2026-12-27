@@ -1,0 +1,201 @@
+import {
+  defineTool,
+  type ToolExecutionResult,
+  type ToolPark,
+  type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import {
+  WORK_EXECUTORS,
+  WORK_WHEN_DONE,
+  type Origin,
+  type WorkExecutor,
+  type WorkWhenDone,
+} from "@tinybots/protocol";
+import type { MemoryToolOutcome } from "../bot/tools";
+
+export interface WorkToolRun {
+  id: string;
+  sessionId: string;
+  timeZone: string;
+  origin: Origin;
+  workId?: string | null;
+}
+
+export type WorkControlAction = "pause" | "resume" | "stop";
+
+export interface WorkToolDeps {
+  currentRun(conversationId?: string | number): WorkToolRun | null;
+  verifyRunToken(runId: string, toolName?: string): Promise<boolean>;
+  checkCeiling?(runId: string): Promise<string | null>;
+  recordToolCall(input: {
+    runId: string | null;
+    callId: string;
+    toolName: string;
+    status: "started" | "finished" | "error";
+    output?: string;
+    machineName?: string;
+  }): void;
+  startWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    timeZone: string;
+    title: string;
+    brief: string;
+    executor?: WorkExecutor;
+    whenDone?: WorkWhenDone;
+  }): Promise<MemoryToolOutcome>;
+  readWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    workId?: string;
+  }): Promise<MemoryToolOutcome>;
+  controlWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    workId: string;
+    action: WorkControlAction;
+  }): Promise<MemoryToolOutcome>;
+}
+
+export type WorkToolName = "start_work" | "read_work" | "control_work";
+
+export const WORK_TOOL_NAMES: readonly WorkToolName[] = [
+  "start_work",
+  "read_work",
+  "control_work",
+];
+
+type ToolOutcome = ToolExecutionResult | ToolPark;
+
+async function runWorkTool(
+  deps: WorkToolDeps,
+  toolName: WorkToolName,
+  api: { callId: string; conversationId: string | number },
+  execute: (run: WorkToolRun) => Promise<MemoryToolOutcome>,
+): Promise<ToolOutcome> {
+  const run = deps.currentRun(api.conversationId);
+  const runId = run?.id ?? null;
+  if (!run) {
+    const text = "No active run.";
+    deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
+    return { isError: true, output: [{ type: "text", text }] };
+  }
+  if (run.workId) {
+    const text = `Tool '${toolName}' is not available inside a Work thread.`;
+    deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
+    return { isError: true, output: [{ type: "text", text }] };
+  }
+  if (!(await deps.verifyRunToken(run.id, toolName))) {
+    const text = "Run credential is missing or expired.";
+    deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
+    return { isError: true, output: [{ type: "text", text }] };
+  }
+  const ceiling = await deps.checkCeiling?.(run.id);
+  if (ceiling) {
+    deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: ceiling });
+    return { isError: true, output: [{ type: "text", text: ceiling }] };
+  }
+  deps.recordToolCall({ runId, callId: api.callId, toolName, status: "started" });
+  const outcome = await execute(run);
+  deps.recordToolCall({
+    runId,
+    callId: api.callId,
+    toolName,
+    status: outcome.ok ? "finished" : "error",
+    output: outcome.text,
+  });
+  return outcome.ok
+    ? { output: [{ type: "text", text: outcome.text }] }
+    : { isError: true, output: [{ type: "text", text: outcome.text }] };
+}
+
+export function createWorkTools(deps: WorkToolDeps): Record<WorkToolName, ToolRegistration> {
+  const startWork = defineTool({
+    name: "start_work",
+    description:
+      "Start a background Work in its own thread so this chat stays responsive. Returns immediately with { work_id, state } without waiting for completion.",
+    replay: "safe",
+    parameters: obj({
+      title: str({ description: "Short clear title for the Work (1-120 chars)." }),
+      brief: str({
+        description: "Complete brief describing the goal, context, and finish line.",
+      }),
+      executor: opt(
+        oneOf(WORK_EXECUTORS, {
+          description:
+            "Optional executor override ('auto', 'cloud_pi', 'codex', 'claude', 'antigravity', 'opencode', 'pi'). Defaults to 'auto'.",
+        }),
+      ),
+      when_done: opt(
+        oneOf(WORK_WHEN_DONE, {
+          description:
+            "What happens when the Work finishes: 'continue' (default; record result and wake this chat when idle) or 'card' (record result only).",
+        }),
+      ),
+    }),
+    execute: (args, api) =>
+      runWorkTool(deps, "start_work", api, (run) =>
+        deps.startWorkFromTool({
+          callId: api.callId,
+          runId: run.id,
+          sessionId: run.sessionId,
+          timeZone: run.timeZone,
+          title: args.title,
+          brief: args.brief,
+          executor: args.executor,
+          whenDone: args.when_done,
+        }),
+      ),
+  });
+
+  const readWork = defineTool({
+    name: "read_work",
+    description:
+      "List this bot's Works (when work_id is omitted) or read one Work's current state and result by work_id.",
+    replay: "safe",
+    parameters: obj({
+      work_id: opt(str({ description: "Optional Work id (work_...) to inspect." })),
+    }),
+    execute: (args, api) =>
+      runWorkTool(deps, "read_work", api, (run) =>
+        deps.readWorkFromTool({
+          callId: api.callId,
+          runId: run.id,
+          sessionId: run.sessionId,
+          workId: args.work_id,
+        }),
+      ),
+  });
+
+  const controlWork = defineTool({
+    name: "control_work",
+    description: "Pause, resume, or stop one of this bot's Works by work_id.",
+    replay: "safe",
+    parameters: obj({
+      work_id: str({ description: "The Work id (work_...) to control." }),
+      action: oneOf(["pause", "resume", "stop"] as const, {
+        description: "Control action: 'pause', 'resume', or 'stop'.",
+      }),
+    }),
+    execute: (args, api) =>
+      runWorkTool(deps, "control_work", api, (run) =>
+        deps.controlWorkFromTool({
+          callId: api.callId,
+          runId: run.id,
+          sessionId: run.sessionId,
+          workId: args.work_id,
+          action: args.action,
+        }),
+      ),
+  });
+
+  return {
+    start_work: startWork,
+    read_work: readWork,
+    control_work: controlWork,
+  };
+}

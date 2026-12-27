@@ -41,9 +41,13 @@ import type {
   ApiWorkItem,
   ApiWorkPage,
   ApiWorkState,
+  ApiWorkV2,
   ApiWorkWaiting,
   Origin,
   ReplyBlock,
+  WorkExecutor,
+  WorkState,
+  WorkWhenDone,
 } from "@tinybots/protocol";
 import {
   extractStreamingSpec,
@@ -112,13 +116,34 @@ import {
   createToolRegistry,
   LEARNING_TOOL_NAMES,
   PauseSignal,
+  ROUTINE_TOOL_NAMES,
   ScreenLeaseSignal,
+  WORK_TOOL_NAMES,
   type BotToolRegistry,
   type MemoryToolOutcome,
   type ScreenWaitRecord,
   type ToolRun,
   type UnknownResultReport,
 } from "./bot/tools";
+import { ensureWorkSchema } from "./work/schema";
+import {
+  DEFAULT_MAX_ACTIVE_WORKS,
+  DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK,
+  DEFAULT_WORK_MAX_TOOL_ROUNDS,
+  formatBatchedWorkWakeMessage,
+  formatWorkInitialPrompt,
+  formatWorkResultNote,
+  MAX_QUEUED_WORKS,
+  MAX_WORK_BRIEF_CHARS,
+  MAX_WORK_CHAIN_DEPTH,
+  MAX_WORK_TITLE_CHARS,
+  MAX_WORKS_PER_TURN,
+  rowToApiWorkV2,
+  workToLegacyWorkItem,
+  type WorkNoteRow,
+  type WorkRow,
+} from "./work/store";
+import type { WorkControlAction } from "./work/tools";
 import type { ScreenWakeupRecord } from "./hub/screen-lease";
 import {
   THINKING_ACTION,
@@ -296,6 +321,10 @@ interface RunRow extends Record<string, SqlStorageValue> {
   result_text: string | null;
   /** The soul version this run works from; a change drafted on another is refused. */
   soul_hash: string | null;
+  /** Set when this run executes inside a first-class Work thread. */
+  work_id: string | null;
+  /** Continuation wake chain depth (0 for owner messages; capped at MAX_WORK_CHAIN_DEPTH). */
+  chain_depth: number;
 }
 
 interface MessageRow extends Record<string, SqlStorageValue> {
@@ -546,6 +575,20 @@ function assistantTurnTexts(entries: readonly EntryRecord[], since: number): str
   return parts;
 }
 
+function assistantToolTurnCount(entries: readonly EntryRecord[], since: number): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry.model) continue;
+    for (const message of entry.model) {
+      if (message.role !== "assistant" || message.timestamp < since) continue;
+      if (message.content.some((block) => block.type === "toolCall")) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
 function joinAssistantText(completed: string, live: string): string {
   if (!completed) return live;
   if (!live) return completed;
@@ -649,7 +692,16 @@ export class BotDO extends DurableObject<Env> {
   readonly #runTimings = new Map<string, RunTiming>();
   readonly #deltaTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #recoveryBlockedReasons = new Map<string, string>();
-  #sendLock: Promise<void> = Promise.resolve();
+  /** Per-session send serialization so interrupting one session never stalls another. */
+  readonly #sessionLocks = new Map<string, Promise<void>>();
+  /** Synchronous admission reservations bridging concurrent per-session starts before DB insert. */
+  readonly #pendingAdmissions = new Map<string, { isWork: boolean; workId?: string }>();
+  /** Cached set of Hub session ids that belong to a Work thread (`kind = 'work'`). */
+  readonly #workSessionIds = new Set<string>();
+  #workDispatching = false;
+  #workDispatchAgain = false;
+  /** Last Work v2 event JSON emitted per work_id, so identical snapshots are skipped. */
+  readonly #lastWorkV2 = new Map<string, string>();
   readonly #sessionPromises = new Map<string, Promise<PiSession>>();
   #approvalReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   #hubFlush: Promise<void> | null = null;
@@ -744,6 +796,9 @@ export class BotDO extends DurableObject<Env> {
         if (run) {
           // Finding 5: release held leases only; keep queued waits on other machines.
           this.#syncRunClock(runId);
+          if (run.work_id && this.#hasParkedApproval(runId)) {
+            this.#markWorkNeedsApproval(run.work_id);
+          }
           this.#emitWork(runId);
           this.ctx.waitUntil(
             this.#broker.releaseHeldScreenForRun(run.id, run.session_id).catch(() => undefined),
@@ -946,6 +1001,29 @@ export class BotDO extends DurableObject<Env> {
         sessionId: string;
         id: string;
       }) => this.#deleteRoutineFromTool(input),
+      startWorkFromTool: (input: {
+        callId: string;
+        runId: string;
+        sessionId: string;
+        timeZone: string;
+        title: string;
+        brief: string;
+        executor?: WorkExecutor;
+        whenDone?: WorkWhenDone;
+      }) => this.#startWorkFromTool(input),
+      readWorkFromTool: (input: {
+        callId: string;
+        runId: string;
+        sessionId: string;
+        workId?: string;
+      }) => this.#readWorkFromTool(input),
+      controlWorkFromTool: (input: {
+        callId: string;
+        runId: string;
+        sessionId: string;
+        workId: string;
+        action: WorkControlAction;
+      }) => this.#controlWorkFromTool(input),
     };
     this.#tools = createToolRegistry(toolDeps);
     this.#broker = new MachineBroker(
@@ -1275,6 +1353,7 @@ export class BotDO extends DurableObject<Env> {
       );
     `);
     ensureArtifactSchema(this.ctx.storage.sql);
+    ensureWorkSchema(this.ctx.storage.sql);
     // Additive migration for objects created by the first Bot DO version.
     for (const statement of [
       "ALTER TABLE bot_messages ADD COLUMN outcome_json TEXT",
@@ -1781,6 +1860,7 @@ export class BotDO extends DurableObject<Env> {
       await this.#migrateRecoveredConversation(run, piSession);
       this.#trackRun(run, piSession);
     }
+    this.#scheduleWorkDispatch();
   }
 
   async #prepareBrokerForRun(run: RunRow): Promise<void> {
@@ -1915,6 +1995,20 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM bot_viewers WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_secret_notes WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_unknown_notes WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE origin_session_id = ?", sessionId);
+    // Deleting an origin chat clears origin_session_id on BotDO; Works survive.
+    const orphanedWorks = this.ctx.storage.sql
+      .exec<{ id: string }>("SELECT id FROM bot_work WHERE origin_session_id = ?", sessionId)
+      .toArray();
+    if (orphanedWorks.length > 0) {
+      this.ctx.storage.sql.exec(
+        "UPDATE bot_work SET origin_session_id = NULL WHERE origin_session_id = ?",
+        sessionId,
+      );
+      for (const work of orphanedWorks) {
+        this.#emitWorkV2(work.id);
+      }
+    }
     const sessionRuns = this.ctx.storage.sql
       .exec<{ id: string }>("SELECT id FROM bot_runs WHERE session_id = ?", sessionId)
       .toArray();
@@ -2045,11 +2139,43 @@ export class BotDO extends DurableObject<Env> {
     }
   }
 
+  #isWorkSession(sessionId: string): boolean {
+    if (this.#workSessionIds.has(sessionId)) return true;
+    const found = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        "SELECT id FROM bot_work WHERE thread_session_id = ? LIMIT 1",
+        sessionId,
+      )
+      .toArray()[0];
+    if (found) {
+      this.#workSessionIds.add(sessionId);
+      return true;
+    }
+    return false;
+  }
+
+  #shouldSuppressWorkSessionEvent(
+    type: ApiEvent["type"],
+    data: Record<string, unknown>,
+  ): boolean {
+    if (!type.startsWith("session.") && !type.startsWith("run.")) return false;
+    return typeof data.sessionId === "string" && this.#isWorkSession(data.sessionId);
+  }
+
   #appendEvent(
     type: ApiEvent["type"],
     data: Record<string, unknown>,
     callId?: string,
   ): ApiEvent {
+    if (this.#shouldSuppressWorkSessionEvent(type, data)) {
+      return {
+        seq: this.#lastSeq(),
+        botId: this.botId,
+        at: this.#now(),
+        type,
+        ...data,
+      } as unknown as ApiEvent;
+    }
     const event = this.#insertEventRow(type, data, callId);
     this.#publishEvent(event);
     return event;
@@ -2316,12 +2442,41 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #maxConcurrentRuns(): number {
+  #maxConcurrentRuns(workEnabled = false): number {
     const raw = this.#getKv("test_max_concurrent_runs");
+    const value = raw ? Number(raw) : NaN;
+    if (Number.isFinite(value) && value >= 1) {
+      return Math.floor(value);
+    }
+    return workEnabled ? DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK : DEFAULT_MAX_CONCURRENT_RUNS;
+  }
+
+  #maxActiveWorks(): number {
+    const raw = this.#getKv("test_max_active_works");
+    const value = raw ? Number(raw) : NaN;
+    return Number.isFinite(value) && value >= 1 ? Math.floor(value) : DEFAULT_MAX_ACTIVE_WORKS;
+  }
+
+  #workMaxToolRounds(): number {
+    const raw = this.#getKv("test_work_max_tool_rounds");
     const value = raw ? Number(raw) : NaN;
     return Number.isFinite(value) && value >= 1
       ? Math.floor(value)
-      : DEFAULT_MAX_CONCURRENT_RUNS;
+      : DEFAULT_WORK_MAX_TOOL_ROUNDS;
+  }
+
+  setWorkLimitsForTests(input: {
+    maxActiveWorks?: number | null;
+    maxToolRounds?: number | null;
+  }): void {
+    if (input.maxActiveWorks !== undefined) {
+      if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
+      else this.#setKv("test_max_active_works", String(Math.max(1, Math.floor(input.maxActiveWorks))));
+    }
+    if (input.maxToolRounds !== undefined) {
+      if (input.maxToolRounds === null) this.#deleteKv("test_work_max_tool_rounds");
+      else this.#setKv("test_work_max_tool_rounds", String(Math.max(1, Math.floor(input.maxToolRounds))));
+    }
   }
 
   #activeRunRow(): RunRow | null {
@@ -2352,6 +2507,7 @@ export class BotDO extends DurableObject<Env> {
       paused: row.paused === 1 || row.status === "paused",
       timeZone: row.timezone,
       origin: row.origin === "routine" ? "routine" : "chat",
+      workId: row.work_id ?? null,
     };
   }
 
@@ -2757,7 +2913,26 @@ export class BotDO extends DurableObject<Env> {
     },
     origin: string,
     connectionKind: ApiConnectionKind,
+    workId?: string | null,
   ): RunCaps {
+    if (workId) {
+      const work = this.#workRow(workId);
+      const maxRounds = this.#workMaxToolRounds();
+      const remainingRounds = Math.max(1, maxRounds - (work?.tool_rounds ?? 0));
+      const workMaxTurns = remainingRounds + 1;
+      return {
+        // No per-Work spending cap ($5/1M): keep runaway-loop round guard only,
+        // while still respecting explicit manual bot limits if the owner set one.
+        maxTurns: bot.maxTurns !== null ? Math.min(bot.maxTurns, workMaxTurns) : workMaxTurns,
+        tokenLimit: bot.runTokenLimit ?? null,
+        moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
+        connectionKind,
+        prices: settings.prices ?? {},
+        hardStop: settings.hardStop === true,
+        dailyLimit: settings.dailyLimit ?? null,
+        timeZone: settings.timeZone,
+      };
+    }
     const routine = origin === "routine";
     const routineDefaults = routine && bot.routineCaps !== false;
     return {
@@ -2783,7 +2958,7 @@ export class BotDO extends DurableObject<Env> {
         this.#hub().getUsageSettings(),
       ]);
       if (!bot || !settings) return null;
-      const caps = this.#buildRunCaps(bot, settings, run.origin, run.connection_kind);
+      const caps = this.#buildRunCaps(bot, settings, run.origin, run.connection_kind, run.work_id);
       this.#runCaps.set(run.id, caps);
       return caps;
     } catch {
@@ -2834,10 +3009,21 @@ export class BotDO extends DurableObject<Env> {
     const costUsd = reported > 0 ? reported : priced;
 
     let reason: string | null = null;
-    if (caps.tokenLimit !== null && tokens >= caps.tokenLimit) {
+    if (run.work_id) {
+      const work = this.#workRow(run.work_id);
+      const maxRounds = this.#workMaxToolRounds();
+      const piSession = this.#piSession(run.session_id);
+      const entries = piSession ? await piSession.messages().catch(() => []) : [];
+      const currentRounds = assistantToolTurnCount(entries, run.started_at);
+      if ((work?.tool_rounds ?? 0) + currentRounds > maxRounds) {
+        reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
+      }
+    }
+    if (!reason && caps.tokenLimit !== null && tokens >= caps.tokenLimit) {
       const limit = new Intl.NumberFormat("en-US").format(caps.tokenLimit);
       reason = `This run stopped at the per-run token limit (${limit} tokens). You can change limits in Settings → Limits.`;
     } else if (
+      !reason &&
       caps.moneyLimitUsd !== null &&
       costUsd !== null &&
       costUsd >= caps.moneyLimitUsd
@@ -2880,7 +3066,11 @@ export class BotDO extends DurableObject<Env> {
       if (piSession) {
         // Do not await: this may run inside the tool task it is aborting.
         void this.pi
-          .abort({ session: piSession.id, operationId: runId })
+          .abort(
+            run.work_id
+              ? { session: piSession.id }
+              : { session: piSession.id, operationId: runId },
+          )
           .catch(() => undefined);
       }
     }
@@ -3513,7 +3703,11 @@ export class BotDO extends DurableObject<Env> {
   /** Sends the run's Deck row when it changed. Only the latest one is stored. */
   #insertWorkEvent(runId: string): ApiEvent | null {
     const row = this.#runRow(runId);
-    const item = row ? this.#workItem(row) : null;
+    if (!row) return null;
+    if (row.work_id) {
+      return this.#insertWorkV2Event(row.work_id);
+    }
+    const item = this.#workItem(row);
     if (!item) return null;
     const json = JSON.stringify(item);
     if (this.#lastWork.get(runId) === json) return null;
@@ -3524,6 +3718,38 @@ export class BotDO extends DurableObject<Env> {
       runId,
     );
     return this.#insertEventRow("work.changed", { sessionId: item.sessionId, runId, item });
+  }
+
+  /** Emits `work.changed` keyed and deduplicated by `work_id`. */
+  #insertWorkV2Event(workId: string): ApiEvent | null {
+    const row = this.#workRow(workId);
+    if (!row) return null;
+    const work = rowToApiWorkV2(this.botId, row);
+    const json = JSON.stringify(work);
+    if (this.#lastWorkV2.get(workId) === json) return null;
+    if (work.finishedAt === null) this.#lastWorkV2.set(workId, json);
+    else this.#lastWorkV2.delete(workId);
+    const item = workToLegacyWorkItem(work);
+    this.ctx.storage.sql.exec(
+      "DELETE FROM bot_events WHERE event_type = 'work.changed' AND call_id = ?",
+      workId,
+    );
+    return this.#insertEventRow(
+      "work.changed",
+      {
+        sessionId: work.threadSessionId,
+        runId: work.id,
+        workId: work.id,
+        work,
+        item,
+      },
+      workId,
+    );
+  }
+
+  #emitWorkV2(workId: string): void {
+    const event = this.#insertWorkV2Event(workId);
+    if (event) this.#publishEvent(event);
   }
 
   #emitWork(runId: string): void {
@@ -3723,7 +3949,14 @@ export class BotDO extends DurableObject<Env> {
   async cancelUndeliveredRetry(botId: string, id: string): Promise<void> {
     void botId;
     await this.#ensureReady();
-    await this.#withSendLock(async () => {
+    const existing = this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        "SELECT session_id FROM bot_unknown_notes WHERE unknown_id = ? LIMIT 1",
+        id,
+      )
+      .toArray()[0];
+    const lockKey = existing?.session_id ?? `unknown:${id}`;
+    await this.#withSessionLock(lockKey, async () => {
       const saved = this.ctx.storage.sql
         .exec<UnknownNoteRow>(
           "SELECT * FROM bot_unknown_notes WHERE unknown_id = ? AND (delivered_at IS NOT NULL OR decision = 'ran')",
@@ -3796,7 +4029,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#gate;
     const sessions = new Set(this.#pendingRetries().map((note) => note.session_id));
     for (const sessionId of sessions) {
-      await this.#withSendLock(async () => {
+      await this.#withSessionLock(sessionId, async () => {
         await this.#dropRetriesThatRan(sessionId);
         const retry = this.#pendingRetries(sessionId)[0];
         const run = retry ? this.#runRow(retry.run_id) : null;
@@ -3808,7 +4041,8 @@ export class BotDO extends DurableObject<Env> {
         ) {
           return;
         }
-        if (this.#activeRunRows().length >= this.#maxConcurrentRuns()) return;
+        const bot = await this.#hub().getBot(this.botId).catch(() => null);
+        if (!this.#canAdmitChatRun(bot?.workEnabled === true)) return;
         await this.#sendMessage(
           {
             botId: this.botId,
@@ -4004,6 +4238,9 @@ export class BotDO extends DurableObject<Env> {
     runId: string;
     sessionId: string;
   }): Promise<MemoryToolOutcome> {
+    if (this.#runRow(input.runId)?.work_id || this.#isWorkSession(input.sessionId)) {
+      return { ok: false, text: "Work threads cannot save memories directly." };
+    }
     const hub = this.#hub();
     const bot = await hub.getBot(this.botId);
     if (!bot || !bot.autoMemory) {
@@ -4062,6 +4299,9 @@ export class BotDO extends DurableObject<Env> {
     runId: string;
     sessionId: string;
   }): Promise<MemoryToolOutcome> {
+    if (this.#runRow(input.runId)?.work_id || this.#isWorkSession(input.sessionId)) {
+      return { ok: false, text: "Work threads cannot forget memories directly." };
+    }
     const hub = this.#hub();
     const bot = await hub.getBot(this.botId);
     if (!bot || !bot.autoMemory) {
@@ -4099,16 +4339,29 @@ export class BotDO extends DurableObject<Env> {
     const untrusted: string[] = [];
     for (const message of entries.flatMap((entry) => entry.model ?? [])) {
       if (message.role !== "toolResult") continue;
-      // The bot's own bookkeeping tools echo what it or the owner wrote.
-      if (this.#tools.names.some((n) => n === message.toolName && n !== "artifact_read")) continue;
+      // The bot's own bookkeeping tools echo what it or the owner wrote,
+      // except `artifact_read` and `read_work` which return untrusted content.
+      if (
+        this.#tools.names.some(
+          (n) => n === message.toolName && n !== "artifact_read" && n !== "read_work",
+        )
+      ) {
+        continue;
+      }
       for (const block of message.content) {
         if (block.type === "text") untrusted.push(block.text);
       }
     }
     const owner: string[] = [];
     const written = this.ctx.storage.sql
-      .exec<{ text: string; via: string | null; own: string | null; origin: string | null }>(
-        `SELECT m.text, m.via, m.own_words_json AS own, r.origin
+      .exec<{
+        text: string;
+        via: string | null;
+        own: string | null;
+        origin: string | null;
+        work_id: string | null;
+      }>(
+        `SELECT m.text, m.via, m.own_words_json AS own, r.origin, r.work_id
          FROM bot_messages m LEFT JOIN bot_runs r ON r.id = m.run_id
          WHERE m.session_id = ? AND m.role = 'user'`,
         sessionId,
@@ -4117,8 +4370,25 @@ export class BotDO extends DurableObject<Env> {
     for (const row of written) {
       // The words of a tapped button and the labels of a form are the bot's.
       if (row.own !== null) owner.push(...(JSON.parse(row.own) as string[]));
-      else if (row.via === null && row.origin !== "routine") owner.push(row.text);
-      if (row.origin === "routine" && row.own === null) untrusted.push(row.text);
+      else if (row.via === null && row.origin !== "routine" && row.work_id === null) {
+        owner.push(row.text);
+      }
+      if ((row.origin === "routine" || row.work_id !== null) && row.own === null) {
+        untrusted.push(row.text);
+      } else if (row.work_id !== null) {
+        // Work briefs are untrusted even when the owner's own message is attached.
+        untrusted.push(row.text);
+      }
+    }
+    // Delivered Work result notes in this chat are also untrusted data.
+    const workNotes = this.ctx.storage.sql
+      .exec<{ summary: string }>(
+        "SELECT summary FROM bot_work_notes WHERE origin_session_id = ? AND delivered_at IS NOT NULL",
+        sessionId,
+      )
+      .toArray();
+    for (const note of workNotes) {
+      if (note.summary) untrusted.push(note.summary);
     }
     if (untrusted.length === 0) return false;
     return texts.some((text) => isCopiedText(text, untrusted, owner));
@@ -4134,6 +4404,9 @@ export class BotDO extends DurableObject<Env> {
     const hub = this.#hub();
     const [bot, run] = [await hub.getBot(this.botId), this.#runRow(input.runId)];
     if (!bot || !run) return { ok: false, text: "This bot no longer exists." };
+    if (run.work_id || this.#isWorkSession(input.sessionId)) {
+      return { ok: false, text: "Work threads cannot change my soul directly." };
+    }
     if (run.origin === "routine") {
       return {
         ok: false,
@@ -4287,16 +4560,49 @@ export class BotDO extends DurableObject<Env> {
   async #continueAfterSecret(sessionId: string): Promise<void> {
     await this.#gate;
     if (this.#pendingSecretNotes(sessionId).length === 0) return;
-    await this.#withSendLock(async () => {
+    await this.#withSessionLock(sessionId, async () => {
+      const work = this.#workRowByThread(sessionId);
+      if (work && work.state === "needs_you" && work.needs === "secret") {
+        const pendingNotes = this.#pendingSecretNotes(sessionId);
+        const saved = pendingNotes.filter((note) => note.status === "saved").at(-1);
+        const remainingPending = await this.#hub()
+          .listSecretRequests({ sessionId, pending: true })
+          .catch(() => []);
+        if (remainingPending.length > 0) return;
+        if (saved) {
+          if (!(await this.#hub().claimSecretAutoContinue(saved.request_id))) return;
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work SET state = 'queued', needs = NULL WHERE id = ? AND state = 'needs_you' AND needs = 'secret'",
+            work.id,
+          );
+          this.#emitWorkV2(work.id);
+          this.#scheduleWorkDispatch();
+          return;
+        }
+        const finishedAt = this.#now();
+        this.ctx.storage.sql.exec(
+          `UPDATE bot_work
+              SET state = 'stopped', needs = NULL, result_summary = ?, finished_at = ?,
+                  reported_at = COALESCE(reported_at, ?)
+            WHERE id = ? AND state = 'needs_you' AND needs = 'secret'`,
+          "Secret request was cancelled.",
+          finishedAt,
+          finishedAt,
+          work.id,
+        );
+        this.#emitWorkV2(work.id);
+        return;
+      }
       const saved = this.#pendingSecretNotes(sessionId)
         .filter((note) => note.status === "saved")
         .at(-1);
       const asked = saved ? this.#runRow(saved.run_id) : null;
       if (!saved || !asked || asked.origin === "routine" || asked.status !== "done") return;
+      const bot = await this.#hub().getBot(this.botId).catch(() => null);
       if (
         this.#activeRunRowForSession(sessionId) ||
         this.#queuedCountForSession(sessionId) > 0 ||
-        this.#activeRunRows().length >= this.#maxConcurrentRuns()
+        !this.#canAdmitChatRun(bot?.workEnabled === true)
       ) {
         return;
       }
@@ -4959,6 +5265,7 @@ export class BotDO extends DurableObject<Env> {
             autoMemory: bot.autoMemory,
             computerMode: bot.computerMode,
             pinnedMachineId: bot.pinnedMachineId,
+            workEnabled: bot.workEnabled,
           },
           machines: machines.map((machine) => ({
             id: machine.id,
@@ -5005,7 +5312,9 @@ export class BotDO extends DurableObject<Env> {
     sessionId: string,
     origin: Origin = "chat",
     routineName?: string,
+    workId?: string | null,
   ): Promise<{ modelToolNames: string[]; contextNote: string | null }> {
+    const isWorkThread = Boolean(workId) || this.#isWorkSession(sessionId);
     const hub = this.#hub();
     const now = new Date();
     const supportsImages = this.#modelSupportsImages(modelRef.provider, modelRef.id);
@@ -5198,9 +5507,7 @@ export class BotDO extends DurableObject<Env> {
           .join("\n"),
       });
       const allowedBotNames = new Set<string>(
-        this.#tools.names.filter(
-          (name) => bot.autoMemory || !LEARNING_TOOL_NAMES.includes(name),
-        ),
+        this.#allowedBotToolNames(bot, isWorkThread),
       );
       const machineAndConnectorNames = new Set([
         ...setup.modelToolNames,
@@ -5245,6 +5552,7 @@ export class BotDO extends DurableObject<Env> {
               autoMemory: bot.autoMemory,
               computerMode: bot.computerMode,
               pinnedMachineId: bot.pinnedMachineId,
+              workEnabled: bot.workEnabled,
             },
             machines: [],
             connectors: [],
@@ -5325,7 +5633,14 @@ export class BotDO extends DurableObject<Env> {
     const modelTools = prefix.toolOrder
       .map((name) => byName.get(name))
       .filter((tool) => tool !== undefined);
-    const maxTurns = bot.maxTurns ?? defaultMaxTurns(origin, bot);
+    const workRow = workId ? this.#workRow(workId) : null;
+    const maxTurns = workRow
+      ? (() => {
+          const remainingRounds = Math.max(1, this.#workMaxToolRounds() - workRow.tool_rounds);
+          const workMaxTurns = remainingRounds + 1;
+          return bot.maxTurns !== null ? Math.min(bot.maxTurns, workMaxTurns) : workMaxTurns;
+        })()
+      : (bot.maxTurns ?? defaultMaxTurns(origin, bot));
     const selectedExtensions = [
       this.#tools.extension,
       this.#registry.snapshot().extension(brokerExtensionName(runId)),
@@ -5454,9 +5769,7 @@ export class BotDO extends DurableObject<Env> {
       const allowedTools = prefix
         ? [...prefix.toolOrder]
         : [
-            ...this.#tools.names.filter(
-              (name) => bot?.autoMemory !== false || !LEARNING_TOOL_NAMES.includes(name),
-            ),
+            ...this.#allowedBotToolNames(bot, Boolean(run.work_id) || this.#isWorkSession(run.session_id)),
             ...this.#broker.toolNamesForRun(run.id),
             ...this.#connectors.toolNamesForRun(run.id),
           ];
@@ -5616,21 +5929,117 @@ export class BotDO extends DurableObject<Env> {
   // -------------------------------------------------------------------------
 
   /**
-   * Admit at most one send at a time, so two concurrent requests cannot both
-   * pass the one-active-task check before either writes its run row.
+   * Serialize sends/interrupts/queue-drains per session so interrupting one
+   * session (such as a Work) never stalls main-chat sends across Hub RPCs.
+   * Cross-session concurrency limits are enforced synchronously via `#pendingAdmissions`.
    */
-  async #withSendLock<T>(fn: () => Promise<T>): Promise<T> {
-    const previous = this.#sendLock;
+  async #withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.#sessionLocks.get(sessionId) ?? Promise.resolve();
     let release!: () => void;
-    this.#sendLock = new Promise<void>((resolve) => {
+    const current = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const tail = previous.then(() => current);
+    this.#sessionLocks.set(sessionId, tail);
     await previous;
     try {
       return await fn();
     } finally {
       release();
+      if (this.#sessionLocks.get(sessionId) === tail) {
+        this.#sessionLocks.delete(sessionId);
+      }
     }
+  }
+
+  #allowedBotToolNames(bot: BotRecord | null, isWorkThread: boolean): string[] {
+    return this.#tools.names.filter((name) => {
+      if (isWorkThread) {
+        if (LEARNING_TOOL_NAMES.includes(name)) return false;
+        if ((ROUTINE_TOOL_NAMES as readonly string[]).includes(name)) return false;
+        if ((WORK_TOOL_NAMES as readonly string[]).includes(name)) return false;
+        return true;
+      }
+      if (!bot?.workEnabled && (WORK_TOOL_NAMES as readonly string[]).includes(name)) {
+        return false;
+      }
+      if (bot?.autoMemory === false && LEARNING_TOOL_NAMES.includes(name)) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Counts active execution slots synchronously (DB + in-flight admissions).
+   * Paused or parked-approval Works do not consume an active execution slot.
+   */
+  #activeSlotCounts(): {
+    activeChatRuns: number;
+    activeWorkRuns: number;
+    totalExecRuns: number;
+  } {
+    const activeRuns = this.#activeRunRows();
+    const seenIds = new Set<string>();
+    let activeChatRuns = 0;
+    let activeWorkRuns = 0;
+
+    for (const run of activeRuns) {
+      seenIds.add(run.id);
+      if (run.work_id) {
+        const work = this.#workRow(run.work_id);
+        const parkedOrPaused =
+          run.status === "paused" ||
+          work?.state === "paused" ||
+          work?.state === "needs_you";
+        if (!parkedOrPaused) {
+          activeWorkRuns += 1;
+        }
+      } else {
+        activeChatRuns += 1;
+      }
+    }
+
+    for (const [runId, entry] of this.#pendingAdmissions) {
+      if (seenIds.has(runId)) continue;
+      if (entry.isWork) activeWorkRuns += 1;
+      else activeChatRuns += 1;
+    }
+
+    return {
+      activeChatRuns,
+      activeWorkRuns,
+      totalExecRuns: activeChatRuns + activeWorkRuns,
+    };
+  }
+
+  #canAdmitChatRun(workEnabled: boolean): boolean {
+    const { totalExecRuns } = this.#activeSlotCounts();
+    return totalExecRuns < this.#maxConcurrentRuns(workEnabled);
+  }
+
+  #canAdmitWorkRun(workEnabled: boolean): boolean {
+    if (!workEnabled) return false;
+    const totalLimit = this.#maxConcurrentRuns(true);
+    const workLimit = this.#maxActiveWorks();
+    const { activeChatRuns, activeWorkRuns, totalExecRuns } = this.#activeSlotCounts();
+    if (activeWorkRuns >= workLimit) return false;
+    if (totalExecRuns >= totalLimit) return false;
+    // Always keep at least 1 slot reserved for normal chat when no chat is running.
+    if (activeChatRuns === 0 && totalExecRuns + 1 > totalLimit - 1) return false;
+    return true;
+  }
+
+  #tryReserveRunSlot(
+    runId: string,
+    input: { isWork: boolean; workId?: string; workEnabled: boolean },
+  ): boolean {
+    const allowed = input.isWork
+      ? this.#canAdmitWorkRun(input.workEnabled)
+      : this.#canAdmitChatRun(input.workEnabled);
+    if (!allowed) return false;
+    this.#pendingAdmissions.set(runId, { isWork: input.isWork, workId: input.workId });
+    return true;
   }
 
   #queuedMessageRow(row: QueuedMessageRow): ApiQueuedMessage {
@@ -5685,7 +6094,11 @@ export class BotDO extends DurableObject<Env> {
     await this.#broker.clearUsage(run.id).catch(() => undefined);
     const piSession = this.#piSession(run.session_id);
     if (piSession) {
-      await this.pi.abort({ session: piSession.id, operationId: run.id });
+      await this.pi.abort(
+        run.work_id
+          ? { session: piSession.id }
+          : { session: piSession.id, operationId: run.id },
+      );
     }
     await this.#cancelRemainingAsyncJobs(run.id).catch(() => undefined);
   }
@@ -5736,9 +6149,10 @@ export class BotDO extends DurableObject<Env> {
     const finished = this.#runRow(finishedRunId);
     if (!finished || finished.status !== "done") return;
     if (this.#queuedCountForSession(sessionId) === 0) return;
-    await this.#withSendLock(async () => {
+    await this.#withSessionLock(sessionId, async () => {
       if (this.#activeRunRowForSession(sessionId)) return;
-      if (this.#activeRunRows().length >= this.#maxConcurrentRuns()) return;
+      const bot = await this.#hub().getBot(this.botId).catch(() => null);
+      if (!this.#canAdmitChatRun(bot?.workEnabled === true)) return;
       const next = this.ctx.storage.sql
         .exec<QueuedMessageRow>(
           "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC LIMIT 1",
@@ -5771,7 +6185,7 @@ export class BotDO extends DurableObject<Env> {
     timeZone?: string;
     mode?: ApiSendMode;
   }): Promise<any> {
-    return this.#withSendLock(() =>
+    return this.#withSessionLock(input.sessionId, () =>
       this.#sendMessage(input, { origin: "chat" }),
     );
   }
@@ -5782,7 +6196,7 @@ export class BotDO extends DurableObject<Env> {
     id: string,
   ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }> {
     void botId;
-    return this.#withSendLock(async () => {
+    return this.#withSessionLock(sessionId, async () => {
       await this.#ensureReady();
       const deleted = this.ctx.storage.sql.exec(
         "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
@@ -5800,7 +6214,7 @@ export class BotDO extends DurableObject<Env> {
     sessionId: string,
   ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }> {
     void botId;
-    return this.#withSendLock(async () => {
+    return this.#withSessionLock(sessionId, async () => {
       await this.#ensureReady();
       const deleted = this.ctx.storage.sql.exec(
         "DELETE FROM bot_queued_messages WHERE session_id = ?",
@@ -5817,7 +6231,7 @@ export class BotDO extends DurableObject<Env> {
     sessionTitle: string,
     id: string,
   ): Promise<any> {
-    return this.#withSendLock(async () => {
+    return this.#withSessionLock(sessionId, async () => {
       await this.#ensureReady();
       const row = this.ctx.storage.sql
         .exec<QueuedMessageRow>(
@@ -5871,7 +6285,7 @@ export class BotDO extends DurableObject<Env> {
 
   /** Hub-facing entry point for a scheduled routine occurrence. */
   async startRoutineRun(input: RoutineStartInput): Promise<RoutineStartResult> {
-    return this.#withSendLock(() => this.#startRoutineRunLocked(input));
+    return this.#withSessionLock(input.sessionId, () => this.#startRoutineRunLocked(input));
   }
 
   /** Test-only hook to simulate a temporary start failure a few times. */
@@ -5919,7 +6333,7 @@ export class BotDO extends DurableObject<Env> {
     // Scheduled routines keep their existing admission rule: wait until no
     // chat is running, so a routine never competes with the owner's live chat.
     // Chat messages themselves only contend within their own session.
-    if (this.#activeRunRows().length > 0) {
+    if (this.#activeRunRows().length > 0 || this.#pendingAdmissions.size > 0) {
       return { status: "busy" };
     }
     const result = await this.#sendMessage(
@@ -5998,6 +6412,14 @@ export class BotDO extends DurableObject<Env> {
       tryAgain?: true;
       /** Set when dispatching a stored row from bot_queued_messages. */
       queuedId?: string;
+      /** Set when starting a run inside a first-class Work thread. */
+      workId?: string;
+      /** Exact owner message words attached to a Work brief (only these count as owner words). */
+      workOwnerWords?: readonly string[];
+      /** Continuation wake chain depth (0 for real owner messages; <= 3 for wakes). */
+      chainDepth?: number;
+      /** Work note ids delivered by this turn (marked delivered after submit). */
+      workNoteIds?: readonly string[];
     } = { origin: "chat" },
   ): Promise<any> {
     await this.#ensureReady();
@@ -6117,7 +6539,15 @@ export class BotDO extends DurableObject<Env> {
         draft: input.text,
       };
     }
-    if (this.#activeRunRows().length >= this.#maxConcurrentRuns()) {
+
+    const runId = `run_${crypto.randomUUID()}`;
+    if (
+      !this.#tryReserveRunSlot(runId, {
+        isWork: Boolean(meta.workId),
+        workId: meta.workId,
+        workEnabled: bot.workEnabled,
+      })
+    ) {
       return {
         accepted: false,
         blocked: blockedResult("too_many_runs"),
@@ -6125,36 +6555,35 @@ export class BotDO extends DurableObject<Env> {
       };
     }
 
-    if (!meta.tryAgain) await this.#dropRetriesThatRan(input.sessionId);
-
-    const reportBlocked = (blocked: ReturnType<typeof blockedResult>) => {
-      if (meta.tryAgain) {
-        // The same note is tried again on every start; the owner hears of it once.
-        const unreported = this.#pendingRetries(input.sessionId).filter((n) => n.blocked_at === null);
-        if (unreported.length === 0) return;
-        for (const note of unreported) {
-          this.ctx.storage.sql.exec(
-            "UPDATE bot_unknown_notes SET blocked_at = ? WHERE unknown_id = ?",
-            this.#now(),
-            note.unknown_id,
-          );
-        }
-      }
-      this.#appendEvent("run.blocked", { sessionId: input.sessionId, blocked });
-    };
-
-    const runId = `run_${crypto.randomUUID()}`;
-    const admission = await hub
-      .admitDailyUsage({ runId, botId: input.botId, now: this.#now() })
-      .catch(() => null);
-    if (admission?.hardStop && !admission.allowed) {
-      const blocked = blockedResult("daily_limit");
-      reportBlocked(blocked);
-      return { accepted: false, blocked, draft: input.text };
-    }
-
     let handedOff = false;
     try {
+      if (!meta.tryAgain) await this.#dropRetriesThatRan(input.sessionId);
+
+      const reportBlocked = (blocked: ReturnType<typeof blockedResult>) => {
+        if (meta.tryAgain) {
+          // The same note is tried again on every start; the owner hears of it once.
+          const unreported = this.#pendingRetries(input.sessionId).filter((n) => n.blocked_at === null);
+          if (unreported.length === 0) return;
+          for (const note of unreported) {
+            this.ctx.storage.sql.exec(
+              "UPDATE bot_unknown_notes SET blocked_at = ? WHERE unknown_id = ?",
+              this.#now(),
+              note.unknown_id,
+            );
+          }
+        }
+        this.#appendEvent("run.blocked", { sessionId: input.sessionId, blocked });
+      };
+
+      const admission = await hub
+        .admitDailyUsage({ runId, botId: input.botId, now: this.#now() })
+        .catch(() => null);
+      if (admission?.hardStop && !admission.allowed) {
+        const blocked = blockedResult("daily_limit");
+        reportBlocked(blocked);
+        return { accepted: false, blocked, draft: input.text };
+      }
+
       const checked = await this.#checkAndConfigure(bot);
       if (!checked.ok) {
         reportBlocked(checked.blocked);
@@ -6162,7 +6591,7 @@ export class BotDO extends DurableObject<Env> {
       }
 
       let sessionTitle = session.title;
-      if (sessionTitle === "New chat" && !meta.continuation) {
+      if (sessionTitle === "New chat" && !meta.continuation && !meta.workId) {
         const title = text.replace(/\s+/g, " ").trim().slice(0, 60);
         if (title) {
           await hub.updateSessionTitle(input.sessionId, title);
@@ -6188,6 +6617,7 @@ export class BotDO extends DurableObject<Env> {
         input.sessionId,
         meta.origin,
         meta.routine?.name,
+        meta.workId,
       );
       if (meta.routine) {
         this.ctx.storage.sql.exec(
@@ -6214,6 +6644,8 @@ export class BotDO extends DurableObject<Env> {
               : {}),
             // Any other routine prompt may hold words the bot copied from somewhere.
             ...(meta.routine?.promptAuthor === "owner" ? { ownWords: [text] } : {}),
+            // A Work brief is untrusted; only an attached exact owner message counts as owner words.
+            ...(meta.workId ? { ownWords: meta.workOwnerWords ?? [] } : {}),
             runId,
           });
       if (meta.queuedId) {
@@ -6230,33 +6662,50 @@ export class BotDO extends DurableObject<Env> {
 
       const usageBefore = await this.#sumUsage(piSession.id);
       const startedAt = this.#now();
-      this.ctx.storage.sql.exec(
-        `INSERT INTO bot_runs
-           (id, bot_id, session_id, session_title, operation_id, status, paused,
-            started_at, updated_at, usage_before_json, usage_per_conversation,
-            connection_id, connection_kind, model_id, timezone, origin, routine_id,
-            routine_occurrence_key, routine_scheduled_for, active_ms, clock_started_at,
-            soul_hash)
-         VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-        runId,
-        input.botId,
-        input.sessionId,
-        sessionTitle,
-        piSession.id,
-        startedAt,
-        startedAt,
-        JSON.stringify(usageBefore),
-        checked.connectionId,
-        checked.connectionKind,
-        checked.modelId,
-        timeZone,
-        meta.origin,
-        meta.routine?.id ?? null,
-        meta.routine?.occurrenceKey ?? null,
-        meta.routine?.scheduledFor ?? null,
-        startedAt,
-        this.#readPrefix(input.sessionId)?.soulHash ?? null,
-      );
+      const chainDepth = meta.chainDepth ?? 0;
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO bot_runs
+             (id, bot_id, session_id, session_title, operation_id, status, paused,
+              started_at, updated_at, usage_before_json, usage_per_conversation,
+              connection_id, connection_kind, model_id, timezone, origin, routine_id,
+              routine_occurrence_key, routine_scheduled_for, active_ms, clock_started_at,
+              soul_hash, work_id, chain_depth)
+           VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+          runId,
+          input.botId,
+          input.sessionId,
+          sessionTitle,
+          piSession.id,
+          startedAt,
+          startedAt,
+          JSON.stringify(usageBefore),
+          checked.connectionId,
+          checked.connectionKind,
+          checked.modelId,
+          timeZone,
+          meta.origin,
+          meta.routine?.id ?? null,
+          meta.routine?.occurrenceKey ?? null,
+          meta.routine?.scheduledFor ?? null,
+          startedAt,
+          this.#readPrefix(input.sessionId)?.soulHash ?? null,
+          meta.workId ?? null,
+          chainDepth,
+        );
+        if (meta.workId) {
+          this.ctx.storage.sql.exec(
+            `UPDATE bot_work
+                SET state = 'running', needs = NULL, current_run_id = ?,
+                    started_at = COALESCE(started_at, ?)
+              WHERE id = ?`,
+            runId,
+            startedAt,
+            meta.workId,
+          );
+        }
+      });
+      this.#pendingAdmissions.delete(runId);
       const run = this.#runRow(runId)!;
       const modelToolNames = configured.modelToolNames;
       try {
@@ -6276,7 +6725,7 @@ export class BotDO extends DurableObject<Env> {
       if (usageSettings) {
         this.#runCaps.set(
           run.id,
-          this.#buildRunCaps(bot, usageSettings, meta.origin, checked.connectionKind),
+          this.#buildRunCaps(bot, usageSettings, meta.origin, checked.connectionKind, meta.workId),
         );
       }
       const runRecord = this.#runRecord(run);
@@ -6287,32 +6736,60 @@ export class BotDO extends DurableObject<Env> {
       // which the owner can ask for in chat, but can never do the step twice.
       const unknownNotes = this.#pendingUnknownNotes(input.sessionId);
       this.#markUnknownNotes(unknownNotes, this.#now());
+      const workNotes = meta.workId
+        ? []
+        : meta.workNoteIds
+          ? this.#workNotesByIds(meta.workNoteIds)
+          : this.#pendingWorkNotes(input.sessionId);
       try {
         const notes = this.#pendingSecretNotes(input.sessionId);
         const submitText = [
-          meta.continuation ? null : text,
+          meta.continuation && !meta.workNoteIds ? null : text,
           meta.button ? formatButtonNote(meta.button.label) : null,
           meta.form ? formatFormNote(meta.form.title) : null,
           ...notes.map((note) => note.note),
           ...unknownNotes.map((note) => note.note),
+          ...(meta.workNoteIds ? [] : workNotes.map((note) => formatWorkResultNote(note))),
           configured.contextNote,
         ]
           .filter(Boolean)
           .join("\n\n");
         await piSession.submit(submitText, { operationId: runId, whenBusy: "reject" });
+        const deliveredAt = this.#now();
         for (const note of notes) {
           this.ctx.storage.sql.exec(
             "UPDATE bot_secret_notes SET delivered_at = ? WHERE request_id = ?",
-            this.#now(),
+            deliveredAt,
             note.request_id,
+          );
+        }
+        for (const note of workNotes) {
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work_notes SET delivered_at = ?, needs_wake = 0 WHERE work_id = ? AND delivered_at IS NULL",
+            deliveredAt,
+            note.work_id,
           );
         }
       } catch {
         this.#markUnknownNotes(unknownNotes, null);
         const reason = "The run could not start.";
         const finishedAt = this.#now();
-        this.#markRunFailed(runId, finishedAt);
-        this.#setRunOutcome(runId, { status: "failed", text: reason });
+        this.ctx.storage.transactionSync(() => {
+          this.#markRunFailed(runId, finishedAt);
+          this.#setRunOutcome(runId, { status: "failed", text: reason });
+          if (meta.workId) {
+            this.ctx.storage.sql.exec(
+              `UPDATE bot_work
+                  SET state = 'failed', needs = NULL, current_run_id = NULL,
+                      result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
+                WHERE id = ?`,
+              reason,
+              finishedAt,
+              finishedAt,
+              meta.workId,
+            );
+          }
+        });
         this.#runTokens.delete(runId);
         this.#runCaps.delete(runId);
         await this.#broker.endRun(runId, input.sessionId).catch(() => undefined);
@@ -6366,6 +6843,7 @@ export class BotDO extends DurableObject<Env> {
       }
       throw error;
     } finally {
+      this.#pendingAdmissions.delete(runId);
       if (!handedOff) {
         // If no run row was created the reservation was only an admission
         // hold; release it here. A created run row owns settlement through
@@ -6565,6 +7043,15 @@ export class BotDO extends DurableObject<Env> {
         // The owner may have saved the secret while the bot was still replying.
         await this.#continueAfterSecret(run.session_id).catch(() => undefined);
         await this.#continueAfterUnknown().catch(() => undefined);
+        await this.#dispatchQueuedWorks().catch(() => undefined);
+        if (run.work_id) {
+          const work = this.#workRow(run.work_id);
+          if (work?.origin_session_id) {
+            await this.#wakeOriginForPendingWorkNotes(work.origin_session_id).catch(() => undefined);
+          }
+        } else {
+          await this.#wakeOriginForPendingWorkNotes(run.session_id).catch(() => undefined);
+        }
       })
       .catch(() => undefined);
   }
@@ -6807,7 +7294,9 @@ export class BotDO extends DurableObject<Env> {
       !ceilingReason &&
       result.status === "unanswered" &&
       result.reason === "turn_limit";
-    const turnLimitMessage = `This run stopped at the turn limit (${maxTurns} turns). You can change limits in Settings → Limits.`;
+    const turnLimitMessage = run.work_id
+      ? `This Work stopped at the runaway-loop safety limit (${this.#workMaxToolRounds()} tool rounds).`
+      : `This run stopped at the turn limit (${maxTurns} turns). You can change limits in Settings → Limits.`;
     const provisionalStatus: "done" | "stopped" | "failed" = stopped
       ? "stopped"
       : ceilingReason || turnLimited
@@ -6825,10 +7314,15 @@ export class BotDO extends DurableObject<Env> {
     let status = provisionalStatus;
     let saveFailed = false;
     let doneReply: { validated: ReturnType<typeof validateReply>; streamed: string } | null = null;
+    let runToolRounds = 0;
+    const isWorkThread = Boolean(run.work_id) || this.#isWorkSession(run.session_id);
     if (status === "done") {
       try {
         const piSession = this.#piSession(run.session_id);
         const entries = piSession ? await piSession.messages() : [];
+        if (run.work_id) {
+          runToolRounds = assistantToolTurnCount(entries, run.started_at);
+        }
         const turns = assistantTurnTexts(entries, run.started_at);
         const validated = validateReply(turns.length > 0 ? turns : (result.text ?? ""));
         // Card text is left out of the live stream; a card-only reply streams nothing.
@@ -6838,7 +7332,19 @@ export class BotDO extends DurableObject<Env> {
         status = "failed";
         saveFailed = true;
       }
+    } else if (run.work_id) {
+      const piSession = this.#piSession(run.session_id);
+      const entries = piSession ? await piSession.messages().catch(() => []) : [];
+      runToolRounds = assistantToolTurnCount(entries, run.started_at);
     }
+    const hasPendingSecret =
+      run.work_id && status === "done"
+        ? (
+            await this.#hub()
+              .listSecretRequests({ sessionId: run.session_id, pending: true })
+              .catch(() => [])
+          ).length > 0
+        : false;
     const reason = saveFailed
       ? "The reply could not be saved."
       : ceilingReason ??
@@ -6851,9 +7357,8 @@ export class BotDO extends DurableObject<Env> {
     const before = parseUsageTotals(run.usage_before_json);
     const usageSnapshot = await this.#readUsageSnapshot(run, before, finishedAt);
 
-    // Commit the terminal row, the stored reply, and every finish event in one
-    // transaction so a restart cannot leave a done run without its reply or
-    // without the session.message / run.finished events clients wait for.
+    // Commit the terminal row, the stored reply, Work state, and every finish
+    // event in one transaction so a restart cannot separate them.
     const newEvents: ApiEvent[] = [];
     let committed = false;
     this.ctx.storage.transactionSync(() => {
@@ -6872,9 +7377,12 @@ export class BotDO extends DurableObject<Env> {
       );
       if (updated.rowsWritten === 0) return;
       committed = true;
+      let insertedMessageId: string | null = null;
+      let workResultSummary: string | null = null;
       if (status === "done") {
         const verified = doneReply!;
         if (
+          !isWorkThread &&
           verified.streamed.length > 0 &&
           !this.#storedStream("run.delta", runId)?.text
         ) {
@@ -6893,6 +7401,8 @@ export class BotDO extends DurableObject<Env> {
           blocks: verified.validated.blocks,
           runId,
         });
+        insertedMessageId = inserted.id;
+        workResultSummary = (verified.validated.prose || inserted.text).trim() || null;
         saveArtifacts(this.ctx.storage.sql, {
           sessionId: run.session_id,
           messageId: inserted.id,
@@ -6902,21 +7412,23 @@ export class BotDO extends DurableObject<Env> {
         const images = this.#claimRunImages(runId, inserted.id);
         if (images.length > 0) inserted.images = images;
         this.#deleteRunDeltas(runId);
-        newEvents.push(
-          this.#insertEventRow("session.message", {
-            sessionId: run.session_id,
-            message: inserted,
-          }),
-        );
-        newEvents.push(
-          this.#insertEventRow("run.finished", {
-            sessionId: run.session_id,
-            runId,
-            status: "done",
-            text: inserted.text,
-            message: inserted,
-          }),
-        );
+        if (!isWorkThread) {
+          newEvents.push(
+            this.#insertEventRow("session.message", {
+              sessionId: run.session_id,
+              message: inserted,
+            }),
+          );
+          newEvents.push(
+            this.#insertEventRow("run.finished", {
+              sessionId: run.session_id,
+              runId,
+              status: "done",
+              text: inserted.text,
+              message: inserted,
+            }),
+          );
+        }
         this.ctx.storage.sql.exec(
           "UPDATE bot_runs SET result_text = ? WHERE id = ?",
           resultLine(verified.validated.prose || inserted.text),
@@ -6924,39 +7436,105 @@ export class BotDO extends DurableObject<Env> {
         );
       } else if (status === "stopped") {
         const stoppedReason = "Stopped before an answer.";
+        workResultSummary = stoppedReason;
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);
         this.#setRunOutcome(runId, { status: "stopped", text: stoppedReason });
-        newEvents.push(
-          this.#insertEventRow("run.finished", {
-            sessionId: run.session_id,
-            runId,
-            status: "stopped",
-            text: stoppedReason,
-          }),
-        );
+        if (!isWorkThread) {
+          newEvents.push(
+            this.#insertEventRow("run.finished", {
+              sessionId: run.session_id,
+              runId,
+              status: "stopped",
+              text: stoppedReason,
+            }),
+          );
+        }
         this.ctx.storage.sql.exec(
           "UPDATE bot_runs SET result_text = ? WHERE id = ?",
           resultLine(stoppedReason),
           runId,
         );
       } else {
+        workResultSummary = reason;
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);
         this.#setRunOutcome(runId, { status: "failed", text: reason });
-        newEvents.push(
-          this.#insertEventRow("run.finished", {
-            sessionId: run.session_id,
-            runId,
-            status: "failed",
-            text: reason,
-          }),
-        );
+        if (!isWorkThread) {
+          newEvents.push(
+            this.#insertEventRow("run.finished", {
+              sessionId: run.session_id,
+              runId,
+              status: "failed",
+              text: reason,
+            }),
+          );
+        }
         this.ctx.storage.sql.exec(
           "UPDATE bot_runs SET result_text = ? WHERE id = ?",
           resultLine(reason),
           runId,
         );
+      }
+      if (run.work_id) {
+        const work = this.#workRow(run.work_id);
+        if (work) {
+          const nextRounds = (work.tool_rounds ?? 0) + runToolRounds;
+          if (status === "done" && hasPendingSecret) {
+            this.ctx.storage.sql.exec(
+              `UPDATE bot_work
+                  SET state = 'needs_you', needs = 'secret', current_run_id = NULL,
+                      tool_rounds = ?, result_message_id = COALESCE(?, result_message_id)
+                WHERE id = ?`,
+              nextRounds,
+              insertedMessageId,
+              work.id,
+            );
+          } else {
+            const nextWorkState: WorkState =
+              status === "done" ? "done" : status === "stopped" ? "stopped" : "failed";
+            const summary = workResultSummary ?? "";
+            const shouldReport = work.reported_at === null;
+            this.ctx.storage.sql.exec(
+              `UPDATE bot_work
+                  SET state = ?, needs = NULL, current_run_id = NULL,
+                      result_summary = ?, result_message_id = COALESCE(?, result_message_id),
+                      tool_rounds = ?, finished_at = ?,
+                      reported_at = COALESCE(reported_at, ?)
+                WHERE id = ?`,
+              nextWorkState,
+              summary,
+              insertedMessageId,
+              nextRounds,
+              finishedAt,
+              finishedAt,
+              work.id,
+            );
+            if (shouldReport && work.origin_session_id) {
+              // Failed and stopped Works never auto-retry or auto-wake;
+              // completed Works with when_done='continue' wake when chain_depth < 3.
+              const needsWake =
+                nextWorkState === "done" &&
+                work.when_done === "continue" &&
+                (work.chain_depth ?? 0) < MAX_WORK_CHAIN_DEPTH
+                  ? 1
+                  : 0;
+              this.ctx.storage.sql.exec(
+                `INSERT OR IGNORE INTO bot_work_notes
+                   (work_id, origin_session_id, title, state, summary, chain_depth, needs_wake, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                work.id,
+                work.origin_session_id,
+                work.title,
+                nextWorkState,
+                summary,
+                work.chain_depth ?? 0,
+                needsWake,
+                finishedAt,
+              );
+            }
+          }
+        }
       }
       const workEvent = this.#insertWorkEvent(runId);
       if (workEvent) newEvents.push(workEvent);
@@ -7142,7 +7720,7 @@ export class BotDO extends DurableObject<Env> {
     const spec = this.#clickedSpec(input.session.id, input.messageId, input.blockId);
     const click = spec === undefined ? null : validateReplyClick(spec, input.elementId, input.option);
     if (!click) return rejected;
-    return this.#withSendLock(() =>
+    return this.#withSessionLock(input.session.id, () =>
       this.#sendMessage(
         {
           botId: input.botId,
@@ -7181,7 +7759,7 @@ export class BotDO extends DurableObject<Env> {
     if (!form.ok) return refused(form.reason);
     // The stored message's id is the idempotency key, so a resend never repeats.
     const clientId = `form_${submissionId}`;
-    return this.#withSendLock(async () => {
+    return this.#withSessionLock(input.session.id, async () => {
       const earlier = this.ctx.storage.sql
         .exec<MessageRow>("SELECT * FROM bot_messages WHERE id = ?", clientId)
         .toArray()[0];
@@ -7356,6 +7934,7 @@ export class BotDO extends DurableObject<Env> {
       // while paused or if activateStepGrant later fails; tool.ts emits an updated
       // resolved event with grantExpiresAt once activation succeeds (item 6).
       this.#emitApprovalEvent("resolved", toApiApproval(approval));
+      this.#clearWorkNeedsApprovalIfReady(approval.runId);
       return;
     }
     if (approval.kind !== "connector") return;
@@ -7366,6 +7945,7 @@ export class BotDO extends DurableObject<Env> {
       }
     }
     this.#emitApprovalEvent("resolved", toApiApproval(approval));
+    this.#clearWorkNeedsApprovalIfReady(approval.runId);
   }
 
   async failNextApprovalWakesForTests(count: number): Promise<void> {
@@ -7450,6 +8030,753 @@ export class BotDO extends DurableObject<Env> {
 
   getBotRecordForTests(botId: string): Promise<BotRecord | null> {
     return this.#hub().getBot(botId);
+  }
+
+  // -------------------------------------------------------------------------
+  // First-class Work runtime (gated per bot by `bot.workEnabled`)
+  // -------------------------------------------------------------------------
+
+  #workRow(workId: string): WorkRow | null {
+    return (
+      this.ctx.storage.sql
+        .exec<WorkRow>("SELECT * FROM bot_work WHERE id = ?", workId)
+        .toArray()[0] ?? null
+    );
+  }
+
+  #workRowByThread(threadSessionId: string): WorkRow | null {
+    return (
+      this.ctx.storage.sql
+        .exec<WorkRow>(
+          "SELECT * FROM bot_work WHERE thread_session_id = ? ORDER BY created_at DESC LIMIT 1",
+          threadSessionId,
+        )
+        .toArray()[0] ?? null
+    );
+  }
+
+  #pendingWorkNotes(originSessionId: string): WorkNoteRow[] {
+    return this.ctx.storage.sql
+      .exec<WorkNoteRow>(
+        `SELECT * FROM bot_work_notes
+          WHERE origin_session_id = ? AND delivered_at IS NULL
+          ORDER BY created_at ASC`,
+        originSessionId,
+      )
+      .toArray();
+  }
+
+  #workNotesByIds(workIds: readonly string[]): WorkNoteRow[] {
+    if (workIds.length === 0) return [];
+    const results: WorkNoteRow[] = [];
+    for (const workId of workIds) {
+      const row = this.ctx.storage.sql
+        .exec<WorkNoteRow>(
+          "SELECT * FROM bot_work_notes WHERE work_id = ? AND delivered_at IS NULL",
+          workId,
+        )
+        .toArray()[0];
+      if (row) results.push(row);
+    }
+    return results;
+  }
+
+  #markWorkNeedsApproval(workId: string): void {
+    const updated = this.ctx.storage.sql.exec(
+      "UPDATE bot_work SET state = 'needs_you', needs = 'approval' WHERE id = ? AND state = 'running'",
+      workId,
+    );
+    if (updated.rowsWritten > 0) {
+      this.#emitWorkV2(workId);
+      // A parked-approval Work releases its active execution slot.
+      this.#scheduleWorkDispatch();
+    }
+  }
+
+  #clearWorkNeedsApprovalIfReady(runId: string): void {
+    const run = this.#runRow(runId);
+    if (!run?.work_id) return;
+    if (this.#hasParkedApproval(runId)) return;
+    const updated = this.ctx.storage.sql.exec(
+      "UPDATE bot_work SET state = 'running', needs = NULL WHERE id = ? AND state = 'needs_you' AND needs = 'approval'",
+      run.work_id,
+    );
+    if (updated.rowsWritten > 0) {
+      this.#emitWorkV2(run.work_id);
+    }
+  }
+
+  async #startWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    timeZone: string;
+    title: string;
+    brief: string;
+    executor?: WorkExecutor;
+    whenDone?: WorkWhenDone;
+  }): Promise<MemoryToolOutcome> {
+    const hub = this.#hub();
+    const bot = await hub.getBot(this.botId);
+    if (!bot || !bot.workEnabled) {
+      return { ok: false, text: "Work runtime is not enabled for this bot." };
+    }
+    const originRun = this.#runRow(input.runId);
+    if (!originRun || originRun.work_id || this.#isWorkSession(input.sessionId)) {
+      return { ok: false, text: "Work threads cannot start nested Works." };
+    }
+    const title = input.title.trim();
+    if (title.length === 0 || [...title].length > MAX_WORK_TITLE_CHARS) {
+      return { ok: false, text: `title must be 1-${MAX_WORK_TITLE_CHARS} characters.` };
+    }
+    const brief = input.brief.trim();
+    if (brief.length === 0 || [...brief].length > MAX_WORK_BRIEF_CHARS) {
+      return { ok: false, text: `brief must be 1-${MAX_WORK_BRIEF_CHARS} characters.` };
+    }
+
+    // Idempotent replay by (origin_run_id, origin_call_id).
+    const existing = this.ctx.storage.sql
+      .exec<WorkRow>(
+        "SELECT * FROM bot_work WHERE origin_run_id = ? AND origin_call_id = ?",
+        input.runId,
+        input.callId,
+      )
+      .toArray()[0];
+    if (existing) {
+      return {
+        ok: true,
+        text: JSON.stringify({
+          work_id: existing.id,
+          state: existing.state,
+          executor: existing.executor,
+          executor_locked: existing.executor_locked === 1,
+          when_done: existing.when_done,
+        }),
+      };
+    }
+
+    const perTurnCount =
+      this.ctx.storage.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM bot_work WHERE origin_run_id = ?",
+          input.runId,
+        )
+        .toArray()[0]?.count ?? 0;
+    if (perTurnCount >= MAX_WORKS_PER_TURN) {
+      return {
+        ok: false,
+        text: `You can start at most ${MAX_WORKS_PER_TURN} Works in one turn.`,
+      };
+    }
+
+    const queuedCount =
+      this.ctx.storage.sql
+        .exec<{ count: number }>("SELECT COUNT(*) AS count FROM bot_work WHERE state = 'queued'")
+        .toArray()[0]?.count ?? 0;
+    if (queuedCount >= MAX_QUEUED_WORKS) {
+      return {
+        ok: false,
+        text: `Too many Works are already queued (limit ${MAX_QUEUED_WORKS}). Wait for one to finish or stop one first.`,
+      };
+    }
+
+    const executor: WorkExecutor = input.executor ?? "auto";
+    const executorLocked = executor !== "auto" ? 1 : 0;
+    const whenDone: WorkWhenDone = input.whenDone ?? "continue";
+    const originMessage = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        "SELECT id FROM bot_messages WHERE run_id = ? AND role = 'user' LIMIT 1",
+        input.runId,
+      )
+      .toArray()[0];
+
+    const workId = `work_${crypto.randomUUID().replace(/-/g, "")}`;
+    const threadSession = await hub.createSession({
+      botId: this.botId,
+      title,
+      kind: "work",
+    });
+
+    let created: WorkRow | null = null;
+    let duplicate: WorkRow | null = null;
+    let workEvent: ApiEvent | null = null;
+    const createdAt = this.#now();
+
+    this.ctx.storage.transactionSync(() => {
+      const raced = this.ctx.storage.sql
+        .exec<WorkRow>(
+          "SELECT * FROM bot_work WHERE origin_run_id = ? AND origin_call_id = ?",
+          input.runId,
+          input.callId,
+        )
+        .toArray()[0];
+      if (raced) {
+        duplicate = raced;
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO bot_work (
+           id, title, brief, source, origin_session_id, origin_run_id, origin_call_id,
+           origin_message_id, thread_session_id, state, needs, when_done, executor,
+           executor_locked, tool_rounds, chain_depth, created_at
+         ) VALUES (?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, 0, ?, ?)`,
+        workId,
+        title,
+        brief,
+        input.sessionId,
+        input.runId,
+        input.callId,
+        originMessage?.id ?? null,
+        threadSession.id,
+        whenDone,
+        executor,
+        executorLocked,
+        originRun.chain_depth ?? 0,
+        createdAt,
+      );
+      this.#workSessionIds.add(threadSession.id);
+      created = this.#workRow(workId);
+      workEvent = this.#insertWorkV2Event(workId);
+    });
+
+    if (duplicate) {
+      await hub.deleteSession(threadSession.id).catch(() => undefined);
+      const dup = duplicate as WorkRow;
+      return {
+        ok: true,
+        text: JSON.stringify({
+          work_id: dup.id,
+          state: dup.state,
+          executor: dup.executor,
+          executor_locked: dup.executor_locked === 1,
+          when_done: dup.when_done,
+        }),
+      };
+    }
+
+    if (workEvent) this.#publishEvent(workEvent);
+    // Start queued Works asynchronously AFTER commit (never takes origin session lock).
+    this.#scheduleWorkDispatch();
+    const row = created!;
+    return {
+      ok: true,
+      text: JSON.stringify({
+        work_id: row.id,
+        state: row.state,
+        executor: row.executor,
+        executor_locked: row.executor_locked === 1,
+        when_done: row.when_done,
+      }),
+    };
+  }
+
+  async #readWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    workId?: string;
+  }): Promise<MemoryToolOutcome> {
+    const bot = await this.#hub().getBot(this.botId);
+    if (!bot || !bot.workEnabled) {
+      return { ok: false, text: "Work runtime is not enabled for this bot." };
+    }
+    const workId = input.workId?.trim();
+    if (workId) {
+      const row = this.#workRow(workId);
+      if (!row) {
+        return { ok: false, text: `Work '${workId}' was not found for this bot.` };
+      }
+      const work = rowToApiWorkV2(this.botId, row);
+      return {
+        ok: true,
+        text: JSON.stringify({
+          work_id: work.id,
+          title: work.title,
+          state: work.state,
+          needs: work.needs,
+          executor: work.executor,
+          executor_locked: work.executorLocked,
+          when_done: work.whenDone,
+          origin_session_id: work.originSessionId,
+          result_summary: work.resultSummary,
+          tool_rounds: work.toolRounds,
+          created_at: work.createdAt,
+          started_at: work.startedAt,
+          finished_at: work.finishedAt,
+        }),
+      };
+    }
+    const rows = this.ctx.storage.sql
+      .exec<WorkRow>(
+        `SELECT * FROM bot_work
+          ORDER BY
+            CASE WHEN state IN ('running', 'needs_you', 'paused', 'queued') THEN 0 ELSE 1 END ASC,
+            COALESCE(finished_at, started_at, created_at) DESC,
+            id DESC
+          LIMIT 20`,
+      )
+      .toArray();
+    return {
+      ok: true,
+      text: JSON.stringify({
+        works: rows.map((row) => {
+          const work = rowToApiWorkV2(this.botId, row);
+          return {
+            work_id: work.id,
+            title: work.title,
+            state: work.state,
+            needs: work.needs,
+            executor: work.executor,
+            when_done: work.whenDone,
+            origin_session_id: work.originSessionId,
+            result_summary: work.resultSummary,
+            created_at: work.createdAt,
+            started_at: work.startedAt,
+            finished_at: work.finishedAt,
+          };
+        }),
+      }),
+    };
+  }
+
+  async #controlWorkFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    workId: string;
+    action: WorkControlAction;
+  }): Promise<MemoryToolOutcome> {
+    const bot = await this.#hub().getBot(this.botId);
+    if (!bot || !bot.workEnabled) {
+      return { ok: false, text: "Work runtime is not enabled for this bot." };
+    }
+    const result = await this.#controlWork(input.workId.trim(), input.action);
+    if (!result.ok) {
+      return { ok: false, text: result.error ?? "Could not control Work." };
+    }
+    return {
+      ok: true,
+      text: JSON.stringify({
+        work_id: result.work!.id,
+        state: result.work!.state,
+        needs: result.work!.needs,
+      }),
+    };
+  }
+
+  async #controlWork(
+    workId: string,
+    action: WorkControlAction,
+  ): Promise<{ ok: boolean; work?: ApiWorkV2; error?: string }> {
+    const row = this.#workRow(workId);
+    if (!row) {
+      return { ok: false, error: `Work '${workId}' was not found for this bot.` };
+    }
+
+    if (action === "pause") {
+      if (row.state === "paused") {
+        return { ok: true, work: rowToApiWorkV2(this.botId, row) };
+      }
+      if (row.state === "queued") {
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_work SET state = 'paused' WHERE id = ? AND state = 'queued'",
+          workId,
+        );
+        this.#emitWorkV2(workId);
+        return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+      }
+      if (row.state === "running" && row.current_run_id) {
+        const activeRun = this.#runRow(row.current_run_id);
+        if (activeRun && activeRun.status === "running") {
+          const now = this.#now();
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              `UPDATE bot_runs SET status = 'paused', paused = 1, updated_at = ?,
+                 active_ms = CASE WHEN clock_started_at IS NULL THEN active_ms
+                   ELSE active_ms + MAX(0, ? - clock_started_at) END,
+                 clock_started_at = NULL
+               WHERE id = ? AND status = 'running'`,
+              now,
+              now,
+              activeRun.id,
+            );
+            this.ctx.storage.sql.exec(
+              "UPDATE bot_work SET state = 'paused' WHERE id = ? AND state = 'running'",
+              workId,
+            );
+          });
+          await this.#signalScreenWaitersForRun(activeRun.id, { kind: "reacquire" }).catch(
+            () => undefined,
+          );
+          await this.#broker
+            .releaseScreenForRun(activeRun.id, activeRun.session_id, false)
+            .catch(() => undefined);
+          await this.#broker.setUsageState(activeRun.id, "paused").catch(() => undefined);
+          this.#emitWorkV2(workId);
+          // Paused Work releases its active execution slot.
+          this.#scheduleWorkDispatch();
+          return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+        }
+      }
+      return {
+        ok: false,
+        error: `Work '${workId}' cannot be paused from state '${row.state}'.`,
+      };
+    }
+
+    if (action === "resume") {
+      if (row.state !== "paused") {
+        return {
+          ok: false,
+          error: `Work '${workId}' is not paused (current state: '${row.state}').`,
+        };
+      }
+      if (row.current_run_id) {
+        const activeRun = this.#runRow(row.current_run_id);
+        if (activeRun && activeRun.status === "paused") {
+          if (!this.#canAdmitWorkRun(true)) {
+            return {
+              ok: false,
+              error: `Cannot resume Work '${workId}' while ${this.#maxActiveWorks()} Works are already active. Wait for one to finish or pause/stop it first.`,
+            };
+          }
+          const now = this.#now();
+          this.ctx.storage.transactionSync(() => {
+            this.ctx.storage.sql.exec(
+              `UPDATE bot_runs SET status = 'running', paused = 0, updated_at = ?,
+                 clock_started_at = COALESCE(clock_started_at, ?)
+               WHERE id = ? AND status = 'paused'`,
+              now,
+              now,
+              activeRun.id,
+            );
+            this.ctx.storage.sql.exec(
+              "UPDATE bot_work SET state = 'running' WHERE id = ? AND state = 'paused'",
+              workId,
+            );
+          });
+          this.#setKv("pause_next_tool", "0");
+          await this.#broker.setUsageState(activeRun.id, "working").catch(() => undefined);
+          await this.#signalParked(activeRun.id);
+          this.#emitWorkV2(workId);
+          return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+        }
+      }
+      this.ctx.storage.sql.exec(
+        "UPDATE bot_work SET state = 'queued' WHERE id = ? AND state = 'paused'",
+        workId,
+      );
+      this.#emitWorkV2(workId);
+      this.#scheduleWorkDispatch();
+      return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+    }
+
+    // action === "stop"
+    if (row.state === "done" || row.state === "failed" || row.state === "stopped") {
+      return { ok: true, work: rowToApiWorkV2(this.botId, row) };
+    }
+    const activeRun = row.current_run_id
+      ? this.#runRow(row.current_run_id)
+      : this.#activeRunRowForSession(row.thread_session_id);
+    if (activeRun && isActiveRunStatus(activeRun.status)) {
+      await this.#abortRun(activeRun);
+      return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+    }
+    const finishedAt = this.#now();
+    const summary = "Stopped before an answer.";
+    let event: ApiEvent | null = null;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE bot_work
+            SET state = 'stopped', needs = NULL, current_run_id = NULL,
+                result_summary = COALESCE(result_summary, ?),
+                finished_at = ?, reported_at = COALESCE(reported_at, ?)
+          WHERE id = ? AND state NOT IN ('done', 'failed', 'stopped')`,
+        summary,
+        finishedAt,
+        finishedAt,
+        workId,
+      );
+      event = this.#insertWorkV2Event(workId);
+    });
+    if (event) this.#publishEvent(event);
+    this.#scheduleWorkDispatch();
+    return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+  }
+
+  #scheduleWorkDispatch(): void {
+    if (this.#workDispatching) {
+      this.#workDispatchAgain = true;
+      return;
+    }
+    this.ctx.waitUntil(this.#dispatchQueuedWorks().catch(() => undefined));
+  }
+
+  async #dispatchQueuedWorks(): Promise<void> {
+    if (this.#workDispatching) {
+      this.#workDispatchAgain = true;
+      return;
+    }
+    this.#workDispatching = true;
+    try {
+      await this.#gate;
+      do {
+        this.#workDispatchAgain = false;
+        const bot = await this.#hub().getBot(this.botId).catch(() => null);
+        if (!bot || !bot.workEnabled) break;
+        for (;;) {
+          if (!this.#canAdmitWorkRun(true)) break;
+          const next = this.ctx.storage.sql
+            .exec<WorkRow>(
+              "SELECT * FROM bot_work WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+            )
+            .toArray()[0];
+          if (!next) break;
+          const outcome = await this.#startWorkRun(next, bot);
+          if (outcome === "busy") break;
+        }
+      } while (this.#workDispatchAgain);
+    } finally {
+      this.#workDispatching = false;
+    }
+  }
+
+  async #startWorkRun(
+    work: WorkRow,
+    bot: BotRecord,
+  ): Promise<"started" | "busy" | "failed" | "skip"> {
+    return this.#withSessionLock(work.thread_session_id, async () => {
+      const fresh = this.#workRow(work.id);
+      if (!fresh || fresh.state !== "queued") return "skip";
+      if (!this.#canAdmitWorkRun(bot.workEnabled)) return "busy";
+
+      const maxRounds = this.#workMaxToolRounds();
+      if ((fresh.tool_rounds ?? 0) >= maxRounds) {
+        const finishedAt = this.#now();
+        const reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
+        let event: ApiEvent | null = null;
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            `UPDATE bot_work
+                SET state = 'failed', needs = NULL, current_run_id = NULL,
+                    result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
+              WHERE id = ? AND state = 'queued'`,
+            reason,
+            finishedAt,
+            finishedAt,
+            fresh.id,
+          );
+          event = this.#insertWorkV2Event(fresh.id);
+        });
+        if (event) this.#publishEvent(event);
+        return "failed";
+      }
+
+      const pendingSecrets = this.#pendingSecretNotes(fresh.thread_session_id);
+      const isSecretResume = fresh.started_at !== null && pendingSecrets.length > 0;
+      const originRun = fresh.origin_run_id ? this.#runRow(fresh.origin_run_id) : null;
+      const timeZone = originRun?.timezone ?? "UTC";
+
+      let text: string;
+      let workOwnerWords: string[] = [];
+      if (isSecretResume) {
+        text = pendingSecrets.map((note) => note.note).join("\n\n");
+      } else {
+        const ownerMessage = fresh.origin_message_id
+          ? this.ctx.storage.sql
+              .exec<{ text: string; via: string | null; own_words_json: string | null }>(
+                "SELECT text, via, own_words_json FROM bot_messages WHERE id = ? LIMIT 1",
+                fresh.origin_message_id,
+              )
+              .toArray()[0]
+          : undefined;
+        let ownerExactText: string | null = null;
+        if (ownerMessage) {
+          if (ownerMessage.own_words_json !== null) {
+            try {
+              const parsed = JSON.parse(ownerMessage.own_words_json) as string[];
+              workOwnerWords = parsed.filter((entry) => typeof entry === "string");
+              ownerExactText = workOwnerWords.join("\n").trim() || null;
+            } catch {
+              workOwnerWords = [];
+            }
+          } else if (ownerMessage.via === null) {
+            ownerExactText = ownerMessage.text;
+            workOwnerWords = [ownerMessage.text];
+          }
+        }
+        text = formatWorkInitialPrompt({
+          title: fresh.title,
+          brief: fresh.brief,
+          ownerMessageText: ownerExactText,
+        });
+      }
+
+      const result = await this.#sendMessage(
+        {
+          botId: this.botId,
+          sessionId: fresh.thread_session_id,
+          sessionTitle: fresh.title,
+          text,
+          timeZone,
+        },
+        {
+          origin: fresh.source === "schedule" ? "routine" : "chat",
+          workId: fresh.id,
+          workOwnerWords,
+          chainDepth: fresh.chain_depth ?? 0,
+          ...(isSecretResume ? { continuation: true as const } : {}),
+        },
+      );
+
+      if (result.accepted) return "started";
+      if (result.blocked?.reason === "too_many_runs" || result.blocked?.reason === "bot_busy") {
+        return "busy";
+      }
+      const finishedAt = this.#now();
+      const reason =
+        typeof result.blocked?.message === "string" && result.blocked.message.trim().length > 0
+          ? result.blocked.message
+          : "The Work could not start.";
+      let event: ApiEvent | null = null;
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `UPDATE bot_work
+              SET state = 'failed', needs = NULL, current_run_id = NULL,
+                  result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
+            WHERE id = ? AND state = 'queued'`,
+          reason,
+          finishedAt,
+          finishedAt,
+          fresh.id,
+        );
+        event = this.#insertWorkV2Event(fresh.id);
+      });
+      if (event) this.#publishEvent(event);
+      return "failed";
+    });
+  }
+
+  async #wakeOriginForPendingWorkNotes(originSessionId: string): Promise<void> {
+    await this.#gate;
+    if (this.#pendingWorkNotes(originSessionId).every((note) => note.needs_wake !== 1)) {
+      return;
+    }
+    await this.#withSessionLock(originSessionId, async () => {
+      const notes = this.#pendingWorkNotes(originSessionId);
+      const wakeNotes = notes.filter((note) => note.needs_wake === 1);
+      if (wakeNotes.length === 0) return;
+      // Wait for main chat to be idle and queue behind any owner messages.
+      if (
+        this.#activeRunRowForSession(originSessionId) ||
+        this.#queuedCountForSession(originSessionId) > 0
+      ) {
+        return;
+      }
+      const hub = this.#hub();
+      const [bot, session] = await Promise.all([
+        hub.getBot(this.botId).catch(() => null),
+        hub.getSession(originSessionId).catch(() => null),
+      ]);
+      if (!bot || !bot.workEnabled || !session || session.botId !== this.botId) {
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
+          originSessionId,
+        );
+        return;
+      }
+      if (!this.#canAdmitChatRun(true)) return;
+      const nextChainDepth = Math.max(...wakeNotes.map((note) => note.chain_depth ?? 0)) + 1;
+      if (nextChainDepth > MAX_WORK_CHAIN_DEPTH) {
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
+          originSessionId,
+        );
+        return;
+      }
+      const lastOriginRun = this.ctx.storage.sql
+        .exec<{ timezone: string }>(
+          "SELECT timezone FROM bot_runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
+          originSessionId,
+        )
+        .toArray()[0];
+      const text = formatBatchedWorkWakeMessage(notes);
+      await this.#sendMessage(
+        {
+          botId: this.botId,
+          sessionId: originSessionId,
+          sessionTitle: session.title,
+          text,
+          timeZone: lastOriginRun?.timezone ?? "UTC",
+        },
+        {
+          origin: "chat",
+          continuation: true,
+          chainDepth: nextChainDepth,
+          workNoteIds: notes.map((note) => note.work_id),
+        },
+      );
+    });
+  }
+
+  async listWorks(botId: string): Promise<ApiWorkV2[]> {
+    if (botId !== this.botId) return [];
+    await this.#ensureReady();
+    return this.ctx.storage.sql
+      .exec<WorkRow>(
+        `SELECT * FROM bot_work
+          ORDER BY
+            CASE WHEN state IN ('running', 'needs_you', 'paused', 'queued') THEN 0 ELSE 1 END ASC,
+            COALESCE(finished_at, started_at, created_at) DESC,
+            id DESC`,
+      )
+      .toArray()
+      .map((row) => rowToApiWorkV2(this.botId, row));
+  }
+
+  async getWork(botId: string, workId: string): Promise<ApiWorkV2 | null> {
+    if (botId !== this.botId) return null;
+    await this.#ensureReady();
+    const row = this.#workRow(workId);
+    return row ? rowToApiWorkV2(this.botId, row) : null;
+  }
+
+  async controlWork(
+    botId: string,
+    workId: string,
+    action: WorkControlAction,
+  ): Promise<{ ok: boolean; work?: ApiWorkV2; error?: string }> {
+    if (botId !== this.botId) {
+      return { ok: false, error: "Bot mismatch." };
+    }
+    await this.#ensureReady();
+    return this.#controlWork(workId, action);
+  }
+
+  async deleteWork(botId: string, workId: string): Promise<boolean> {
+    if (botId !== this.botId) return false;
+    await this.#ensureReady();
+    const row = this.#workRow(workId);
+    if (!row) return false;
+    await this.#withSessionLock(row.thread_session_id, async () => {
+      await this.#stopAndWaitForSession(row.thread_session_id);
+    });
+    const threadSessionId = row.thread_session_id;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM bot_work_messages WHERE work_id = ?", workId);
+      this.ctx.storage.sql.exec("DELETE FROM bot_work_jobs WHERE work_id = ?", workId);
+      this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE work_id = ?", workId);
+      this.ctx.storage.sql.exec("DELETE FROM bot_work WHERE id = ?", workId);
+      this.ctx.storage.sql.exec(
+        "DELETE FROM bot_events WHERE event_type = 'work.changed' AND call_id = ?",
+        workId,
+      );
+    });
+    this.#lastWorkV2.delete(workId);
+    this.#workSessionIds.delete(threadSessionId);
+    await this.#hub().deleteSession(threadSessionId).catch(() => undefined);
+    await this.deleteSession(this.botId, threadSessionId);
+    return true;
   }
 
   // -------------------------------------------------------------------------

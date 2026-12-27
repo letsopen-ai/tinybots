@@ -14,6 +14,7 @@ import type { ApiMemoryReceipt } from "./memory";
 import type { ApiModelConnectionsCapabilities } from "./model-catalog";
 import type { ApiRoutine, ApiRoutineAction } from "./routines";
 import type { ApiMachine, ApiScreenLeaseHolder } from "./machines";
+import type { ApiWorkV2, SessionKind } from "./work";
 
 export const API_THEME_COLORS = ["mint-deep", "apricot", "citron", "honey", "blossom"] as const;
 export type ApiThemeColor = (typeof API_THEME_COLORS)[number];
@@ -114,6 +115,8 @@ export interface ApiBot {
   runMoneyLimitUsd?: number | null;
   /** Whether the default routine run caps apply. Default true. */
   routineCaps?: boolean;
+  /** Whether first-class Work runtime is enabled for this bot. Default false. */
+  workEnabled?: boolean;
   createdAt: number;
   updatedAt: number;
   /** Only on a single-bot response: every active run, one per running chat. */
@@ -126,6 +129,8 @@ export interface ApiSession {
   id: string;
   botId: string;
   title: string;
+  /** Session kind: normal sidebar chat or hidden Work thread. Absent on older Workers. */
+  kind?: SessionKind;
   lastOpenedAt: number;
   createdAt: number;
   updatedAt: number;
@@ -609,11 +614,15 @@ export type ApiEvent =
       resolution: ApiSecretResolution;
     })
   | (ApiEventBase & {
-      /** The whole Work item. Only the latest one per run is kept. */
+      /** The whole Work item. Deduplicated by workId for first-class Works or runId for legacy runs. */
       type: "work.changed";
       sessionId: string;
       runId: string;
       item: ApiWorkItem;
+      /** Present when emitted for a first-class `bot_work` entity. */
+      workId?: string;
+      /** Present when emitted for a first-class `bot_work` entity. */
+      work?: ApiWorkV2;
     })
   | (ApiEventBase & {
       /** A chat was deleted, and its work with it. */

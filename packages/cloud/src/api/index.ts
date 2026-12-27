@@ -286,12 +286,14 @@ function botSafetyFields(body: Record<string, unknown>): {
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
   routineCaps?: boolean;
+  workEnabled?: boolean;
 } {
   const out: {
     maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
+    workEnabled?: boolean;
   } = {};
   if (Object.hasOwn(body, "maxTurns")) {
     if (body.maxTurns === null) out.maxTurns = null;
@@ -315,6 +317,10 @@ function botSafetyFields(body: Record<string, unknown>): {
     if (typeof body.routineCaps === "boolean") out.routineCaps = body.routineCaps;
     else throw new HubError("invalid_setting", "routineCaps must be a boolean");
   }
+  if (Object.hasOwn(body, "workEnabled")) {
+    if (typeof body.workEnabled === "boolean") out.workEnabled = body.workEnabled;
+    else throw new HubError("invalid_setting", "workEnabled must be a boolean");
+  }
   return out;
 }
 
@@ -323,6 +329,7 @@ function toApiSession(session: SessionRecord): ApiSession {
     id: session.id,
     botId: session.botId,
     title: session.title,
+    kind: session.kind,
     lastOpenedAt: session.lastOpenedAt,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,

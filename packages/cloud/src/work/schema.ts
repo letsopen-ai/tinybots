@@ -1,0 +1,99 @@
+/**
+ * Additive, idempotent SQLite schema for the BotDO Work runtime.
+ */
+
+export function ensureWorkSchema(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS bot_work (
+      id                TEXT PRIMARY KEY,
+      title             TEXT NOT NULL,
+      brief             TEXT NOT NULL,
+      source            TEXT NOT NULL,
+      origin_session_id TEXT,
+      origin_run_id     TEXT,
+      origin_call_id    TEXT,
+      origin_message_id TEXT,
+      routine_id        TEXT,
+      occurrence_key    TEXT UNIQUE,
+      thread_session_id TEXT NOT NULL,
+      state             TEXT NOT NULL,
+      needs             TEXT,
+      when_done         TEXT NOT NULL DEFAULT 'continue',
+      executor          TEXT NOT NULL DEFAULT 'auto',
+      executor_locked   INTEGER NOT NULL DEFAULT 0,
+      target_machine_id TEXT,
+      target_cwd        TEXT,
+      current_run_id    TEXT,
+      result_summary    TEXT,
+      result_message_id TEXT,
+      tool_rounds       INTEGER NOT NULL DEFAULT 0,
+      chain_depth       INTEGER NOT NULL DEFAULT 0,
+      reported_at       INTEGER,
+      created_at        INTEGER NOT NULL,
+      started_at        INTEGER,
+      finished_at       INTEGER,
+      UNIQUE (origin_run_id, origin_call_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_work_state_created
+      ON bot_work (state, created_at ASC, id ASC);
+    CREATE INDEX IF NOT EXISTS idx_bot_work_thread
+      ON bot_work (thread_session_id);
+    CREATE INDEX IF NOT EXISTS idx_bot_work_origin
+      ON bot_work (origin_session_id);
+
+    CREATE TABLE IF NOT EXISTS bot_work_messages (
+      id               TEXT PRIMARY KEY,
+      work_id          TEXT NOT NULL,
+      author           TEXT NOT NULL,
+      text             TEXT NOT NULL,
+      owner_message_id TEXT,
+      mode             TEXT NOT NULL,
+      status           TEXT NOT NULL,
+      created_at       INTEGER NOT NULL,
+      delivered_at     INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_work_messages_work
+      ON bot_work_messages (work_id, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS bot_work_jobs (
+      call_id     TEXT PRIMARY KEY,
+      work_id     TEXT NOT NULL,
+      run_id      TEXT NOT NULL,
+      agent_id    TEXT NOT NULL,
+      machine_id  TEXT NOT NULL,
+      cwd         TEXT NOT NULL,
+      state       TEXT NOT NULL,
+      used_tokens INTEGER,
+      started_at  INTEGER NOT NULL,
+      ended_at    INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_work_jobs_work
+      ON bot_work_jobs (work_id, started_at ASC);
+
+    CREATE TABLE IF NOT EXISTS bot_work_notes (
+      work_id           TEXT PRIMARY KEY,
+      origin_session_id TEXT NOT NULL,
+      title             TEXT NOT NULL,
+      state             TEXT NOT NULL,
+      summary           TEXT NOT NULL,
+      chain_depth       INTEGER NOT NULL DEFAULT 0,
+      needs_wake        INTEGER NOT NULL DEFAULT 0,
+      created_at        INTEGER NOT NULL,
+      delivered_at      INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_work_notes_origin
+      ON bot_work_notes (origin_session_id, delivered_at, created_at ASC);
+  `);
+
+  for (const statement of [
+    "ALTER TABLE bot_runs ADD COLUMN work_id TEXT",
+    "ALTER TABLE bot_runs ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE bot_work ADD COLUMN tool_rounds INTEGER NOT NULL DEFAULT 0",
+  ]) {
+    try {
+      sql.exec(statement);
+    } catch {
+      // Column already exists.
+    }
+  }
+}
