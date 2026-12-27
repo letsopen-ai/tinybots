@@ -5,7 +5,8 @@
 //! run in any working folder that is not on the local deny list, use the
 //! user's environment/PATH, and return the final answer plus success state.
 //! Missing binaries and unauthenticated CLIs produce short actionable messages.
-//! Credentials are never read or returned.
+//! Credentials are never read or returned, and no active allowance/balance
+//! probes are ever run.
 
 use std::fs;
 use std::io::{self, Seek, SeekFrom};
@@ -13,21 +14,37 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
-use tinybots_protocol::ResultStatus;
+use serde_json::{Value, json};
+use tinybots_protocol::{
+    AgentReadyState, AgentUsageConfidence, AgentUsageId, AgentUsageSource, AgentUsageStatus,
+    ResultStatus,
+};
 
+use crate::agent_usage::{
+    AgentRunObservation, AgentUsageLink, LOW_CONFIDENCE_EXHAUSTED_TTL_MS, now_unix_ms,
+    round_down_10,
+};
 use crate::executor::{ExecutionOutcome, ExecutionRequest};
 use crate::executors::path_env::ProgramResolver;
 use crate::executors::process::{
     DEFAULT_MAX_OUTPUT_BYTES, ProcessError, ProcessOutcome, ProcessSpec, Tail, run_process,
     tail_from_bytes,
 };
-use crate::executors::{respond, tool_error};
+use crate::executors::{respond_with_meta, tool_error};
 use crate::permissions::folders::authorize_working_directory;
 use crate::permissions::settings::Settings;
-use crate::provider_log::log_provider_error;
+use crate::provider_log::{classify_provider_reason, log_provider_error};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Raw stdout capture budget for structured JSONL agent streams so JSON
+/// escaping/wrapper fields never truncate a 64 KiB final assistant message.
+/// The extracted final answer is still capped strictly at `DEFAULT_MAX_OUTPUT_BYTES`.
+const AGENT_JSON_CAPTURE_BYTES: usize = 256 * 1024;
+
+/// Minimum reset delay (5 min) required before a `rate_limit` with a reset hint
+/// is treated as quota exhaustion rather than a transient 429 retry.
+const MIN_EXHAUSTION_RESET_DELAY_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AgentKind {
     Codex,
     Claude,
@@ -57,6 +74,16 @@ impl AgentKind {
         }
     }
 
+    fn usage_id(self) -> AgentUsageId {
+        match self {
+            Self::Codex => AgentUsageId::Codex,
+            Self::Claude => AgentUsageId::Claude,
+            Self::Antigravity => AgentUsageId::Antigravity,
+            Self::Opencode => AgentUsageId::Opencode,
+            Self::Pi => AgentUsageId::Pi,
+        }
+    }
+
     fn from_tool(tool_name: &str) -> Option<Self> {
         match tool_name {
             "agent_codex" => Some(Self::Codex),
@@ -69,12 +96,51 @@ impl AgentKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitEventStatus {
+    Allowed,
+    AllowedWarning,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StructuredRateLimit {
+    status: RateLimitEventStatus,
+    reset_at: Option<u64>,
+    remaining_pct: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StructuredError {
+    code: Option<String>,
+    message: String,
+    status: Option<u16>,
+    reset_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedAgentRun {
+    final_answer: String,
+    output_ok: Option<bool>,
+    used_tokens: Option<u64>,
+    rate_limit_event: Option<StructuredRateLimit>,
+    structured_errors: Vec<StructuredError>,
+    parsed_structured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClassifiedRunSignal {
+    observation: AgentRunObservation,
+    limit_hit: bool,
+}
+
 pub async fn execute(
     request: &ExecutionRequest,
     settings: &Settings,
     home_dir: Option<&Path>,
     config_dir: Option<&Path>,
     resolver: &ProgramResolver,
+    agent_usage: Option<&AgentUsageLink>,
 ) -> ExecutionOutcome {
     let log_path = config_dir.map(|dir| dir.join("provider-errors.jsonl"));
     let provider = AgentKind::from_tool(&request.tool_name)
@@ -125,6 +191,10 @@ pub async fn execute(
         Err(_) => return tool_error(request, "could not authorize working directory"),
     };
     let Some(program) = resolver.resolve_async(kind.binary_name()).await else {
+        let now_ms = now_unix_ms();
+        if let Some(link) = agent_usage {
+            link.record_not_installed(kind.usage_id(), now_ms);
+        }
         log_provider_error(
             log_path.as_deref(),
             provider,
@@ -134,7 +204,24 @@ pub async fn execute(
             &missing_message(kind),
             None,
         );
-        return tool_error(request, missing_message(kind));
+        return respond_with_meta(
+            request,
+            missing_message(kind),
+            true,
+            agent_meta_json(
+                &AgentRunObservation {
+                    agent_id: kind.usage_id(),
+                    ready: AgentReadyState::NotInstalled,
+                    status: AgentUsageStatus::Unknown,
+                    remaining_pct: None,
+                    used_tokens: None,
+                    reset_at: None,
+                    source: AgentUsageSource::RunError,
+                    confidence: AgentUsageConfidence::High,
+                },
+                false,
+            ),
+        );
     };
     let path_env = resolver.path_env();
 
@@ -172,7 +259,7 @@ pub async fn execute(
         path_env,
         stdin_data: Some(stdin_data),
         timeout,
-        max_output: DEFAULT_MAX_OUTPUT_BYTES,
+        max_output: AGENT_JSON_CAPTURE_BYTES,
     };
 
     match run_process(spec, &request.cancel).await {
@@ -218,9 +305,13 @@ pub async fn execute(
             stdout,
             stderr,
         }) => {
+            let now_ms = now_unix_ms();
             let mut succeeded = exit_code == Some(0);
             if !succeeded && looks_unauthenticated(&stdout, &stderr) {
                 let message = unauthenticated_message(kind);
+                if let Some(link) = agent_usage {
+                    link.record_signed_out(kind.usage_id(), now_ms);
+                }
                 log_provider_error(
                     log_path.as_deref(),
                     provider,
@@ -230,13 +321,30 @@ pub async fn execute(
                     &message,
                     None,
                 );
-                return tool_error(request, message);
+                return respond_with_meta(
+                    request,
+                    message,
+                    true,
+                    agent_meta_json(
+                        &AgentRunObservation {
+                            agent_id: kind.usage_id(),
+                            ready: AgentReadyState::SignedOut,
+                            status: AgentUsageStatus::Unknown,
+                            remaining_pct: None,
+                            used_tokens: None,
+                            reset_at: None,
+                            source: AgentUsageSource::RunError,
+                            confidence: AgentUsageConfidence::High,
+                        },
+                        false,
+                    ),
+                );
             }
 
             let codex_output = temp.as_ref().map(|temp| temp.path.clone());
             let stderr_snapshot = stderr.text.clone();
             let stdout_snapshot = stdout.text.clone();
-            let (final_answer, output_ok) = tokio::task::spawn_blocking(move || {
+            let parsed = tokio::task::spawn_blocking(move || {
                 parse_agent_output(
                     kind,
                     codex_output.as_deref(),
@@ -246,11 +354,32 @@ pub async fn execute(
                 )
             })
             .await
-            .unwrap_or_else(|_| ("could not read final answer".to_string(), None));
-            if output_ok == Some(false) {
+            .unwrap_or_else(|_| ParsedAgentRun {
+                final_answer: "could not read final answer".to_string(),
+                output_ok: None,
+                used_tokens: None,
+                rate_limit_event: None,
+                structured_errors: Vec::new(),
+                parsed_structured: false,
+            });
+            if parsed.output_ok == Some(false) {
                 succeeded = false;
-                if looks_unauthenticated_text(&stdout_snapshot, &stderr_snapshot) {
+                let error_text = parsed
+                    .structured_errors
+                    .iter()
+                    .map(|e| e.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let auth_check_stdout = if parsed.parsed_structured {
+                    error_text.as_str()
+                } else {
+                    stdout_snapshot.as_str()
+                };
+                if looks_unauthenticated_text(auth_check_stdout, &stderr_snapshot) {
                     let message = unauthenticated_message(kind);
+                    if let Some(link) = agent_usage {
+                        link.record_signed_out(kind.usage_id(), now_ms);
+                    }
                     log_provider_error(
                         log_path.as_deref(),
                         provider,
@@ -260,17 +389,56 @@ pub async fn execute(
                         &message,
                         None,
                     );
-                    return tool_error(request, message);
+                    return respond_with_meta(
+                        request,
+                        message,
+                        true,
+                        agent_meta_json(
+                            &AgentRunObservation {
+                                agent_id: kind.usage_id(),
+                                ready: AgentReadyState::SignedOut,
+                                status: AgentUsageStatus::Unknown,
+                                remaining_pct: None,
+                                used_tokens: None,
+                                reset_at: None,
+                                source: AgentUsageSource::RunError,
+                                confidence: AgentUsageConfidence::High,
+                            },
+                            false,
+                        ),
+                    );
                 }
             }
+
+            let signal = classify_agent_run_signal(
+                kind.usage_id(),
+                succeeded,
+                parsed.used_tokens,
+                parsed.rate_limit_event.as_ref(),
+                &parsed.structured_errors,
+                &stderr_snapshot,
+                now_ms,
+            );
+            if let Some(link) = agent_usage {
+                link.record(signal.observation.clone(), now_ms);
+            }
+
             let code = exit_code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "terminated by signal".to_string());
             if !succeeded {
-                let detail = if !stderr_snapshot.trim().is_empty() {
+                let structured_detail = parsed
+                    .structured_errors
+                    .iter()
+                    .map(|err| err.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let detail = if !structured_detail.trim().is_empty() {
+                    structured_detail
+                } else if !stderr_snapshot.trim().is_empty() {
                     stderr_snapshot
                 } else {
-                    final_answer.clone()
+                    String::new()
                 };
                 log_provider_error(
                     log_path.as_deref(),
@@ -282,9 +450,194 @@ pub async fn execute(
                     extract_request_id(&detail),
                 );
             }
-            let text = format!("succeeded: {succeeded}\nexit_code: {code}\n\n{final_answer}");
-            respond(request, text, false)
+            let text = format!(
+                "succeeded: {succeeded}\nexit_code: {code}\n\n{}",
+                parsed.final_answer
+            );
+            respond_with_meta(
+                request,
+                text,
+                false,
+                agent_meta_json(&signal.observation, signal.limit_hit),
+            )
         }
+    }
+}
+
+fn agent_meta_json(obs: &AgentRunObservation, limit_hit: bool) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "agentId".to_string(),
+        serde_json::to_value(obs.agent_id).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "ready".to_string(),
+        serde_json::to_value(obs.ready).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "status".to_string(),
+        serde_json::to_value(obs.status).unwrap_or(Value::Null),
+    );
+    map.insert("limitHit".to_string(), json!(limit_hit));
+    map.insert(
+        "source".to_string(),
+        serde_json::to_value(obs.source).unwrap_or(Value::Null),
+    );
+    map.insert(
+        "confidence".to_string(),
+        serde_json::to_value(obs.confidence).unwrap_or(Value::Null),
+    );
+    if let Some(pct) = obs.remaining_pct {
+        map.insert("remainingPct".to_string(), json!(pct));
+    }
+    if let Some(tokens) = obs.used_tokens {
+        map.insert("usedTokens".to_string(), json!(tokens));
+    }
+    if let Some(reset_at) = obs.reset_at {
+        map.insert("resetAt".to_string(), json!(reset_at));
+    }
+    Value::Object(map)
+}
+
+/// Strictly classifies a finished agent run into a privacy-safe status signal.
+///
+/// NEVER inspects assistant answer text: only structured CLI events
+/// (`rate_limit_event`, structured error events) or stderr on a failed run.
+fn classify_agent_run_signal(
+    agent_id: AgentUsageId,
+    succeeded: bool,
+    used_tokens: Option<u64>,
+    rate_limit_event: Option<&StructuredRateLimit>,
+    structured_errors: &[StructuredError],
+    stderr_text: &str,
+    now_ms: u64,
+) -> ClassifiedRunSignal {
+    // 1. Structured CLI rate-limit / allowance event (e.g. Claude `rate_limit_event`).
+    if let Some(event) = rate_limit_event {
+        let (status, limit_hit) = match event.status {
+            RateLimitEventStatus::Rejected => (AgentUsageStatus::Exhausted, true),
+            RateLimitEventStatus::AllowedWarning => (AgentUsageStatus::Low, false),
+            RateLimitEventStatus::Allowed => {
+                if event.remaining_pct.is_some_and(|pct| pct <= 20) {
+                    (AgentUsageStatus::Low, false)
+                } else {
+                    (AgentUsageStatus::Ok, false)
+                }
+            }
+        };
+        return ClassifiedRunSignal {
+            observation: AgentRunObservation {
+                agent_id,
+                ready: AgentReadyState::Yes,
+                status,
+                remaining_pct: event.remaining_pct.map(round_down_10),
+                used_tokens,
+                reset_at: event.reset_at,
+                source: AgentUsageSource::RunError,
+                confidence: AgentUsageConfidence::High,
+            },
+            limit_hit,
+        };
+    }
+
+    // 2. Failed run with structured error events from the CLI JSON stream.
+    if !succeeded && !structured_errors.is_empty() {
+        for err in structured_errors {
+            let status_code = err.status.or_else(|| extract_http_status(&err.message));
+            let reason = classify_provider_reason(&err.message, status_code, err.code.as_deref());
+            let parsed_reset = err
+                .reset_at
+                .or_else(|| parse_reset_at_hint(&err.message, now_ms));
+            if reason == "usage_limit" {
+                return ClassifiedRunSignal {
+                    observation: AgentRunObservation {
+                        agent_id,
+                        ready: AgentReadyState::Yes,
+                        status: AgentUsageStatus::Exhausted,
+                        remaining_pct: None,
+                        used_tokens,
+                        reset_at: parsed_reset,
+                        source: AgentUsageSource::RunError,
+                        confidence: AgentUsageConfidence::High,
+                    },
+                    limit_hit: true,
+                };
+            }
+            if reason == "rate_limit"
+                && let Some(reset_at) = parsed_reset
+                && reset_at.saturating_sub(now_ms) >= MIN_EXHAUSTION_RESET_DELAY_MS
+            {
+                return ClassifiedRunSignal {
+                    observation: AgentRunObservation {
+                        agent_id,
+                        ready: AgentReadyState::Yes,
+                        status: AgentUsageStatus::Exhausted,
+                        remaining_pct: None,
+                        used_tokens,
+                        reset_at: Some(reset_at),
+                        source: AgentUsageSource::RunError,
+                        confidence: AgentUsageConfidence::High,
+                    },
+                    limit_hit: true,
+                };
+            }
+        }
+    }
+
+    // 3. Failed run with limit text on stderr ONLY (low confidence, expires after 30 min).
+    if !succeeded && !stderr_text.trim().is_empty() {
+        let status_code = extract_http_status(stderr_text);
+        let reason = classify_provider_reason(stderr_text, status_code, None);
+        let parsed_reset = parse_reset_at_hint(stderr_text, now_ms);
+        if reason == "usage_limit" {
+            let reset_at = parsed_reset.or(Some(now_ms.saturating_add(LOW_CONFIDENCE_EXHAUSTED_TTL_MS)));
+            return ClassifiedRunSignal {
+                observation: AgentRunObservation {
+                    agent_id,
+                    ready: AgentReadyState::Yes,
+                    status: AgentUsageStatus::Exhausted,
+                    remaining_pct: None,
+                    used_tokens,
+                    reset_at,
+                    source: AgentUsageSource::RunError,
+                    confidence: AgentUsageConfidence::Low,
+                },
+                limit_hit: true,
+            };
+        }
+        if reason == "rate_limit"
+            && let Some(reset_at) = parsed_reset
+            && reset_at.saturating_sub(now_ms) >= MIN_EXHAUSTION_RESET_DELAY_MS
+        {
+            return ClassifiedRunSignal {
+                observation: AgentRunObservation {
+                    agent_id,
+                    ready: AgentReadyState::Yes,
+                    status: AgentUsageStatus::Exhausted,
+                    remaining_pct: None,
+                    used_tokens,
+                    reset_at: Some(reset_at),
+                    source: AgentUsageSource::RunError,
+                    confidence: AgentUsageConfidence::Low,
+                },
+                limit_hit: true,
+            };
+        }
+    }
+
+    // 4. Normal completion or non-limit failure: never invent fake % from token counts.
+    ClassifiedRunSignal {
+        observation: AgentRunObservation {
+            agent_id,
+            ready: AgentReadyState::Yes,
+            status: AgentUsageStatus::Unknown,
+            remaining_pct: None,
+            used_tokens,
+            reset_at: None,
+            source: AgentUsageSource::Unknown,
+            confidence: AgentUsageConfidence::High,
+        },
+        limit_hit: false,
     }
 }
 
@@ -317,6 +670,7 @@ fn build_args(
         AgentKind::Codex => {
             let mut args = vec![
                 "exec".to_string(),
+                "--json".to_string(),
                 "--sandbox".to_string(),
                 "workspace-write".to_string(),
                 "--cd".to_string(),
@@ -355,7 +709,8 @@ fn build_args(
             "--input-format".to_string(),
             "text".to_string(),
             "--output-format".to_string(),
-            "text".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
         ],
         AgentKind::Antigravity => vec![
             "--mode".to_string(),
@@ -379,7 +734,7 @@ fn build_args(
         AgentKind::Pi => vec![
             "-p".to_string(),
             "--mode".to_string(),
-            "text".to_string(),
+            "json".to_string(),
             "--no-session".to_string(),
             "--no-mcp".to_string(),
             "--no-approve".to_string(),
@@ -393,24 +748,24 @@ fn parse_agent_output(
     stdout: &Tail,
     stderr: &Tail,
     cap: usize,
-) -> (String, Option<bool>) {
-    match kind {
-        AgentKind::Codex => (final_answer(codex_output, stdout, stderr, cap), None),
-        AgentKind::Antigravity => {
-            if let Some(parsed) = parse_antigravity_stream_json(&stdout.text, cap) {
-                parsed
-            } else {
-                (final_answer(None, stdout, stderr, cap), None)
-            }
-        }
-        AgentKind::Opencode => {
-            if let Some(parsed) = parse_opencode_json(&stdout.text, cap) {
-                parsed
-            } else {
-                (final_answer(None, stdout, stderr, cap), None)
-            }
-        }
-        AgentKind::Claude | AgentKind::Pi => (final_answer(None, stdout, stderr, cap), None),
+) -> ParsedAgentRun {
+    let parsed = match kind {
+        AgentKind::Codex => parse_codex_json(&stdout.text, codex_output, cap),
+        AgentKind::Claude => parse_claude_stream_json(&stdout.text, cap),
+        AgentKind::Antigravity => parse_antigravity_stream_json(&stdout.text, cap),
+        AgentKind::Opencode => parse_opencode_json(&stdout.text, cap),
+        AgentKind::Pi => parse_pi_json(&stdout.text, cap),
+    };
+    if let Some(run) = parsed {
+        return run;
+    }
+    ParsedAgentRun {
+        final_answer: final_answer(codex_output, stdout, stderr, cap),
+        output_ok: None,
+        used_tokens: None,
+        rate_limit_event: None,
+        structured_errors: Vec::new(),
+        parsed_structured: false,
     }
 }
 
@@ -423,8 +778,570 @@ fn cap_text(text: &str, cap: usize) -> String {
     }
 }
 
-fn parse_antigravity_stream_json(raw: &str, cap: usize) -> Option<(String, Option<bool>)> {
-    let mut last_result: Option<(Option<String>, String, String)> = None;
+fn extract_timestamp_ms(value: &Value) -> Option<u64> {
+    if let Some(num) = value.as_u64() {
+        return normalize_epoch_ms(num);
+    }
+    if let Some(num) = value.as_f64()
+        && num.is_finite()
+        && num > 0.0
+    {
+        return normalize_epoch_ms(num as u64);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(num) = text.trim().parse::<u64>() {
+            return normalize_epoch_ms(num);
+        }
+        return parse_rfc3339_utc_ms(text.trim());
+    }
+    None
+}
+
+fn normalize_epoch_ms(raw: u64) -> Option<u64> {
+    if (1_000_000_000..10_000_000_000).contains(&raw) {
+        Some(raw.saturating_mul(1000))
+    } else if raw >= 1_000_000_000_000 {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+fn extract_reset_field(obj: &Value) -> Option<u64> {
+    for key in ["resetsAt", "resets_at", "reset_at", "resetAt"] {
+        if let Some(val) = obj.get(key).and_then(extract_timestamp_ms) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_utilization_remaining_pct(obj: &Value) -> Option<u8> {
+    let raw = obj
+        .get("utilization")
+        .or_else(|| obj.get("usedPercent"))
+        .or_else(|| obj.get("used_percent"))
+        .and_then(Value::as_f64)?;
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let used_pct = if raw <= 1.0 { raw * 100.0 } else { raw };
+    let remaining = (100.0 - used_pct).clamp(0.0, 100.0).floor() as u8;
+    Some(round_down_10(remaining))
+}
+
+fn extract_usage_tokens(obj: &Value) -> Option<u64> {
+    if let Some(total) = obj
+        .get("totalTokens")
+        .or_else(|| obj.get("total_tokens"))
+        .and_then(Value::as_u64)
+        && total > 0
+    {
+        return Some(total);
+    }
+    let input = obj
+        .get("input_tokens")
+        .or_else(|| obj.get("input"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = obj
+        .get("output_tokens")
+        .or_else(|| obj.get("output"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = obj
+        .get("cache_creation_input_tokens")
+        .or_else(|| obj.get("cacheWrite"))
+        .or_else(|| obj.get("cache").and_then(|c| c.get("write")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = obj
+        .get("cache_read_input_tokens")
+        .or_else(|| obj.get("cacheRead"))
+        .or_else(|| obj.get("cache").and_then(|c| c.get("read")))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reasoning = obj
+        .get("reasoning")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let sum = input
+        .saturating_add(output)
+        .saturating_add(cache_creation)
+        .saturating_add(cache_read)
+        .saturating_add(reasoning);
+    (sum > 0).then_some(sum)
+}
+
+fn extract_content_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                let kind = block.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("text") | Some("output_text") | None) {
+                    block.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn extract_structured_error(val: &Value) -> Option<StructuredError> {
+    let err_obj = val.get("error").unwrap_or(val);
+    let message = match err_obj {
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(map) => map
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| map.get("error").and_then(Value::as_str))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+    let code = err_obj
+        .get("code")
+        .or_else(|| err_obj.get("type"))
+        .or_else(|| val.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let status = err_obj
+        .get("status")
+        .or_else(|| err_obj.get("status_code"))
+        .or_else(|| val.get("status"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let reset_at = extract_reset_field(err_obj).or_else(|| extract_reset_field(val));
+    if message.is_empty() && code.is_none() {
+        return None;
+    }
+    Some(StructuredError {
+        code,
+        message,
+        status,
+        reset_at,
+    })
+}
+
+fn parse_codex_json(
+    raw: &str,
+    codex_output: Option<&Path>,
+    cap: usize,
+) -> Option<ParsedAgentRun> {
+    let mut saw_event = false;
+    let mut saw_error = false;
+    let mut messages: Vec<String> = Vec::new();
+    let mut errors: Vec<StructuredError> = Vec::new();
+    let mut total_tokens: u64 = 0;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_event = true;
+        match event_type {
+            "turn.completed" => {
+                if let Some(tokens) = value.get("usage").and_then(extract_usage_tokens) {
+                    total_tokens = total_tokens.saturating_add(tokens);
+                }
+            }
+            "item.completed" => {
+                if let Some(item) = value.get("item") {
+                    let item_type = item.get("type").and_then(Value::as_str);
+                    if item_type == Some("agent_message") {
+                        let text = item
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| item.get("content").map(extract_content_text))
+                            .unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            messages.push(text);
+                        }
+                    } else if item_type == Some("message")
+                        && item.get("role").and_then(Value::as_str) == Some("assistant")
+                    {
+                        let text = item
+                            .get("content")
+                            .map(extract_content_text)
+                            .unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            messages.push(text);
+                        }
+                    }
+                }
+            }
+            "turn.failed" | "error" => {
+                saw_error = true;
+                if let Some(err) = extract_structured_error(&value) {
+                    errors.push(err);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_event {
+        return None;
+    }
+
+    // Prefer Codex's `-o` file when present and non-empty (exact final message,
+    // completely immune to stdout JSONL truncation).
+    let file_answer = codex_output
+        .and_then(|path| read_tail_file(path, cap).ok())
+        .filter(|tail| !tail.text.trim().is_empty())
+        .map(|tail| tail.rendered());
+
+    let answer = if let Some(text) = file_answer {
+        text
+    } else if !messages.is_empty() {
+        cap_text(&messages.join("\n\n"), cap)
+    } else if !errors.is_empty() {
+        let joined = errors
+            .iter()
+            .filter(|e| !e.message.is_empty())
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.is_empty() {
+            "(no output)".to_string()
+        } else {
+            cap_text(&joined, cap)
+        }
+    } else {
+        "(no output)".to_string()
+    };
+
+    Some(ParsedAgentRun {
+        final_answer: answer,
+        output_ok: saw_error.then_some(false),
+        used_tokens: (total_tokens > 0).then_some(total_tokens),
+        rate_limit_event: None,
+        structured_errors: errors,
+        parsed_structured: true,
+    })
+}
+
+fn parse_claude_stream_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
+    let mut saw_event = false;
+    let mut result_text: Option<String> = None;
+    let mut result_ok: Option<bool> = None;
+    let mut result_tokens: Option<u64> = None;
+    let mut assistant_tokens: u64 = 0;
+    let mut last_assistant_text: Option<String> = None;
+    let mut rate_limit_event: Option<StructuredRateLimit> = None;
+    let mut errors: Vec<StructuredError> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_event = true;
+        match event_type {
+            "assistant" => {
+                if let Some(msg) = value.get("message") {
+                    if let Some(content) = msg.get("content") {
+                        let text = extract_content_text(content);
+                        if !text.trim().is_empty() {
+                            last_assistant_text = Some(text);
+                        }
+                    }
+                    if let Some(tokens) = msg.get("usage").and_then(extract_usage_tokens) {
+                        assistant_tokens = assistant_tokens.saturating_add(tokens);
+                    }
+                }
+            }
+            "result" => {
+                let is_error = value
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let subtype = value.get("subtype").and_then(Value::as_str);
+                let failed = is_error || subtype.is_some_and(|s| s.starts_with("error"));
+                result_ok = Some(!failed);
+                if let Some(text) = value.get("result").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    result_text = Some(text.to_string());
+                }
+                if let Some(tokens) = value.get("usage").and_then(extract_usage_tokens) {
+                    result_tokens = Some(tokens);
+                }
+                if failed {
+                    let msg = value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            value.get("errors").and_then(Value::as_array).map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                        })
+                        .unwrap_or_default();
+                    if !msg.trim().is_empty() || subtype.is_some() {
+                        errors.push(StructuredError {
+                            code: subtype.map(str::to_string),
+                            message: msg.trim().to_string(),
+                            status: None,
+                            reset_at: extract_reset_field(&value),
+                        });
+                    }
+                }
+            }
+            "rate_limit_event" => {
+                let info = value
+                    .get("rate_limit_info")
+                    .or_else(|| value.get("rate_limit"))
+                    .unwrap_or(&value);
+                let status = match info.get("status").and_then(Value::as_str) {
+                    Some("rejected") => Some(RateLimitEventStatus::Rejected),
+                    Some("allowed_warning") => Some(RateLimitEventStatus::AllowedWarning),
+                    Some("allowed") => Some(RateLimitEventStatus::Allowed),
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    let reset_at = extract_reset_field(info).or_else(|| extract_reset_field(&value));
+                    let remaining_pct = extract_utilization_remaining_pct(info)
+                        .or_else(|| extract_utilization_remaining_pct(&value));
+                    // Keep the tightest / most severe status seen during the run.
+                    let should_replace = match &rate_limit_event {
+                        None => true,
+                        Some(prev) => {
+                            let rank = |s: RateLimitEventStatus| match s {
+                                RateLimitEventStatus::Allowed => 0,
+                                RateLimitEventStatus::AllowedWarning => 1,
+                                RateLimitEventStatus::Rejected => 2,
+                            };
+                            rank(status) >= rank(prev.status)
+                        }
+                    };
+                    if should_replace {
+                        rate_limit_event = Some(StructuredRateLimit {
+                            status,
+                            reset_at,
+                            remaining_pct,
+                        });
+                    }
+                }
+            }
+            "error" => {
+                result_ok = Some(false);
+                if let Some(err) = extract_structured_error(&value) {
+                    errors.push(err);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_event {
+        return None;
+    }
+
+    let answer = if let Some(text) = result_text {
+        cap_text(&text, cap)
+    } else if let Some(text) = last_assistant_text {
+        cap_text(&text, cap)
+    } else if !errors.is_empty() {
+        let joined = errors
+            .iter()
+            .filter(|e| !e.message.is_empty())
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.is_empty() {
+            "(no output)".to_string()
+        } else {
+            cap_text(&joined, cap)
+        }
+    } else {
+        "(no output)".to_string()
+    };
+
+    let used_tokens = result_tokens.or_else(|| (assistant_tokens > 0).then_some(assistant_tokens));
+
+    Some(ParsedAgentRun {
+        final_answer: answer,
+        output_ok: result_ok,
+        used_tokens,
+        rate_limit_event,
+        structured_errors: errors,
+        parsed_structured: true,
+    })
+}
+
+fn inspect_pi_message(
+    msg: &Value,
+    tok_acc: &mut u64,
+    last_assistant_text: &mut Option<String>,
+    saw_error: &mut bool,
+    errors: &mut Vec<StructuredError>,
+) {
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return;
+    }
+    if let Some(content) = msg.get("content") {
+        let text = extract_content_text(content);
+        if !text.trim().is_empty() {
+            *last_assistant_text = Some(text);
+        }
+    }
+    if let Some(tokens) = msg.get("usage").and_then(extract_usage_tokens) {
+        *tok_acc = tok_acc.saturating_add(tokens);
+    }
+    let stop_reason = msg
+        .get("stopReason")
+        .or_else(|| msg.get("stop_reason"))
+        .and_then(Value::as_str);
+    let err_msg = msg
+        .get("errorMessage")
+        .or_else(|| msg.get("error_message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if stop_reason == Some("error") || err_msg.is_some() {
+        *saw_error = true;
+        errors.push(StructuredError {
+            code: stop_reason.map(str::to_string),
+            message: err_msg.unwrap_or_default().to_string(),
+            status: None,
+            reset_at: extract_reset_field(msg),
+        });
+    }
+}
+
+fn parse_pi_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
+    let mut saw_event = false;
+    let mut saw_error = false;
+    let mut last_assistant_text: Option<String> = None;
+    let mut total_tokens: u64 = 0;
+    let mut agent_end_tokens: u64 = 0;
+    let mut errors: Vec<StructuredError> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(event_type) = value.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        saw_event = true;
+        match event_type {
+            "message_end" | "turn_end" => {
+                if let Some(msg) = value.get("message") {
+                    inspect_pi_message(
+                        msg,
+                        &mut total_tokens,
+                        &mut last_assistant_text,
+                        &mut saw_error,
+                        &mut errors,
+                    );
+                }
+            }
+            "agent_end" => {
+                if let Some(messages) = value.get("messages").and_then(Value::as_array) {
+                    let mut sum = 0u64;
+                    for msg in messages {
+                        inspect_pi_message(
+                            msg,
+                            &mut sum,
+                            &mut last_assistant_text,
+                            &mut saw_error,
+                            &mut errors,
+                        );
+                    }
+                    if sum > 0 {
+                        agent_end_tokens = sum;
+                    }
+                }
+            }
+            "error" => {
+                saw_error = true;
+                if let Some(err) = extract_structured_error(&value) {
+                    errors.push(err);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_event {
+        return None;
+    }
+
+    let answer = if let Some(text) = last_assistant_text {
+        cap_text(&text, cap)
+    } else if !errors.is_empty() {
+        let joined = errors
+            .iter()
+            .filter(|e| !e.message.is_empty())
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if joined.is_empty() {
+            "(no output)".to_string()
+        } else {
+            cap_text(&joined, cap)
+        }
+    } else {
+        "(no output)".to_string()
+    };
+
+    let used_tokens = if total_tokens > 0 {
+        Some(total_tokens)
+    } else if agent_end_tokens > 0 {
+        Some(agent_end_tokens)
+    } else {
+        None
+    };
+
+    Some(ParsedAgentRun {
+        final_answer: answer,
+        output_ok: saw_error.then_some(false),
+        used_tokens,
+        rate_limit_event: None,
+        structured_errors: errors,
+        parsed_structured: true,
+    })
+}
+
+struct AntigravityResult {
+    status: Option<String>,
+    response: String,
+    error: String,
+    used_tokens: Option<u64>,
+    reset_at: Option<u64>,
+}
+
+fn parse_antigravity_stream_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
+    let mut last_result: Option<AntigravityResult> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -453,29 +1370,66 @@ fn parse_antigravity_stream_json(raw: &str, cap: usize) -> Option<(String, Optio
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        last_result = Some((status, response, error));
+        let tokens = result
+            .get("usage")
+            .or_else(|| result.get("stats"))
+            .or_else(|| value.get("usage"))
+            .and_then(extract_usage_tokens);
+        let reset_at = extract_reset_field(result).or_else(|| extract_reset_field(&value));
+        last_result = Some(AntigravityResult {
+            status,
+            response,
+            error,
+            used_tokens: tokens,
+            reset_at,
+        });
     }
-    let (status, response, error) = last_result?;
+    let AntigravityResult {
+        status,
+        response,
+        error,
+        used_tokens,
+        reset_at,
+    } = last_result?;
     let ok = status
         .as_deref()
         .map(|s| !s.eq_ignore_ascii_case("ERROR") && !s.eq_ignore_ascii_case("FAILED"));
+    let mut structured_errors = Vec::new();
     if ok == Some(false) && !error.trim().is_empty() {
-        return Some((cap_text(&error, cap), Some(false)));
+        structured_errors.push(StructuredError {
+            code: status.clone(),
+            message: error.trim().to_string(),
+            status: None,
+            reset_at,
+        });
     }
-    if !response.trim().is_empty() {
-        return Some((cap_text(&response, cap), ok));
-    }
-    if !error.trim().is_empty() {
-        return Some((cap_text(&error, cap), ok));
-    }
-    Some(("(no output)".to_string(), ok))
+    let final_answer = if ok == Some(false) && !error.trim().is_empty() {
+        cap_text(&error, cap)
+    } else if !response.trim().is_empty() {
+        cap_text(&response, cap)
+    } else if !error.trim().is_empty() {
+        cap_text(&error, cap)
+    } else {
+        "(no output)".to_string()
+    };
+    Some(ParsedAgentRun {
+        final_answer,
+        output_ok: ok,
+        used_tokens,
+        rate_limit_event: None,
+        structured_errors,
+        parsed_structured: true,
+    })
 }
 
-fn parse_opencode_json(raw: &str, cap: usize) -> Option<(String, Option<bool>)> {
+fn parse_opencode_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut structured_errors: Vec<StructuredError> = Vec::new();
     let mut saw_event = false;
     let mut saw_error = false;
+    let mut total_tokens: u64 = 0;
+
     for line in raw.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
@@ -499,20 +1453,41 @@ fn parse_opencode_json(raw: &str, cap: usize) -> Option<(String, Option<bool>)> 
             Some("error") => {
                 saw_event = true;
                 saw_error = true;
-                let message = value
-                    .get("error")
-                    .and_then(|err| err.get("message").or(Some(err)))
-                    .map(|val| match val {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                if !message.trim().is_empty() {
-                    errors.push(message.trim().to_string());
+                if let Some(err) = extract_structured_error(&value) {
+                    if !err.message.is_empty() {
+                        errors.push(err.message.clone());
+                    }
+                    structured_errors.push(err);
+                } else {
+                    let message = value
+                        .get("error")
+                        .and_then(|err| err.get("message").or(Some(err)))
+                        .map(|val| match val {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    if !message.trim().is_empty() {
+                        errors.push(message.trim().to_string());
+                        structured_errors.push(StructuredError {
+                            code: None,
+                            message: message.trim().to_string(),
+                            status: None,
+                            reset_at: extract_reset_field(&value),
+                        });
+                    }
                 }
             }
             Some(_) => {
                 saw_event = true;
+                if let Some(tokens) = value
+                    .get("part")
+                    .and_then(|p| p.get("tokens").or_else(|| p.get("usage")))
+                    .or_else(|| value.get("usage"))
+                    .and_then(extract_usage_tokens)
+                {
+                    total_tokens = total_tokens.saturating_add(tokens);
+                }
             }
             None => {}
         }
@@ -521,18 +1496,26 @@ fn parse_opencode_json(raw: &str, cap: usize) -> Option<(String, Option<bool>)> 
         return None;
     }
     let ok = saw_error.then_some(false);
-    if !text_parts.is_empty() {
+    let final_answer = if !text_parts.is_empty() {
         let mut combined = text_parts.join("\n\n");
         if !errors.is_empty() {
             combined.push_str("\n\nError: ");
             combined.push_str(&errors.join("\n"));
         }
-        return Some((cap_text(&combined, cap), ok));
-    }
-    if !errors.is_empty() {
-        return Some((cap_text(&errors.join("\n"), cap), ok));
-    }
-    Some(("(no output)".to_string(), ok))
+        cap_text(&combined, cap)
+    } else if !errors.is_empty() {
+        cap_text(&errors.join("\n"), cap)
+    } else {
+        "(no output)".to_string()
+    };
+    Some(ParsedAgentRun {
+        final_answer,
+        output_ok: ok,
+        used_tokens: (total_tokens > 0).then_some(total_tokens),
+        rate_limit_event: None,
+        structured_errors,
+        parsed_structured: true,
+    })
 }
 
 fn final_answer(codex_output: Option<&Path>, stdout: &Tail, stderr: &Tail, cap: usize) -> String {
@@ -544,11 +1527,11 @@ fn final_answer(codex_output: Option<&Path>, stdout: &Tail, stderr: &Tail, cap: 
     }
     let stdout_text = stdout.rendered();
     if !stdout_text.trim().is_empty() {
-        return stdout_text.trim_end().to_string();
+        return cap_text(&stdout_text, cap);
     }
     let stderr_text = stderr.rendered();
     if !stderr_text.trim().is_empty() {
-        return stderr_text.trim_end().to_string();
+        return cap_text(&stderr_text, cap);
     }
     "(no output)".to_string()
 }
@@ -592,6 +1575,127 @@ fn looks_unauthenticated_text(stdout: &str, stderr: &str) -> bool {
         || combined.contains("authentication required")
         || combined.contains("login required")
         || combined.contains("please sign in")
+}
+
+/// Extracts an unambiguous reset timestamp (epoch ms) from an error string
+/// when present: RFC3339 UTC timestamp (`2026-12-27T14:00:00Z`) or a clean
+/// relative duration (`try again in 2 hours 30 minutes`, `resets in 45m`).
+fn parse_reset_at_hint(text: &str, now_ms: u64) -> Option<u64> {
+    // 1. Scan for an RFC3339 UTC timestamp token (YYYY-MM-DDTHH:MM:SSZ).
+    for token in text.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')) {
+        let trimmed = token.trim_end_matches('.');
+        if trimmed.len() >= 20
+            && trimmed.as_bytes().get(4) == Some(&b'-')
+            && trimmed.as_bytes().get(10) == Some(&b'T')
+            && let Some(ms) = parse_rfc3339_utc_ms(trimmed)
+        {
+            return Some(ms);
+        }
+    }
+
+    // 2. Scan for relative duration after "in " / "after " (e.g. "try again in 2 hours 15 minutes", "resets in 45m").
+    let lower = text.to_ascii_lowercase();
+    for marker in ["resets in ", "reset in ", "try again in ", "retry in ", "retry after "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            if let Some(delta_ms) = parse_relative_duration_ms(rest) {
+                return Some(now_ms.saturating_add(delta_ms));
+            }
+        }
+    }
+    None
+}
+
+fn parse_relative_duration_ms(rest: &str) -> Option<u64> {
+    let mut total_secs: u64 = 0;
+    let mut found = false;
+    let mut tokens = rest
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '.' | ';' | '!' | ')'))
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .peekable();
+
+    while let Some(tok) = tokens.next() {
+        if tok == "and" {
+            continue;
+        }
+        // Compact form like "2h", "30m", "90s", "1d"
+        let digits_len = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            if found {
+                break;
+            }
+            continue;
+        }
+        let Ok(num) = tok[..digits_len].parse::<u64>() else {
+            break;
+        };
+        let suffix = &tok[digits_len..];
+        let unit = if !suffix.is_empty() {
+            suffix
+        } else if let Some(&next) = tokens.peek() {
+            tokens.next();
+            next
+        } else {
+            break;
+        };
+        let mult = match unit {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => {
+                if found {
+                    break;
+                }
+                continue;
+            }
+        };
+        total_secs = total_secs.saturating_add(num.saturating_mul(mult));
+        found = true;
+    }
+
+    if found && total_secs > 0 {
+        Some(total_secs.saturating_mul(1000))
+    } else {
+        None
+    }
+}
+
+/// Pure-std RFC3339 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff]Z`).
+fn parse_rfc3339_utc_ms(input: &str) -> Option<u64> {
+    let stripped = input.strip_suffix('Z').or_else(|| input.strip_suffix('z'))?;
+    let (date, time) = stripped.split_once('T').or_else(|| stripped.split_once('t'))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let time_no_frac = time.split('.').next()?;
+    let mut t = time_no_frac.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let minute: u64 = t.next()?.parse().ok()?;
+    let second: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1000)
 }
 
 fn missing_message(kind: AgentKind) -> String {
@@ -714,13 +1818,16 @@ mod tests {
         let raw = [
             r#"{"type":"step_start","sessionID":"s1"}"#,
             r#"{"type":"text","part":{"type":"text","text":"Started checking files."}}"#,
+            r#"{"type":"step_finish","part":{"tokens":{"input":1200,"output":300,"reasoning":100,"cache":{"read":400,"write":0}}}}"#,
             r#"{"type":"error","error":{"type":"rate_limit","message":"Rate limit exceeded"}}"#,
         ]
         .join("\n");
-        let (text, ok) = parse_opencode_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
-        assert_eq!(ok, Some(false));
-        assert!(text.contains("Started checking files."), "{text}");
-        assert!(text.contains("Error: Rate limit exceeded"), "{text}");
+        let parsed = parse_opencode_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.output_ok, Some(false));
+        assert_eq!(parsed.used_tokens, Some(2000));
+        assert!(parsed.final_answer.contains("Started checking files."));
+        assert!(parsed.final_answer.contains("Error: Rate limit exceeded"));
+        assert_eq!(parsed.structured_errors.len(), 1);
     }
 
     #[test]
@@ -730,28 +1837,195 @@ mod tests {
             r#"{"type":"error"}"#,
         ]
         .join("\n");
-        let (text, ok) = parse_opencode_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
-        assert_eq!(ok, Some(false));
-        assert_eq!(text, "Partial");
+        let parsed = parse_opencode_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.output_ok, Some(false));
+        assert_eq!(parsed.final_answer, "Partial");
     }
 
     #[test]
     fn opencode_json_handles_text_only_error_only_and_non_json() {
         let text_only = r#"{"type":"text","part":{"type":"text","text":"All done"}}"#;
-        assert_eq!(
-            parse_opencode_json(text_only, DEFAULT_MAX_OUTPUT_BYTES),
-            Some(("All done".to_string(), None))
-        );
+        let parsed = parse_opencode_json(text_only, DEFAULT_MAX_OUTPUT_BYTES).expect("text_only");
+        assert_eq!(parsed.final_answer, "All done");
+        assert_eq!(parsed.output_ok, None);
 
         let error_only = r#"{"type":"error","error":{"message":"Model unavailable"}}"#;
+        let parsed = parse_opencode_json(error_only, DEFAULT_MAX_OUTPUT_BYTES).expect("error_only");
+        assert_eq!(parsed.final_answer, "Model unavailable");
+        assert_eq!(parsed.output_ok, Some(false));
+
+        assert!(parse_opencode_json("plain text output", DEFAULT_MAX_OUTPUT_BYTES).is_none());
+    }
+
+    #[test]
+    fn codex_json_keeps_final_answer_and_parses_usage_and_truncated_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_file = dir.path().join("last.txt");
+        fs::write(&out_file, "Final Codex answer from -o file.").expect("write -o");
+
+        // Simulate a truncated leading JSON line before valid events near the tail.
+        let raw = [
+            r#"truncated_prefix":"from_earlier_64k_event"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Fallback text"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":14000,"cached_input_tokens":2000,"output_tokens":3500}}"#,
+        ]
+        .join("\n");
+        let parsed =
+            parse_codex_json(&raw, Some(&out_file), DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.final_answer, "Final Codex answer from -o file.");
+        assert_eq!(parsed.used_tokens, Some(17500));
+        assert_eq!(parsed.output_ok, None);
+    }
+
+    #[test]
+    fn claude_stream_json_handles_large_output_near_64k_and_rate_limit_event() {
+        let big_answer = format!("START-{}END", "a".repeat(DEFAULT_MAX_OUTPUT_BYTES + 1024));
+        let raw = [
+            r#"partial-truncated-line-before-tail"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.84,"resetsAt":1798380000}}"#,
+            &serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "result": big_answer,
+                "usage": {
+                    "input_tokens": 5000,
+                    "output_tokens": 1200,
+                    "cache_read_input_tokens": 300
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        let parsed = parse_claude_stream_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.output_ok, Some(true));
+        assert_eq!(parsed.used_tokens, Some(6500));
+        assert!(parsed.final_answer.contains("[truncated:"));
+        assert!(parsed.final_answer.ends_with("END"));
+        assert!(parsed.final_answer.len() <= DEFAULT_MAX_OUTPUT_BYTES + 128);
+        let rl = parsed.rate_limit_event.expect("rate_limit_event");
+        assert_eq!(rl.status, RateLimitEventStatus::AllowedWarning);
+        assert_eq!(rl.remaining_pct, Some(10));
+        assert_eq!(rl.reset_at, Some(1_798_380_000_000));
+    }
+
+    #[test]
+    fn pi_json_keeps_final_answer_near_64k_and_extracts_usage() {
+        let body = format!("HEAD-{}TAIL", "x".repeat(DEFAULT_MAX_OUTPUT_BYTES - 128));
+        let raw = [
+            r#"{"broken_partial_line"#,
+            &serde_json::json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": body}],
+                    "usage": {"input": 900, "output": 400, "totalTokens": 1300}
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let parsed = parse_pi_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.output_ok, None);
+        assert_eq!(parsed.used_tokens, Some(1300));
+        assert!(parsed.final_answer.starts_with("HEAD-"));
+        assert!(parsed.final_answer.ends_with("TAIL"));
+    }
+
+    #[test]
+    fn classifier_ignores_quota_words_in_assistant_answer() {
+        // Assistant wrote about quotas and usage limits, run succeeded -> never exhausted!
+        let now = 1_798_372_800_000u64;
+        let raw = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": "Your documentation mentions usage limit, quota exceeded, and 429 rate limit errors.",
+            "usage": {"input_tokens": 100, "output_tokens": 50}
+        })
+        .to_string();
+        let parsed = parse_claude_stream_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        let signal = classify_agent_run_signal(
+            AgentUsageId::Claude,
+            true,
+            parsed.used_tokens,
+            parsed.rate_limit_event.as_ref(),
+            &parsed.structured_errors,
+            "",
+            now,
+        );
+        assert!(!signal.limit_hit);
+        assert_eq!(signal.observation.status, AgentUsageStatus::Unknown);
+        assert_eq!(signal.observation.remaining_pct, None);
+    }
+
+    #[test]
+    fn classifier_marks_structured_usage_limit_high_confidence_and_stderr_low_confidence() {
+        let now = 1_798_372_800_000u64;
+
+        // Structured usage limit event -> high confidence, parsed reset_at.
+        let structured = vec![StructuredError {
+            code: Some("usage_limit_reached".to_string()),
+            message: "Usage limit reached. Resets at 2026-12-27T14:00:00Z".to_string(),
+            status: Some(429),
+            reset_at: None,
+        }];
+        let high = classify_agent_run_signal(
+            AgentUsageId::Codex,
+            false,
+            Some(5000),
+            None,
+            &structured,
+            "",
+            now,
+        );
+        assert!(high.limit_hit);
+        assert_eq!(high.observation.status, AgentUsageStatus::Exhausted);
+        assert_eq!(high.observation.confidence, AgentUsageConfidence::High);
         assert_eq!(
-            parse_opencode_json(error_only, DEFAULT_MAX_OUTPUT_BYTES),
-            Some(("Model unavailable".to_string(), Some(false)))
+            high.observation.reset_at,
+            parse_rfc3339_utc_ms("2026-12-27T14:00:00Z")
         );
 
-        assert_eq!(
-            parse_opencode_json("plain text output", DEFAULT_MAX_OUTPUT_BYTES),
-            None
+        // Failed run with limit text on stderr only -> low confidence, 30 min expiry.
+        let low = classify_agent_run_signal(
+            AgentUsageId::Codex,
+            false,
+            None,
+            None,
+            &[],
+            "Error: monthly quota exceeded for this plan",
+            now,
         );
+        assert!(low.limit_hit);
+        assert_eq!(low.observation.status, AgentUsageStatus::Exhausted);
+        assert_eq!(low.observation.confidence, AgentUsageConfidence::Low);
+        assert_eq!(
+            low.observation.reset_at,
+            Some(now + LOW_CONFIDENCE_EXHAUSTED_TTL_MS)
+        );
+    }
+
+    #[test]
+    fn classifier_does_not_mark_short_429_without_reset_time_as_exhausted() {
+        let now = 1_798_372_800_000u64;
+        let transient = vec![StructuredError {
+            code: Some("rate_limit_error".to_string()),
+            message: "HTTP 429 rate limit exceeded, try again in 15 seconds".to_string(),
+            status: Some(429),
+            reset_at: None,
+        }];
+        let signal = classify_agent_run_signal(
+            AgentUsageId::Opencode,
+            false,
+            None,
+            None,
+            &transient,
+            "429 rate limit",
+            now,
+        );
+        assert!(!signal.limit_hit);
+        assert_eq!(signal.observation.status, AgentUsageStatus::Unknown);
     }
 }

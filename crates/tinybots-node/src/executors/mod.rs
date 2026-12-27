@@ -18,11 +18,14 @@ mod fork_probe;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[cfg(test)]
 use serde_json::Value;
 use serde_json::json;
 use tinybots_protocol::{JsonRpcId, McpJsonRpcResponse};
+
+use crate::agent_usage::AgentUsageLink;
 
 use crate::executor::{
     ExecutionOutcome, ExecutionRequest, ExecutorFuture, NoToolsExecutor, ToolExecutor,
@@ -59,6 +62,7 @@ pub struct LocalExecutor {
     settings_path: PathBuf,
     home_dir: Option<PathBuf>,
     resolver: ProgramResolver,
+    agent_usage: Option<Arc<AgentUsageLink>>,
 }
 
 impl LocalExecutor {
@@ -69,6 +73,7 @@ impl LocalExecutor {
             settings_path: settings_path.into(),
             home_dir: default_home_dir(),
             resolver,
+            agent_usage: None,
         }
     }
 
@@ -81,6 +86,7 @@ impl LocalExecutor {
             settings_path: settings_path.into(),
             home_dir: default_home_dir(),
             resolver: ProgramResolver::explicit(path.into()),
+            agent_usage: None,
         }
     }
 
@@ -92,6 +98,7 @@ impl LocalExecutor {
             settings_path: engine.settings_path().to_path_buf(),
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver,
+            agent_usage: None,
         }
     }
 
@@ -104,7 +111,13 @@ impl LocalExecutor {
             settings_path: engine.settings_path().to_path_buf(),
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver: ProgramResolver::explicit(path.into()),
+            agent_usage: None,
         }
+    }
+
+    pub fn with_agent_usage(mut self, link: Arc<AgentUsageLink>) -> Self {
+        self.agent_usage = Some(link);
+        self
     }
 
     pub fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
@@ -134,6 +147,7 @@ impl ToolExecutor for LocalExecutor {
         let settings_path = self.settings_path.clone();
         let home_dir = self.home_dir.clone();
         let resolver = self.resolver.clone();
+        let agent_usage = self.agent_usage.clone();
         Box::pin(async move {
             let config_dir = settings_path
                 .parent()
@@ -170,8 +184,15 @@ impl ToolExecutor for LocalExecutor {
                         .await
                 }
                 AGENT_CODEX | AGENT_CLAUDE | AGENT_ANTIGRAVITY | AGENT_OPENCODE | AGENT_PI => {
-                    agents::execute(&request, &settings, home, config_dir.as_deref(), &resolver)
-                        .await
+                    agents::execute(
+                        &request,
+                        &settings,
+                        home,
+                        config_dir.as_deref(),
+                        &resolver,
+                        agent_usage.as_deref(),
+                    )
+                    .await
                 }
                 other => tool_error(
                     &request,
@@ -224,6 +245,29 @@ pub(crate) fn respond(
     is_error: bool,
 ) -> ExecutionOutcome {
     respond_with_id(&request.mcp.id, text, is_error)
+}
+
+pub(crate) fn respond_with_meta(
+    request: &ExecutionRequest,
+    text: impl Into<String>,
+    is_error: bool,
+    agent_meta: serde_json::Value,
+) -> ExecutionOutcome {
+    let response = McpJsonRpcResponse {
+        jsonrpc: "2.0".to_string(),
+        id: Some(request.mcp.id.clone()),
+        result: Some(json!({
+            "content": [{
+                "type": "text",
+                "text": text.into(),
+            }],
+            "isError": is_error,
+            "agentMeta": agent_meta,
+        })),
+        error: None,
+        extra: Default::default(),
+    };
+    ExecutionOutcome::ok(response)
 }
 
 pub(crate) fn tool_error(

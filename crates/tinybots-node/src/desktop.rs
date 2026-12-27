@@ -43,6 +43,7 @@ use crate::permissions::{EngineOptions, PermissionEngine};
 use crate::picker::{FolderPicker, system_folder_picker};
 use crate::policy::LocalPolicy;
 use crate::proxy::{ProxyMode, is_loopback_host};
+use crate::agent_usage::AgentUsageLink;
 use crate::remote_update::UpdateLink;
 use crate::screen::{
     PermissionRequester, PermissionsSnapshot, ScreenExecutor, ScreenHost, ScreenHostConfig,
@@ -286,6 +287,7 @@ pub struct DesktopApp {
     notices: Arc<ActivityNotifier>,
     notifier: Arc<dyn Notifier>,
     update_link: Arc<UpdateLink>,
+    agent_usage_link: Arc<AgentUsageLink>,
     url_opener: Arc<dyn UrlOpener>,
     conversion_notice: StdMutex<Option<String>>,
     fda_step_dismissed: AtomicBool,
@@ -310,10 +312,14 @@ impl DesktopApp {
             engine_options = engine_options.without_watcher();
         }
         let engine = Arc::new(PermissionEngine::with_options(engine_options));
-        let native = Arc::new(match &config.program_search_path {
-            Some(path) => LocalExecutor::from_engine_with_search_path(&engine, path.clone()),
-            None => LocalExecutor::from_engine(&engine),
-        });
+        let agent_usage_link = Arc::new(AgentUsageLink::new());
+        let native = Arc::new(
+            match &config.program_search_path {
+                Some(path) => LocalExecutor::from_engine_with_search_path(&engine, path.clone()),
+                None => LocalExecutor::from_engine(&engine),
+            }
+            .with_agent_usage(Arc::clone(&agent_usage_link)),
+        );
         let screen_host = match &config.permission_requester {
             Some(requester) => ScreenHost::with_permission_requester(
                 Arc::clone(&engine),
@@ -356,6 +362,7 @@ impl DesktopApp {
             notices,
             notifier: config.notifier,
             update_link: Arc::default(),
+            agent_usage_link,
             url_opener: config.url_opener,
             conversion_notice: StdMutex::new(conversion_notice),
             fda_step_dismissed: AtomicBool::new(false),
@@ -590,6 +597,7 @@ impl DesktopApp {
         config.paused = self.paused.load(Ordering::SeqCst);
         config.notices = Arc::clone(&self.notices);
         config.update = Some(Arc::clone(&self.update_link));
+        config.agent_usage = Some(Arc::clone(&self.agent_usage_link));
         let handle = DesktopNodeHandle::start_with_identity(config, identity)
             .await
             .map_err(|err| format!("could not start the node: {err}"))?;

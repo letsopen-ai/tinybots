@@ -9,7 +9,14 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { uiHelpText, type ApiImage, type ApiUnknownReason, type Origin } from "@tinybots/protocol";
+import {
+  uiHelpText,
+  type ApiImage,
+  type ApiUnknownReason,
+  type MachineCallResult,
+  type Origin,
+  type WorkLocalAgent,
+} from "@tinybots/protocol";
 import type { MemoryKind, MemoryScope } from "../hub/store";
 import type {
   CachedRunImage,
@@ -165,6 +172,31 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   wakeFolderWaiters?(blockingCallId: string): Promise<void>;
   /** Human-readable title for a Work id, used in folder-busy messages. */
   getWorkTitle?(workId: string): string | null;
+  /** Records a local-agent job handoff start in `bot_work_jobs` when inside a Work. */
+  onWorkAgentJobStart?(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    cwd: string;
+  }): void;
+  /**
+   * Finalizes a local-agent job in `bot_work_jobs` and handles automatic limit
+   * fallback when `agentMeta.limitHit` is true. May return a directive note to
+   * append to the tool result for the Work supervisor.
+   */
+  onWorkAgentJobComplete?(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    machineName: string;
+    result: MachineCallResult;
+    formattedText: string;
+    isError: boolean;
+  }): Promise<{ fallbackNote?: string } | null>;
+  /** Marks a running local-agent job cancelled in `bot_work_jobs`. */
+  onWorkAgentJobCancel?(input: { runId: string; callId: string }): void;
   /** Test-only delay after a long-job dispatch and before parking. */
   afterAsyncDispatch?: () => Promise<void>;
   /** Test-only override for long node job deadlines. */

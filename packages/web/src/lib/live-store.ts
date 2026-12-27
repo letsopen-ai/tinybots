@@ -456,12 +456,14 @@ function mapApiMemory(memory: ApiMemory): MemoryItem {
   };
 }
 
-const LOCAL_AGENT_TOOL_LABELS: ReadonlyArray<readonly [string, string]> = [
-  ["agent_codex", "Codex"],
-  ["agent_claude", "Claude"],
-  ["agent_antigravity", "Antigravity"],
-  ["agent_opencode", "opencode"],
-  ["agent_pi", "Pi"],
+const LOCAL_AGENT_TOOL_LABELS: ReadonlyArray<
+  readonly [string, string, import("@tinybots/protocol").AgentUsageId]
+> = [
+  ["agent_codex", "Codex", "codex"],
+  ["agent_claude", "Claude", "claude"],
+  ["agent_antigravity", "Antigravity", "antigravity"],
+  ["agent_opencode", "opencode", "opencode"],
+  ["agent_pi", "Pi", "pi"],
 ];
 
 function mapApiMachine(machine: ApiMachine, now: number): Machine {
@@ -469,9 +471,9 @@ function mapApiMachine(machine: ApiMachine, now: number): Machine {
   const kinds = new Set(machine.tools.map((tool) => tool.kind));
   const names = machine.tools.map((tool) => tool.def.name.toLowerCase());
   const nameSet = new Set(names);
-  const agentNames = LOCAL_AGENT_TOOL_LABELS.filter(([toolName]) => nameSet.has(toolName)).map(
-    ([, label]) => label,
-  );
+  const enabledAgents = LOCAL_AGENT_TOOL_LABELS.filter(([toolName]) => nameSet.has(toolName));
+  const agentNames = enabledAgents.map(([, label]) => label);
+  const agentIds = enabledAgents.map(([, , agentId]) => agentId);
   const agentCli =
     kinds.has("agent") ||
     agentNames.length > 0 ||
@@ -502,6 +504,10 @@ function mapApiMachine(machine: ApiMachine, now: number): Machine {
       agentCli,
     },
     ...(agentNames.length > 0 ? { agentNames } : {}),
+    ...(agentIds.length > 0 ? { agentIds } : {}),
+    ...(machine.agentUsage && machine.agentUsage.length > 0
+      ? { agentUsage: machine.agentUsage }
+      : {}),
     botAccess: machine.bots,
     notes: [],
     state: machine.state,
@@ -5373,6 +5379,27 @@ export function createLiveStore(
         .catch(async (error: unknown) => {
           await loadMachines();
           return error instanceof Error ? error.message : "Could not start the update.";
+        });
+    },
+
+    resetMachineAgentUsage(machineId, agentId) {
+      if (!transport.resetMachineAgentUsage) {
+        return Promise.resolve("Agent status reset is not supported on this server.");
+      }
+      return transport
+        .resetMachineAgentUsage(machineId, agentId)
+        .then((response) => {
+          const mapped = mapApiMachine(response.machine, Date.now());
+          setState((draft) => {
+            const index = draft.machines.findIndex((item) => item.id === mapped.id);
+            if (index === -1) draft.machines.push(mapped);
+            else draft.machines[index] = mapped;
+          });
+          return null;
+        })
+        .catch((error: unknown) => {
+          if (handleAuthError(error)) return "Signed out.";
+          return error instanceof Error ? error.message : "Could not mark agent available.";
         });
     },
 

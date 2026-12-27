@@ -1038,6 +1038,77 @@
 .dkStat:not(.isOn) .workingDot {
   background: var(--secondary);
 }
+.dkAgentPills {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 8px;
+  max-width: 100%;
+}
+.dkAgentPill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--dk-sunk);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dkAgentPill.isWarn {
+  background: var(--dk-warn-bg);
+  color: var(--dk-warn-ink);
+}
+.dkAgentPill.isErr {
+  background: var(--dk-err-bg);
+  color: var(--dk-err-ink);
+}
+.dkAgentPill.isActive {
+  box-shadow: inset 0 0 0 1.5px currentColor;
+}
+.dkAgentPill:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.dkAgentDetail {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--frost);
+  color: var(--ink);
+}
+.dkAgentDetailHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13.5px;
+}
+.dkAgentDetailMeta {
+  margin: 4px 0 0;
+  color: var(--secondary);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.dkAgentDetailErr {
+  margin: 6px 0 0;
+  color: var(--dk-err-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.dkAgentDetailActions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .dkPick {
   position: absolute;
   top: 10px;

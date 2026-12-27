@@ -2,10 +2,13 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   MACHINE_ONLINE_WINDOW_MS,
+  NODE_CAPS_HEADER,
+  NODE_CAP_AGENT_USAGE,
   parseFrameJson,
   serializeFrame,
   type ApiAppEvent,
   type ApiEvent,
+  type ApiMachine,
   type Frame,
   type ResultFrame,
   type StatusFrame,
@@ -59,6 +62,7 @@ async function resetHub(): Promise<void> {
       "screen_leases",
       "screen_lease_fences",
       "machine_usage_marks",
+      "machine_agent_usage",
       "machine_notes",
       "machines",
       "pairing_codes",
@@ -1535,6 +1539,167 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
 
     expect(await livePresenceDeadline()).toBeNull();
     expect(await alarmAt()).toBeNull();
+  });
+
+  it("keeps an idle Hub alarm-free on agent_usage frames, negotiates caps, expires past reset_at, cleans on revoke, and supports manual reset", async () => {
+    const hub = hubStub();
+    const alarmAt = () =>
+      runInDurableObject(hub, (_instance, state) => state.storage.getAlarm());
+
+    // 1. Older node (no `agent-usage` cap) receives `hub_features` WITHOUT `agent_usage`.
+    const legacyIdentity = await generateIdentity();
+    const legacyPair = await pairMachine(legacyIdentity, "Legacy-Mac.local");
+    const legacyNode = await openNodeSocket();
+    await authenticateNode(legacyNode, legacyIdentity, legacyPair.machine_id, {
+      tools: [SAMPLE_TOOL],
+    });
+    legacyNode.close();
+
+    // 2. Newer node advertising `agent-usage` receives `hub_features` WITH `agent_usage: true`.
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "Studio-Mac.local");
+    const node = await openNodeSocket({
+      [NODE_CAPS_HEADER]: `bot-avatar,${NODE_CAP_AGENT_USAGE}`,
+    });
+    node.send({
+      t: "hello",
+      m: pair.machine_id,
+      hub_id: "hub_main",
+      platform: "macos",
+      node_version: "0.2.1",
+    });
+    const challenge = await node.nextFrame();
+    expect(challenge.t).toBe("challenge");
+    if (challenge.t !== "challenge") throw new Error("expected challenge");
+    const sig = await signChallenge(identity.privateKey, challenge.nonce, pair.machine_id, "hub_main");
+    node.send({ t: "auth", sig });
+    node.send({
+      t: "status",
+      m: pair.machine_id,
+      paused: false,
+      tools_hash: "sha256:agents",
+      tools: [SAMPLE_TOOL],
+    });
+    expect(await node.nextFrame()).toEqual({
+      t: "hub_features",
+      remote_update: true,
+      agent_usage: true,
+    });
+    await waitUntil(async () => (await hub.getMachineInfo(pair.machine_id))?.online === true);
+    await waitUntil(async () => (await alarmAt()) === null);
+
+    // 3. PR #172 REQUIRED TEST: idle paired node, no viewer, send `agent_usage` with future `reset_at` -> `getAlarm()` stays `null`!
+    const now = Date.now();
+    const futureReset = now + 2 * 60 * 60 * 1000;
+    const pastReset = now - 60_000;
+    node.send({
+      t: "agent_usage",
+      m: pair.machine_id,
+      agents: [
+        {
+          agent_id: "codex",
+          ready: "yes",
+          status: "exhausted",
+          used_tokens: 185000,
+          reset_at: futureReset,
+          source: "run_error",
+          confidence: "high",
+          watching: false,
+          measured_at: now,
+        },
+        {
+          agent_id: "claude",
+          ready: "yes",
+          status: "exhausted",
+          reset_at: pastReset,
+          source: "run_error",
+          confidence: "low",
+          watching: false,
+          measured_at: now - 120_000,
+        },
+      ],
+    });
+    node.send({ t: "ping", ts: 99 });
+    expect(await node.nextFrame()).toEqual({ t: "pong", ts: 99 });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(await alarmAt()).toBeNull();
+
+    // 4. Verify stored rows: future reset stays `exhausted`, past `reset_at` reads lazily as `unknown`!
+    const info = await hub.getMachineInfo(pair.machine_id);
+    const codex = info?.agentUsage?.find((entry) => entry.agentId === "codex");
+    const claude = info?.agentUsage?.find((entry) => entry.agentId === "claude");
+    expect(codex).toMatchObject({
+      agentId: "codex",
+      ready: "yes",
+      status: "exhausted",
+      usedTokens: 185000,
+      resetAt: futureReset,
+      source: "run_error",
+      confidence: "high",
+      watching: false,
+    });
+    expect(claude).toMatchObject({
+      agentId: "claude",
+      ready: "yes",
+      status: "unknown",
+      resetAt: null,
+    });
+
+    // 5. Manual reset endpoint clears `exhausted` -> `status = 'ok'`, `source = 'manual'`, alarm stays null.
+    const badReset = await handleMachineApi(
+      new Request(
+        `https://hub.example.test/api/machines/${encodeURIComponent(pair.machine_id)}/agents/unknown_agent/reset`,
+        { method: "POST" },
+      ),
+      testEnv,
+      ctx,
+      { deviceId: "dev_owner" },
+    );
+    expect(badReset?.status).toBe(400);
+
+    const resetRes = await handleMachineApi(
+      new Request(
+        `https://hub.example.test/api/machines/${encodeURIComponent(pair.machine_id)}/agents/codex/reset`,
+        { method: "POST" },
+      ),
+      testEnv,
+      ctx,
+      { deviceId: "dev_owner" },
+    );
+    expect(resetRes?.status).toBe(200);
+    const resetBody = (await resetRes!.json()) as { machine: ApiMachine };
+    const codexAfterReset = resetBody.machine.agentUsage?.find((e) => e.agentId === "codex");
+    expect(codexAfterReset).toMatchObject({
+      agentId: "codex",
+      ready: "yes",
+      status: "ok",
+      resetAt: null,
+      usedTokens: 185000,
+      source: "manual",
+      watching: false,
+    });
+    expect(await alarmAt()).toBeNull();
+
+    // 6. Revoking machine (an UPDATE, not DELETE) cleans `machine_agent_usage` rows!
+    const revokeRes = await handleMachineApi(
+      new Request(`https://hub.example.test/api/machines/${encodeURIComponent(pair.machine_id)}`, {
+        method: "DELETE",
+      }),
+      testEnv,
+      ctx,
+      { deviceId: "dev_owner" },
+    );
+    expect(revokeRes?.status).toBe(200);
+    const remainingRows = await runInDurableObject(hub, (_instance, state) =>
+      state.storage.sql
+        .exec<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM machine_agent_usage WHERE machine_id = ?",
+          pair.machine_id,
+        )
+        .toArray()[0]?.c ?? -1,
+    );
+    expect(remainingRows).toBe(0);
   });
 
   it("arms a presence alarm for a connected app viewer and fires the offline transition", async () => {

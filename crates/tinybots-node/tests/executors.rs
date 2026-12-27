@@ -1254,6 +1254,7 @@ async fn agent_codex_and_claude_use_fixed_templates_and_stdin_prompt() {
         "task leaked into argv: {args_log}"
     );
     assert!(args_log.contains("exec"), "{args_log}");
+    assert!(args_log.contains("--json"), "{args_log}");
     assert!(args_log.contains("--sandbox workspace-write"), "{args_log}");
     assert!(args_log.contains("--ignore-user-config"), "{args_log}");
     assert!(args_log.contains("--ignore-rules"), "{args_log}");
@@ -1292,7 +1293,10 @@ async fn agent_codex_and_claude_use_fixed_templates_and_stdin_prompt() {
     assert!(args_log.contains("--permission-prompts none"), "{args_log}");
     assert!(args_log.contains("--strict-mcp-config"), "{args_log}");
     assert!(args_log.contains("--input-format text"), "{args_log}");
-    assert!(args_log.contains("--output-format text"), "{args_log}");
+    assert!(
+        args_log.contains("--output-format stream-json --verbose"),
+        "{args_log}"
+    );
 
     node.handle.shutdown().await;
 }
@@ -1630,7 +1634,7 @@ async fn agent_antigravity_opencode_and_pi_use_fixed_templates_and_parse_output(
     let pi_stdin = fs::read_to_string(fixture.proj.join("pi-stdin.txt")).expect("pi stdin");
     assert_eq!(pi_stdin, pi_task);
     assert!(
-        pi_args.contains("-p --mode text --no-session --no-mcp --no-approve"),
+        pi_args.contains("-p --mode json --no-session --no-mcp --no-approve"),
         "{pi_args}"
     );
     assert!(!pi_args.contains("bad.js"), "{pi_args}");
@@ -1710,4 +1714,192 @@ async fn agent_antigravity_opencode_and_pi_report_unauth_and_json_errors() {
     assert!(text.contains("pi auth login"), "{text}");
 
     node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_usage_respects_hub_features_capability_and_reports_limit_signal() {
+    use tinybots_node::agent_usage::AgentUsageLink;
+    use tinybots_protocol::{
+        AgentReadyState, AgentUsageId, AgentUsageStatus, JsonRpcId, McpToolsCallParams,
+    };
+
+    // Case 1: Older Hub sends `hub_features` WITHOUT `agent_usage: true`.
+    // Node must NOT send `agent_usage` frames even when an agent hits its limit.
+    for hub_supports_agent_usage in [false, true] {
+        let fixture = Fixture::new(if hub_supports_agent_usage {
+            "agent_usage_enabled"
+        } else {
+            "agent_usage_legacy_hub"
+        });
+        write_script(
+            &fixture.fake_bin.join("codex"),
+            "#!/bin/sh\n\
+             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":1000}}'\n\
+             printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"Usage limit reached. Resets at 2099-12-27T14:00:00Z\"}}'\n\
+             exit 1\n",
+        );
+        let mut settings = fixture.default_settings();
+        settings.agents = AgentsSettings {
+            codex: true,
+            timeout_min: 30,
+            ..Default::default()
+        };
+        fixture.write_settings(&settings);
+        let engine = fixture.engine();
+        let usage_link = Arc::new(AgentUsageLink::new());
+        let local = Arc::new(
+            LocalExecutor::from_engine_with_search_path(&engine, fixture.test_search_path(&[]))
+                .with_agent_usage(Arc::clone(&usage_link)),
+        );
+        let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        let identity = NodeIdentity::generate();
+        let audit = Arc::new(AuditLog::new(
+            fixture.temp.path().join("audit.jsonl"),
+            Arc::new(SystemClock),
+        ));
+        let mut config = NodeConfig::new(
+            "m_usage",
+            "hub_main",
+            Platform::Macos,
+            format!("ws://127.0.0.1:{port}/ws/node"),
+        );
+        config.proxy_mode = ProxyMode::Direct;
+        config.connect_timeout = Duration::from_secs(3);
+        config.handshake_timeout = Duration::from_secs(3);
+        config.agent_usage = Some(Arc::clone(&usage_link));
+        let handle = spawn_node(
+            config,
+            identity.clone(),
+            policy,
+            local,
+            audit,
+            Arc::new(MemoryKeyStore::new()),
+            Arc::new(ActivityNotifier::new(
+                Arc::new(SystemClock),
+                Arc::new(NoopNotifier),
+            )),
+        );
+
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        let _hello = next_frame(&mut ws, Duration::from_secs(3), true).await;
+        send_frame(
+            &mut ws,
+            &Frame::Challenge {
+                nonce: "nonce_usage".to_string(),
+            },
+        )
+        .await;
+        let _auth = next_frame(&mut ws, Duration::from_secs(3), true).await;
+        let _status = next_frame(&mut ws, Duration::from_secs(3), true).await;
+
+        send_frame(
+            &mut ws,
+            &Frame::HubFeatures {
+                remote_update: true,
+                agent_usage: hub_supports_agent_usage.then_some(true),
+            },
+        )
+        .await;
+
+        let call = Frame::Call {
+            m: "m_usage".to_string(),
+            id: "c:limit".to_string(),
+            bot: "bot_1".to_string(),
+            bot_name: Some("Sunny".to_string()),
+            bot_avatar: None,
+            origin: Origin::Chat,
+            deadline_ms: Some(10_000),
+            mcp: McpToolsCallRequest {
+                jsonrpc: "2.0".to_string(),
+                id: JsonRpcId::Number(1),
+                method: "tools/call".to_string(),
+                params: McpToolsCallParams {
+                    name: "agent_codex".to_string(),
+                    arguments: Some(
+                        json!({"task": "fix bug", "cwd": fixture.abs(&fixture.proj)})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                    extra: Default::default(),
+                },
+                extra: Default::default(),
+            },
+        };
+        send_frame(&mut ws, &call).await;
+
+        let mut got_result = None;
+        let mut got_usage = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let timeout_slice = if got_result.is_some() && !hub_supports_agent_usage {
+                Duration::from_millis(120)
+            } else {
+                remaining.min(Duration::from_millis(500))
+            };
+            match tokio::time::timeout(timeout_slice, ws.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let frame = Frame::from_json_str(&text).expect("valid frame");
+                    match frame {
+                        Frame::Result { .. } => got_result = Some(frame),
+                        Frame::AgentUsage { .. } => got_usage = Some(frame),
+                        Frame::Ping { ts } => send_frame(&mut ws, &Frame::Pong { ts }).await,
+                        _ => {}
+                    }
+                    if got_result.is_some() && got_usage.is_some() {
+                        break;
+                    }
+                }
+                Err(_) if got_result.is_some() => break,
+                _ => {}
+            }
+        }
+
+        let result_frame = got_result.expect("result frame");
+        match &result_frame {
+            Frame::Result { mcp: Some(mcp), .. } => {
+                let meta = mcp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("agentMeta"))
+                    .expect("agentMeta present");
+                assert_eq!(meta["limitHit"], json!(true));
+                assert_eq!(meta["status"], json!("exhausted"));
+                assert_eq!(meta["usedTokens"], json!(5000));
+            }
+            other => panic!("unexpected result frame: {other:?}"),
+        }
+
+        if hub_supports_agent_usage {
+            let usage_frame = got_usage.expect("agent_usage frame expected when enabled");
+            match usage_frame {
+                Frame::AgentUsage { m, agents } => {
+                    assert_eq!(m, "m_usage");
+                    assert_eq!(agents.len(), 1);
+                    assert_eq!(agents[0].agent_id, AgentUsageId::Codex);
+                    assert_eq!(agents[0].ready, AgentReadyState::Yes);
+                    assert_eq!(agents[0].status, AgentUsageStatus::Exhausted);
+                    assert_eq!(agents[0].used_tokens, Some(5000));
+                    assert!(!agents[0].watching);
+                    assert!(agents[0].reset_at.is_some());
+                }
+                other => panic!("unexpected usage frame: {other:?}"),
+            }
+        } else {
+            assert!(
+                got_usage.is_none(),
+                "legacy Hub must never receive agent_usage frame"
+            );
+        }
+
+        handle.shutdown().await;
+    }
 }

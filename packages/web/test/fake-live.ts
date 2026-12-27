@@ -1793,6 +1793,33 @@ export class FakeLiveServer implements LiveTransport {
     return { machine: { ...machine } };
   }
 
+  async resetMachineAgentUsage(
+    machineId: string,
+    agentId: import("@tinybots/protocol").AgentUsageId,
+  ): Promise<{ machine: ApiMachine }> {
+    this.record("resetMachineAgentUsage", machineId, agentId);
+    this.requireAuth();
+    const machine = this.machines.find((item) => item.id === machineId);
+    if (!machine) throw new LiveApiError(404, "machine_not_found", "machine not found");
+    const existing = (machine.agentUsage ?? []).find((entry) => entry.agentId === agentId);
+    const updated = {
+      agentId,
+      ready: "yes" as const,
+      status: "ok" as const,
+      remainingPct: null,
+      usedTokens: existing?.usedTokens ?? null,
+      resetAt: null,
+      source: "manual" as const,
+      confidence: "high" as const,
+      watching: false,
+      measuredAt: Date.now(),
+    };
+    machine.agentUsage = existing
+      ? (machine.agentUsage ?? []).map((entry) => (entry.agentId === agentId ? updated : entry))
+      : [...(machine.agentUsage ?? []), updated];
+    return { machine: { ...machine, agentUsage: [...machine.agentUsage] } };
+  }
+
   async deleteMachine(machineId: string): Promise<{ ok: true }> {
     this.record("deleteMachine", machineId);
     this.requireAuth();

@@ -1,8 +1,10 @@
 import type {
+  AgentUsageId,
   ApiFormRef,
   ApiApproval,
   ApiApprovalDecision,
   ApiApprovalDevice,
+  ApiMachineAgentUsage,
   ApiPasskeyNotice,
   ApiPasskeyStep,
   ApiSecretList,
@@ -77,6 +79,10 @@ export interface Machine {
   tools: LocalTools;
   /** Display names of enabled local coding agents reported by this machine. */
   agentNames?: string[];
+  /** Enabled local coding agent IDs reported by this machine. */
+  agentIds?: AgentUsageId[];
+  /** Latest privacy-safe local agent availability/usage signals for this machine. */
+  agentUsage?: ApiMachineAgentUsage[];
   botAccess: string[] | null;
   notes: MachineNote[];
   state?: "pending" | "active" | "revoked";

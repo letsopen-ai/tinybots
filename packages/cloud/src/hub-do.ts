@@ -4,6 +4,8 @@ import {
   isNodeToHubFrame,
   parseFrameJson,
   serializeFrame,
+  type AgentUsageEntry,
+  type ApiMachineAgentUsage,
   type CallFrame,
   type CancelFrame,
   type ChallengeFrame,
@@ -12,6 +14,7 @@ import {
   type HubFeaturesFrame,
   type UpdateFrame,
   type MachineCallInput,
+  NODE_CAP_AGENT_USAGE,
   NODE_CAP_BOT_AVATAR,
   NODE_CAPS_HEADER,
   type MachineCallResult,
@@ -219,6 +222,8 @@ interface NodeWsAttachment {
   nodeVersion?: string;
   /** The node accepts `bot_avatar` on `call`. */
   botAvatar?: boolean;
+  /** The node advertises `agent-usage` and accepts `hub_features.agent_usage`. */
+  agentUsage?: boolean;
 }
 
 /** Outcome of acquiring a screen lease, including machine/access checks. */
@@ -308,6 +313,7 @@ export interface RpcMachineInfo {
   createdAt: number;
   updatedAt: number;
   update: ApiMachineUpdate;
+  agentUsage?: ApiMachineAgentUsage[];
 }
 
 export type RequestMachineUpdateResult =
@@ -776,10 +782,11 @@ export class HubDO extends DurableObject<Env> {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server, ["node"]);
-      const caps = request.headers.get(NODE_CAPS_HEADER)?.split(",") ?? [];
+      const caps = request.headers.get(NODE_CAPS_HEADER)?.split(",").map((cap) => cap.trim()) ?? [];
       this.setAttachment(server, {
         stage: "awaiting_hello",
-        ...(caps.some((cap) => cap.trim() === NODE_CAP_BOT_AVATAR) ? { botAvatar: true } : {}),
+        ...(caps.includes(NODE_CAP_BOT_AVATAR) ? { botAvatar: true } : {}),
+        ...(caps.includes(NODE_CAP_AGENT_USAGE) ? { agentUsage: true } : {}),
         connectionId: crypto.randomUUID(),
         connectedAt: now,
         lastHeartbeatAt: now,
@@ -3344,6 +3351,9 @@ export class HubDO extends DurableObject<Env> {
       createdAt: machine.createdAt,
       updatedAt: machine.updatedAt,
       update: this.updates.view(machine, this.releases.peek()),
+      agentUsage: this.store.listMachineAgentUsage(machine.id, this.now()).map(
+        ({ machineId: _machineId, ...entry }) => entry,
+      ),
     };
   }
 
@@ -3439,6 +3449,52 @@ export class HubDO extends DurableObject<Env> {
     this.broadcastMachinesChanged();
     await this.refreshAlarm();
     return { ok: true };
+  }
+
+  async resetMachineAgentUsage(
+    machineId: string,
+    agentId: string,
+  ): Promise<RequestMachineUpdateResult> {
+    try {
+      this.store.resetMachineAgentUsage(machineId, agentId, this.now());
+      this.broadcastMachinesChanged();
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof HubError) {
+        const status =
+          error.code === "machine_not_found"
+            ? 404
+            : error.code === "machine_agent_invalid"
+              ? 400
+              : 409;
+        return { ok: false, status, code: error.code, error: error.message };
+      }
+      return {
+        ok: false,
+        status: 500,
+        code: "internal_error",
+        error: "could not reset agent availability",
+      };
+    }
+  }
+
+  /**
+   * Records a local-agent usage/limit signal observed directly by a Work run
+   * without touching any Hub alarm.
+   */
+  async reportAgentUsageFromWork(
+    machineId: string,
+    entries: readonly AgentUsageEntry[],
+  ): Promise<boolean> {
+    try {
+      const changed = this.store.upsertMachineAgentUsage(machineId, entries, this.now());
+      if (changed) {
+        this.broadcastMachinesChanged();
+      }
+      return changed;
+    } catch {
+      return false;
+    }
   }
 
   async listMachineInfo(): Promise<RpcMachineInfo[]> {
@@ -4882,6 +4938,7 @@ export class HubDO extends DurableObject<Env> {
         machineId: machine.id,
         hubId: att.hubId,
         ...(att.botAvatar ? { botAvatar: true } : {}),
+        ...(att.agentUsage ? { agentUsage: true } : {}),
       });
       const nodeVersion = att.nodeVersion ?? current.nodeVersion;
       this.store.updateMachineRuntime(machine.id, {
@@ -4896,8 +4953,11 @@ export class HubDO extends DurableObject<Env> {
       }
       // N1: markMachineOnline may have expired waiters (timeout/offline) or promoted one.
       this.scheduleScreenWakeups();
-      // Older apps ignore this frame; newer ones answer with `update_info`.
-      const features: HubFeaturesFrame = { t: "hub_features", remote_update: true };
+      // Older apps reject unknown `hub_features` fields, so `agent_usage` is
+      // included ONLY when the node advertised `agent-usage` in `NODE_CAPS`.
+      const features: HubFeaturesFrame = att.agentUsage
+        ? { t: "hub_features", remote_update: true, agent_usage: true }
+        : { t: "hub_features", remote_update: true };
       ws.send(serializeFrame(features));
       if (!wasOnline) {
         this.queueMachineStatus(machine.id, { online: true, lastSeen: now });
@@ -5135,6 +5195,19 @@ export class HubDO extends DurableObject<Env> {
         if (this.updates.job(boundMachineId, frame.job)) {
           this.broadcastMachinesChanged();
           await this.refreshAlarm();
+        }
+        return;
+      }
+      case "agent_usage": {
+        // Deliberately NEVER calls `refreshAlarm()` (PR #172): agent usage
+        // cache updates must keep an idle Hub alarm-free, and `reset_at` is
+        // checked lazily on read instead of scheduling an alarm.
+        try {
+          if (this.store.upsertMachineAgentUsage(boundMachineId, frame.agents, now)) {
+            this.broadcastMachinesChanged();
+          }
+        } catch {
+          ws.close(1008, "machine_not_active");
         }
         return;
       }

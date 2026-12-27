@@ -263,6 +263,7 @@ describe("walk-the-table guard for connector, secret and machine routes", () => 
       "PATCH /api/machines/:id",
       "DELETE /api/machines/:id",
       "POST /api/machines/:id/update",
+      "POST /api/machines/:id/agents/:agentId/reset",
     ]);
   });
 

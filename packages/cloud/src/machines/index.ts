@@ -33,6 +33,7 @@ const MACHINES_PATH = "/api/machines";
 const NODE_WS_PATH = "/ws/node";
 const MACHINE_PATH_PATTERN = /^\/api\/machines\/([^/]+)$/;
 const MACHINE_UPDATE_PATTERN = /^\/api\/machines\/([^/]+)\/update$/;
+const MACHINE_AGENT_RESET_PATTERN = /^\/api\/machines\/([^/]+)\/agents\/([^/]+)\/reset$/;
 
 export interface MachineMutatingRoute {
   method: "POST" | "PATCH" | "DELETE";
@@ -94,6 +95,21 @@ export const MACHINE_MUTATING_ROUTES: readonly MachineMutatingRoute[] = [
       const id = decodeMachineId(MACHINE_UPDATE_PATTERN.exec(pathname)?.[1] ?? "");
       if (!id) return errorResponse(400, "invalid_request", "invalid machine id");
       return handleUpdateMachine(request, env, id);
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/machines/:id/agents/:agentId/reset",
+    access: "free",
+    match: (pathname) => MACHINE_AGENT_RESET_PATTERN.test(pathname),
+    handle: async (_request, env, _deviceId, pathname) => {
+      const match = MACHINE_AGENT_RESET_PATTERN.exec(pathname);
+      const id = decodeMachineId(match?.[1] ?? "");
+      const agentId = decodeMachineId(match?.[2] ?? "");
+      if (!id || !agentId) {
+        return errorResponse(400, "invalid_request", "invalid machine or agent id");
+      }
+      return handleResetMachineAgentUsage(env, id, agentId);
     },
   },
 ];
@@ -366,6 +382,23 @@ async function handleUpdateMachine(
     return errorResponse(404, "machine_not_found", "machine does not exist");
   }
   return json({ machine: toApiMachine(machine) }, 202);
+}
+
+async function handleResetMachineAgentUsage(
+  env: Env,
+  machineId: string,
+  agentId: string,
+): Promise<Response> {
+  const hub = getHub(env);
+  const result = await hub.resetMachineAgentUsage(machineId, agentId);
+  if (!result.ok) {
+    return errorResponse(result.status, result.code, result.error);
+  }
+  const machine = await hub.getMachineInfo(machineId);
+  if (!machine) {
+    return errorResponse(404, "machine_not_found", "machine does not exist");
+  }
+  return json({ machine: toApiMachine(machine) });
 }
 
 /**

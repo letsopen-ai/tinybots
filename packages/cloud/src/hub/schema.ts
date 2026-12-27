@@ -49,6 +49,7 @@ export const SCHEMA_TABLES = [
   "push_deliveries",
   "push_run_notifications",
   "machine_updates",
+  "machine_agent_usage",
   "credential_requests",
   "credential_events",
   "unknown_results",
@@ -1672,6 +1673,35 @@ export function initializeSchema(
           CHECK (work_enabled IN (0, 1));
       `);
       recordMigration(31, "work_runtime_v1");
+    });
+  }
+
+  // v32: privacy-safe local agent availability & limit-signal cache per machine.
+  // Latest state only, no history, never drives HubDO alarms.
+  if (!applied.has(32)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS machine_agent_usage (
+          machine_id    TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+          agent_id      TEXT NOT NULL
+                        CHECK (agent_id IN ('codex', 'claude', 'antigravity', 'opencode', 'pi')),
+          ready         TEXT NOT NULL
+                        CHECK (ready IN ('yes', 'not_installed', 'signed_out', 'unknown')),
+          status        TEXT NOT NULL
+                        CHECK (status IN ('ok', 'low', 'exhausted', 'unknown')),
+          remaining_pct INTEGER CHECK (remaining_pct IS NULL OR (remaining_pct >= 0 AND remaining_pct <= 100)),
+          used_tokens   INTEGER CHECK (used_tokens IS NULL OR used_tokens >= 0),
+          reset_at      INTEGER CHECK (reset_at IS NULL OR reset_at >= 0),
+          source        TEXT NOT NULL
+                        CHECK (source IN ('probe', 'run_error', 'manual', 'unknown')),
+          confidence    TEXT NOT NULL
+                        CHECK (confidence IN ('high', 'low')),
+          watching      INTEGER NOT NULL DEFAULT 0 CHECK (watching IN (0, 1)),
+          measured_at   INTEGER NOT NULL,
+          PRIMARY KEY (machine_id, agent_id)
+        );
+      `);
+      recordMigration(32, "machine_agent_usage");
     });
   }
 

@@ -1,4 +1,5 @@
 import {
+  AGENT_USAGE_IDS,
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   APPROVAL_WINDOW_SESSION,
@@ -8,10 +9,17 @@ import {
   isApprovalWindowChoice,
   isApprovalWindowMinutes,
   isStepKind,
+  type AgentUsageConfidence,
+  type AgentUsageEntry,
+  type AgentUsageId,
+  type AgentUsageReady,
+  type AgentUsageSource,
+  type AgentUsageStatus,
   type ApiApproval,
   type ApiApprovalDecision,
   type ApiBotAvatar,
   type ApiComputerMode,
+  type ApiMachineAgentUsage,
   type ApiPasskeyNotice,
   type ApiPasskeyNoticeKind,
   type ApiPasskeyStep,
@@ -85,6 +93,7 @@ export type HubErrorCode =
   | "machine_not_pending"
   | "machine_revoked"
   | "machine_access_denied"
+  | "machine_agent_invalid"
   | "invalid_machine_bots"
   | "invalid_platform"
   | "invalid_device"
@@ -336,6 +345,10 @@ export interface UsageMarkRecord {
   state: UsageMarkState;
   summary: string | null;
   updatedAt: number;
+}
+
+export interface MachineAgentUsageRecord extends ApiMachineAgentUsage {
+  machineId: string;
 }
 
 export interface MemoryRecord {
@@ -856,6 +869,20 @@ type UsageMarkRow = {
   updated_at: number;
 } & Record<string, SqlStorageValue>;
 
+type MachineAgentUsageRow = {
+  machine_id: string;
+  agent_id: string;
+  ready: string;
+  status: string;
+  remaining_pct: number | null;
+  used_tokens: number | null;
+  reset_at: number | null;
+  source: string;
+  confidence: string;
+  watching: number;
+  measured_at: number;
+} & Record<string, SqlStorageValue>;
+
 type MemoryRow = {
   id: string;
   scope: string;
@@ -1292,6 +1319,27 @@ function rowToUsageMark(row: UsageMarkRow): UsageMarkRecord {
     state: row.state as UsageMarkState,
     summary: row.summary,
     updatedAt: row.updated_at,
+  };
+}
+
+function rowToMachineAgentUsage(
+  row: MachineAgentUsageRow,
+  now: number,
+): MachineAgentUsageRecord {
+  const expiredExhausted =
+    row.status === "exhausted" && row.reset_at !== null && row.reset_at <= now;
+  return {
+    machineId: row.machine_id,
+    agentId: row.agent_id as AgentUsageId,
+    ready: row.ready as AgentUsageReady,
+    status: expiredExhausted ? "unknown" : (row.status as AgentUsageStatus),
+    remainingPct: expiredExhausted ? null : row.remaining_pct,
+    usedTokens: row.used_tokens,
+    resetAt: expiredExhausted ? null : row.reset_at,
+    source: row.source as AgentUsageSource,
+    confidence: row.confidence as AgentUsageConfidence,
+    watching: row.watching === 1,
+    measuredAt: row.measured_at,
   };
 }
 
@@ -2392,6 +2440,7 @@ export class HubStore {
         machineId,
       );
       this.sql.exec("DELETE FROM machine_usage_marks WHERE machine_id = ?", machineId);
+      this.sql.exec("DELETE FROM machine_agent_usage WHERE machine_id = ?", machineId);
       return this.getMachine(machineId)!;
     });
   }
@@ -2741,6 +2790,166 @@ export class HubStore {
       )
       .toArray()
       .map(rowToUsageMark);
+  }
+
+  // -------------------------------------------------------------------------
+  // Local agent availability & limit signals (latest state per machine/agent)
+  // -------------------------------------------------------------------------
+
+  listMachineAgentUsage(machineId?: string, now = this.now()): MachineAgentUsageRecord[] {
+    const rows =
+      machineId !== undefined
+        ? this.sql
+            .exec<MachineAgentUsageRow>(
+              `SELECT * FROM machine_agent_usage
+                WHERE machine_id = ?
+                ORDER BY agent_id ASC`,
+              machineId,
+            )
+            .toArray()
+        : this.sql
+            .exec<MachineAgentUsageRow>(
+              `SELECT * FROM machine_agent_usage
+                ORDER BY machine_id ASC, agent_id ASC`,
+            )
+            .toArray();
+    return rows.map((row) => rowToMachineAgentUsage(row, now));
+  }
+
+  upsertMachineAgentUsage(
+    machineId: string,
+    entries: readonly AgentUsageEntry[],
+    now = this.now(),
+  ): boolean {
+    if (entries.length === 0) return false;
+    return this.tx(() => {
+      const machine = this.getMachineRow(machineId);
+      if (!machine) {
+        throw new HubError("machine_not_found", `machine ${machineId} does not exist`);
+      }
+      if (machine.state !== "active") {
+        throw new HubError("machine_revoked", `machine ${machine.name} is not active`);
+      }
+      let changed = false;
+      for (const entry of entries) {
+        const existing = this.sql
+          .exec<MachineAgentUsageRow>(
+            `SELECT * FROM machine_agent_usage WHERE machine_id = ? AND agent_id = ?`,
+            machineId,
+            entry.agent_id,
+          )
+          .toArray()[0];
+        const remainingPct =
+          entry.remaining_pct !== undefined
+            ? Math.max(0, Math.min(100, Math.trunc(entry.remaining_pct)))
+            : null;
+        const usedTokens =
+          entry.used_tokens !== undefined ? Math.max(0, Math.trunc(entry.used_tokens)) : null;
+        const resetAt =
+          entry.reset_at !== undefined ? Math.max(0, Math.trunc(entry.reset_at)) : null;
+        const watching = entry.watching ? 1 : 0;
+        const measuredAt = Math.max(0, Math.trunc(entry.measured_at || now));
+
+        if (
+          existing &&
+          existing.ready === entry.ready &&
+          existing.status === entry.status &&
+          existing.remaining_pct === remainingPct &&
+          existing.used_tokens === usedTokens &&
+          existing.reset_at === resetAt &&
+          existing.source === entry.source &&
+          existing.confidence === entry.confidence &&
+          existing.watching === watching
+        ) {
+          continue;
+        }
+
+        this.sql.exec(
+          `INSERT INTO machine_agent_usage
+             (machine_id, agent_id, ready, status, remaining_pct, used_tokens, reset_at,
+              source, confidence, watching, measured_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(machine_id, agent_id) DO UPDATE SET
+             ready = excluded.ready,
+             status = excluded.status,
+             remaining_pct = excluded.remaining_pct,
+             used_tokens = COALESCE(excluded.used_tokens, machine_agent_usage.used_tokens),
+             reset_at = excluded.reset_at,
+             source = excluded.source,
+             confidence = excluded.confidence,
+             watching = excluded.watching,
+             measured_at = excluded.measured_at`,
+          machineId,
+          entry.agent_id,
+          entry.ready,
+          entry.status,
+          remainingPct,
+          usedTokens,
+          resetAt,
+          entry.source,
+          entry.confidence,
+          watching,
+          measuredAt,
+        );
+        changed = true;
+      }
+      return changed;
+    });
+  }
+
+  resetMachineAgentUsage(
+    machineId: string,
+    agentId: string,
+    now = this.now(),
+  ): MachineAgentUsageRecord {
+    if (!AGENT_USAGE_IDS.includes(agentId as AgentUsageId)) {
+      throw new HubError("machine_agent_invalid", `unknown agent '${agentId}'`);
+    }
+    return this.tx(() => {
+      const machine = this.getMachineRow(machineId);
+      if (!machine) {
+        throw new HubError("machine_not_found", `machine ${machineId} does not exist`);
+      }
+      if (machine.state !== "active") {
+        throw new HubError("machine_revoked", `machine ${machine.name} is not active`);
+      }
+      const existing = this.sql
+        .exec<MachineAgentUsageRow>(
+          `SELECT * FROM machine_agent_usage WHERE machine_id = ? AND agent_id = ?`,
+          machineId,
+          agentId,
+        )
+        .toArray()[0];
+      const usedTokens = existing?.used_tokens ?? null;
+      this.sql.exec(
+        `INSERT INTO machine_agent_usage
+           (machine_id, agent_id, ready, status, remaining_pct, used_tokens, reset_at,
+            source, confidence, watching, measured_at)
+         VALUES (?, ?, 'yes', 'ok', NULL, ?, NULL, 'manual', 'high', 0, ?)
+         ON CONFLICT(machine_id, agent_id) DO UPDATE SET
+           ready = 'yes',
+           status = 'ok',
+           remaining_pct = NULL,
+           used_tokens = excluded.used_tokens,
+           reset_at = NULL,
+           source = 'manual',
+           confidence = 'high',
+           watching = 0,
+           measured_at = excluded.measured_at`,
+        machineId,
+        agentId,
+        usedTokens,
+        now,
+      );
+      const row = this.sql
+        .exec<MachineAgentUsageRow>(
+          `SELECT * FROM machine_agent_usage WHERE machine_id = ? AND agent_id = ?`,
+          machineId,
+          agentId,
+        )
+        .toArray()[0]!;
+      return rowToMachineAgentUsage(row, now);
+    });
   }
 
   // -------------------------------------------------------------------------

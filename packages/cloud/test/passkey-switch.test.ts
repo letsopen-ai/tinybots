@@ -429,7 +429,7 @@ describe("Require passkey setting", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(upgraded.appliedVersions).toEqual([30]);
-      expect(getSchemaVersion(sql)).toBe(31);
+      expect(getSchemaVersion(sql)).toBe(32);
       expect(
         sql.exec<{ id: string }>("SELECT id FROM passkey_events WHERE id = 'pke_old'").toArray(),
       ).toHaveLength(1);

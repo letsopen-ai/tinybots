@@ -1,4 +1,9 @@
 import type {
+  AgentUsageConfidence,
+  AgentUsageId,
+  AgentUsageReady,
+  AgentUsageSource,
+  AgentUsageStatus,
   Origin,
   Platform,
   ResultStatus,
@@ -229,6 +234,20 @@ export interface ApiScreenLeaseHolder {
   idleExpiresAt: number;
 }
 
+/** Privacy-safe per-agent availability/usage row reported for a paired computer. */
+export interface ApiMachineAgentUsage {
+  agentId: AgentUsageId;
+  ready: AgentUsageReady;
+  status: AgentUsageStatus;
+  remainingPct: number | null;
+  usedTokens: number | null;
+  resetAt: number | null;
+  source: AgentUsageSource;
+  confidence: AgentUsageConfidence;
+  watching: boolean;
+  measuredAt: number;
+}
+
 /** One machine row as returned by the authenticated machine API. */
 export interface ApiMachine {
   id: string;
@@ -244,6 +263,8 @@ export interface ApiMachine {
   nodeVersion: string | null;
   /** Absent from a Hub without remote updates. */
   update?: ApiMachineUpdate;
+  /** Latest local-agent availability signals observed by this computer (or manual reset). */
+  agentUsage?: ApiMachineAgentUsage[];
   /** True only while the Hub has heard from the authenticated socket recently. */
   online: boolean | null;
   lastSeen: number | null;

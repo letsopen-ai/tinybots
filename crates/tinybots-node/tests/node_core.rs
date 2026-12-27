@@ -2445,6 +2445,7 @@ async fn a_newer_hub_gets_the_capability_request_progress_and_refused_work() {
         &mut node.ws,
         &Frame::HubFeatures {
             remote_update: true,
+            agent_usage: None,
         },
     )
     .await;

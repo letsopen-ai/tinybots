@@ -51,9 +51,12 @@ import type {
   ApiWorkV2,
   ApiWorkWaiting,
   ArtifactKind,
+  MachineCallResult,
   Origin,
   ReplyBlock,
   WorkExecutor,
+  WorkJobState,
+  WorkLocalAgent,
   WorkMessageAuthor,
   WorkMessageMode,
   WorkSendStatus,
@@ -149,7 +152,9 @@ import {
 } from "./work/budget";
 import {
   buildLocalAgentCandidatesFromMachines,
+  extractAgentMetaFromMcpResult,
   resolveWorkExecutor,
+  selectLimitFallback,
 } from "./work/executor";
 import {
   DEFAULT_MAX_ACTIVE_WORKS,
@@ -828,6 +833,25 @@ export class BotDO extends DurableObject<Env> {
       clearFolderWaitsForRun: (runId: string) => this.#clearFolderWaitsForRun(runId),
       wakeFolderWaiters: (blockingCallId: string) => this.#wakeFolderWaiters(blockingCallId),
       getWorkTitle: (workId: string) => this.#workRow(workId)?.title ?? null,
+      onWorkAgentJobStart: (input: {
+        runId: string;
+        callId: string;
+        agentId: WorkLocalAgent;
+        machineId: string;
+        cwd: string;
+      }) => this.#onWorkAgentJobStart(input),
+      onWorkAgentJobComplete: (input: {
+        runId: string;
+        callId: string;
+        agentId: WorkLocalAgent;
+        machineId: string;
+        machineName: string;
+        result: MachineCallResult;
+        formattedText: string;
+        isError: boolean;
+      }) => this.#onWorkAgentJobComplete(input),
+      onWorkAgentJobCancel: (input: { runId: string; callId: string }) =>
+        this.#onWorkAgentJobCancel(input),
       afterAsyncDispatch: async () => {
         const raw = this.#getKv("test_after_async_dispatch_delay_ms");
         const ms = raw ? Number(raw) : NaN;
@@ -4085,7 +4109,7 @@ export class BotDO extends DurableObject<Env> {
   #insertWorkV2Event(workId: string): ApiEvent | null {
     const row = this.#workRow(workId);
     if (!row) return null;
-    const work = rowToApiWorkV2(this.botId, row);
+    const work = this.#enrichWorkV2(row);
     const json = JSON.stringify(work);
     if (this.#lastWorkV2.get(workId) === json) return null;
     if (work.finishedAt === null) this.#lastWorkV2.set(workId, json);
@@ -8859,6 +8883,7 @@ export class BotDO extends DurableObject<Env> {
           online: info?.online ?? false,
           paused: info?.paused ?? machine.paused,
           capabilities: machine.capabilities,
+          agentUsage: info?.agentUsage ?? [],
         };
       });
     const lastUsedRows = this.ctx.storage.sql
@@ -8875,6 +8900,7 @@ export class BotDO extends DurableObject<Env> {
     const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
       pinnedMachineId: bot.pinnedMachineId,
       lastUsedByMachineAgent,
+      now: this.#now(),
     });
     return resolveWorkExecutor({
       requestedExecutor,
@@ -10185,6 +10211,228 @@ export class BotDO extends DurableObject<Env> {
       .toArray()[0];
     if (!row || row.agent_id === currentExecutor) return null;
     return row.agent_id;
+  }
+
+  #onWorkAgentJobStart(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    cwd: string;
+  }): void {
+    const run = this.#runRow(input.runId);
+    if (!run?.work_id) return;
+    const now = this.#now();
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO bot_work_jobs
+         (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, NULL)`,
+      input.callId,
+      run.work_id,
+      input.runId,
+      input.agentId,
+      input.machineId,
+      input.cwd,
+      now,
+    );
+  }
+
+  #onWorkAgentJobCancel(input: { runId: string; callId: string }): void {
+    const now = this.#now();
+    this.ctx.storage.sql.exec(
+      `UPDATE bot_work_jobs
+          SET state = 'cancelled', ended_at = COALESCE(ended_at, ?)
+        WHERE call_id = ? AND state = 'running'`,
+      now,
+      input.callId,
+    );
+  }
+
+  async #onWorkAgentJobComplete(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    machineName: string;
+    result: MachineCallResult;
+    formattedText: string;
+    isError: boolean;
+  }): Promise<{ fallbackNote?: string } | null> {
+    const run = this.#runRow(input.runId);
+    if (!run?.work_id) return null;
+    const work = this.#workRow(run.work_id);
+    if (!work) return null;
+    const now = this.#now();
+    const meta = extractAgentMetaFromMcpResult(input.result.ok ? input.result.mcp : undefined);
+
+    let state: WorkJobState;
+    if (!input.result.ok && (input.result.code === "unknown" || input.result.code === "timeout")) {
+      state = "unknown";
+    } else if (input.result.ok && input.result.status === "cancelled") {
+      state = "cancelled";
+    } else if (meta?.limitHit === true) {
+      state = "limit_hit";
+    } else if (!input.isError && /^succeeded:\s*true\b/m.test(input.formattedText)) {
+      state = "done";
+    } else {
+      state = "failed";
+    }
+
+    const usedTokens = meta?.usedTokens ?? null;
+    const updated = this.ctx.storage.sql.exec(
+      `UPDATE bot_work_jobs
+          SET state = ?, used_tokens = COALESCE(?, used_tokens), ended_at = ?
+        WHERE call_id = ?`,
+      state,
+      usedTokens,
+      now,
+      input.callId,
+    );
+    if (updated.rowsWritten === 0) {
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO bot_work_jobs
+           (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+        input.callId,
+        work.id,
+        input.runId,
+        input.agentId,
+        input.machineId,
+        state,
+        usedTokens,
+        now,
+        now,
+      );
+    }
+
+    if (state !== "limit_hit") {
+      return null;
+    }
+
+    const hub = this.#hub();
+    await hub
+      .reportAgentUsageFromWork(input.machineId, [
+        {
+          agent_id: input.agentId,
+          ready: meta?.ready ?? "yes",
+          status: "exhausted",
+          ...(meta?.remainingPct !== null && meta?.remainingPct !== undefined
+            ? { remaining_pct: meta.remainingPct }
+            : {}),
+          ...(usedTokens !== null ? { used_tokens: usedTokens } : {}),
+          ...(meta?.resetAt !== null && meta?.resetAt !== undefined
+            ? { reset_at: meta.resetAt }
+            : {}),
+          source: "run_error",
+          confidence: meta?.confidence ?? "high",
+          watching: false,
+          measured_at: now,
+        },
+      ])
+      .catch(() => false);
+
+    const priorJobs = this.ctx.storage.sql
+      .exec<WorkJobRow>(
+        "SELECT * FROM bot_work_jobs WHERE work_id = ? ORDER BY started_at ASC, call_id ASC",
+        work.id,
+      )
+      .toArray();
+    const triedAgents = new Set<WorkLocalAgent>();
+    let priorSwitches = 0;
+    for (const job of priorJobs) {
+      if (
+        job.agent_id === "codex" ||
+        job.agent_id === "claude" ||
+        job.agent_id === "antigravity" ||
+        job.agent_id === "opencode" ||
+        job.agent_id === "pi"
+      ) {
+        triedAgents.add(job.agent_id);
+      }
+      if (job.state === "limit_hit" && job.call_id !== input.callId) {
+        priorSwitches += 1;
+      }
+    }
+
+    const [bot, allowedMachines, allMachineInfo] = await Promise.all([
+      hub.getBot(this.botId).catch(() => null),
+      hub.listMachinesForBot(this.botId).catch(() => []),
+      hub.listMachineInfo().catch(() => []),
+    ]);
+    const infoById = new Map(allMachineInfo.map((info) => [info.id, info]));
+    const routingMachines = allowedMachines
+      .filter((machine) => machine.state === "active")
+      .map((machine) => {
+        const info = infoById.get(machine.id);
+        return {
+          id: machine.id,
+          name: machine.name,
+          online: info?.online ?? false,
+          paused: info?.paused ?? machine.paused,
+          capabilities: machine.capabilities,
+          agentUsage: info?.agentUsage ?? [],
+        };
+      });
+    const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
+      pinnedMachineId: bot?.pinnedMachineId ?? null,
+      now,
+    });
+    const fallback = selectLimitFallback({
+      failedAgent: input.agentId,
+      machineId: input.machineId,
+      executorLocked: work.executor_locked === 1,
+      candidates,
+      triedAgents,
+      priorSwitches,
+    });
+
+    if (fallback.executor === "needs_you") {
+      return {
+        fallbackNote: `[Work limit fallback: ${input.agentId} hit its usage limit and this Work is locked to ${input.agentId}. Do not switch silently; inspect the working folder if needed and call ask_owner to ask whether to wait, switch to another agent, or stop.]`,
+      };
+    }
+
+    this.ctx.storage.sql.exec(
+      `UPDATE bot_work
+          SET executor = ?, target_machine_id = ?
+        WHERE id = ?`,
+      fallback.executor,
+      fallback.machineId ?? work.target_machine_id,
+      work.id,
+    );
+    this.#emitWorkV2(work.id);
+
+    if (fallback.executor === "cloud_pi") {
+      return {
+        fallbackNote: `[Work limit fallback: ${input.agentId} hit its usage limit on ${input.machineName} and no other local agent is available there. Inspect the working folder first for any partial edits, then finish the remaining work using your file and command tools on ${input.machineName}. Mention the switch in your final summary.]`,
+      };
+    }
+    return {
+      fallbackNote: `[Work limit fallback: ${input.agentId} hit its usage limit on ${input.machineName}. Switched executor to ${fallback.executor}. Inspect the working folder first for any partial edits, then continue the remaining task using agent_${fallback.executor} on ${input.machineName} with the original brief, what already changed, and what remains. Mention the switch in your final summary.]`,
+    };
+  }
+
+  recordWorkAgentJobStartForTests(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    cwd: string;
+  }): void {
+    this.#onWorkAgentJobStart(input);
+  }
+
+  completeWorkAgentJobForTests(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    machineName: string;
+    result: MachineCallResult;
+    formattedText: string;
+    isError: boolean;
+  }): Promise<{ fallbackNote?: string } | null> {
+    return this.#onWorkAgentJobComplete(input);
   }
 
   #enrichWorkV2(row: WorkRow): ApiWorkV2 {

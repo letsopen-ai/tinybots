@@ -1,4 +1,4 @@
-import type { Platform, ToolDescriptor, ToolKind } from "@tinybots/protocol";
+import type { ApiMachineAgentUsage, Platform, ToolDescriptor, ToolKind } from "@tinybots/protocol";
 import {
   MAX_TOOLS_PER_MACHINE,
   canonicalJson,
@@ -31,6 +31,7 @@ export interface BrokerMachine {
     agentOpencode: boolean;
     agentPi: boolean;
   };
+  agentUsage?: readonly ApiMachineAgentUsage[];
 }
 
 export interface AssembledMachineTool {

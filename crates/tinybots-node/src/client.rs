@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::agent_usage::{AgentUsageLink, AgentUsageSession, now_unix_ms};
 use crate::audit::{AuditLog, AuditRecord, argument_summary, status_label};
 use crate::dedup::{
     CacheLookup, DEFAULT_CALL_ID_TTL, DEFAULT_DEDUP_MAX_BYTES, DEFAULT_DEDUP_MAX_ENTRIES,
@@ -74,6 +75,8 @@ pub struct NodeConfig {
     pub paused: bool,
     /// Web-started updates. Absent in headless runs, which cannot update.
     pub update: Option<Arc<UpdateLink>>,
+    /// Privacy-safe local agent availability/limit signals from tinybots' own runs.
+    pub agent_usage: Option<Arc<AgentUsageLink>>,
 }
 
 impl NodeConfig {
@@ -105,6 +108,7 @@ impl NodeConfig {
             credentials_path: None,
             paused: false,
             update: None,
+            agent_usage: None,
         }
     }
 }
@@ -463,6 +467,27 @@ async fn report_changed(receiver: &mut Option<watch::Receiver<Report>>) -> Optio
     };
     receiver.changed().await.ok()?;
     Some(receiver.borrow_and_update().clone())
+}
+
+async fn agent_usage_changed(receiver: &mut Option<watch::Receiver<u64>>) -> Option<u64> {
+    let Some(receiver) = receiver else {
+        return std::future::pending().await;
+    };
+    receiver.changed().await.ok()?;
+    Some(*receiver.borrow_and_update())
+}
+
+fn send_agent_usage_if_due(
+    ctx: &NodeContext,
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    session: &mut AgentUsageSession,
+) {
+    let Some(link) = &ctx.config.agent_usage else {
+        return;
+    };
+    if let Some(frame) = link.take_due_frame(&ctx.config.machine_id, session, now_unix_ms()) {
+        let _ = out_tx.send(frame);
+    }
 }
 
 /// `update_info` when the capability is new to this connection, otherwise the
@@ -851,11 +876,14 @@ async fn run_single_session(
     let mut oldest_unanswered_ping: Option<Instant> = None;
     let mut last_ping_sent_at = Instant::now();
     let mut policy_watch_open = true;
-    // Nothing about updates is sent until the Hub says it understands it: an
-    // older Hub closes the connection on frames it does not know.
+    // Nothing about updates or agent usage is sent until the Hub says it
+    // understands them: an older Hub closes the connection on unknown frames.
     let mut hub_takes_updates = false;
+    let mut hub_takes_agent_usage = false;
     let mut report_rx = ctx.config.update.as_ref().map(|link| link.subscribe());
     let mut sent_report = Report::default();
+    let mut agent_usage_rx = ctx.config.agent_usage.as_ref().map(|link| link.subscribe());
+    let mut agent_usage_session = AgentUsageSession::default();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -914,10 +942,17 @@ async fn run_single_session(
                                 oldest_unanswered_ping = None;
                                 let _ = out_tx.send(Frame::Pong { ts });
                             }
-                            Frame::HubFeatures { remote_update } => {
+                            Frame::HubFeatures {
+                                remote_update,
+                                agent_usage,
+                            } => {
                                 hub_takes_updates = remote_update;
                                 if remote_update && let Some(link) = &ctx.config.update {
                                     send_report(ctx, &out_tx, &mut sent_report, link.report());
+                                }
+                                hub_takes_agent_usage = agent_usage.unwrap_or(false);
+                                if hub_takes_agent_usage {
+                                    send_agent_usage_if_due(ctx, &out_tx, &mut agent_usage_session);
                                 }
                             }
                             Frame::Update { id, version, .. } => {
@@ -1036,6 +1071,13 @@ async fn run_single_session(
                     }
                 }
 
+                if hub_takes_agent_usage
+                    && let Some(link) = &ctx.config.agent_usage
+                    && link.has_deferred(&agent_usage_session, now_unix_ms())
+                {
+                    send_agent_usage_if_due(ctx, &out_tx, &mut agent_usage_session);
+                }
+
                 let interval = if has_in_flight {
                     ctx.config.active_heartbeat
                 } else {
@@ -1054,6 +1096,12 @@ async fn run_single_session(
                 match changed {
                     Some(report) => send_report(ctx, &out_tx, &mut sent_report, report),
                     None => report_rx = None,
+                }
+            }
+            changed = agent_usage_changed(&mut agent_usage_rx), if hub_takes_agent_usage => {
+                match changed {
+                    Some(_) => send_agent_usage_if_due(ctx, &out_tx, &mut agent_usage_session),
+                    None => agent_usage_rx = None,
                 }
             }
             res = policy_rx.changed(), if policy_watch_open => {

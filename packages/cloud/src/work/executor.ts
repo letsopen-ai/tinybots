@@ -1,13 +1,120 @@
-import type { WorkExecutor, WorkLocalAgent, WorkSource } from "@tinybots/protocol";
+import {
+  AGENT_READY_STATES,
+  AGENT_USAGE_CONFIDENCES,
+  AGENT_USAGE_IDS,
+  AGENT_USAGE_SOURCES,
+  AGENT_USAGE_STATUSES,
+  type AgentUsageConfidence,
+  type AgentUsageId,
+  type AgentUsageReady,
+  type AgentUsageSource,
+  type AgentUsageStatus,
+  type ApiMachineAgentUsage,
+  type WorkExecutor,
+  type WorkLocalAgent,
+  type WorkSource,
+} from "@tinybots/protocol";
 
 export type AgentAllowanceStatus = "ok" | "unknown" | "low" | "exhausted";
 export type AgentReadyState = "yes" | "not_installed" | "signed_out" | "unknown";
+
+export const MAX_LIMIT_SWITCHES = 2;
+
+export interface ParsedAgentMeta {
+  agentId: AgentUsageId;
+  ready: AgentUsageReady;
+  status: AgentUsageStatus;
+  limitHit: boolean;
+  source: AgentUsageSource;
+  confidence: AgentUsageConfidence;
+  remainingPct: number | null;
+  usedTokens: number | null;
+  resetAt: number | null;
+}
+
+export function localAgentFromWireTool(wireName: string): WorkLocalAgent | null {
+  const base = wireName.includes("__")
+    ? wireName.slice(wireName.lastIndexOf("__") + 2)
+    : wireName;
+  switch (base) {
+    case "agent_codex":
+      return "codex";
+    case "agent_claude":
+      return "claude";
+    case "agent_antigravity":
+      return "antigravity";
+    case "agent_opencode":
+      return "opencode";
+    case "agent_pi":
+      return "pi";
+    default:
+      return null;
+  }
+}
+
+export function extractAgentMetaFromMcpResult(mcp: unknown): ParsedAgentMeta | null {
+  if (!mcp || typeof mcp !== "object") return null;
+  const result = (mcp as { result?: unknown }).result;
+  if (!result || typeof result !== "object") return null;
+  const raw = (result as { agentMeta?: unknown }).agentMeta;
+  if (!raw || typeof raw !== "object") return null;
+  const meta = raw as Record<string, unknown>;
+  if (
+    typeof meta.agentId !== "string" ||
+    !AGENT_USAGE_IDS.includes(meta.agentId as AgentUsageId) ||
+    typeof meta.ready !== "string" ||
+    !AGENT_READY_STATES.includes(meta.ready as AgentUsageReady) ||
+    typeof meta.status !== "string" ||
+    !AGENT_USAGE_STATUSES.includes(meta.status as AgentUsageStatus) ||
+    typeof meta.limitHit !== "boolean"
+  ) {
+    return null;
+  }
+  const source =
+    typeof meta.source === "string" && AGENT_USAGE_SOURCES.includes(meta.source as AgentUsageSource)
+      ? (meta.source as AgentUsageSource)
+      : "unknown";
+  const confidence =
+    typeof meta.confidence === "string" &&
+    AGENT_USAGE_CONFIDENCES.includes(meta.confidence as AgentUsageConfidence)
+      ? (meta.confidence as AgentUsageConfidence)
+      : "high";
+  const remainingPct =
+    typeof meta.remainingPct === "number" &&
+    Number.isFinite(meta.remainingPct) &&
+    meta.remainingPct >= 0 &&
+    meta.remainingPct <= 100
+      ? Math.trunc(meta.remainingPct)
+      : null;
+  const usedTokens =
+    typeof meta.usedTokens === "number" &&
+    Number.isFinite(meta.usedTokens) &&
+    meta.usedTokens >= 0
+      ? Math.trunc(meta.usedTokens)
+      : null;
+  const resetAt =
+    typeof meta.resetAt === "number" && Number.isFinite(meta.resetAt) && meta.resetAt >= 0
+      ? Math.trunc(meta.resetAt)
+      : null;
+  return {
+    agentId: meta.agentId as AgentUsageId,
+    ready: meta.ready as AgentUsageReady,
+    status: meta.status as AgentUsageStatus,
+    limitHit: meta.limitHit,
+    source,
+    confidence,
+    remainingPct,
+    usedTokens,
+    resetAt,
+  };
+}
 
 export interface LocalAgentCandidate {
   agentId: WorkLocalAgent;
   machineId: string;
   ready: AgentReadyState;
   status: AgentAllowanceStatus;
+  resetAt?: number | null;
   /** Timestamp this agent was last used in the target folder, if known. */
   lastUsedAtInFolder?: number | null;
 }
@@ -24,6 +131,7 @@ export interface RoutingMachineCapabilities {
     agentOpencode: boolean;
     agentPi: boolean;
   };
+  agentUsage?: readonly ApiMachineAgentUsage[];
 }
 
 export interface ResolvedWorkExecutor {
@@ -45,10 +153,79 @@ const CAPABILITY_AGENT_ENTRIES: readonly {
   { key: "agentPi", agentId: "pi" },
 ];
 
+function effectiveAgentUsage(
+  usage: ApiMachineAgentUsage | undefined,
+  now: number,
+): { ready: AgentReadyState; status: AgentAllowanceStatus; resetAt: number | null; remainingPct: number | null } {
+  if (!usage) {
+    return { ready: "yes", status: "unknown", resetAt: null, remainingPct: null };
+  }
+  const expiredExhausted =
+    usage.status === "exhausted" && usage.resetAt !== null && usage.resetAt <= now;
+  return {
+    ready: usage.ready,
+    status: expiredExhausted ? "unknown" : usage.status,
+    resetAt: expiredExhausted ? null : usage.resetAt,
+    remainingPct: expiredExhausted ? null : usage.remainingPct,
+  };
+}
+
+function formatUtcClock(epochMs: number): string {
+  const date = new Date(epochMs);
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mm = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm} UTC`;
+}
+
+/**
+ * Formats a compact coarse agent availability line for a computer's runtime
+ * context note ONLY when at least one enabled agent is `low`, `exhausted`,
+ * `signed_out`, or `not_installed`. Returns `null` when all enabled agents are
+ * `ok` or `unknown` (zero prompt bloat).
+ */
+export function formatCoarseAgentStatusLine(
+  machine: Pick<RoutingMachineCapabilities, "capabilities" | "agentUsage">,
+  now = Date.now(),
+): string | null {
+  const usageByAgent = new Map(
+    (machine.agentUsage ?? []).map((entry) => [entry.agentId, entry] as const),
+  );
+  const enabledAgents = CAPABILITY_AGENT_ENTRIES.filter(
+    (entry) => machine.capabilities[entry.key],
+  );
+  if (enabledAgents.length === 0) return null;
+
+  let hasNotable = false;
+  const parts: string[] = [];
+  for (const entry of enabledAgents) {
+    const eff = effectiveAgentUsage(usageByAgent.get(entry.agentId), now);
+    if (eff.ready === "signed_out") {
+      hasNotable = true;
+      parts.push(`${entry.agentId} signed out`);
+    } else if (eff.ready === "not_installed") {
+      hasNotable = true;
+      parts.push(`${entry.agentId} not installed`);
+    } else if (eff.status === "exhausted") {
+      hasNotable = true;
+      const until = eff.resetAt !== null ? ` until ${formatUtcClock(eff.resetAt)}` : "";
+      parts.push(`${entry.agentId} out${until}`);
+    } else if (eff.status === "low") {
+      hasNotable = true;
+      const pct = eff.remainingPct !== null ? ` ~${eff.remainingPct}%` : "";
+      const until = eff.resetAt !== null ? `, resets ${formatUtcClock(eff.resetAt)}` : "";
+      parts.push(`${entry.agentId} low${pct}${until}`);
+    } else if (eff.status === "ok") {
+      parts.push(`${entry.agentId} ok`);
+    }
+  }
+  if (!hasNotable || parts.length === 0) return null;
+  return parts.join(" · ");
+}
+
 /**
  * Builds flat local-agent routing candidates from currently known online,
- * unpaused machines allowed for a bot. Uses `status: "unknown"` until PR 7
- * adds real `machine_agent_usage` tracking; no Codex allowance probing.
+ * unpaused machines allowed for a bot, incorporating latest `machine_agent_usage`
+ * signals (treating expired `resetAt` as `"unknown"`).
  */
 export function buildLocalAgentCandidatesFromMachines(
   machines: readonly RoutingMachineCapabilities[],
@@ -56,8 +233,10 @@ export function buildLocalAgentCandidatesFromMachines(
     pinnedMachineId?: string | null;
     /** Keyed by `${machineId}:${agentId}` -> latest job start timestamp. */
     lastUsedByMachineAgent?: ReadonlyMap<string, number>;
+    now?: number;
   } = {},
 ): LocalAgentCandidate[] {
+  const now = options.now ?? Date.now();
   const eligible = machines.filter((machine) => machine.online && !machine.paused);
   const ordered = [...eligible].sort((a, b) => {
     const aPinned = options.pinnedMachineId && a.id === options.pinnedMachineId ? 0 : 1;
@@ -68,14 +247,19 @@ export function buildLocalAgentCandidatesFromMachines(
 
   const candidates: LocalAgentCandidate[] = [];
   for (const machine of ordered) {
+    const usageByAgent = new Map(
+      (machine.agentUsage ?? []).map((entry) => [entry.agentId, entry] as const),
+    );
     for (const entry of CAPABILITY_AGENT_ENTRIES) {
       if (!machine.capabilities[entry.key]) continue;
+      const eff = effectiveAgentUsage(usageByAgent.get(entry.agentId), now);
       const lastUsed = options.lastUsedByMachineAgent?.get(`${machine.id}:${entry.agentId}`) ?? null;
       candidates.push({
         agentId: entry.agentId,
         machineId: machine.id,
-        ready: "yes",
-        status: "unknown",
+        ready: eff.ready,
+        status: eff.status,
+        resetAt: eff.resetAt,
         lastUsedAtInFolder: lastUsed,
       });
     }
@@ -222,12 +406,24 @@ export function selectLimitFallback(input: {
   candidates: readonly LocalAgentCandidate[];
   triedAgents: ReadonlySet<WorkLocalAgent>;
   preferredOrder?: readonly WorkLocalAgent[];
+  /** Number of switches already performed in this Work (capped at `maxSwitches`, default 2). */
+  priorSwitches?: number;
+  maxSwitches?: number;
 }): LocalAgentSelection {
   if (input.executorLocked) {
     return {
       executor: "needs_you",
       machineId: input.machineId,
       note: `${input.failedAgent} hit its limit and executor is locked.`,
+    };
+  }
+  const maxSwitches = input.maxSwitches ?? MAX_LIMIT_SWITCHES;
+  if ((input.priorSwitches ?? 0) >= maxSwitches) {
+    return {
+      executor: "cloud_pi",
+      machineId: null,
+      switchedFrom: input.failedAgent,
+      note: `${input.failedAgent} hit its limit after ${maxSwitches} local agent switches; falling back to cloud Pi.`,
     };
   }
   const excluded = new Set<WorkLocalAgent>(input.triedAgents);
@@ -320,7 +516,20 @@ export function resolveWorkExecutor(input: {
   const chosen = input.candidates.find(
     (c) => c.agentId === selection.executor && c.machineId === selection.machineId,
   );
+  const skippedExhausted = input.candidates
+    .filter(
+      (c) =>
+        c.machineId === selection.machineId &&
+        c.agentId !== selection.executor &&
+        c.status === "exhausted",
+    )
+    .map((c) =>
+      c.resetAt !== null && c.resetAt !== undefined
+        ? `${c.agentId} is out until ${formatUtcClock(c.resetAt)}`
+        : `${c.agentId} is out`,
+    );
   const statusNote = chosen ? `allowance ${chosen.status}` : "allowance unknown";
+  const skippedNote = skippedExhausted.length > 0 ? `; ${skippedExhausted.join(", ")}` : "";
   const recentNote =
     chosen?.lastUsedAtInFolder !== null && chosen?.lastUsedAtInFolder !== undefined
       ? "; last used in folder"
@@ -330,6 +539,6 @@ export function resolveWorkExecutor(input: {
     machineId: selection.machineId,
     machineName,
     locked: false,
-    why: `Selected ${selection.executor}${targetLabel} (${statusNote}${recentNote}).`,
+    why: `Selected ${selection.executor}${targetLabel} (${statusNote}${skippedNote}${recentNote}).`,
   };
 }

@@ -9,6 +9,7 @@ import {
   API_APP_EVENT_TYPES,
   API_EVENT_STREAM_PING,
   API_EVENT_STREAM_PONG,
+  type AgentUsageId,
   type ApiAppEvent,
   type ApiAppStreamSync,
   type ApiFormSubmitRequest,
@@ -341,6 +342,7 @@ export interface LiveTransport {
   renameMachine(machineId: string, name: string): Promise<MachineResponse>;
   deleteMachine(machineId: string): Promise<MachineDeleteResponse>;
   updateMachine(machineId: string, version: string): Promise<MachineResponse>;
+  resetMachineAgentUsage?(machineId: string, agentId: AgentUsageId): Promise<MachineResponse>;
   getMemories(botId: string): Promise<{ memories: ApiMemory[] }>;
   getConnectors(): Promise<{ connectors: ApiConnector[] }>;
   createConnector(
@@ -992,6 +994,15 @@ export class LiveClient implements LiveTransport {
       method: "POST",
       body: this.jsonBody({ version }),
     });
+  }
+
+  resetMachineAgentUsage(machineId: string, agentId: AgentUsageId): Promise<MachineResponse> {
+    return this.request(
+      `/api/machines/${encodeURIComponent(machineId)}/agents/${encodeURIComponent(agentId)}/reset`,
+      {
+        method: "POST",
+      },
+    );
   }
 
   deleteMachine(machineId: string): Promise<MachineDeleteResponse> {
