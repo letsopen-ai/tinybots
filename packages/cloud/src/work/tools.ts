@@ -181,7 +181,7 @@ export function createWorkTools(deps: WorkToolDeps): Record<AnyWorkToolName, Too
   const startWork = defineTool({
     name: "start_work",
     description:
-      "Start a background Work in its own thread so this chat stays responsive. Returns immediately with { work_id, state } without waiting for completion.",
+      "Start a background Work in its own thread so this chat stays responsive. Use for heavy, multi-step, coding-agent, or screen-control work — do not delegate quick 1-step lookups. Returns immediately with { work_id, state, executor, why } without waiting for completion.",
     replay: "safe",
     parameters: obj({
       title: str({ description: "Short clear title for the Work (1-120 chars)." }),

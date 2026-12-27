@@ -212,8 +212,29 @@ export function formatWorkInitialPrompt(input: {
   brief: string;
   ownerMessageText?: string | null;
   guidance?: readonly Pick<WorkMessageRow, "author" | "text" | "mode">[];
+  executor?: WorkExecutor;
+  executorLocked?: boolean;
+  targetMachineName?: string | null;
 }): string {
   const parts = [`[Work: ${input.title}]`, input.brief.trim()];
+  if (input.executor && input.executor !== "auto") {
+    const onMachine = input.targetMachineName ? ` on ${input.targetMachineName}` : "";
+    if (input.executor === "cloud_pi") {
+      parts.push(
+        input.executorLocked
+          ? "[Executor routing: cloud_pi (locked — complete with cloud and computer tools without delegating to a local agent)]"
+          : "[Executor routing: cloud_pi (no online local agent was available when started)]",
+      );
+    } else if (input.executorLocked) {
+      parts.push(
+        `[Executor routing: ${input.executor}${onMachine} (locked — use agent_${input.executor}; never silently swap to another local agent; if unavailable or limit-hit, call ask_owner)]`,
+      );
+    } else {
+      parts.push(
+        `[Executor routing: ${input.executor}${onMachine} (auto — prefer agent_${input.executor} for heavy folder/code work; if it hits a limit, inspect the workspace and switch to another available local agent on the same computer or cloud tools)]`,
+      );
+    }
+  }
   if (input.ownerMessageText && input.ownerMessageText.trim().length > 0) {
     parts.push(`[Original owner message]\n${input.ownerMessageText.trim()}`);
   }
@@ -229,6 +250,23 @@ export function formatWorkInitialPrompt(input: {
     }
   }
   return parts.join("\n\n");
+}
+
+/**
+ * Formats a compact live Work list for main-chat runtime context notes so main
+ * chat can answer status questions, steer the right Work, and avoid duplicates.
+ * Returns empty string when there are 0 Works (no bloat).
+ */
+export function formatLiveWorksContext(
+  works: readonly Pick<WorkRow, "id" | "title" | "state" | "needs" | "executor">[],
+): string {
+  if (works.length === 0) return "";
+  const lines = works.map((work) => {
+    const stateLabel = work.needs ? `${work.state} (${work.needs})` : work.state;
+    const title = work.title.replace(/\s+/g, " ").trim().slice(0, 80);
+    return `- ${work.id}: ${title} [${stateLabel}; executor=${work.executor}]`;
+  });
+  return ["Works for this bot (active and recent):", ...lines].join("\n");
 }
 
 /**

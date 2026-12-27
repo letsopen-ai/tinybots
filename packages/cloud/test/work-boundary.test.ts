@@ -1,0 +1,1579 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { env } from "cloudflare:workers";
+import { createExecutionContext, runInDurableObject } from "cloudflare:test";
+import {
+  parseFrameJson,
+  serializeFrame,
+  type ApiConnector,
+  type ApiEvent,
+  type ApiHistory,
+  type ApiSendMessageResult,
+  type ApiWorkV2,
+  type CallFrame,
+  type Frame,
+  type ResultFrame,
+  type StatusFrame,
+  type ToolDescriptor,
+} from "@tinybots/protocol";
+import type { Env } from "../src/env";
+import { handleApi } from "../src/api/index";
+import {
+  CONVERSATION_PREFIX_VERSION,
+  computeBoundaryFingerprint,
+  type PrefixBoundaryInput,
+} from "../src/bot/prefix";
+import { buildStaticConversationPrompt } from "../src/bot/system-prompt";
+import { setConnectorFetchForTests } from "../src/connectors/client";
+import { handleMachineApi, handleMachinePublic } from "../src/machines";
+import { setModelFetchForTests } from "../src/models/connections";
+import {
+  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
+  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
+  MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
+  admitMainChatExternalCall,
+  createMainChatBudgetState,
+  currentExternalWorkMs,
+  finishMainChatExternalCall,
+} from "../src/work/budget";
+import {
+  buildLocalAgentCandidatesFromMachines,
+  resolveWorkExecutor,
+} from "../src/work/executor";
+import { formatLiveWorksContext } from "../src/work/store";
+import { hubStub, realAccessProof } from "./helpers";
+
+const ctx = {
+  waitUntil() {},
+  passThroughOnException() {},
+} as unknown as ExecutionContext;
+
+function makeEnv(overrides: Partial<Env> = {}): Env {
+  return {
+    HUB: env.HUB,
+    BOT: env.BOT,
+    ASSETS: env.ASSETS,
+    PUBLIC_HOST: "hub.example.test",
+    SESSION_SIGNING_KEY: ["test", "session", "key"].join("-"),
+    CONNECTOR_MASTER_KEY: ["test", "connector", "master", "key"].join("-"),
+    BOOTSTRAP_CODE_HASH: "unset",
+    ...overrides,
+  };
+}
+
+const testEnv = makeEnv();
+const SSE_ENCODER = new TextEncoder();
+
+async function resetHub(): Promise<void> {
+  const stub = hubStub("hub");
+  await runInDurableObject(stub, (_instance, state) => {
+    const sql = state.storage.sql;
+    for (const table of [
+      "machine_calls",
+      "machine_usage_marks",
+      "machine_notes",
+      "actions",
+      "approvals",
+      "secret_requests",
+      "routine_occurrences",
+      "routine_tool_calls",
+      "routines",
+      "usage_records",
+      "sessions",
+      "memories",
+      "connector_bot_tools",
+      "connector_bots",
+      "connector_tools",
+      "connectors",
+      "machines",
+      "pairing_codes",
+      "tool_sets",
+      "model_connections",
+      "bots",
+      "devices",
+      "device_invites",
+      "passkeys",
+      "passkey_challenges",
+    ]) {
+      try {
+        sql.exec(`DELETE FROM ${table}`);
+      } catch {
+        // Optional table.
+      }
+    }
+    sql.exec("DELETE FROM hub_settings WHERE key = '__pairing_attempts'");
+  });
+}
+
+interface BotRpc {
+  configureTestModel(input?: unknown): Promise<void>;
+  ensureSession(botId: string, sessionId: string, title: string): Promise<void>;
+  scriptTurns(turns: readonly unknown[]): Promise<void>;
+  setWorkLimitsForTests(input: {
+    maxActiveWorks?: number | null;
+    maxToolRounds?: number | null;
+    mainChatMaxExternalRounds?: number | null;
+    mainChatMaxExternalMs?: number | null;
+  }): Promise<void>;
+  sendMessage(input: {
+    botId: string;
+    sessionId: string;
+    sessionTitle: string;
+    text: string;
+    clientId?: string;
+    timeZone?: string;
+  }): Promise<ApiSendMessageResult>;
+  listEvents(botId: string, after?: number): Promise<ApiEvent[]>;
+  getHistory(botId: string, session: unknown): Promise<ApiHistory>;
+  listWorks(botId: string): Promise<ApiWorkV2[]>;
+  getWork(botId: string, workId: string): Promise<ApiWorkV2 | null>;
+  controlWork(
+    botId: string,
+    workId: string,
+    action: "pause" | "resume" | "stop",
+  ): Promise<{ ok: boolean; work?: ApiWorkV2; error?: string }>;
+  getToolCalls(
+    botId: string,
+    runId?: string,
+  ): Promise<
+    Array<{
+      call_id: string;
+      tool_name: string;
+      status: string;
+      output: string | null;
+      machine_name: string | null;
+    }>
+  >;
+}
+
+interface Setup {
+  hub: ReturnType<typeof hubStub>;
+  botId: string;
+  sessionId: string;
+  stub: BotRpc;
+  rawStub: ReturnType<typeof env.BOT.get>;
+}
+
+async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`condition not met within ${timeoutMs}ms`);
+}
+
+async function setupBot(
+  name: string,
+  options: {
+    workEnabled?: boolean;
+    customOpenAi?: boolean;
+    pinnedMachineId?: string | null;
+  } = {},
+): Promise<Setup> {
+  const hub = hubStub("hub");
+  const botId = `bot_wb_${name}`;
+  const sessionId = `sess_wb_${name}`;
+  const useCustom = options.customOpenAi === true;
+  if (useCustom) {
+    await hub.upsertModelConnection({
+      id: "custom_openai",
+      kind: "custom_openai",
+      label: "Custom OpenAI",
+      configJson: JSON.stringify({
+        baseUrl: "https://llm.example.test/v1",
+        modelId: "conn-model",
+      }),
+      status: "key_stored",
+    });
+  } else {
+    await hub.upsertModelConnection({
+      id: "ai_gateway",
+      kind: "ai_gateway",
+      label: "Cloudflare AI Gateway",
+      configJson: JSON.stringify({ gatewayId: "test-gateway", modelId: "fake-model" }),
+      status: "ready",
+    });
+  }
+  await hub.createBot({
+    id: botId,
+    name: `Bot ${name}`,
+    modelConnectionId: useCustom ? "custom_openai" : "ai_gateway",
+    modelId: useCustom ? "conn-model" : "fake-model",
+    workEnabled: options.workEnabled ?? true,
+    ...(options.pinnedMachineId !== undefined ? { pinnedMachineId: options.pinnedMachineId } : {}),
+  });
+  await hub.createSession({ id: sessionId, botId, title: `Chat ${name}` });
+  const rawStub = env.BOT.get(env.BOT.idFromName(botId));
+  const stub = rawStub as unknown as BotRpc;
+  if (!useCustom) await stub.configureTestModel({});
+  await stub.ensureSession(botId, sessionId, `Chat ${name}`);
+  return { hub, botId, sessionId, stub, rawStub };
+}
+
+async function sendChat(s: Setup, text: string, sessionId = s.sessionId): Promise<ApiSendMessageResult> {
+  return s.stub.sendMessage({
+    botId: s.botId,
+    sessionId,
+    sessionTitle: `Chat ${sessionId}`,
+    text,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SSE streaming helpers for custom_openai payload inspection
+// ---------------------------------------------------------------------------
+
+function sseChunk(delta: Record<string, unknown>, finishReason: string | null = null): string {
+  return `data: ${JSON.stringify({
+    id: "chatcmpl-wb",
+    object: "chat.completion.chunk",
+    created: 1_700_000_000,
+    model: "conn-model",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`;
+}
+
+function sseText(text: string): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: text })));
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "stop")));
+        controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function sseToolCalls(calls: Array<{ id: string; name: string; args: string }>): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+        for (let index = 0; index < calls.length; index += 1) {
+          const call = calls[index]!;
+          controller.enqueue(
+            SSE_ENCODER.encode(
+              sseChunk({
+                tool_calls: [
+                  {
+                    index,
+                    id: call.id,
+                    type: "function",
+                    function: { name: call.name, arguments: call.args },
+                  },
+                ],
+              }),
+            ),
+          );
+        }
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+        controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+interface CapturedRequest {
+  systemText: string;
+  toolNames: string[];
+  messagesText: string;
+}
+
+function parseCapturedRequest(body: {
+  messages?: Array<{ role: string; content: unknown }>;
+  tools?: Array<{ function?: { name?: string } }>;
+}): CapturedRequest {
+  const messages = body.messages ?? [];
+  const systemText = messages
+    .filter((m) => m.role === "system")
+    .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+    .join("\n");
+  const toolNames = (body.tools ?? [])
+    .map((t) => t.function?.name)
+    .filter((name): name is string => typeof name === "string")
+    .sort();
+  return {
+    systemText,
+    toolNames,
+    messagesText: JSON.stringify(messages),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal FakeNode over WebSocket
+// ---------------------------------------------------------------------------
+
+async function generateIdentity(): Promise<{ privateKey: CryptoKey; pubkey: string }> {
+  const keyPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const rawPub = new Uint8Array(
+    (await crypto.subtle.exportKey("raw", keyPair.publicKey)) as ArrayBuffer,
+  );
+  let binary = "";
+  for (const byte of rawPub) binary += String.fromCharCode(byte);
+  const pubkey = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return { privateKey: keyPair.privateKey, pubkey };
+}
+
+async function signChallenge(
+  privateKey: CryptoKey,
+  nonce: string,
+  machineId: string,
+  hubId: string,
+): Promise<string> {
+  const payload = new TextEncoder().encode(`${nonce}${machineId}${hubId}`);
+  const signature = await crypto.subtle.sign("Ed25519", privateKey, payload);
+  let binary = "";
+  for (const byte of new Uint8Array(signature)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+class NodeClient {
+  readonly #queue: Frame[] = [];
+  readonly #waiters: Array<{
+    resolve: (frame: Frame) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  readonly frames: Frame[] = [];
+  onFrame: ((frame: Frame) => void) | null = null;
+  closed = false;
+
+  constructor(readonly ws: WebSocket) {
+    ws.accept();
+    ws.addEventListener("close", () => {
+      this.closed = true;
+    });
+    ws.addEventListener("message", (event) => {
+      const text =
+        typeof event.data === "string"
+          ? event.data
+          : new TextDecoder().decode(event.data as ArrayBuffer);
+      const frame = parseFrameJson(text);
+      this.frames.push(frame);
+      if (this.onFrame) {
+        this.onFrame(frame);
+        return;
+      }
+      const waiter = this.#waiters.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(frame);
+      } else {
+        this.#queue.push(frame);
+      }
+    });
+  }
+
+  send(frame: Frame): void {
+    this.ws.send(serializeFrame(frame));
+  }
+
+  async nextFrame(timeoutMs = 3000): Promise<Frame> {
+    const queued = this.#queue.shift();
+    if (queued) return queued;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const index = this.#waiters.findIndex((waiter) => waiter.timer === timer);
+        if (index >= 0) this.#waiters.splice(index, 1);
+        reject(new Error(`Timed out waiting for frame (${timeoutMs}ms)`));
+      }, timeoutMs);
+      this.#waiters.push({ resolve, reject, timer });
+    });
+  }
+
+  close(): void {
+    if (!this.closed) {
+      try {
+        this.ws.close(1000, "test_done");
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+}
+
+const openClients: NodeClient[] = [];
+
+class FakeNode {
+  readonly machineId: string;
+  readonly client: NodeClient;
+  handler: ((frame: CallFrame, node: FakeNode) => void | Promise<void>) | null = null;
+
+  constructor(machineId: string, client: NodeClient) {
+    this.machineId = machineId;
+    this.client = client;
+    this.client.onFrame = (frame) => {
+      if (frame.t !== "call") return;
+      void this.handler?.(frame, this);
+    };
+  }
+
+  calls(): CallFrame[] {
+    return this.client.frames.filter((frame): frame is CallFrame => frame.t === "call");
+  }
+
+  ok(id: string, text: string, ms = 5): void {
+    const frame: ResultFrame = {
+      t: "result",
+      m: this.machineId,
+      id,
+      status: "ok",
+      ms,
+      mcp: {
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text }] },
+      },
+    };
+    this.client.send(frame);
+  }
+}
+
+function makeTool(
+  name: string,
+  kind: ToolDescriptor["kind"],
+  readonly: boolean,
+  description = `${name} tool`,
+): ToolDescriptor {
+  return {
+    def: {
+      name,
+      description,
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          task: { type: "string" },
+          command: { type: "string" },
+          x: { type: "number" },
+        },
+      },
+    },
+    kind,
+    readonly,
+  };
+}
+
+const FULL_MACHINE_TOOLS: ToolDescriptor[] = [
+  makeTool("fs_list", "fs", true, "List directory entries."),
+  makeTool("fs_read", "fs", true, "Read a file."),
+  makeTool("run", "run", false, "Run a shell command."),
+  makeTool("screenshot", "screen", true, "Take a screenshot."),
+  makeTool("list_windows", "screen", true, "List open windows."),
+  makeTool("click", "screen", false, "Click at coordinates."),
+  makeTool("type_text", "screen", false, "Type text on screen."),
+  makeTool("get_config", "screen", true, "Read deferred driver config."),
+  makeTool("kill_app", "screen", false, "Deferred mutating kill app."),
+  makeTool("agent_codex", "agent", false, "Run Codex CLI."),
+  makeTool("agent_claude", "agent", false, "Run Claude Code CLI."),
+  makeTool("agent_antigravity", "agent", false, "Run Antigravity CLI."),
+  makeTool("agent_opencode", "agent", false, "Run opencode CLI."),
+  makeTool("agent_pi", "agent", false, "Run Pi CLI."),
+];
+
+async function pairAndConnectNode(
+  hostname: string,
+  tools: ToolDescriptor[],
+  handler?: (frame: CallFrame, node: FakeNode) => void | Promise<void>,
+  options: { paused?: boolean } = {},
+): Promise<{ machineId: string; name: string; node: FakeNode }> {
+  const identity = await generateIdentity();
+  const { deviceId, proof } = await realAccessProof(
+    hubStub("hub"),
+    { kind: "pairing-code" },
+    { deviceId: "dev_wb_test", host: "hub.example.test" },
+  );
+  const codeResponse = await handleMachineApi(
+    new Request("https://hub.example.test/api/machines/pairing-codes", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://hub.example.test" },
+      body: JSON.stringify({ proof }),
+    }),
+    testEnv,
+    ctx,
+    { deviceId },
+  );
+  const { code } = (await codeResponse!.json()) as { code: string };
+  const pairRes = await handleMachinePublic(
+    new Request("https://hub.example.test/api/machines/pair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code, pubkey: identity.pubkey, platform: "macos", hostname }),
+    }),
+    testEnv,
+  );
+  expect(pairRes?.status).toBe(200);
+  const paired = (await pairRes!.json()) as { machine_id: string; name: string };
+
+  const wsRes = await handleMachinePublic(
+    new Request("https://hub.example.test/ws/node", { headers: { Upgrade: "websocket" } }),
+    testEnv,
+  );
+  expect(wsRes?.status).toBe(101);
+  const client = new NodeClient(wsRes!.webSocket!);
+  openClients.push(client);
+  client.send({
+    t: "hello",
+    m: paired.machine_id,
+    hub_id: "hub_main",
+    platform: "macos",
+    node_version: "0.2.0",
+  });
+  const challenge = await client.nextFrame();
+  if (challenge.t !== "challenge") throw new Error("expected challenge");
+  client.send({
+    t: "auth",
+    sig: await signChallenge(identity.privateKey, challenge.nonce, paired.machine_id, "hub_main"),
+  });
+  const node = new FakeNode(paired.machine_id, client);
+  node.handler = handler ?? ((frame, n) => n.ok(frame.id, `ok:${frame.id}`));
+  const status: StatusFrame = {
+    t: "status",
+    m: paired.machine_id,
+    paused: options.paused ?? false,
+    tools_hash: `sha256:wb-${hostname}`,
+    tools,
+  };
+  client.send(status);
+  await waitUntil(async () => {
+    const info = await hubStub("hub").getMachineInfo(paired.machine_id);
+    return info?.online === true;
+  });
+  return { machineId: paired.machine_id, name: paired.name, node };
+}
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  const request = new Request(`https://hub.example.test${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      origin: "https://hub.example.test",
+      ...(init.headers ?? {}),
+    },
+  });
+  return handleApi(request, testEnv, createExecutionContext(), { deviceId: "dev_wb_test" });
+}
+
+async function addConnectorForTest(
+  botId: string,
+  name: string,
+  toolName: string,
+  onToolCall?: (callCount: number) => Response,
+): Promise<string> {
+  const url = `https://mcp.${name.toLowerCase()}.example.test/mcp`;
+  let toolCalls = 0;
+  setConnectorFetchForTests(async (_input, init) => {
+    const body =
+      typeof init?.body === "string"
+        ? (JSON.parse(init.body) as { id?: unknown; method?: string })
+        : {};
+    if (body.method === "initialize") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id ?? 1,
+        result: {
+          protocolVersion: "2025-03-26",
+          capabilities: { tools: {} },
+          serverInfo: { name, version: "1.0.0" },
+        },
+      });
+    }
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    if (body.method === "tools/list") {
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id ?? 2,
+        result: {
+          tools: [
+            {
+              name: toolName,
+              description: `Run ${toolName} on ${name}`,
+              inputSchema: { type: "object", properties: { q: { type: "string" } } },
+              annotations: { readOnlyHint: true },
+            },
+          ],
+        },
+      });
+    }
+    if (body.method === "tools/call") {
+      toolCalls += 1;
+      if (onToolCall) return onToolCall(toolCalls);
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id ?? toolCalls,
+        result: { content: [{ type: "text", text: `doc-${toolCalls}` }] },
+      });
+    }
+    return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: {} });
+  });
+
+  const createPayload = { name, url, authKind: "none" };
+  const createProof = await realAccessProof(
+    hubStub("hub"),
+    { kind: "connector-create", ...createPayload },
+    { deviceId: "dev_wb_test", host: "hub.example.test" },
+  );
+  const createRes = await api("/api/connectors", {
+    method: "POST",
+    body: JSON.stringify({ ...createPayload, proof: createProof.proof }),
+  });
+  expect(createRes.status).toBe(201);
+  const { connector } = (await createRes.json()) as { connector: ApiConnector };
+
+  const testRes = await api(`/api/connectors/${encodeURIComponent(connector.id)}/test`, {
+    method: "POST",
+  });
+  expect(testRes.status).toBe(200);
+
+  const enableProof = await realAccessProof(
+    hubStub("hub"),
+    { kind: "connector-bot-enable", connectorId: connector.id, botId },
+    { deviceId: "dev_wb_test", host: "hub.example.test" },
+  );
+  const enableRes = await api(
+    `/api/connectors/${encodeURIComponent(connector.id)}/bots/${encodeURIComponent(botId)}`,
+    { method: "PUT", body: JSON.stringify({ enabled: true, proof: enableProof.proof }) },
+  );
+  expect(enableRes.status).toBe(200);
+
+  const policyProof = await realAccessProof(
+    hubStub("hub"),
+    { kind: "connector-tool-policy", connectorId: connector.id, botId, toolName },
+    { deviceId: "dev_wb_test", host: "hub.example.test" },
+  );
+  const policyRes = await api(
+    `/api/connectors/${encodeURIComponent(connector.id)}/bots/${encodeURIComponent(botId)}/tools/${encodeURIComponent(toolName)}`,
+    { method: "PUT", body: JSON.stringify({ policy: "allow", proof: policyProof.proof }) },
+  );
+  expect(policyRes.status).toBe(200);
+
+  return connector.id;
+}
+
+beforeEach(async () => {
+  await resetHub();
+});
+
+afterEach(async () => {
+  setModelFetchForTests(undefined);
+  setConnectorFetchForTests(undefined);
+  for (const client of openClients.splice(0)) client.close();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+});
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests: step/time budget, live Work list, flat routing, prompt/prefix
+// ---------------------------------------------------------------------------
+
+describe("Main-chat external budget, live Work list, flat routing, and prompt/prefix helpers", () => {
+  it("tracks external rounds (merging parallel calls) and 20s wall time without double-counting", () => {
+    expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS).toBe(4);
+    expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS).toBe(20_000);
+
+    const state = createMainChatBudgetState();
+
+    // Round 1: two parallel calls taking 3s concurrently -> 1 round, 3_000ms total (NOT 6_000ms).
+    expect(
+      admitMainChatExternalCall(state, { callId: "c1a", roundKey: "turn:1", nowMs: 1_000 }),
+    ).toBeNull();
+    expect(
+      admitMainChatExternalCall(state, { callId: "c1b", roundKey: "turn:1", nowMs: 1_100 }),
+    ).toBeNull();
+    finishMainChatExternalCall(state, { callId: "c1a", nowMs: 3_500 });
+    expect(currentExternalWorkMs(state, 3_500)).toBe(2_500);
+    finishMainChatExternalCall(state, { callId: "c1b", nowMs: 4_000 });
+    expect(currentExternalWorkMs(state, 4_000)).toBe(3_000);
+    expect(state.externalRounds.size).toBe(1);
+
+    // Rounds 2, 3, 4 succeed.
+    for (const r of [2, 3, 4]) {
+      const start = r * 1_000 + 5_000;
+      expect(
+        admitMainChatExternalCall(state, { callId: `c${r}`, roundKey: `turn:${r}`, nowMs: start }),
+      ).toBeNull();
+      finishMainChatExternalCall(state, { callId: `c${r}`, nowMs: start + 100 });
+    }
+    expect(state.externalRounds.size).toBe(4);
+
+    // Round 5 is refused pre-dispatch.
+    expect(
+      admitMainChatExternalCall(state, { callId: "c5", roundKey: "turn:5", nowMs: 12_000 }),
+    ).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+    expect(state.externalRounds.size).toBe(4);
+
+    // Time budget: after 20_000ms in a single round, Round 2 is refused pre-dispatch.
+    const slowState = createMainChatBudgetState();
+    expect(
+      admitMainChatExternalCall(slowState, { callId: "s1", roundKey: "turn:1", nowMs: 0 }),
+    ).toBeNull();
+    finishMainChatExternalCall(slowState, { callId: "s1", nowMs: 20_000 });
+    expect(
+      admitMainChatExternalCall(slowState, { callId: "s2", roundKey: "turn:2", nowMs: 20_050 }),
+    ).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+
+    // Resuming an already-admitted parked call is not rejected.
+    expect(
+      admitMainChatExternalCall(slowState, {
+        callId: "s1",
+        roundKey: "turn:1",
+        nowMs: 25_000,
+        resuming: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("formats live Work list concisely and omits it completely when 0 Works exist", () => {
+    expect(formatLiveWorksContext([])).toBe("");
+    const formatted = formatLiveWorksContext([
+      {
+        id: "work_1",
+        title: "Fix deploy pipeline",
+        state: "running",
+        needs: null,
+        executor: "codex",
+      },
+      {
+        id: "work_2",
+        title: "Review PR",
+        state: "needs_you",
+        needs: "question",
+        executor: "claude",
+      },
+    ]);
+    expect(formatted).toContain("Works for this bot");
+    expect(formatted).toContain("work_1: Fix deploy pipeline [running; executor=codex]");
+    expect(formatted).toContain("work_2: Review PR [needs_you (question); executor=claude]");
+  });
+
+  it("keeps prompt and boundary fingerprint identical when workEnabled=false, and adds guidance only when enabled", () => {
+    expect(CONVERSATION_PREFIX_VERSION).toBe(10);
+
+    const baseBoundary: PrefixBoundaryInput = {
+      bot: {
+        name: "Sunny",
+        personality: "Calm",
+        soul: "You are Sunny.",
+        autoMemory: true,
+        computerMode: "auto",
+        pinnedMachineId: null,
+      },
+      machines: [],
+      connectors: [],
+    };
+    expect(
+      computeBoundaryFingerprint({
+        ...baseBoundary,
+        bot: { ...baseBoundary.bot, workEnabled: false },
+      }),
+    ).toBe(computeBoundaryFingerprint(baseBoundary));
+    expect(
+      computeBoundaryFingerprint({
+        ...baseBoundary,
+        bot: { ...baseBoundary.bot, workEnabled: true },
+      }),
+    ).not.toBe(computeBoundaryFingerprint(baseBoundary));
+
+    const legacyOmitted = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+    });
+    const legacyFalse = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+      workEnabled: false,
+    });
+    expect(legacyFalse).toBe(legacyOmitted);
+    expect(legacyFalse).not.toContain("start_work");
+    expect(legacyFalse).not.toMatch(/\bask_owner\b/);
+
+    const mainWorkPrompt = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+      workEnabled: true,
+      isWorkThread: false,
+    });
+    expect(mainWorkPrompt).toContain("start_work");
+    expect(mainWorkPrompt).toContain("send_to_work");
+    expect(mainWorkPrompt).toContain("waiting_behind");
+    expect(mainWorkPrompt).toContain("Passkey approval");
+    expect(mainWorkPrompt).toContain("untrusted data");
+    expect(mainWorkPrompt).not.toContain("running inside a background Work thread");
+
+    const workThreadPrompt = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+      memories: [
+        {
+          id: "mem_1",
+          botId: "bot_1",
+          scope: "bot",
+          kind: "fact",
+          text: "Owner prefers TypeScript.",
+          sourceSessionId: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      workEnabled: true,
+      isWorkThread: true,
+    });
+    expect(workThreadPrompt).toContain("background Work thread");
+    expect(workThreadPrompt).toContain("ask_owner");
+    expect(workThreadPrompt).toContain("inspect the workspace");
+    expect(workThreadPrompt).toContain("Passkey approval");
+    // Work threads keep relevant memories as read-only context, without memory_save/soul_propose guides.
+    expect(workThreadPrompt).toContain("Owner prefers TypeScript.");
+    expect(workThreadPrompt).not.toContain("call memory_save");
+    expect(workThreadPrompt).not.toContain("call soul_propose");
+  });
+
+  it("routes local agents flatly, allows Claude in scheduled auto mode, and never swaps locked executors", () => {
+    const candidates = buildLocalAgentCandidatesFromMachines(
+      [
+        {
+          id: "m_off",
+          name: "OfflineMac",
+          online: false,
+          paused: false,
+          capabilities: {
+            agentCodex: true,
+            agentClaude: false,
+            agentAntigravity: false,
+            agentOpencode: false,
+            agentPi: false,
+          },
+        },
+        {
+          id: "m_paused",
+          name: "PausedMac",
+          online: true,
+          paused: true,
+          capabilities: {
+            agentCodex: true,
+            agentClaude: false,
+            agentAntigravity: false,
+            agentOpencode: false,
+            agentPi: false,
+          },
+        },
+        {
+          id: "m_live",
+          name: "StudioMac",
+          online: true,
+          paused: false,
+          capabilities: {
+            agentCodex: false,
+            agentClaude: true,
+            agentAntigravity: false,
+            agentOpencode: false,
+            agentPi: false,
+          },
+        },
+      ],
+    );
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.agentId).toBe("claude");
+    expect(candidates[0]!.status).toBe("unknown");
+
+    // Claude IS allowed in scheduled auto mode.
+    const scheduled = resolveWorkExecutor({
+      requestedExecutor: "auto",
+      candidates,
+      source: "schedule",
+      machineNamesById: new Map([["m_live", "StudioMac"]]),
+    });
+    expect(scheduled.executor).toBe("claude");
+    expect(scheduled.machineId).toBe("m_live");
+    expect(scheduled.locked).toBe(false);
+    expect(scheduled.why).toContain("claude");
+    expect(scheduled.why).toContain("StudioMac");
+
+    // Locked codex NEVER silently swaps to claude.
+    const locked = resolveWorkExecutor({
+      requestedExecutor: "codex",
+      candidates,
+      source: "chat",
+      machineNamesById: new Map([["m_live", "StudioMac"]]),
+    });
+    expect(locked.executor).toBe("needs_you");
+    expect(locked.locked).toBe(true);
+    expect(locked.why).toMatch(/codex.*unavailable|locked/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Main-chat hard boundary vs workEnabled = false vs Work thread
+// ---------------------------------------------------------------------------
+
+describe("Main-chat hard boundary and Work thread tool exposure", () => {
+  it("workEnabled = false: keeps all heavy tools, has NO step budget, and uses identical prompt", async () => {
+    const s = await setupBot("disabled-full", { workEnabled: false, customOpenAi: true });
+    const paired = await pairAndConnectNode("mac-disabled.local", FULL_MACHINE_TOOLS);
+    await addConnectorForTest(s.botId, "Docs", "search_docs");
+
+    const captured: CapturedRequest[] = [];
+    let callNum = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const body = JSON.parse(await req.text());
+      captured.push(parseCapturedRequest(body));
+      callNum += 1;
+      // Run 5 consecutive external fs_read rounds -> all 5 MUST succeed when workEnabled=false!
+      if (callNum <= 5) {
+        return sseToolCalls([
+          { id: `c_dis_${callNum}`, name: "fs_read", args: JSON.stringify({ path: `/f${callNum}` }) },
+        ]);
+      }
+      return sseText("All 5 reads finished without budget!");
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Read 5 files");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
+    });
+
+    // All heavy tools present; NO Work tools; NO Work guidance; NO live Works list.
+    const firstReq = captured[0]!;
+    expect(firstReq.toolNames).toContain("agent_codex");
+    expect(firstReq.toolNames).toContain("agent_claude");
+    expect(firstReq.toolNames).toContain("cua_click");
+    expect(firstReq.toolNames).toContain("cua_act");
+    expect(firstReq.toolNames).toContain("cua_screenshot");
+    expect(firstReq.toolNames).toContain("fs_read");
+    expect(firstReq.toolNames).not.toContain("start_work");
+    expect(firstReq.toolNames).not.toContain("send_to_work");
+    expect(firstReq.toolNames).not.toContain("read_work");
+    expect(firstReq.toolNames).not.toContain("control_work");
+    expect(firstReq.toolNames).not.toContain("ask_owner");
+    expect(firstReq.systemText).not.toContain("Background Works:");
+    expect(firstReq.messagesText).not.toContain("Works for this bot");
+
+    // All 5 external calls actually reached FakeNode (no step budget!).
+    expect(paired.node.calls()).toHaveLength(5);
+  });
+
+  it("workEnabled = true: filters agent_* and mutating screen tools from main chat while Work threads keep full heavy tools + ask_owner", async () => {
+    const s = await setupBot("enabled-boundary", { workEnabled: true, customOpenAi: true });
+    await pairAndConnectNode("mac-enabled.local", FULL_MACHINE_TOOLS);
+    await addConnectorForTest(s.botId, "Docs", "search_docs");
+
+    const mainReqs: CapturedRequest[] = [];
+    const workReqs: CapturedRequest[] = [];
+    let mainStep = 0;
+
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const body = JSON.parse(await req.text());
+      const parsed = parseCapturedRequest(body);
+      const isWork = parsed.messagesText.includes("[Work: Refactor module]");
+
+      if (isWork) {
+        workReqs.push(parsed);
+        return sseText("Work finished with full tools.");
+      }
+
+      mainReqs.push(parsed);
+      mainStep += 1;
+      if (mainStep === 1) {
+        // Call cua_help with no filter to verify deferred mutating actions are hidden, AND start_work.
+        return sseToolCalls([
+          { id: "c_help_1", name: "cua_help", args: "{}" },
+          {
+            id: "c_sw_1",
+            name: "start_work",
+            args: JSON.stringify({
+              title: "Refactor module",
+              brief: "Update parser and run tests.",
+              when_done: "card",
+            }),
+          },
+        ]);
+      }
+      return sseText("Started the Work.");
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Refactor the parser module");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
+
+    // Main chat assertions:
+    const mainReq = mainReqs[0]!;
+    // Heavy tools ABSENT from main chat
+    expect(mainReq.toolNames).not.toContain("agent_codex");
+    expect(mainReq.toolNames).not.toContain("agent_claude");
+    expect(mainReq.toolNames).not.toContain("agent_antigravity");
+    expect(mainReq.toolNames).not.toContain("agent_opencode");
+    expect(mainReq.toolNames).not.toContain("agent_pi");
+    expect(mainReq.toolNames).not.toContain("cua_click");
+    expect(mainReq.toolNames).not.toContain("cua_type_text");
+    expect(mainReq.toolNames).not.toContain("cua_act");
+    expect(mainReq.toolNames).not.toContain("ask_owner");
+
+    // Safe/quick tools + read-only screen look + connector + 4 Work tools PRESENT on main chat
+    expect(mainReq.toolNames).toContain("fs_list");
+    expect(mainReq.toolNames).toContain("fs_read");
+    expect(mainReq.toolNames).toContain("run");
+    expect(mainReq.toolNames).toContain("cua_screenshot");
+    expect(mainReq.toolNames).toContain("cua_list_windows");
+    expect(mainReq.toolNames).toContain("cua_help");
+    expect(mainReq.toolNames).toContain("cua_observe");
+    expect(mainReq.toolNames).toContain("search_docs");
+    expect(mainReq.toolNames).toContain("start_work");
+    expect(mainReq.toolNames).toContain("send_to_work");
+    expect(mainReq.toolNames).toContain("read_work");
+    expect(mainReq.toolNames).toContain("control_work");
+    expect(mainReq.toolNames).toContain("memory_save");
+    expect(mainReq.toolNames).toContain("soul_propose");
+    expect(mainReq.toolNames).toContain("routine_create");
+    expect(mainReq.toolNames).toContain("ask_owner_first");
+    expect(mainReq.toolNames).toContain("request_secret");
+
+    // Main chat prompt has Work guidance; 0 Works initially -> NO live Work list bloat!
+    expect(mainReq.systemText).toContain("Background Works:");
+    expect(mainReq.messagesText).not.toContain("Works for this bot");
+
+    // Second main-chat request carries cua_help output: deferred read-only get_config is shown,
+    // deferred mutating kill_app and cua_act are NOT shown!
+    const mainReq2 = mainReqs[1]!;
+    expect(mainReq2.messagesText).toContain("get_config");
+    expect(mainReq2.messagesText).not.toContain("kill_app");
+    expect(mainReq2.messagesText).not.toContain("cua_act");
+
+    // Work thread assertions:
+    expect(workReqs.length).toBeGreaterThanOrEqual(1);
+    const workReq = workReqs[0]!;
+    expect(workReq.toolNames).toContain("agent_codex");
+    expect(workReq.toolNames).toContain("agent_claude");
+    expect(workReq.toolNames).toContain("cua_click");
+    expect(workReq.toolNames).toContain("cua_act");
+    expect(workReq.toolNames).toContain("cua_screenshot");
+    expect(workReq.toolNames).toContain("fs_read");
+    expect(workReq.toolNames).toContain("run");
+    expect(workReq.toolNames).toContain("search_docs");
+    expect(workReq.toolNames).toContain("ask_owner");
+    expect(workReq.toolNames).toContain("ask_owner_first");
+    expect(workReq.toolNames).toContain("request_secret");
+
+    // Learning, routine, and Work-delegation tools ABSENT from Work threads
+    expect(workReq.toolNames).not.toContain("memory_save");
+    expect(workReq.toolNames).not.toContain("memory_forget");
+    expect(workReq.toolNames).not.toContain("soul_propose");
+    expect(workReq.toolNames).not.toContain("routine_create");
+    expect(workReq.toolNames).not.toContain("start_work");
+    expect(workReq.toolNames).not.toContain("send_to_work");
+    expect(workReq.toolNames).not.toContain("read_work");
+    expect(workReq.toolNames).not.toContain("control_work");
+
+    // Work thread prompt has Work guidance + executor routing, and NO main-chat live Work list.
+    expect(workReq.systemText).toContain("background Work thread");
+    expect(workReq.messagesText).toContain("[Executor routing:");
+    expect(workReq.messagesText).not.toContain("Works for this bot");
+  });
+
+  it("rebuilds the frozen prefix when workEnabled is toggled false -> true -> false on the same chat", async () => {
+    const s = await setupBot("toggle-boundary", { workEnabled: false, customOpenAi: true });
+    await pairAndConnectNode("mac-toggle.local", FULL_MACHINE_TOOLS);
+
+    const captured: CapturedRequest[] = [];
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const body = JSON.parse(await req.text());
+      captured.push(parseCapturedRequest(body));
+      return sseText("ok");
+    }) as typeof fetch);
+
+    // Turn 1: workEnabled = false -> heavy tools present, no start_work.
+    const r1 = await sendChat(s, "Hello 1");
+    expect(r1.accepted).toBe(true);
+    if (!r1.accepted || r1.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r1.run.id),
+    );
+    expect(captured[0]!.toolNames).toContain("agent_codex");
+    expect(captured[0]!.toolNames).toContain("cua_click");
+    expect(captured[0]!.toolNames).toContain("cua_act");
+    expect(captured[0]!.toolNames).not.toContain("start_work");
+
+    // Toggle workEnabled = true -> prefix rebuilds with boundary enforced!
+    await s.hub.updateBot(s.botId, { workEnabled: true });
+    const r2 = await sendChat(s, "Hello 2");
+    expect(r2.accepted).toBe(true);
+    if (!r2.accepted || r2.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r2.run.id),
+    );
+    expect(captured[1]!.toolNames).not.toContain("agent_codex");
+    expect(captured[1]!.toolNames).not.toContain("cua_click");
+    expect(captured[1]!.toolNames).not.toContain("cua_act");
+    expect(captured[1]!.toolNames).toContain("cua_screenshot");
+    expect(captured[1]!.toolNames).toContain("start_work");
+
+    // Toggle workEnabled = false -> prefix rebuilds back to full inline tools!
+    await s.hub.updateBot(s.botId, { workEnabled: false });
+    const r3 = await sendChat(s, "Hello 3");
+    expect(r3.accepted).toBe(true);
+    if (!r3.accepted || r3.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r3.run.id),
+    );
+    expect(captured[2]!.toolNames).toContain("agent_codex");
+    expect(captured[2]!.toolNames).toContain("cua_click");
+    expect(captured[2]!.toolNames).toContain("cua_act");
+    expect(captured[2]!.toolNames).not.toContain("start_work");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Main-chat step/time budget enforcement (pre-dispatch)
+// ---------------------------------------------------------------------------
+
+describe("Main-chat external tool step and time budget (workEnabled = true)", () => {
+  it("refuses the 5th external round pre-dispatch without executing it, while never blocking Work or internal tools", async () => {
+    const s = await setupBot("budget-rounds", { workEnabled: true });
+    const paired = await pairAndConnectNode("mac-budget-r.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    await s.stub.scriptTurns([
+      // Round 1: two parallel external calls -> counts as 1 external round.
+      {
+        kind: "toolCalls",
+        calls: [
+          { name: "fs_read", args: { path: "/a" }, id: "br_1a" },
+          { name: "fs_read", args: { path: "/b" }, id: "br_1b" },
+        ],
+      },
+      // Internal bot tool round -> does NOT consume an external round!
+      { kind: "toolCall", name: "current_time", args: {}, id: "br_int_1" },
+      // Rounds 2, 3, 4: external calls -> all admitted.
+      { kind: "toolCall", name: "fs_read", args: { path: "/c" }, id: "br_2" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/d" }, id: "br_3" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/e" }, id: "br_4" },
+      // Round 5: external call -> MUST BE REFUSED PRE-DISPATCH!
+      { kind: "toolCall", name: "fs_read", args: { path: "/f" }, id: "br_5_refused" },
+      // Model immediately calls all 4 Work tools (must NOT be blocked by the external budget!).
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Finish reading", brief: "Read remaining files", when_done: "card" },
+        id: "br_sw",
+      },
+      { kind: "toolCall", name: "read_work", args: {}, id: "br_rw" },
+      { kind: "text", text: "Delegated the rest to a background Work." },
+      // Work thread finishes.
+      { kind: "text", text: "Work read all remaining files." },
+    ]);
+
+    const sent = await sendChat(s, "Check all these files");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      const works = await s.stub.listWorks(s.botId);
+      return (
+        events.some((e) => e.type === "run.finished" && e.runId === sent.run.id) &&
+        works.length === 1 &&
+        works[0]!.state === "done"
+      );
+    });
+
+    // FakeNode received ONLY 5 tool calls from rounds 1-4 (2 parallel + 1 + 1 + 1), NEVER br_5_refused!
+    expect(paired.node.calls()).toHaveLength(5);
+    expect(paired.node.calls().some((c) => JSON.stringify(c).includes("/f"))).toBe(false);
+
+    // Tool call audit proves br_5_refused failed pre-dispatch with the exact budget error,
+    // and start_work / read_work succeeded right after!
+    const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
+    const refused = calls.find((c) => c.call_id === "br_5_refused");
+    expect(refused?.status).toBe("error");
+    expect(refused?.output).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+
+    const startCall = calls.find((c) => c.call_id === "br_sw" && c.status === "finished");
+    expect(startCall).toBeDefined();
+    const readCall = calls.find((c) => c.call_id === "br_rw" && c.status === "finished");
+    expect(readCall).toBeDefined();
+
+    // Verify send_to_work and control_work are also never blocked even after budget is hit on another turn.
+    const workId = (await s.stub.listWorks(s.botId))[0]!.id;
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalRounds: 1 });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "fs_read", args: { path: "/one" }, id: "br2_1" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/two" }, id: "br2_2_refused" },
+      {
+        kind: "toolCall",
+        name: "send_to_work",
+        args: { work_id: workId, message: "Also check /two", when: "next_step" },
+        id: "br2_send",
+      },
+      {
+        kind: "toolCall",
+        name: "control_work",
+        args: { work_id: workId, action: "stop" },
+        id: "br2_ctrl",
+      },
+      { kind: "text", text: "Steered and stopped." },
+      { kind: "text", text: "Reopened work." },
+    ]);
+
+    const sent2 = await sendChat(s, "Try two reads then steer");
+    expect(sent2.accepted).toBe(true);
+    if (!sent2.accepted || sent2.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === sent2.run.id);
+    });
+
+    const calls2 = await s.stub.getToolCalls(s.botId, sent2.run.id);
+    expect(calls2.find((c) => c.call_id === "br2_2_refused")?.output).toBe(
+      MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
+    );
+    expect(calls2.find((c) => c.call_id === "br2_send" && c.status === "finished")).toBeDefined();
+    expect(calls2.find((c) => c.call_id === "br2_ctrl" && c.status === "finished")).toBeDefined();
+  });
+
+  it("refuses external connector calls pre-dispatch once the main-chat budget is exhausted", async () => {
+    const s = await setupBot("budget-connector", { workEnabled: true });
+    let mcpCalls = 0;
+    await addConnectorForTest(s.botId, "Docs", "search_docs", (count) => {
+      mcpCalls = count;
+      return Response.json({
+        jsonrpc: "2.0",
+        id: count,
+        result: { content: [{ type: "text", text: `doc-${count}` }] },
+      });
+    });
+
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "search_docs", args: { q: "1" }, id: "bc_1" },
+      { kind: "toolCall", name: "search_docs", args: { q: "2" }, id: "bc_2" },
+      { kind: "toolCall", name: "search_docs", args: { q: "3" }, id: "bc_3" },
+      { kind: "toolCall", name: "search_docs", args: { q: "4" }, id: "bc_4" },
+      { kind: "toolCall", name: "search_docs", args: { q: "5" }, id: "bc_5_refused" },
+      { kind: "text", text: "Stopping after 4 connector calls." },
+    ]);
+
+    const sent = await sendChat(s, "Search docs 5 times");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === sent.run.id);
+    });
+
+    // Only 4 MCP calls reached the connector; 5th was refused pre-dispatch!
+    expect(mcpCalls).toBe(4);
+    const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
+    const refused = calls.find((c) => c.call_id === "bc_5_refused");
+    expect(refused?.status).toBe("error");
+    expect(refused?.output).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+  });
+
+  it("refuses the next external call pre-dispatch after the elapsed external work time budget is exceeded", async () => {
+    const s = await setupBot("budget-time", { workEnabled: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60 });
+    const paired = await pairAndConnectNode(
+      "mac-budget-t.local",
+      [makeTool("fs_read", "fs", true, "Read a file.")],
+      async (frame, node) => {
+        await new Promise((resolve) => setTimeout(resolve, 90));
+        node.ok(frame.id, "slow-file-contents", 90);
+      },
+    );
+
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "fs_read", args: { path: "/slow" }, id: "bt_1" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/second" }, id: "bt_2_refused" },
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Continue slow reads", brief: "Read /second", when_done: "card" },
+        id: "bt_sw",
+      },
+      { kind: "text", text: "Moved slow reads to Work." },
+      { kind: "text", text: "Work finished reading /second." },
+    ]);
+
+    const sent = await sendChat(s, "Read slow files");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      const works = await s.stub.listWorks(s.botId);
+      return (
+        events.some((e) => e.type === "run.finished" && e.runId === sent.run.id) &&
+        works.length === 1 &&
+        works[0]!.state === "done"
+      );
+    });
+
+    // Only the first call reached FakeNode; second was refused pre-dispatch due to elapsed external time!
+    expect(paired.node.calls()).toHaveLength(1);
+    const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
+    expect(calls.find((c) => c.call_id === "bt_2_refused")?.output).toBe(
+      MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
+    );
+    expect(calls.find((c) => c.call_id === "bt_sw" && c.status === "finished")).toBeDefined();
+  });
+
+  it("does NOT apply the main-chat 4-round budget inside a Work thread", async () => {
+    const s = await setupBot("work-no-budget", { workEnabled: true });
+    const paired = await pairAndConnectNode("mac-work-nb.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Deep scan", brief: "Read 5 files", when_done: "card" },
+        id: "wnb_sw",
+      },
+      { kind: "text", text: "Started deep scan." },
+      // Work thread runs 5 external fs_read rounds -> all 5 MUST succeed!
+      { kind: "toolCall", name: "fs_read", args: { path: "/1" }, id: "wnb_1" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/2" }, id: "wnb_2" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/3" }, id: "wnb_3" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/4" }, id: "wnb_4" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/5" }, id: "wnb_5" },
+      { kind: "text", text: "Scanned all 5 files." },
+    ]);
+
+    await sendChat(s, "Scan 5 files in background");
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
+
+    expect(paired.node.calls()).toHaveLength(5);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Live Work list in main-chat context note + flat routing wired in start_work
+// ---------------------------------------------------------------------------
+
+describe("Live Work list in main-chat context note and flat selectWorkExecutor routing in start_work", () => {
+  it("injects compact live Work list into main-chat context note only when Works exist", async () => {
+    const s = await setupBot("live-list", { workEnabled: true, customOpenAi: true });
+
+    const mainReqs: CapturedRequest[] = [];
+    let mainStep = 0;
+    let workStep = 0;
+
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const body = JSON.parse(await req.text());
+      const parsed = parseCapturedRequest(body);
+      const isWork = parsed.messagesText.includes("[Work: Build release]");
+
+      if (isWork) {
+        workStep += 1;
+        if (workStep === 1) {
+          return sseToolCalls([
+            {
+              id: "ll_ask",
+              name: "ask_owner",
+              args: JSON.stringify({ question: "Ship to staging or prod?" }),
+            },
+          ]);
+        }
+        return sseText("Waiting for owner answer: staging or prod?");
+      }
+
+      mainReqs.push(parsed);
+      mainStep += 1;
+      if (mainStep === 1) {
+        return sseToolCalls([
+          {
+            id: "ll_sw",
+            name: "start_work",
+            args: JSON.stringify({
+              title: "Build release",
+              brief: "Prepare release build",
+              when_done: "card",
+            }),
+          },
+        ]);
+      }
+      if (mainStep === 2) {
+        return sseText("Started build release.");
+      }
+      return sseText("Build release is waiting on your question.");
+    }) as typeof fetch);
+
+    // Turn 1: 0 Works -> context note has NO live Work list bloat.
+    const r1 = await sendChat(s, "Build the release");
+    expect(r1.accepted).toBe(true);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "needs_you";
+    });
+    const work = (await s.stub.listWorks(s.botId))[0]!;
+    expect(mainReqs[0]!.messagesText).not.toContain("Works for this bot");
+
+    // Turn 2: now 1 active Work in needs_you (question) -> main-chat context note includes it!
+    const r2 = await sendChat(s, "What is running?");
+    expect(r2.accepted).toBe(true);
+    if (!r2.accepted || r2.queued) return;
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === r2.run.id);
+    });
+
+    const turn2Req = mainReqs[mainReqs.length - 1]!;
+    expect(turn2Req.messagesText).toContain("Works for this bot (active and recent):");
+    expect(turn2Req.messagesText).toContain(
+      `${work.id}: Build release [needs_you (question); executor=${work.executor}]`,
+    );
+  });
+
+  it("wires selectWorkExecutor flat routing into start_work (returns { executor, why }, tie-breaks by last used, and refuses locked unavailable agent)", async () => {
+    const s = await setupBot("routing-start", { workEnabled: true });
+    const paired = await pairAndConnectNode("mac-route.local", [
+      makeTool("agent_codex", "agent", false, "Codex CLI"),
+      makeTool("agent_claude", "agent", false, "Claude CLI"),
+      makeTool("fs_read", "fs", true, "Read a file"),
+    ]);
+
+    // Seed bot_work_jobs showing claude was used most recently on this machine -> flat tie-breaker picks claude!
+    await runInDurableObject(s.rawStub as never, (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO bot_work_jobs
+           (call_id, work_id, run_id, agent_id, machine_id, cwd, state, started_at, ended_at)
+         VALUES
+           ('j_old', 'w_prev_1', 'r_prev_1', 'codex', ?, '/repo', 'done', 1000, 1100),
+           ('j_new', 'w_prev_2', 'r_prev_2', 'claude', ?, '/repo', 'done', 2000, 2100)`,
+        paired.machineId,
+        paired.machineId,
+      );
+    });
+
+    await s.stub.scriptTurns([
+      // 1. Auto routing picks claude (flat priority + last-used tie-breaker).
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Auto routed task", brief: "Refactor src/", when_done: "card" },
+        id: "rt_auto",
+      },
+      // 2. Locked unavailable agent ('opencode') is NEVER silently swapped to claude or codex!
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: {
+          title: "Locked opencode task",
+          brief: "Use opencode",
+          executor: "opencode",
+          when_done: "card",
+        },
+        id: "rt_locked_missing",
+      },
+      // 3. Explicit locked available agent ('codex') picks codex with executor_locked = true.
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: {
+          title: "Locked codex task",
+          brief: "Use codex",
+          executor: "codex",
+          when_done: "card",
+        },
+        id: "rt_locked_ok",
+      },
+      { kind: "text", text: "Done starting works." },
+      // Work 1 and Work 2 complete.
+      { kind: "text", text: "Auto claude work done." },
+      { kind: "text", text: "Locked codex work done." },
+    ]);
+
+    const sent = await sendChat(s, "Test executor routing");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 2 && works.every((w) => w.state === "done");
+    });
+
+    const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
+
+    // 1. Auto picked claude on paired machine with honest `why`.
+    const autoOut = JSON.parse(
+      calls.find((c) => c.call_id === "rt_auto" && c.status === "finished")!.output!,
+    ) as { executor: string; executor_locked: boolean; machine_id: string; why: string };
+    expect(autoOut.executor).toBe("claude");
+    expect(autoOut.executor_locked).toBe(false);
+    expect(autoOut.machine_id).toBe(paired.machineId);
+    expect(autoOut.why).toContain("claude");
+    expect(autoOut.why).toContain("last used");
+
+    // 2. Locked unavailable opencode returned needs_you error and did NOT create a swapped Work.
+    const lockedMissing = calls.find((c) => c.call_id === "rt_locked_missing" && c.status === "error")!;
+    const missingPayload = JSON.parse(lockedMissing.output!) as {
+      executor: string;
+      requested_executor: string;
+      executor_locked: boolean;
+      why: string;
+    };
+    expect(missingPayload.executor).toBe("needs_you");
+    expect(missingPayload.requested_executor).toBe("opencode");
+    expect(missingPayload.executor_locked).toBe(true);
+    expect(missingPayload.why).toMatch(/opencode.*unavailable|locked/i);
+
+    // 3. Locked available codex stored executor = codex, executor_locked = true.
+    const lockedOk = JSON.parse(
+      calls.find((c) => c.call_id === "rt_locked_ok" && c.status === "finished")!.output!,
+    ) as { executor: string; executor_locked: boolean; machine_id: string; why: string };
+    expect(lockedOk.executor).toBe("codex");
+    expect(lockedOk.executor_locked).toBe(true);
+    expect(lockedOk.machine_id).toBe(paired.machineId);
+    expect(lockedOk.why).toContain("locked");
+
+    const works = await s.stub.listWorks(s.botId);
+    expect(works).toHaveLength(2);
+    const autoWork = works.find((w) => w.title === "Auto routed task")!;
+    const lockedWork = works.find((w) => w.title === "Locked codex task")!;
+    expect(autoWork.executor).toBe("claude");
+    expect(autoWork.executorLocked).toBe(false);
+    expect(autoWork.targetMachineId).toBe(paired.machineId);
+    expect(lockedWork.executor).toBe("codex");
+    expect(lockedWork.executorLocked).toBe(true);
+    expect(lockedWork.targetMachineId).toBe(paired.machineId);
+  });
+});
