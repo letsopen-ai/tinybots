@@ -46,8 +46,11 @@ import type {
   ApiPushSubscription,
   ApiProviderModelCatalog,
   ApiPushTestResult,
+  ApiQueuedMessage,
   ApiRunRoutineResult,
   ApiRoutine,
+  ApiSendMessageResult,
+  ApiSendMode,
   ApiSendResult,
   ApiSession,
   ApiUpdateRoutineRequest,
@@ -220,7 +223,21 @@ export interface LiveTransport {
   sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string },
+    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+  ): Promise<ApiSendMessageResult>;
+  removeQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }>;
+  clearQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }>;
+  dispatchQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
   ): Promise<ApiSendResult>;
   setSessionPresence(
     botId: string,
@@ -596,11 +613,44 @@ export class LiveClient implements LiveTransport {
   sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string },
-  ): Promise<ApiSendResult> {
+    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+  ): Promise<ApiSendMessageResult> {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: this.jsonBody(body) },
+      [400, 409],
+    );
+  }
+
+  removeQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  clearQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue`,
+      { method: "DELETE" },
+    );
+  }
+
+  dispatchQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<ApiSendResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(id)}/interrupt`,
+      { method: "POST" },
       [400, 409],
     );
   }

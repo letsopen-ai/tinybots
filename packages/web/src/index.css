@@ -7135,3 +7135,209 @@ header .botText {
 :where([data-scheme="dark"]) .mBotCard.is-open {
   box-shadow: inset 0 0 0 1.5px var(--bot-accent, var(--accent));
 }
+
+/* Working composer: Queue (Enter) + Interrupt pills, and queued message tray. */
+#composer.working {
+  border-radius: 28px;
+  padding: 8px 10px 8px 20px;
+}
+.composerActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  align-self: flex-end;
+}
+.composerAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 750;
+  line-height: 1;
+  white-space: nowrap;
+}
+.composerQueue {
+  background: var(--accent);
+  color: var(--on-accent, var(--ink));
+}
+.composerInterrupt {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.queuedTray {
+  margin-bottom: 10px;
+  padding: 8px 10px 9px;
+  border-radius: 18px;
+  background: var(--frost);
+  border: 1px solid var(--line);
+}
+.queuedTrayHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+.queuedTrayTitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.queuedPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--tint);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.01em;
+}
+.queuedPill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.queuedPausedLabel {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--secondary);
+}
+.queuedClear {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--secondary);
+}
+.queuedClear:hover:not(:disabled) {
+  background: var(--paper);
+  color: var(--ink);
+}
+.queuedList {
+  list-style: none;
+  margin: 7px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 152px;
+  overflow-y: auto;
+}
+.queuedItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 12px;
+  border-radius: 13px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+.queuedText {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 550;
+  line-height: 1.38;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.queuedItemActions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.queuedSendNow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.queuedRemove {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: var(--frost);
+  color: var(--secondary);
+}
+.queuedRemove:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+:where([data-scheme="dark"]) .queuedPill {
+  color: var(--ink);
+}
+:where([data-scheme="dark"]) .queuedItem {
+  background: var(--paper);
+  border-color: var(--line);
+}
+:where([data-scheme="dark"]) .queuedRemove {
+  background: var(--chat-user-surface);
+  color: var(--secondary);
+}
+
+@media (max-width: 560px) {
+  #composer.working {
+    flex-wrap: wrap;
+    border-radius: 22px;
+    padding: 8px 10px 8px 16px;
+    gap: 6px;
+  }
+  #composer.working #message {
+    flex: 1 0 100%;
+    padding: 5px 0 2px;
+  }
+  #composer.working .composerActions {
+    margin-left: auto;
+    width: auto;
+  }
+  #composer.working .composerAction {
+    height: 36px;
+    padding: 0 13px;
+    font-size: 13px;
+  }
+  .queuedTray {
+    margin-bottom: 8px;
+    padding: 7px 8px 8px;
+    border-radius: 16px;
+  }
+  .queuedItem {
+    padding: 7px 7px 7px 10px;
+    gap: 6px;
+  }
+  .queuedSendNow {
+    height: 30px;
+    padding: 0 10px;
+  }
+  .queuedRemove {
+    width: 30px;
+    height: 30px;
+  }
+}

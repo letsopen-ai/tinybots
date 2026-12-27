@@ -32,8 +32,10 @@ import type {
   ApiApproval,
   ApiApprovalDecision,
   ApiInboxCallDetails,
+  ApiQueuedMessage,
   ApiRun,
   ApiSecretRequest,
+  ApiSendMode,
   ApiUsageDailyLimit,
   ApiUsagePrices,
   ApiWorkItem,
@@ -194,6 +196,7 @@ function isActiveRunStatus(status: string): boolean {
 export const DEFAULT_CHAT_MAX_TURNS = 50;
 /** How many chats of one bot may have a run in flight at once. */
 export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
+export const MAX_QUEUED_MESSAGES_PER_SESSION = 20;
 export const DEFAULT_ROUTINE_MAX_TURNS = 20;
 export const DEFAULT_ROUTINE_RUN_TOKENS = 250_000;
 export const DEFAULT_ROUTINE_RUN_USD = 2;
@@ -307,6 +310,15 @@ interface MessageRow extends Record<string, SqlStorageValue> {
   via: string | null;
   interaction_json: string | null;
   run_id: string | null;
+  created_at: number;
+}
+
+interface QueuedMessageRow extends Record<string, SqlStorageValue> {
+  seq: number;
+  id: string;
+  session_id: string;
+  text: string;
+  timezone: string;
   created_at: number;
 }
 
@@ -621,6 +633,7 @@ export class BotDO extends DurableObject<Env> {
   readonly #runArtifacts = new RunArtifactCache();
   readonly #runTokens = new Map<string, string>();
   readonly #loops = new Map<string, Promise<void>>();
+  readonly #sessionLoops = new Map<string, Promise<void>>();
   readonly #runFailures = new Map<string, string>();
   readonly #providerErrors = new Map<string, ProviderErrorDetails>();
   readonly #providerSessionByRun = new Map<string, string>();
@@ -1073,6 +1086,16 @@ export class BotDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_messages_session
         ON bot_messages (session_id, created_at ASC, id ASC);
+      CREATE TABLE IF NOT EXISTS bot_queued_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_queued_messages_session
+        ON bot_queued_messages (session_id, seq ASC);
       CREATE TABLE IF NOT EXISTS bot_runs (
         id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
@@ -1886,6 +1909,7 @@ export class BotDO extends DurableObject<Env> {
       sessionId,
     );
     this.ctx.storage.sql.exec("DELETE FROM bot_messages WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec("DELETE FROM bot_queued_messages WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_sessions WHERE hub_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_session_prefix WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_viewers WHERE session_id = ?", sessionId);
@@ -3776,7 +3800,14 @@ export class BotDO extends DurableObject<Env> {
         await this.#dropRetriesThatRan(sessionId);
         const retry = this.#pendingRetries(sessionId)[0];
         const run = retry ? this.#runRow(retry.run_id) : null;
-        if (!retry || !run || this.#activeRunRowForSession(sessionId)) return;
+        if (
+          !retry ||
+          !run ||
+          this.#activeRunRowForSession(sessionId) ||
+          this.#queuedCountForSession(sessionId) > 0
+        ) {
+          return;
+        }
         if (this.#activeRunRows().length >= this.#maxConcurrentRuns()) return;
         await this.#sendMessage(
           {
@@ -4264,6 +4295,7 @@ export class BotDO extends DurableObject<Env> {
       if (!saved || !asked || asked.origin === "routine" || asked.status !== "done") return;
       if (
         this.#activeRunRowForSession(sessionId) ||
+        this.#queuedCountForSession(sessionId) > 0 ||
         this.#activeRunRows().length >= this.#maxConcurrentRuns()
       ) {
         return;
@@ -5601,6 +5633,135 @@ export class BotDO extends DurableObject<Env> {
     }
   }
 
+  #queuedMessageRow(row: QueuedMessageRow): ApiQueuedMessage {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      text: row.text,
+      createdAt: row.created_at,
+    };
+  }
+
+  #listQueuedMessages(sessionId: string): ApiQueuedMessage[] {
+    return this.ctx.storage.sql
+      .exec<QueuedMessageRow>(
+        "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC",
+        sessionId,
+      )
+      .toArray()
+      .map((row) => this.#queuedMessageRow(row));
+  }
+
+  #queuedCountForSession(sessionId: string): number {
+    return (
+      this.ctx.storage.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM bot_queued_messages WHERE session_id = ?",
+          sessionId,
+        )
+        .toArray()[0]?.count ?? 0
+    );
+  }
+
+  #emitQueue(sessionId: string): void {
+    this.#appendEvent("session.queue", {
+      sessionId,
+      queuedMessages: this.#listQueuedMessages(sessionId),
+    });
+  }
+
+  async #abortRun(run: RunRow): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "UPDATE bot_runs SET status = 'stopping', paused = 0, updated_at = ? WHERE id = ? AND status IN ('running', 'paused')",
+      this.#now(),
+      run.id,
+    );
+    this.#emitWork(run.id);
+    await this.#broker.cancelRun(run.id).catch(() => undefined);
+    await this.#connectors.cancelRun(run.id).catch(() => undefined);
+    await this.#hub().endStepGrantsForRun(run.id, "stopped").catch(() => undefined);
+    this.ctx.storage.sql.exec("DELETE FROM bot_step_approvals WHERE run_id = ?", run.id);
+    await this.#broker.releaseScreenForRun(run.id, run.session_id, true).catch(() => undefined);
+    await this.#broker.clearUsage(run.id).catch(() => undefined);
+    const piSession = this.#piSession(run.session_id);
+    if (piSession) {
+      await this.pi.abort({ session: piSession.id, operationId: run.id });
+    }
+    await this.#cancelRemainingAsyncJobs(run.id).catch(() => undefined);
+  }
+
+  /**
+   * Abort any active run in `sessionId` and wait until its loop finishes
+   * finalizing, releasing broker/connectors/extensions, and freeing piSession.
+   * Must only be called for `sessionId`'s own run; never acquires #sendLock.
+   */
+  async #stopAndWaitForSession(sessionId: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const active = this.#activeRunRowForSession(sessionId);
+      const sessionLoop = this.#sessionLoops.get(sessionId);
+      if (!active && !sessionLoop) return;
+      if (active) {
+        await this.#abortRun(active);
+        const loop = this.#loops.get(active.id) ?? this.#sessionLoops.get(sessionId);
+        if (loop) {
+          await loop.catch(() => undefined);
+        } else {
+          // Orphaned active row without a live loop: finalize it cleanly.
+          await this.#finalizeRun(active.id, {
+            status: "unanswered",
+            reason: "Stopped before an answer.",
+          }).catch(() => undefined);
+          await this.#broker.endRun(active.id, active.session_id).catch(() => undefined);
+          await this.#settleRunAsyncJobs(active.id).catch(() => undefined);
+          this.#runImages.clearRun(active.id);
+          this.#runArtifacts.clearRun(active.id);
+          this.#connectors.endRun(active.id);
+          this.ctx.storage.sql.exec("DELETE FROM bot_parked_tools WHERE run_id = ?", active.id);
+          this.#uninstallRunExtensions(active.id);
+          this.#forgetRunCaches(active.id);
+        }
+      } else if (sessionLoop) {
+        await sessionLoop.catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Auto-drain the oldest queued owner message for `sessionId` ONLY when the
+   * just-finished run completed normally (`status === "done"`). Explicit Stop
+   * (`stopped`) and failures (`failed`) keep queued items paused for the owner.
+   */
+  async #drainNextQueued(finishedRunId: string, sessionId: string): Promise<void> {
+    await this.#gate;
+    const finished = this.#runRow(finishedRunId);
+    if (!finished || finished.status !== "done") return;
+    if (this.#queuedCountForSession(sessionId) === 0) return;
+    await this.#withSendLock(async () => {
+      if (this.#activeRunRowForSession(sessionId)) return;
+      if (this.#activeRunRows().length >= this.#maxConcurrentRuns()) return;
+      const next = this.ctx.storage.sql
+        .exec<QueuedMessageRow>(
+          "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC LIMIT 1",
+          sessionId,
+        )
+        .toArray()[0];
+      if (!next) return;
+      const session = await this.#hub().getSession(sessionId).catch(() => null);
+      const sessionTitle = session?.title ?? finished.session_title;
+      await this.#sendMessage(
+        {
+          botId: this.botId,
+          sessionId,
+          sessionTitle,
+          text: next.text,
+          clientId: next.id,
+          timeZone: next.timezone,
+        },
+        { origin: "chat", queuedId: next.id },
+      );
+    });
+  }
+
   async sendMessage(input: {
     botId: string;
     sessionId: string;
@@ -5608,10 +5769,104 @@ export class BotDO extends DurableObject<Env> {
     text: string;
     clientId?: string;
     timeZone?: string;
+    mode?: ApiSendMode;
   }): Promise<any> {
     return this.#withSendLock(() =>
       this.#sendMessage(input, { origin: "chat" }),
     );
+  }
+
+  async removeQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }> {
+    void botId;
+    return this.#withSendLock(async () => {
+      await this.#ensureReady();
+      const deleted = this.ctx.storage.sql.exec(
+        "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+        id,
+        sessionId,
+      );
+      const removed = deleted.rowsWritten > 0;
+      if (removed) this.#emitQueue(sessionId);
+      return { removed, queuedMessages: this.#listQueuedMessages(sessionId) };
+    });
+  }
+
+  async clearQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }> {
+    void botId;
+    return this.#withSendLock(async () => {
+      await this.#ensureReady();
+      const deleted = this.ctx.storage.sql.exec(
+        "DELETE FROM bot_queued_messages WHERE session_id = ?",
+        sessionId,
+      );
+      if (deleted.rowsWritten > 0) this.#emitQueue(sessionId);
+      return { cleared: deleted.rowsWritten, queuedMessages: [] };
+    });
+  }
+
+  async dispatchQueuedMessage(
+    botId: string,
+    sessionId: string,
+    sessionTitle: string,
+    id: string,
+  ): Promise<any> {
+    return this.#withSendLock(async () => {
+      await this.#ensureReady();
+      const row = this.ctx.storage.sql
+        .exec<QueuedMessageRow>(
+          "SELECT * FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+          id,
+          sessionId,
+        )
+        .toArray()[0];
+      if (!row) {
+        const existing = this.ctx.storage.sql
+          .exec<MessageRow>(
+            "SELECT * FROM bot_messages WHERE id = ? AND session_id = ?",
+            id,
+            sessionId,
+          )
+          .toArray()[0];
+        if (existing && existing.role === "user" && existing.run_id) {
+          const originalRun = this.#runRow(existing.run_id);
+          if (originalRun) {
+            return {
+              accepted: true,
+              message: this.#messageRow(existing),
+              run: this.#runRecord(originalRun),
+            };
+          }
+        }
+        return {
+          accepted: false,
+          blocked: {
+            ...blockedResult("invalid_request"),
+            message: "That queued message is no longer waiting.",
+            recovery: "",
+          },
+          draft: "",
+        };
+      }
+      return this.#sendMessage(
+        {
+          botId,
+          sessionId,
+          sessionTitle,
+          text: row.text,
+          clientId: row.id,
+          timeZone: row.timezone,
+          mode: "interrupt",
+        },
+        { origin: "chat", queuedId: row.id },
+      );
+    });
   }
 
   /** Hub-facing entry point for a scheduled routine occurrence. */
@@ -5722,6 +5977,7 @@ export class BotDO extends DurableObject<Env> {
       text: string;
       clientId?: string;
       timeZone?: string;
+      mode?: ApiSendMode;
     },
     meta: {
       origin: Origin;
@@ -5740,6 +5996,8 @@ export class BotDO extends DurableObject<Env> {
       continuation?: true;
       /** That turn delivers "try again" notes. */
       tryAgain?: true;
+      /** Set when dispatching a stored row from bot_queued_messages. */
+      queuedId?: string;
     } = { origin: "chat" },
   ): Promise<any> {
     await this.#ensureReady();
@@ -5748,8 +6006,8 @@ export class BotDO extends DurableObject<Env> {
       return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
     }
 
-    // Idempotent retry: the same client id returns the original accepted result.
-    if (input.clientId) {
+    // Idempotent retry: the same client id returns the original accepted or queued result.
+    if (input.clientId && !meta.queuedId) {
       const existing = this.ctx.storage.sql
         .exec<MessageRow>("SELECT * FROM bot_messages WHERE id = ?", input.clientId)
         .toArray()[0];
@@ -5766,13 +6024,96 @@ export class BotDO extends DurableObject<Env> {
           };
         }
       }
+      const existingQueued = this.ctx.storage.sql
+        .exec<QueuedMessageRow>("SELECT * FROM bot_queued_messages WHERE id = ?", input.clientId)
+        .toArray()[0];
+      if (existingQueued) {
+        if (existingQueued.session_id !== input.sessionId) {
+          return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+        }
+        return {
+          accepted: true,
+          queued: true,
+          queuedMessage: this.#queuedMessageRow(existingQueued),
+        };
+      }
     }
 
+    const hub = this.#hub();
     const activeRow = this.#activeRunRowForSession(input.sessionId);
-    if (activeRow) {
+    const shouldQueue =
+      !meta.queuedId &&
+      input.mode === "queue" &&
+      (activeRow !== null || this.#queuedCountForSession(input.sessionId) > 0);
+    if (shouldQueue) {
+      const bot = await hub.getBot(input.botId);
+      if (!bot) {
+        return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+      }
+      const session = await hub.getSession(input.sessionId);
+      if (!session || session.botId !== input.botId) {
+        return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+      }
+      if (this.#queuedCountForSession(input.sessionId) >= MAX_QUEUED_MESSAGES_PER_SESSION) {
+        return {
+          accepted: false,
+          blocked: {
+            ...blockedResult("invalid_request"),
+            message: `Too many queued messages in this chat (limit ${MAX_QUEUED_MESSAGES_PER_SESSION}). Wait or remove one first.`,
+            recovery: "",
+          },
+          draft: input.text,
+        };
+      }
+      const id = input.clientId ?? `qmsg_${crypto.randomUUID()}`;
+      const createdAt = this.#now();
+      const timeZone = normalizedTimeZone(input.timeZone);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO bot_queued_messages (id, session_id, text, timezone, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        id,
+        input.sessionId,
+        text,
+        timeZone,
+        createdAt,
+      );
+      this.#emitQueue(input.sessionId);
+      return {
+        accepted: true,
+        queued: true,
+        queuedMessage: { id, sessionId: input.sessionId, text, createdAt },
+      };
+    }
+
+    if (activeRow && input.mode !== "interrupt") {
       return {
         accepted: false,
         blocked: blockedResult("bot_busy", this.#runRecord(activeRow)),
+        draft: input.text,
+      };
+    }
+
+    const bot = await hub.getBot(input.botId);
+    if (!bot) {
+      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+    }
+    const session = await hub.getSession(input.sessionId);
+    if (!session || session.botId !== input.botId) {
+      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+    }
+
+    if (activeRow && input.mode === "interrupt") {
+      await this.#stopAndWaitForSession(input.sessionId);
+    } else if (this.#sessionLoops.has(input.sessionId)) {
+      // Wait for a just-finished run's cleanup (watch/extensions/piSession) before starting.
+      await this.#sessionLoops.get(input.sessionId)!.catch(() => undefined);
+    }
+
+    const stillActive = this.#activeRunRowForSession(input.sessionId);
+    if (stillActive) {
+      return {
+        accepted: false,
+        blocked: blockedResult("bot_busy", this.#runRecord(stillActive)),
         draft: input.text,
       };
     }
@@ -5782,16 +6123,6 @@ export class BotDO extends DurableObject<Env> {
         blocked: blockedResult("too_many_runs"),
         draft: input.text,
       };
-    }
-
-    const hub = this.#hub();
-    const bot = await hub.getBot(input.botId);
-    if (!bot) {
-      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
-    }
-    const session = await hub.getSession(input.sessionId);
-    if (!session || session.botId !== input.botId) {
-      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
     }
 
     if (!meta.tryAgain) await this.#dropRetriesThatRan(input.sessionId);
@@ -5885,6 +6216,14 @@ export class BotDO extends DurableObject<Env> {
             ...(meta.routine?.promptAuthor === "owner" ? { ownWords: [text] } : {}),
             runId,
           });
+      if (meta.queuedId) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+          meta.queuedId,
+          input.sessionId,
+        );
+        this.#emitQueue(input.sessionId);
+      }
       if (userMessage) {
         this.#appendEvent("session.message", { sessionId: input.sessionId, message: userMessage });
       }
@@ -6076,7 +6415,8 @@ export class BotDO extends DurableObject<Env> {
 
   #trackRun(run: RunRow, piSession: PiSession): void {
     if (this.#loops.has(run.id)) return;
-    const loop = (async () => {
+    let loop!: Promise<void>;
+    loop = (async () => {
       let watch: Awaited<ReturnType<PiSession["watch"]>> | undefined;
       // After recovery, continue from the deltas already stored so a restart
       // does not repeat text that was streamed before eviction.
@@ -6207,15 +6547,26 @@ export class BotDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec("DELETE FROM bot_parked_tools WHERE run_id = ?", run.id);
         this.#uninstallRunExtensions(run.id);
         this.#forgetRunCaches(run.id);
+        if (this.#sessionLoops.get(run.session_id) === loop) {
+          this.#sessionLoops.delete(run.session_id);
+        }
       }
-      // The owner may have saved the secret while the bot was still replying.
-      await this.#continueAfterSecret(run.session_id).catch(() => undefined);
-      await this.#continueAfterUnknown().catch(() => undefined);
     })();
     this.#loops.set(run.id, loop);
+    this.#sessionLoops.set(run.session_id, loop);
+    // Run post-run continuations AFTER `loop` settles (outside #loops/#sessionLoops)
+    // so awaiting this run's settlement inside #withSendLock (e.g. interrupt) can
+    // never deadlock against #drainNextQueued / #continueAfterSecret / #continueAfterUnknown.
     // The Pi lifecycle alarm keeps the object alive while work is active. If
     // it is evicted, the constructor reattaches this loop on the next wake.
-    void loop.catch(() => undefined);
+    void loop
+      .then(async () => {
+        await this.#drainNextQueued(run.id, run.session_id).catch(() => undefined);
+        // The owner may have saved the secret while the bot was still replying.
+        await this.#continueAfterSecret(run.session_id).catch(() => undefined);
+        await this.#continueAfterUnknown().catch(() => undefined);
+      })
+      .catch(() => undefined);
   }
 
   #queueDelta(runId: string, sessionId: string, text: string): void {
@@ -6647,23 +6998,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     const run = this.#activeRunRowForSession(sessionId);
     if (!run || run.status === "stopping") return { stopped: false };
-    this.ctx.storage.sql.exec(
-      "UPDATE bot_runs SET status = 'stopping', updated_at = ? WHERE id = ?",
-      this.#now(),
-      run.id,
-    );
-    this.#emitWork(run.id);
-    await this.#broker.cancelRun(run.id).catch(() => undefined);
-    await this.#connectors.cancelRun(run.id).catch(() => undefined);
-    await this.#hub().endStepGrantsForRun(run.id, "stopped").catch(() => undefined);
-    this.ctx.storage.sql.exec("DELETE FROM bot_step_approvals WHERE run_id = ?", run.id);
-    await this.#broker.releaseScreenForRun(run.id, run.session_id, true).catch(() => undefined);
-    await this.#broker.clearUsage(run.id).catch(() => undefined);
-    const piSession = this.#piSession(run.session_id);
-    if (piSession) {
-      await this.pi.abort({ session: piSession.id, operationId: run.id });
-    }
-    await this.#cancelRemainingAsyncJobs(run.id).catch(() => undefined);
+    await this.#abortRun(run);
     return { stopped: true, runId: run.id };
   }
 
@@ -6762,6 +7097,7 @@ export class BotDO extends DurableObject<Env> {
       memoryReceipts: this.#memoryReceiptsForSession(session.id),
       approvals: approvals.map(toApiApproval),
       secretRequests,
+      queuedMessages: this.#listQueuedMessages(session.id),
     };
   }
 

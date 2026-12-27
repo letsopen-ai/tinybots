@@ -278,6 +278,8 @@ export function Thread() {
   const lastStreamSpecRef = useRef<string | undefined>(undefined);
   const lastPendingApprovalRef = useRef<string | null>(null);
   const lastFocusApprovalRef = useRef<string | null>(null);
+  const queuedCount = session.queuedMessages?.length ?? 0;
+  const lastQueuedCountRef = useRef(0);
   const pendingApprovalId =
     session.approvals?.find((approval) => approval.status === "pending")?.id ?? null;
   const focusApprovalId = state.focusApprovalId ?? null;
@@ -304,6 +306,7 @@ export function Thread() {
       lastStreamTextRef.current = session.streamText;
       lastStreamSpecRef.current = session.streamSpec?.text;
       lastPendingApprovalRef.current = pendingApprovalId;
+      lastQueuedCountRef.current = queuedCount;
       // Opening a session that waits for the owner lands on the approval, so
       // the card is never left above the activity panel or off screen.
       if (!pendingApprovalId || !scrollApprovalToTop(element, pendingApprovalId)) {
@@ -318,15 +321,18 @@ export function Thread() {
       session.streamText !== lastStreamTextRef.current ||
       session.streamSpec?.text !== lastStreamSpecRef.current;
     const pendingChanged = pendingApprovalId !== lastPendingApprovalRef.current;
+    const queuedChanged = queuedCount !== lastQueuedCountRef.current;
     lastMessageCountRef.current = session.messages.length;
     lastStreamTextRef.current = session.streamText;
     lastStreamSpecRef.current = session.streamSpec?.text;
     lastPendingApprovalRef.current = pendingApprovalId;
+    lastQueuedCountRef.current = queuedCount;
     if (sentByUser || (pendingChanged && pendingApprovalId)) followRef.current = true;
     if (
       followRef.current &&
       (countIncreased ||
         streamChanged ||
+        queuedChanged ||
         session.loaded === true ||
         (pendingChanged && pendingApprovalId !== null))
     ) {
@@ -346,6 +352,7 @@ export function Thread() {
     session.streamSpec,
     session.loaded,
     pendingApprovalId,
+    queuedCount,
   ]);
 
   const handleThreadScroll = () => {
@@ -447,6 +454,7 @@ export function Thread() {
     session.taskReceipts.length === 0 &&
     (session.approvals?.length ?? 0) === 0 &&
     (session.secretRequests?.length ?? 0) === 0 &&
+    (session.queuedMessages?.length ?? 0) === 0 &&
     (session.liveImages?.length ?? 0) === 0 &&
     !session.streamText &&
     !session.streamSpec &&

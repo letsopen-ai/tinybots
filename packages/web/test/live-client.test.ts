@@ -283,4 +283,56 @@ describe("LiveClient app event stream", () => {
     close();
     if (original) Object.defineProperty(document, "visibilityState", original);
   });
+
+  it("sends queue/interrupt modes and queue management requests to the expected endpoints", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      new Response(JSON.stringify({ ok: true, removed: true, cleared: 1, queuedMessages: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+
+    await client.sendMessage("bot_1", "sess_1", {
+      text: "Next task",
+      clientId: "cid_1",
+      mode: "queue",
+    });
+    await client.sendMessage("bot_1", "sess_1", {
+      text: "Urgent task",
+      clientId: "cid_2",
+      mode: "interrupt",
+    });
+    await client.removeQueuedMessage("bot_1", "sess_1", "q_1");
+    await client.clearQueuedMessages("bot_1", "sess_1");
+    await client.dispatchQueuedMessage("bot_1", "sess_1", "q_2");
+
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://hub.example.test/api/bots/bot_1/sessions/sess_1/messages",
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toMatchObject({
+      text: "Next task",
+      clientId: "cid_1",
+      mode: "queue",
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toMatchObject({
+      text: "Urgent task",
+      clientId: "cid_2",
+      mode: "interrupt",
+    });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue/q_1",
+    );
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue",
+    );
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("DELETE");
+    expect(fetchMock.mock.calls[4]?.[0]).toBe(
+      "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue/q_2/interrupt",
+    );
+    expect(fetchMock.mock.calls[4]?.[1]?.method).toBe("POST");
+  });
 });

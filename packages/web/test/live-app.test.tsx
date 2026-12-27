@@ -828,9 +828,8 @@ describe("live app: memory, model, devices and computers", () => {
     );
     const runA = store.getState().sessions.find((item) => item.id === "sess_1")!.run!;
     expect(screen.getByLabelText("Task progress")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(
-      true,
-    );
+    expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Interrupt and send" })).toBeTruthy();
 
     const botCard = screen.getByRole("region", { name: "Sunny" });
     await user.click(within(botCard).getByRole("button", { name: /Open Second chat with Sunny/ }));
@@ -927,13 +926,20 @@ describe("live app: memory, model, devices and computers", () => {
     await waitFor(() => expect(server.calls.some((call) => call.method === "sendMessage")).toBe(true));
     await waitFor(() => expect(store.getState().bots[0]?.run !== null).toBe(true));
     expect(input.disabled).toBe(false);
-    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Interrupt and send" })).toBeTruthy();
 
     await user.click(input);
     await user.type(input, " more");
     expect(input.value).toContain("more");
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(server.calls.filter((call) => call.method === "sendMessage")).toHaveLength(1);
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "sendMessage")).toHaveLength(2),
+    );
+    expect(server.calls.filter((call) => call.method === "sendMessage")[1]?.args[2]).toMatchObject({
+      text: "more",
+      mode: "queue",
+    });
 
     fireEvent.change(input, { target: { value: "x".repeat(20_000) } });
     expect(store.getState().sessions[0]?.draft).toHaveLength(20_000);

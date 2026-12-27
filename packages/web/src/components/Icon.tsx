@@ -31,6 +31,8 @@ const paths = {
   clock: "M2 12a10 10 0 1 0 20 0 10 10 0 0 0-20 0ZM12 7v5l3 2",
   bell: "M6 9a6 6 0 0 1 12 0c0 7 3 7 3 8H3c0-1 3-1 3-8ZM10 21h4",
   copy: "M9 9h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2ZM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
+  zap: "M13 2 4 14h7l-1 8 9-12h-7l1-8z",
+  queue: "M4 6h16M4 12h10M4 18h10M18 11v8M14 15h8",
 } as const;
 
 export type IconName = keyof typeof paths;

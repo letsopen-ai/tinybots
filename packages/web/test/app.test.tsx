@@ -363,7 +363,8 @@ describe("chat, activity, receipts and blocked sends", () => {
     expect(store.getState().memories.some((memory) => memory.text === "Prefers window seats on evening flights")).toBe(true);
     const sunnyCard = card(container, "Sunny");
     expect((screen.getByLabelText("Message") as HTMLInputElement).disabled).toBe(false);
-    expect((screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Interrupt and send" })).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Pause" }));
     expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
@@ -516,7 +517,7 @@ describe("settings, memory, computers and pairing views", () => {
     expect(store.getState().bots.find((bot) => bot.id === "sunny")?.autoMemory).toBe(false);
     await user.click(within(sheet).getByRole("button", { name: "Close" }));
     await user.type(screen.getByLabelText("Message"), "Remember that I like tea.");
-    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await user.click(screen.getByRole("button", { name: "Interrupt and send" }));
     expect(store.getState().memories.some((memory) => memory.text === "Tea" || memory.text.toLowerCase().includes("tea"))).toBe(false);
     expect(store.getState().sessions.find((session) => session.id === "tokyo")?.memoryReceipts).toHaveLength(1);
     expect(screen.queryByText(/Remembered:.*tea/i)).toBeNull();

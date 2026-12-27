@@ -109,9 +109,12 @@ import type {
   ApiMemory,
   ApiMemoryReceipt,
   ApiMessage,
+  ApiQueuedMessage,
   ApiRoutine,
   ApiRun,
   ApiRunRoutineResult,
+  ApiSendMessageResult,
+  ApiSendMode,
   ApiSendResult,
   ApiSession,
   ApiUsageSettingsPatch,
@@ -389,6 +392,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     ...(existing?.streamRunId !== undefined ? { streamRunId: existing.streamRunId } : {}),
     loaded: existing?.loaded ?? false,
     sending: existing?.sending ?? false,
+    queuedMessages: existing?.queuedMessages ?? [],
     run: null,
   };
 }
@@ -1061,6 +1065,7 @@ export function createLiveStore(
   // optimistic message visible across a history refresh and rejects a second
   // submit while the first round trip is still open.
   const pendingSends = new Map<string, PendingSend>();
+  const pendingQueues = new Map<string, Map<string, ApiQueuedMessage>>();
   // Per-bot request sequence for the Computer setting, so a late success or
   // failure from an older choice cannot overwrite a newer one.
   const computerChoiceSeqByBot = new Map<string, number>();
@@ -1337,6 +1342,17 @@ export function createLiveStore(
     session.approvals = (history.approvals ?? []).slice();
     session.secretRequests = (history.secretRequests ?? []).slice();
     if (!newerLiveEvent) {
+      const serverQueued = (history.queuedMessages ?? []).slice();
+      const inFlightQueued = pendingQueues.get(session.id);
+      if (inFlightQueued && inFlightQueued.size > 0) {
+        const seen = new Set(serverQueued.map((item) => item.id));
+        for (const item of inFlightQueued.values()) {
+          if (!seen.has(item.id) && !session.messages.some((message) => message.id === item.id)) {
+            serverQueued.push(item);
+          }
+        }
+      }
+      session.queuedMessages = serverQueued;
       const activeRun = history.activeRun;
       if (activeRun && activeRun.sourceSessionId === session.id) {
         session.streamRunId = activeRun.id;
@@ -1598,6 +1614,9 @@ export function createLiveStore(
           const session = ensureSession(draft, botId, event.sessionId);
           const message = mapApiMessage(event.message);
           upsertMessage(session, message);
+          if (message.role === "user" && session.queuedMessages?.some((item) => item.id === message.id)) {
+            session.queuedMessages = session.queuedMessages.filter((item) => item.id !== message.id);
+          }
           if (message.role === "assistant") {
             if (message.runId) {
               // The saved reply is the run's final output. Even when
@@ -1616,6 +1635,19 @@ export function createLiveStore(
               if (session.liveImages?.length === 0) delete session.liveImages;
             }
           }
+          break;
+        }
+        case "session.queue": {
+          const session = ensureSession(draft, botId, event.sessionId);
+          const next = event.queuedMessages.slice();
+          const inFlightQueued = pendingQueues.get(event.sessionId);
+          if (inFlightQueued && inFlightQueued.size > 0) {
+            const seen = new Set(next.map((item) => item.id));
+            for (const item of inFlightQueued.values()) {
+              if (!seen.has(item.id)) next.push(item);
+            }
+          }
+          session.queuedMessages = next;
           break;
         }
         case "run.started": {
@@ -3600,7 +3632,7 @@ export function createLiveStore(
   function handleSendResult(
     botId: string,
     sessionId: string,
-    result: ApiSendResult,
+    result: ApiSendMessageResult | ApiSendResult,
     sentText: string,
     clientId: string,
   ): void {
@@ -3611,6 +3643,26 @@ export function createLiveStore(
       if (result.accepted) {
         session.blocked = false;
         delete session.blockedResult;
+        if ("queued" in result && result.queued) {
+          discardOptimisticMessage(session, clientId);
+          const existing = session.queuedMessages ?? [];
+          const index = existing.findIndex(
+            (item) => item.id === clientId || item.id === result.queuedMessage.id,
+          );
+          if (index === -1) {
+            session.queuedMessages = [...existing, result.queuedMessage];
+          } else {
+            const next = existing.slice();
+            next[index] = result.queuedMessage;
+            session.queuedMessages = next;
+          }
+          return;
+        }
+        if (session.queuedMessages?.some((item) => item.id === clientId || item.id === result.message.id)) {
+          session.queuedMessages = session.queuedMessages.filter(
+            (item) => item.id !== clientId && item.id !== result.message.id,
+          );
+        }
         const message = mapApiMessage(result.message);
         if (!message.id) message.id = clientId;
         // The optimistic bubble already holds the client id. A Hub that
@@ -3632,6 +3684,9 @@ export function createLiveStore(
         session.blocked = true;
         session.blockedResult = result.blocked;
         discardOptimisticMessage(session, clientId);
+        if (session.queuedMessages?.some((item) => item.id === clientId)) {
+          session.queuedMessages = session.queuedMessages.filter((item) => item.id !== clientId);
+        }
         // Restore the refused text only when the composer is still empty.
         const restored = result.draft ?? sentText;
         if (!session.draft && restored) {
@@ -3647,7 +3702,72 @@ export function createLiveStore(
     if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
   }
 
-  async function sendToSession(botId: string, sessionId: string, rawText: string): Promise<void> {
+  async function queueToSession(botId: string, sessionId: string, rawText: string): Promise<void> {
+    const text = rawText.trim();
+    if (!text) return;
+    if (state.auth === "signin") return;
+    const clientId = randomId();
+    const createdAt = now();
+    const optimistic: ApiQueuedMessage = { id: clientId, sessionId, text, createdAt };
+    let sessionQueue = pendingQueues.get(sessionId);
+    if (!sessionQueue) {
+      sessionQueue = new Map();
+      pendingQueues.set(sessionId, sessionQueue);
+    }
+    sessionQueue.set(clientId, optimistic);
+    setState((draft) => {
+      const session = ensureSession(draft, botId, sessionId);
+      const existing = session.queuedMessages ?? [];
+      if (!existing.some((item) => item.id === clientId)) {
+        session.queuedMessages = [...existing, optimistic];
+      }
+      session.draft = "";
+    });
+    setDraftValue(sessionId, "");
+    try {
+      const result = await transport.sendMessage(botId, sessionId, {
+        text,
+        clientId,
+        timeZone: timeZone(),
+        mode: "queue",
+      });
+      pendingQueues.get(sessionId)?.delete(clientId);
+      if (pendingQueues.get(sessionId)?.size === 0) pendingQueues.delete(sessionId);
+      handleSendResult(botId, sessionId, result, text, clientId);
+    } catch (error) {
+      pendingQueues.get(sessionId)?.delete(clientId);
+      if (pendingQueues.get(sessionId)?.size === 0) pendingQueues.delete(sessionId);
+      if (handleAuthError(error)) return;
+      let restoreDraft: string | null = null;
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!session) return;
+        const had = session.queuedMessages?.some((item) => item.id === clientId) ?? false;
+        if (had) {
+          session.queuedMessages = (session.queuedMessages ?? []).filter(
+            (item) => item.id !== clientId,
+          );
+          if (!session.draft) {
+            session.draft = text;
+            restoreDraft = text;
+          }
+        }
+      });
+      if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
+      updateToast(error instanceof Error ? error.message : "Could not queue. Your draft is kept.");
+    }
+  }
+
+  async function sendToSession(
+    botId: string,
+    sessionId: string,
+    rawText: string,
+    mode?: ApiSendMode,
+  ): Promise<void> {
+    if (mode === "queue") {
+      await queueToSession(botId, sessionId, rawText);
+      return;
+    }
     const text = rawText.trim();
     if (!text) return;
     if (state.auth === "signin") return;
@@ -3662,6 +3782,10 @@ export function createLiveStore(
     setState((draft) => {
       const session = ensureSession(draft, botId, sessionId);
       session.sending = true;
+      if (mode === "interrupt" && session.run) {
+        session.run = { ...session.run, status: "stopping", title: "Stopping…" };
+        syncBotRun(draft, botId);
+      }
       if (!session.messages.some((message) => message.id === clientId)) {
         session.messages.push({ id: clientId, role: "user", text, createdAt });
       }
@@ -3672,7 +3796,7 @@ export function createLiveStore(
       }
     });
     setDraftValue(sessionId, "");
-    await deliverSend(botId, sessionId, text, clientId);
+    await deliverSend(botId, sessionId, text, clientId, mode);
   }
 
   async function deliverSend(
@@ -3680,12 +3804,14 @@ export function createLiveStore(
     sessionId: string,
     text: string,
     clientId: string,
+    mode?: ApiSendMode,
   ): Promise<void> {
     try {
       const result = await transport.sendMessage(botId, sessionId, {
         text,
         clientId,
         timeZone: timeZone(),
+        ...(mode ? { mode } : {}),
       });
       handleSendResult(botId, sessionId, result, text, clientId);
     } catch (error) {
@@ -3906,7 +4032,7 @@ export function createLiveStore(
       });
     },
 
-    sendMessage(rawText, explicitSessionId) {
+    sendMessage(rawText, explicitSessionId, mode) {
       const text = rawText.trim();
       if (!text) return;
       const bot = state.bots.find((candidate) => candidate.id === state.activeBotId);
@@ -3915,8 +4041,111 @@ export function createLiveStore(
         ? state.sessions.find((candidate) => candidate.id === explicitSessionId)
         : state.sessions.find((candidate) => candidate.id === state.openSessionByBot[bot.id]);
       if (!session) return;
-      if (session.sending || pendingSends.has(session.id)) return;
-      void sendToSession(session.botId, session.id, text);
+      if (mode !== "queue" && (session.sending || pendingSends.has(session.id))) return;
+      void sendToSession(session.botId, session.id, text, mode);
+    },
+
+    removeQueuedMessage(sessionId, id) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      if (!session) return;
+      const previous = (session.queuedMessages ?? []).slice();
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!current?.queuedMessages) return;
+        current.queuedMessages = current.queuedMessages.filter((item) => item.id !== id);
+      });
+      void transport
+        .removeQueuedMessage(session.botId, sessionId, id)
+        .then((res) => {
+          setState((draft) => {
+            const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (current) current.queuedMessages = res.queuedMessages.slice();
+          });
+        })
+        .catch((error) => {
+          if (handleAuthError(error)) return;
+          setState((draft) => {
+            const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (current) current.queuedMessages = previous;
+          });
+          updateToast("Could not remove the queued message.");
+        });
+    },
+
+    clearQueuedMessages(sessionId) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      if (!session) return;
+      const previous = (session.queuedMessages ?? []).slice();
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (current) current.queuedMessages = [];
+      });
+      void transport
+        .clearQueuedMessages(session.botId, sessionId)
+        .then((res) => {
+          setState((draft) => {
+            const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (current) current.queuedMessages = res.queuedMessages.slice();
+          });
+        })
+        .catch((error) => {
+          if (handleAuthError(error)) return;
+          setState((draft) => {
+            const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (current) current.queuedMessages = previous;
+          });
+          updateToast("Could not clear queued messages.");
+        });
+    },
+
+    dispatchQueuedMessage(sessionId, id) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      const item = session?.queuedMessages?.find((candidate) => candidate.id === id);
+      if (!session || !item || session.sending || pendingSends.has(sessionId)) return;
+      const botId = session.botId;
+      const previous = (session.queuedMessages ?? []).slice();
+      pendingSends.set(sessionId, { clientId: item.id, text: item.text, createdAt: item.createdAt });
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!current) return;
+        current.sending = true;
+        current.queuedMessages = (current.queuedMessages ?? []).filter((candidate) => candidate.id !== id);
+        if (current.run) {
+          current.run = { ...current.run, status: "stopping", title: "Stopping…" };
+          syncBotRun(draft, botId);
+        }
+      });
+      void transport
+        .dispatchQueuedMessage(botId, sessionId, id)
+        .then((result) => {
+          if (result.accepted) {
+            handleSendResult(botId, sessionId, result, item.text, item.id);
+          } else {
+            setState((draft) => {
+              const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+              if (!current) return;
+              current.sending = false;
+              current.blocked = true;
+              current.blockedResult = result.blocked;
+              if (result.blocked.reason !== "invalid_request") {
+                current.queuedMessages = previous;
+              }
+            });
+          }
+        })
+        .catch((error) => {
+          if (handleAuthError(error)) return;
+          setState((draft) => {
+            const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (!current) return;
+            current.sending = false;
+            current.queuedMessages = previous;
+          });
+          updateToast(error instanceof Error ? error.message : "Could not send queued message.");
+        })
+        .finally(() => {
+          pendingSends.delete(sessionId);
+        });
     },
 
     retryMessage(sessionId, messageId) {
