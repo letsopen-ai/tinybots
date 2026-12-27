@@ -257,8 +257,11 @@ export const DEFAULT_CHAT_MAX_TURNS = 50;
 /** How many chats of one bot may have a run in flight at once. */
 export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 export const MAX_QUEUED_MESSAGES_PER_SESSION = 20;
+/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
 export const DEFAULT_ROUTINE_MAX_TURNS = 20;
+/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
 export const DEFAULT_ROUTINE_RUN_TOKENS = 250_000;
+/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
 export const DEFAULT_ROUTINE_RUN_USD = 2;
 export const LONG_CHAT_NOTIFY_MS = 30_000;
 const VIEWER_TTL_MS = 60_000;
@@ -676,8 +679,10 @@ function liveOutputChars(live: unknown): number {
   return JSON.stringify(content).length;
 }
 
-function defaultMaxTurns(origin: string, bot: Pick<BotRecord, "routineCaps">): number {
-  if (origin === "routine" && bot.routineCaps !== false) return DEFAULT_ROUTINE_MAX_TURNS;
+function defaultMaxTurns(_origin: string, _bot: Pick<BotRecord, "routineCaps">): number {
+  // Old 20-turn / 250k-token / $2 default spending caps on scheduled runs were
+  // removed per owner decision. `bot.routineCaps` is kept intact for backward
+  // compatibility only; explicit manual bot limits still apply.
   return DEFAULT_CHAT_MAX_TURNS;
 }
 
@@ -2248,7 +2253,7 @@ export class BotDO extends DurableObject<Env> {
     if (this.#workSessionIds.has(sessionId)) return true;
     const found = this.ctx.storage.sql
       .exec<{ id: string }>(
-        "SELECT id FROM bot_work WHERE thread_session_id = ? LIMIT 1",
+        "SELECT id FROM bot_work WHERE thread_session_id = ? AND source != 'schedule' LIMIT 1",
         sessionId,
       )
       .toArray()[0];
@@ -2264,7 +2269,9 @@ export class BotDO extends DurableObject<Env> {
     data: Record<string, unknown>,
   ): boolean {
     if (!type.startsWith("session.") && !type.startsWith("run.")) return false;
-    return typeof data.sessionId === "string" && this.#isWorkSession(data.sessionId);
+    if (typeof data.sessionId === "string" && this.#isWorkSession(data.sessionId)) return true;
+    if (typeof data.runId === "string" && Boolean(this.#runRow(data.runId)?.work_id)) return true;
+    return false;
   }
 
   #appendEvent(
@@ -2817,6 +2824,7 @@ export class BotDO extends DurableObject<Env> {
       callId,
     );
     this.#syncRunClock(runId);
+    this.#clearWorkNeedsApprovalIfReady(runId);
     this.#emitWork(runId);
   }
 
@@ -3156,14 +3164,13 @@ export class BotDO extends DurableObject<Env> {
         timeZone: settings.timeZone,
       };
     }
-    const routine = origin === "routine";
-    const routineDefaults = routine && bot.routineCaps !== false;
+    // Old default routine spending caps ($2 / 250k tokens / 20 turns) were
+    // removed per owner decision; `bot.routineCaps` is kept intact for backward
+    // compatibility only. Explicit manual bot limits still apply.
     return {
       maxTurns: bot.maxTurns ?? defaultMaxTurns(origin, bot),
-      tokenLimit:
-        bot.runTokenLimit ?? (routineDefaults ? DEFAULT_ROUTINE_RUN_TOKENS : null),
-      moneyLimitUsd:
-        bot.runMoneyLimitUsd ?? (routineDefaults ? DEFAULT_ROUTINE_RUN_USD : null),
+      tokenLimit: bot.runTokenLimit ?? null,
+      moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
       connectionKind,
       prices: settings.prices ?? {},
       hardStop: settings.hardStop === true,
@@ -4855,10 +4862,13 @@ export class BotDO extends DurableObject<Env> {
   async #requestSecretFromTool(input: SecretToolInput): Promise<MemoryToolOutcome> {
     // Finding 5: release held leases only; keep queued waits on other machines.
     await this.#broker.releaseHeldScreenForRun(input.runId, input.sessionId).catch(() => undefined);
+    const run = this.#runRow(input.runId);
     const created = await this.#hub().createSecretRequest({
       ...input,
       botId: this.botId,
-      routine: this.#runRow(input.runId)?.origin === "routine",
+      // Scheduled Works resume automatically when the owner saves a secret;
+      // legacy non-Work routines keep the non-continuing behavior.
+      routine: run?.origin === "routine" && !run.work_id,
     });
     if (!created.ok) return { ok: false, text: created.error };
     if (created.superseded) this.#emitSecretEvent(created.superseded);
@@ -6690,6 +6700,13 @@ export class BotDO extends DurableObject<Env> {
       this.#setKv("test_routine_start_fail", String(failRemaining - 1));
       return { status: "temporary", reason: "temporary start failure" };
     }
+    const bot = await this.#hub().getBot(input.botId);
+    if (!bot) {
+      return { status: "failed", reason: "Bot not found." };
+    }
+    if (bot.workEnabled) {
+      return this.#startScheduledWorkLocked(input, bot);
+    }
     const existing = this.ctx.storage.sql
       .exec<{ run_id: string }>(
         "SELECT run_id FROM bot_routine_occurrences WHERE occurrence_key = ?",
@@ -6710,9 +6727,8 @@ export class BotDO extends DurableObject<Env> {
         input.occurrenceKey,
       );
     }
-    // Scheduled routines keep their existing admission rule: wait until no
-    // chat is running, so a routine never competes with the owner's live chat.
-    // Chat messages themselves only contend within their own session.
+    // Legacy non-Work routines wait until no run is active so a routine never
+    // competes with the owner's live chat when `workEnabled` is off.
     if (this.#activeRunRows().length > 0 || this.#pendingAdmissions.size > 0) {
       return { status: "busy" };
     }
@@ -6760,6 +6776,225 @@ export class BotDO extends DurableObject<Env> {
         typeof result.blocked?.message === "string"
           ? result.blocked.message
           : "The run could not start.",
+    };
+  }
+
+  /**
+   * Schedule → Work firing path when `bot.workEnabled` is true:
+   * - Idempotent on `bot_work.occurrence_key UNIQUE` (retries never create two Works).
+   * - Skips overlapping firings when the same `routine_id` already has a Work in
+   *   `state = 'needs_you'` so daily schedules never stack approvals/questions/secrets.
+   * - Reuses the routine's existing `session_id` as `thread_session_id` (v1).
+   * - Admits against Work slots (or queues in `bot_work`) instead of requiring the
+   *   whole bot to be idle, so long-running chats/Works never cause missed routines.
+   * - Routes via flat `resolveWorkExecutor('auto', 'schedule')` (Claude allowed).
+   */
+  async #startScheduledWorkLocked(
+    input: RoutineStartInput,
+    bot: BotRecord,
+  ): Promise<RoutineStartResult> {
+    const existingWork = this.ctx.storage.sql
+      .exec<WorkRow>(
+        "SELECT * FROM bot_work WHERE occurrence_key = ? LIMIT 1",
+        input.occurrenceKey,
+      )
+      .toArray()[0];
+    if (existingWork) {
+      if (existingWork.state === "queued") {
+        this.#scheduleWorkDispatch();
+      }
+      return {
+        status: "started",
+        runId: existingWork.current_run_id ?? existingWork.id,
+        sessionId: existingWork.thread_session_id,
+        workId: existingWork.id,
+        ...(existingWork.state === "queued" ? { queued: true } : {}),
+      };
+    }
+
+    const existingLegacy = this.ctx.storage.sql
+      .exec<{ run_id: string }>(
+        "SELECT run_id FROM bot_routine_occurrences WHERE occurrence_key = ?",
+        input.occurrenceKey,
+      )
+      .toArray()[0];
+    if (existingLegacy) {
+      const existingRun = this.#runRow(existingLegacy.run_id);
+      if (existingRun) {
+        return {
+          status: "started",
+          runId: existingRun.id,
+          sessionId: existingRun.session_id,
+          ...(existingRun.work_id ? { workId: existingRun.work_id } : {}),
+        };
+      }
+      this.ctx.storage.sql.exec(
+        "DELETE FROM bot_routine_occurrences WHERE occurrence_key = ?",
+        input.occurrenceKey,
+      );
+    }
+
+    // Never stack approvals/secrets/questions for the same schedule.
+    const waitingWork = this.ctx.storage.sql
+      .exec<WorkRow>(
+        `SELECT * FROM bot_work
+           WHERE routine_id = ? AND state = 'needs_you'
+           ORDER BY created_at DESC LIMIT 1`,
+        input.routineId,
+      )
+      .toArray()[0];
+    if (waitingWork) {
+      const waitingFor =
+        waitingWork.needs === "approval"
+          ? "your approval"
+          : waitingWork.needs === "secret"
+            ? "a secret"
+            : waitingWork.needs === "question"
+              ? "your answer"
+              : "you";
+      const reason = `Skipped: previous run is still waiting for ${waitingFor}.`;
+      if (waitingWork.needs !== "question") {
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_work SET result_summary = ? WHERE id = ? AND state = 'needs_you'",
+          reason,
+          waitingWork.id,
+        );
+        this.#emitWorkV2(waitingWork.id);
+      }
+      return { status: "skipped", reason };
+    }
+
+    const canStartImmediately =
+      this.#canAdmitWorkRun(true) && !this.#activeRunRowForSession(input.sessionId);
+    if (!canStartImmediately) {
+      const queuedCount =
+        this.ctx.storage.sql
+          .exec<{ count: number }>("SELECT COUNT(*) AS count FROM bot_work WHERE state = 'queued'")
+          .toArray()[0]?.count ?? 0;
+      if (queuedCount >= MAX_QUEUED_WORKS) {
+        return { status: "busy" };
+      }
+    }
+
+    const resolvedExecutor = await this.#resolveExecutorForWork(bot, "auto", "schedule");
+    const executor: WorkExecutor =
+      resolvedExecutor.executor === "needs_you" ? "cloud_pi" : resolvedExecutor.executor;
+    const targetMachineId = resolvedExecutor.machineId;
+
+    const workId = `work_${crypto.randomUUID().replace(/-/g, "")}`;
+    const title = input.routineName.trim().slice(0, MAX_WORK_TITLE_CHARS) || "Scheduled work";
+    const brief = input.prompt.trim().slice(0, MAX_WORK_BRIEF_CHARS) || title;
+    const timeZone = normalizedTimeZone(input.timeZone);
+    const createdAt = this.#now();
+
+    let created: WorkRow | null = null;
+    let duplicate: WorkRow | null = null;
+    let workEvent: ApiEvent | null = null;
+
+    this.ctx.storage.transactionSync(() => {
+      const raced = this.ctx.storage.sql
+        .exec<WorkRow>(
+          "SELECT * FROM bot_work WHERE occurrence_key = ? LIMIT 1",
+          input.occurrenceKey,
+        )
+        .toArray()[0];
+      if (raced) {
+        duplicate = raced;
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO bot_work (
+           id, title, brief, source, origin_session_id, origin_run_id, origin_call_id,
+           origin_message_id, routine_id, occurrence_key, thread_session_id,
+           state, needs, when_done, executor, executor_locked, target_machine_id,
+           tool_rounds, chain_depth, created_at,
+           routine_scheduled_for, routine_timezone, routine_prompt_author
+         ) VALUES (?, ?, ?, 'schedule', NULL, NULL, NULL, NULL, ?, ?, ?, 'queued', NULL, 'card', ?, 0, ?, 0, 0, ?, ?, ?, ?)`,
+        workId,
+        title,
+        brief,
+        input.routineId,
+        input.occurrenceKey,
+        input.sessionId,
+        executor,
+        targetMachineId,
+        createdAt,
+        input.scheduledFor,
+        timeZone,
+        input.promptAuthor ?? null,
+      );
+      created = this.#workRow(workId);
+      workEvent = this.#insertWorkV2Event(workId);
+    });
+
+    if (duplicate) {
+      const dup = duplicate as WorkRow;
+      if (dup.state === "queued") this.#scheduleWorkDispatch();
+      return {
+        status: "started",
+        runId: dup.current_run_id ?? dup.id,
+        sessionId: dup.thread_session_id,
+        workId: dup.id,
+        ...(dup.state === "queued" ? { queued: true } : {}),
+      };
+    }
+
+    if (workEvent) this.#publishEvent(workEvent);
+
+    const shouldStartNow =
+      this.#canAdmitWorkRun(true) && !this.#activeRunRowForSession(input.sessionId);
+    if (!shouldStartNow) {
+      this.#scheduleWorkDispatch();
+      return {
+        status: "started",
+        runId: workId,
+        sessionId: input.sessionId,
+        workId,
+        queued: true,
+      };
+    }
+
+    const outcome = await this.#startWorkRunLocked(created!, bot, { fromSchedule: true });
+    if (outcome.status === "started") {
+      return {
+        status: "started",
+        runId: outcome.runId,
+        sessionId: input.sessionId,
+        workId,
+      };
+    }
+    if (outcome.status === "busy") {
+      this.#scheduleWorkDispatch();
+      return {
+        status: "started",
+        runId: workId,
+        sessionId: input.sessionId,
+        workId,
+        queued: true,
+      };
+    }
+    if (outcome.status === "temporary") {
+      // Remove the never-started Work row so RoutineScheduler's retry with the
+      // same occurrenceKey can recreate and start it cleanly.
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec("DELETE FROM bot_work WHERE id = ?", workId);
+        this.ctx.storage.sql.exec(
+          "DELETE FROM bot_events WHERE event_type = 'work.changed' AND call_id = ?",
+          workId,
+        );
+      });
+      this.#lastWorkV2.delete(workId);
+      return { status: "temporary", reason: outcome.reason };
+    }
+    if (outcome.status === "failed") {
+      return { status: "failed", reason: outcome.reason };
+    }
+    const latest = this.#workRow(workId);
+    return {
+      status: "started",
+      runId: latest?.current_run_id ?? workId,
+      sessionId: input.sessionId,
+      workId,
     };
   }
 
@@ -7003,7 +7238,7 @@ export class BotDO extends DurableObject<Env> {
       );
       if (meta.routine) {
         this.ctx.storage.sql.exec(
-          `INSERT INTO bot_routine_occurrences
+          `INSERT OR REPLACE INTO bot_routine_occurrences
              (occurrence_key, routine_id, scheduled_for, run_id, created_at)
            VALUES (?, ?, ?, ?, ?)`,
           meta.routine.occurrenceKey,
@@ -7038,7 +7273,7 @@ export class BotDO extends DurableObject<Env> {
         );
         this.#emitQueue(input.sessionId);
       }
-      if (userMessage) {
+      if (userMessage && !meta.workId) {
         this.#appendEvent("session.message", { sessionId: input.sessionId, message: userMessage });
       }
 
@@ -7111,7 +7346,9 @@ export class BotDO extends DurableObject<Env> {
         );
       }
       const runRecord = this.#runRecord(run);
-      this.#appendEvent("run.started", { sessionId: input.sessionId, run: runRecord });
+      if (!meta.workId) {
+        this.#appendEvent("run.started", { sessionId: input.sessionId, run: runRecord });
+      }
       this.#emitWork(runId);
 
       // Marked before the turn starts: a crash in between may lose a "try again",
@@ -7208,8 +7445,9 @@ export class BotDO extends DurableObject<Env> {
         }
         if (meta.routine) {
           this.ctx.storage.sql.exec(
-            "DELETE FROM bot_routine_occurrences WHERE occurrence_key = ?",
+            "DELETE FROM bot_routine_occurrences WHERE occurrence_key = ? AND run_id = ?",
             meta.routine.occurrenceKey,
+            runId,
           );
         }
         return {
@@ -7231,8 +7469,9 @@ export class BotDO extends DurableObject<Env> {
       this.#connectors.endRun(runId);
       if (meta.routine) {
         this.ctx.storage.sql.exec(
-          "DELETE FROM bot_routine_occurrences WHERE occurrence_key = ?",
+          "DELETE FROM bot_routine_occurrences WHERE occurrence_key = ? AND run_id = ?",
           meta.routine.occurrenceKey,
+          runId,
         );
       }
       throw error;
@@ -7817,6 +8056,7 @@ export class BotDO extends DurableObject<Env> {
     // event in one transaction so a restart cannot separate them.
     const newEvents: ApiEvent[] = [];
     let committed = false;
+    let workStillOpen = false;
     this.ctx.storage.transactionSync(() => {
       const updated = this.ctx.storage.sql.exec(
         `UPDATE bot_runs SET status = ?, updated_at = ?, retrying = 0, limit_reason = ?,
@@ -7937,6 +8177,7 @@ export class BotDO extends DurableObject<Env> {
         if (work) {
           const nextRounds = (work.tool_rounds ?? 0) + runToolRounds;
           if (status === "done" && run.pending_question) {
+            workStillOpen = true;
             this.ctx.storage.sql.exec(
               `UPDATE bot_work
                   SET state = 'needs_you', needs = 'question', current_run_id = NULL,
@@ -7949,6 +8190,7 @@ export class BotDO extends DurableObject<Env> {
               work.id,
             );
           } else if (status === "done" && hasPendingSecret) {
+            workStillOpen = true;
             this.ctx.storage.sql.exec(
               `UPDATE bot_work
                   SET state = 'needs_you', needs = 'secret', current_run_id = NULL,
@@ -7959,6 +8201,7 @@ export class BotDO extends DurableObject<Env> {
               work.id,
             );
           } else if (status === "stopped" && this.#restartingWorks.has(work.id)) {
+            workStillOpen = true;
             this.ctx.storage.sql.exec(
               `UPDATE bot_work
                   SET current_run_id = NULL, tool_rounds = ?
@@ -8025,6 +8268,8 @@ export class BotDO extends DurableObject<Env> {
     for (const event of newEvents) this.#publishEvent(event);
     this.#logRunTiming(runId, status, finishedAt);
     await this.#sendUsageRecord(runId);
+
+    if (workStillOpen) return;
 
     if (status === "done") {
       const skippedMachines =
@@ -8588,6 +8833,57 @@ export class BotDO extends DurableObject<Env> {
     }
   }
 
+  async #resolveExecutorForWork(
+    bot: BotRecord,
+    requestedExecutor: WorkExecutor,
+    source: "chat" | "schedule" | "owner",
+  ) {
+    const hub = this.#hub();
+    const [allowedMachines, allMachineInfo] =
+      bot.computerMode === "none"
+        ? [[], []]
+        : await Promise.all([
+            hub.listMachinesForBot(this.botId).catch(() => []),
+            hub.listMachineInfo().catch(() => []),
+          ]);
+    const infoById = new Map(allMachineInfo.map((info) => [info.id, info]));
+    const machineNamesById = new Map<string, string>();
+    const routingMachines = allowedMachines
+      .filter((machine) => machine.state === "active")
+      .map((machine) => {
+        machineNamesById.set(machine.id, machine.name);
+        const info = infoById.get(machine.id);
+        return {
+          id: machine.id,
+          name: machine.name,
+          online: info?.online ?? false,
+          paused: info?.paused ?? machine.paused,
+          capabilities: machine.capabilities,
+        };
+      });
+    const lastUsedRows = this.ctx.storage.sql
+      .exec<{ machine_id: string; agent_id: string; last_started_at: number }>(
+        `SELECT machine_id, agent_id, MAX(started_at) AS last_started_at
+           FROM bot_work_jobs
+           GROUP BY machine_id, agent_id`,
+      )
+      .toArray();
+    const lastUsedByMachineAgent = new Map<string, number>();
+    for (const entry of lastUsedRows) {
+      lastUsedByMachineAgent.set(`${entry.machine_id}:${entry.agent_id}`, entry.last_started_at);
+    }
+    const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
+      pinnedMachineId: bot.pinnedMachineId,
+      lastUsedByMachineAgent,
+    });
+    return resolveWorkExecutor({
+      requestedExecutor,
+      candidates,
+      source,
+      machineNamesById,
+    });
+  }
+
   async #startWorkFromTool(input: {
     callId: string;
     runId: string;
@@ -8665,49 +8961,11 @@ export class BotDO extends DurableObject<Env> {
     const requestedExecutor: WorkExecutor = input.executor ?? "auto";
     const whenDone: WorkWhenDone = input.whenDone ?? "continue";
 
-    const [allowedMachines, allMachineInfo] =
-      bot.computerMode === "none"
-        ? [[], []]
-        : await Promise.all([
-            hub.listMachinesForBot(this.botId).catch(() => []),
-            hub.listMachineInfo().catch(() => []),
-          ]);
-    const infoById = new Map(allMachineInfo.map((info) => [info.id, info]));
-    const machineNamesById = new Map<string, string>();
-    const routingMachines = allowedMachines
-      .filter((machine) => machine.state === "active")
-      .map((machine) => {
-        machineNamesById.set(machine.id, machine.name);
-        const info = infoById.get(machine.id);
-        return {
-          id: machine.id,
-          name: machine.name,
-          online: info?.online ?? false,
-          paused: info?.paused ?? machine.paused,
-          capabilities: machine.capabilities,
-        };
-      });
-    const lastUsedRows = this.ctx.storage.sql
-      .exec<{ machine_id: string; agent_id: string; last_started_at: number }>(
-        `SELECT machine_id, agent_id, MAX(started_at) AS last_started_at
-           FROM bot_work_jobs
-           GROUP BY machine_id, agent_id`,
-      )
-      .toArray();
-    const lastUsedByMachineAgent = new Map<string, number>();
-    for (const entry of lastUsedRows) {
-      lastUsedByMachineAgent.set(`${entry.machine_id}:${entry.agent_id}`, entry.last_started_at);
-    }
-    const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
-      pinnedMachineId: bot.pinnedMachineId,
-      lastUsedByMachineAgent,
-    });
-    const resolvedExecutor = resolveWorkExecutor({
+    const resolvedExecutor = await this.#resolveExecutorForWork(
+      bot,
       requestedExecutor,
-      candidates,
-      source: originRun.origin === "routine" ? "schedule" : "chat",
-      machineNamesById,
-    });
+      originRun.origin === "routine" ? "schedule" : "chat",
+    );
     if (resolvedExecutor.executor === "needs_you") {
       return {
         ok: false,
@@ -9574,6 +9832,17 @@ export class BotDO extends DurableObject<Env> {
       event = this.#insertWorkV2Event(workId);
     });
     if (event) this.#publishEvent(event);
+    if (row.source === "schedule" && row.routine_id && row.occurrence_key) {
+      const routine = await this.#hub()
+        .recordRoutineOutcome({
+          occurrenceKey: row.occurrence_key,
+          routineId: row.routine_id,
+          status: "failed",
+          reason: summary,
+        })
+        .catch(() => null);
+      if (routine) this.#emitRoutineChangedEvent("updated", routine);
+    }
     this.#scheduleWorkDispatch();
     return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
   }
@@ -9598,16 +9867,16 @@ export class BotDO extends DurableObject<Env> {
         this.#workDispatchAgain = false;
         const bot = await this.#hub().getBot(this.botId).catch(() => null);
         if (!bot || !bot.workEnabled) break;
-        for (;;) {
+        const queued = this.ctx.storage.sql
+          .exec<WorkRow>(
+            "SELECT * FROM bot_work WHERE state = 'queued' ORDER BY created_at ASC, id ASC",
+          )
+          .toArray();
+        for (const next of queued) {
           if (!this.#canAdmitWorkRun(true)) break;
-          const next = this.ctx.storage.sql
-            .exec<WorkRow>(
-              "SELECT * FROM bot_work WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
-            )
-            .toArray()[0];
-          if (!next) break;
+          if (this.#activeRunRowForSession(next.thread_session_id)) continue;
           const outcome = await this.#startWorkRun(next, bot);
-          if (outcome === "busy") break;
+          if (outcome.status === "busy" && !this.#canAdmitWorkRun(true)) break;
         }
       } while (this.#workDispatchAgain);
     } finally {
@@ -9618,141 +9887,38 @@ export class BotDO extends DurableObject<Env> {
   async #startWorkRun(
     work: WorkRow,
     bot: BotRecord,
-  ): Promise<"started" | "busy" | "failed" | "skip"> {
-    return this.#withSessionLock(work.thread_session_id, async () => {
-      const fresh = this.#workRow(work.id);
-      if (!fresh || fresh.state !== "queued") return "skip";
-      if (!this.#canAdmitWorkRun(bot.workEnabled)) return "busy";
+  ): Promise<
+    | { status: "started"; runId: string }
+    | { status: "busy" }
+    | { status: "temporary"; reason: string }
+    | { status: "failed"; reason: string }
+    | { status: "skip" }
+  > {
+    return this.#withSessionLock(work.thread_session_id, () =>
+      this.#startWorkRunLocked(work, bot),
+    );
+  }
 
-      const maxRounds = this.#workMaxToolRounds();
-      if ((fresh.tool_rounds ?? 0) >= maxRounds) {
-        const finishedAt = this.#now();
-        const reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
-        let event: ApiEvent | null = null;
-        this.ctx.storage.transactionSync(() => {
-          this.ctx.storage.sql.exec(
-            `UPDATE bot_work
-                SET state = 'failed', needs = NULL, current_run_id = NULL,
-                    result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
-              WHERE id = ? AND state = 'queued'`,
-            reason,
-            finishedAt,
-            finishedAt,
-            fresh.id,
-          );
-          event = this.#insertWorkV2Event(fresh.id);
-        });
-        if (event) this.#publishEvent(event);
-        return "failed";
-      }
+  async #startWorkRunLocked(
+    work: WorkRow,
+    bot: BotRecord,
+    options: { fromSchedule?: boolean } = {},
+  ): Promise<
+    | { status: "started"; runId: string }
+    | { status: "busy" }
+    | { status: "temporary"; reason: string }
+    | { status: "failed"; reason: string }
+    | { status: "skip" }
+  > {
+    const fresh = this.#workRow(work.id);
+    if (!fresh || fresh.state !== "queued") return { status: "skip" };
+    if (!this.#canAdmitWorkRun(bot.workEnabled)) return { status: "busy" };
+    if (this.#activeRunRowForSession(fresh.thread_session_id)) return { status: "busy" };
 
-      const pendingSecrets = this.#pendingSecretNotes(fresh.thread_session_id);
-      const waitingMessages = this.#waitingWorkMessages(fresh.id, { unsubmittedOnly: true });
-      const isSecretResume = fresh.started_at !== null && pendingSecrets.length > 0;
-      const isFollowUpRun = fresh.started_at !== null && !isSecretResume && waitingMessages.length > 0;
-      const originRun = fresh.origin_run_id ? this.#runRow(fresh.origin_run_id) : null;
-      const timeZone = originRun?.timezone ?? "UTC";
-
-      let text: string;
-      let workOwnerWords: string[] = [];
-      for (const msg of waitingMessages) {
-        if (msg.author === "owner") {
-          workOwnerWords.push(msg.text);
-        }
-      }
-      if (isSecretResume) {
-        const parts = pendingSecrets.map((note) => note.note);
-        if (waitingMessages.length > 0) {
-          parts.push(
-            formatWorkFollowUpPrompt({
-              title: fresh.title,
-              brief: fresh.brief,
-              messages: waitingMessages,
-              includeBrief: waitingMessages.some((m) => m.mode === "now"),
-            }),
-          );
-        }
-        text = parts.join("\n\n");
-      } else if (isFollowUpRun) {
-        const hasNowRestart = waitingMessages.some((m) => m.mode === "now");
-        text = formatWorkFollowUpPrompt({
-          title: fresh.title,
-          brief: fresh.brief,
-          messages: waitingMessages,
-          includeBrief: hasNowRestart,
-          interruptedNote: hasNowRestart
-            ? "The previous step was interrupted by new guidance. If a local agent or command was running, partial file edits may remain on disk — inspect the workspace before continuing."
-            : null,
-        });
-      } else {
-        const ownerMessage = fresh.origin_message_id
-          ? this.ctx.storage.sql
-              .exec<{ text: string; via: string | null; own_words_json: string | null }>(
-                "SELECT text, via, own_words_json FROM bot_messages WHERE id = ? LIMIT 1",
-                fresh.origin_message_id,
-              )
-              .toArray()[0]
-          : undefined;
-        let ownerExactText: string | null = null;
-        if (ownerMessage) {
-          if (ownerMessage.own_words_json !== null) {
-            try {
-              const parsed = JSON.parse(ownerMessage.own_words_json) as string[];
-              const initialOwnerWords = parsed.filter((entry) => typeof entry === "string");
-              workOwnerWords.push(...initialOwnerWords);
-              ownerExactText = initialOwnerWords.join("\n").trim() || null;
-            } catch {
-              // Ignore malformed own_words_json.
-            }
-          } else if (ownerMessage.via === null) {
-            ownerExactText = ownerMessage.text;
-            workOwnerWords.push(ownerMessage.text);
-          }
-        }
-        const targetMachineName = fresh.target_machine_id
-          ? ((await this.#hub().getMachineInfo(fresh.target_machine_id).catch(() => null))?.name ??
-            null)
-          : null;
-        text = formatWorkInitialPrompt({
-          title: fresh.title,
-          brief: fresh.brief,
-          ownerMessageText: ownerExactText,
-          guidance: waitingMessages,
-          executor: fresh.executor as WorkExecutor,
-          executorLocked: fresh.executor_locked === 1,
-          targetMachineName,
-        });
-      }
-
-      const result = await this.#sendMessage(
-        {
-          botId: this.botId,
-          sessionId: fresh.thread_session_id,
-          sessionTitle: fresh.title,
-          text,
-          timeZone,
-        },
-        {
-          origin: fresh.source === "schedule" ? "routine" : "chat",
-          workId: fresh.id,
-          workOwnerWords,
-          chainDepth: fresh.chain_depth ?? 0,
-          ...(isSecretResume ? { continuation: true as const } : {}),
-          ...(waitingMessages.length > 0
-            ? { workMessageIds: waitingMessages.map((msg) => msg.id) }
-            : {}),
-        },
-      );
-
-      if (result.accepted) return "started";
-      if (result.blocked?.reason === "too_many_runs" || result.blocked?.reason === "bot_busy") {
-        return "busy";
-      }
+    const maxRounds = this.#workMaxToolRounds();
+    if ((fresh.tool_rounds ?? 0) >= maxRounds) {
       const finishedAt = this.#now();
-      const reason =
-        typeof result.blocked?.message === "string" && result.blocked.message.trim().length > 0
-          ? result.blocked.message
-          : "The Work could not start.";
+      const reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
       let event: ApiEvent | null = null;
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
@@ -9768,8 +9934,182 @@ export class BotDO extends DurableObject<Env> {
         event = this.#insertWorkV2Event(fresh.id);
       });
       if (event) this.#publishEvent(event);
-      return "failed";
+      if (
+        !options.fromSchedule &&
+        fresh.source === "schedule" &&
+        fresh.routine_id &&
+        fresh.occurrence_key
+      ) {
+        const routine = await this.#hub()
+          .recordRoutineOutcome({
+            occurrenceKey: fresh.occurrence_key,
+            routineId: fresh.routine_id,
+            status: "failed",
+            reason,
+          })
+          .catch(() => null);
+        if (routine) this.#emitRoutineChangedEvent("updated", routine);
+      }
+      return { status: "failed", reason };
+    }
+
+    const pendingSecrets = this.#pendingSecretNotes(fresh.thread_session_id);
+    const waitingMessages = this.#waitingWorkMessages(fresh.id, { unsubmittedOnly: true });
+    const isSecretResume = fresh.started_at !== null && pendingSecrets.length > 0;
+    const isFollowUpRun = fresh.started_at !== null && !isSecretResume && waitingMessages.length > 0;
+    const originRun = fresh.origin_run_id ? this.#runRow(fresh.origin_run_id) : null;
+    const timeZone = fresh.routine_timezone ?? originRun?.timezone ?? "UTC";
+
+    let text: string;
+    let workOwnerWords: string[] = [];
+    for (const msg of waitingMessages) {
+      if (msg.author === "owner") {
+        workOwnerWords.push(msg.text);
+      }
+    }
+    if (isSecretResume) {
+      const parts = pendingSecrets.map((note) => note.note);
+      if (waitingMessages.length > 0) {
+        parts.push(
+          formatWorkFollowUpPrompt({
+            title: fresh.title,
+            brief: fresh.brief,
+            messages: waitingMessages,
+            includeBrief: waitingMessages.some((m) => m.mode === "now"),
+          }),
+        );
+      }
+      text = parts.join("\n\n");
+    } else if (isFollowUpRun) {
+      const hasNowRestart = waitingMessages.some((m) => m.mode === "now");
+      text = formatWorkFollowUpPrompt({
+        title: fresh.title,
+        brief: fresh.brief,
+        messages: waitingMessages,
+        includeBrief: hasNowRestart,
+        interruptedNote: hasNowRestart
+          ? "The previous step was interrupted by new guidance. If a local agent or command was running, partial file edits may remain on disk — inspect the workspace before continuing."
+          : null,
+      });
+    } else {
+      const ownerMessage = fresh.origin_message_id
+        ? this.ctx.storage.sql
+            .exec<{ text: string; via: string | null; own_words_json: string | null }>(
+              "SELECT text, via, own_words_json FROM bot_messages WHERE id = ? LIMIT 1",
+              fresh.origin_message_id,
+            )
+            .toArray()[0]
+        : undefined;
+      let ownerExactText: string | null = null;
+      if (ownerMessage) {
+        if (ownerMessage.own_words_json !== null) {
+          try {
+            const parsed = JSON.parse(ownerMessage.own_words_json) as string[];
+            const initialOwnerWords = parsed.filter((entry) => typeof entry === "string");
+            workOwnerWords.push(...initialOwnerWords);
+            ownerExactText = initialOwnerWords.join("\n").trim() || null;
+          } catch {
+            // Ignore malformed own_words_json.
+          }
+        } else if (ownerMessage.via === null) {
+          ownerExactText = ownerMessage.text;
+          workOwnerWords.push(ownerMessage.text);
+        }
+      }
+      const targetMachineName = fresh.target_machine_id
+        ? ((await this.#hub().getMachineInfo(fresh.target_machine_id).catch(() => null))?.name ??
+          null)
+        : null;
+      text = formatWorkInitialPrompt({
+        title: fresh.title,
+        brief: fresh.brief,
+        ownerMessageText: ownerExactText,
+        guidance: waitingMessages,
+        executor: fresh.executor as WorkExecutor,
+        executorLocked: fresh.executor_locked === 1,
+        targetMachineName,
+      });
+    }
+
+    const result = await this.#sendMessage(
+      {
+        botId: this.botId,
+        sessionId: fresh.thread_session_id,
+        sessionTitle: fresh.title,
+        text,
+        timeZone,
+      },
+      {
+        origin: fresh.source === "schedule" ? "routine" : "chat",
+        workId: fresh.id,
+        ...(fresh.source === "schedule" && fresh.routine_id && fresh.occurrence_key
+          ? {
+              routine: {
+                id: fresh.routine_id,
+                name: fresh.title,
+                occurrenceKey: fresh.occurrence_key,
+                scheduledFor: fresh.routine_scheduled_for ?? fresh.created_at,
+                promptAuthor:
+                  fresh.routine_prompt_author === "owner" ||
+                  fresh.routine_prompt_author === "bot"
+                    ? fresh.routine_prompt_author
+                    : null,
+              },
+            }
+          : {}),
+        workOwnerWords,
+        chainDepth: fresh.chain_depth ?? 0,
+        ...(isSecretResume ? { continuation: true as const } : {}),
+        ...(waitingMessages.length > 0
+          ? { workMessageIds: waitingMessages.map((msg) => msg.id) }
+          : {}),
+      },
+    );
+
+    if (result.accepted) return { status: "started", runId: result.run.id as string };
+    if (result.blocked?.reason === "too_many_runs" || result.blocked?.reason === "bot_busy") {
+      return { status: "busy" };
+    }
+    const reason =
+      typeof result.blocked?.message === "string" && result.blocked.message.trim().length > 0
+        ? result.blocked.message
+        : "The Work could not start.";
+    if (result.temporary && options.fromSchedule) {
+      return { status: "temporary", reason };
+    }
+    const finishedAt = this.#now();
+    let event: ApiEvent | null = null;
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE bot_work
+            SET state = 'failed', needs = NULL, current_run_id = NULL,
+                result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
+          WHERE id = ? AND state = 'queued'`,
+        reason,
+        finishedAt,
+        finishedAt,
+        fresh.id,
+      );
+      event = this.#insertWorkV2Event(fresh.id);
     });
+    if (event) this.#publishEvent(event);
+    if (
+      !options.fromSchedule &&
+      fresh.source === "schedule" &&
+      fresh.routine_id &&
+      fresh.occurrence_key
+    ) {
+      const routine = await this.#hub()
+        .recordRoutineOutcome({
+          occurrenceKey: fresh.occurrence_key,
+          routineId: fresh.routine_id,
+          status: "failed",
+          reason,
+        })
+        .catch(() => null);
+      if (routine) this.#emitRoutineChangedEvent("updated", routine);
+    }
+    return { status: "failed", reason };
   }
 
   async #wakeOriginForPendingWorkNotes(originSessionId: string): Promise<void> {
@@ -10021,8 +10361,16 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     const row = this.#workRow(workId);
     if (!row) return false;
+    const isScheduled = row.source === "schedule";
     await this.#withSessionLock(row.thread_session_id, async () => {
-      await this.#stopAndWaitForSession(row.thread_session_id);
+      if (isScheduled) {
+        const ownRun = row.current_run_id ? this.#runRow(row.current_run_id) : null;
+        if (ownRun && isActiveRunStatus(ownRun.status)) {
+          await this.#stopAndWaitForSession(row.thread_session_id);
+        }
+      } else {
+        await this.#stopAndWaitForSession(row.thread_session_id);
+      }
     });
     const threadSessionId = row.thread_session_id;
     this.ctx.storage.transactionSync(() => {
@@ -10036,9 +10384,11 @@ export class BotDO extends DurableObject<Env> {
       );
     });
     this.#lastWorkV2.delete(workId);
-    this.#workSessionIds.delete(threadSessionId);
-    await this.#hub().deleteSession(threadSessionId).catch(() => undefined);
-    await this.deleteSession(this.botId, threadSessionId);
+    if (!isScheduled) {
+      this.#workSessionIds.delete(threadSessionId);
+      await this.#hub().deleteSession(threadSessionId).catch(() => undefined);
+      await this.deleteSession(this.botId, threadSessionId);
+    }
     return true;
   }
 

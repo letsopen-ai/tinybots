@@ -32,6 +32,9 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       created_at        INTEGER NOT NULL,
       started_at        INTEGER,
       finished_at       INTEGER,
+      routine_scheduled_for INTEGER,
+      routine_timezone      TEXT,
+      routine_prompt_author TEXT,
       UNIQUE (origin_run_id, origin_call_id)
     );
     CREATE INDEX IF NOT EXISTS idx_bot_work_state_created
@@ -40,6 +43,8 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       ON bot_work (thread_session_id);
     CREATE INDEX IF NOT EXISTS idx_bot_work_origin
       ON bot_work (origin_session_id);
+    CREATE INDEX IF NOT EXISTS idx_bot_work_routine_state
+      ON bot_work (routine_id, state, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS bot_work_messages (
       id               TEXT PRIMARY KEY,
@@ -91,6 +96,9 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     "ALTER TABLE bot_runs ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE bot_runs ADD COLUMN pending_question TEXT",
     "ALTER TABLE bot_work ADD COLUMN tool_rounds INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE bot_work ADD COLUMN routine_scheduled_for INTEGER",
+    "ALTER TABLE bot_work ADD COLUMN routine_timezone TEXT",
+    "ALTER TABLE bot_work ADD COLUMN routine_prompt_author TEXT",
     "ALTER TABLE bot_work_messages ADD COLUMN submitted_run_id TEXT",
   ]) {
     try {

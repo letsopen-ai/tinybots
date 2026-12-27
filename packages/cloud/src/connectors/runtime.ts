@@ -92,6 +92,7 @@ export interface ConnectorRunLike {
   paused: boolean;
   timeZone: string;
   origin?: string;
+  workId?: string | null;
 }
 
 export type ApprovalWakeResult = "signaled" | "missing" | "failed";
@@ -1024,7 +1025,10 @@ export class ConnectorRuntime {
         if ("error" in outcome) return fail(outcome.error);
         approvalId = outcome.approvalId;
       } else {
-        if (this.#runOrigin(run) === "routine") {
+        // Scheduled Works (`run.workId` set) create a normal 24h approval card and
+        // park as `needs_you` (`approval`) instead of failing. Legacy non-Work
+        // routine runs (`workEnabled = false`, no `workId`) keep failing closed.
+        if (this.#runOrigin(run) === "routine" && !run.workId) {
           return fail(
             `Approval is required, but this is a routine run with no owner watching. Connector tool '${toolName}' was not run.`,
           );

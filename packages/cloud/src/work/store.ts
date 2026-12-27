@@ -61,6 +61,9 @@ export interface WorkRow extends Record<string, SqlStorageValue> {
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  routine_scheduled_for: number | null;
+  routine_timezone: string | null;
+  routine_prompt_author: string | null;
 }
 
 export interface WorkMessageRow extends Record<string, SqlStorageValue> {

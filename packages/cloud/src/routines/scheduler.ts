@@ -25,7 +25,8 @@ export interface RoutineStartInput {
 }
 
 export type RoutineStartResult =
-  | { status: "started"; runId: string; sessionId: string }
+  | { status: "started"; runId: string; sessionId: string; workId?: string; queued?: boolean }
+  | { status: "skipped"; reason: string }
   | { status: "busy" }
   | { status: "temporary"; reason: string }
   | { status: "failed"; reason: string };
@@ -59,6 +60,8 @@ export interface RunRoutineNowResult {
   routine: RoutineRecord;
   runId?: string;
   sessionId?: string;
+  workId?: string;
+  queued?: boolean;
   reason?: string;
 }
 
@@ -373,7 +376,21 @@ export class RoutineScheduler {
         scheduledFor,
         status: "started",
         runId: result.runId,
+        ...(result.workId ? { workId: result.workId } : {}),
       });
+      return;
+    }
+
+    if (result.status === "skipped") {
+      await this.#settle(
+        routine,
+        occurrenceKey,
+        scheduledFor,
+        "skipped",
+        shortReason(result.reason, "skipped"),
+        now,
+        true,
+      );
       return;
     }
 
@@ -569,12 +586,15 @@ export class RoutineScheduler {
           scheduledFor: now,
           status: "started",
           runId: result.runId,
+          ...(result.workId ? { workId: result.workId } : {}),
         });
         return {
           started: true,
           routine: this.#store.getRoutine(routine.id) ?? routine,
           runId: result.runId,
           sessionId: result.sessionId,
+          ...(result.workId ? { workId: result.workId } : {}),
+          ...(result.queued ? { queued: true } : {}),
         };
       }
       if (early) {
@@ -587,6 +607,35 @@ export class RoutineScheduler {
               ? "bot_busy"
               : shortReason(result.reason, "could not start the run"),
         };
+      }
+      if (result.status === "skipped") {
+        const reason = shortReason(result.reason, "skipped");
+        try {
+          this.#store.markRoutineRun(routine.id, {
+            lastRunAt: now,
+            lastStatus: "skipped",
+            lastOutcome: "skipped",
+            lastReason: reason,
+          });
+        } catch {
+          // Routine may have been deleted concurrently.
+        }
+        this.#store.finishRoutineOccurrence({
+          occurrenceKey,
+          routineId: routine.id,
+          status: "skipped",
+          reason,
+        });
+        const updated = this.#store.getRoutine(routine.id) ?? routine;
+        await this.#emit(routine.botId, {
+          type: "routine.fired",
+          routineId: routine.id,
+          sessionId: routine.sessionId,
+          scheduledFor: now,
+          status: "skipped",
+          reason,
+        });
+        return { started: false, routine: updated, reason };
       }
       if (result.status === "busy") {
         this.#store.updateRoutineOccurrence(occurrenceKey, {
