@@ -500,6 +500,21 @@
 .dkTile[data-selected] .dkPick {
   display: grid;
 }
+.dkPick.isPin {
+  top: 6px;
+  right: 6px;
+  width: 32px;
+  height: 32px;
+  border-radius: 0;
+  background: transparent;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35));
+}
+.dkPick.isPin img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
 .dkPair,
 .dkPc {
   position: relative;
@@ -508,6 +523,26 @@
   flex: none;
   width: 116px;
   height: 85px;
+}
+.dkPc {
+  --pc-screen-left: 15%;
+  --pc-screen-top: 9.75%;
+  --pc-screen-width: 69.5%;
+  --pc-screen-height: 63.2%;
+  --os-badge-size: 24px;
+  --os-badge-inset: 4px;
+}
+.dkPc[data-art="desktop"] {
+  --pc-screen-left: 10.5%;
+  --pc-screen-top: 9.75%;
+  --pc-screen-width: 65.5%;
+  --pc-screen-height: 59.2%;
+}
+.dkPc[data-art="tower"] {
+  --pc-screen-left: 7.6%;
+  --pc-screen-top: 10.45%;
+  --pc-screen-width: 58.2%;
+  --pc-screen-height: 58.85%;
 }
 .dkPair .dkPc {
   position: absolute;
@@ -522,35 +557,41 @@
   right: -6px;
   bottom: 0;
 }
-.dkPc[data-art] > img {
+.dkPc[data-art] > .dkPcArt {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
 }
-.dkPc.isOff {
+.dkPc.isOff .dkScreen,
+.dkPc.isOff .dkPcArt,
+.dkPc.isOff::before {
   opacity: 0.5;
 }
 .dkScreen {
   position: absolute;
-  top: 8%;
-  left: 12.5%;
+  top: var(--pc-screen-top);
+  left: var(--pc-screen-left);
   display: flex;
-  width: 72%;
-  height: 66%;
+  width: var(--pc-screen-width);
+  height: var(--pc-screen-height);
   overflow: hidden;
   border-radius: 6px;
-  background: var(--dk-screen);
+  background: var(--dk-screen, #dfe5ea);
 }
-.dkPc[data-art="desktop"] .dkScreen {
-  left: 10.5%;
-  width: 68%;
-  height: 62%;
+:root[data-scheme="dark"] .dkScreen {
+  background: var(--dk-screen, #5b626b);
 }
-.dkPc[data-art="tower"] .dkScreen {
-  left: 5.5%;
-  width: 64%;
-  height: 62%;
+.dkOsBadge {
+  position: absolute;
+  left: calc(var(--pc-screen-left) + var(--os-badge-inset));
+  bottom: calc(100% - var(--pc-screen-top) - var(--pc-screen-height) + var(--os-badge-inset));
+  z-index: 2;
+  width: var(--os-badge-size);
+  height: var(--os-badge-size);
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.45));
 }
 /* The front of the tower, seen through its frame. */
 .dkPc[data-art="tower"]::before {
@@ -561,7 +602,7 @@
   width: 16.6%;
   height: 77%;
   border-radius: 5px;
-  background: var(--dk-tower);
+  background: var(--dk-tower, #5a6068);
 }
 .dkPc.isOff .dkScreen,
 .dkPc.isOff::before {

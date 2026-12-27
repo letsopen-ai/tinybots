@@ -14,6 +14,7 @@ import { getBotComputers, getPinnedMachine } from "@/lib/store";
 import { deckAccent, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { ChromeIcon } from "../Art";
+import { ComputerGraphic } from "../ComputerGraphic";
 import { Icon } from "../Icon";
 import { DeckSectionBox, useMore, useNow, useOffline } from "./parts";
 
@@ -24,22 +25,29 @@ const TILES = 6;
 const FACES = 3;
 
 /** A computer drawing; bots using it look out of its screen. */
-function Computer({ art, bots, off = false }: { art: ComputerArt; bots: Bot[]; off?: boolean }) {
+function Computer({
+  art,
+  bots,
+  os,
+  off = false,
+}: {
+  art: ComputerArt;
+  bots: Bot[];
+  os?: string | null;
+  off?: boolean;
+}) {
   const scheme = useResolvedScheme();
   return (
-    <span className={cn("dkPc", off && "isOff")} data-art={art} aria-hidden="true">
-      <span className="dkScreen">
-        {bots.slice(0, FACES).map((bot) => {
-          const theme = getBotTheme(bot.theme).id;
-          return (
-            <span key={bot.id} style={{ background: deckAccent(theme, scheme).fill }}>
-              <img src={`/assets/bots/${theme}/idle-static.webp`} alt="" loading="lazy" decoding="async" />
-            </span>
-          );
-        })}
-      </span>
-      <img src={`/assets/computers/${art}.webp`} alt="" loading="lazy" decoding="async" />
-    </span>
+    <ComputerGraphic art={art} os={os} off={off}>
+      {bots.slice(0, FACES).map((bot) => {
+        const theme = getBotTheme(bot.theme).id;
+        return (
+          <span key={bot.id} style={{ background: deckAccent(theme, scheme).fill }}>
+            <img src={`/assets/bots/${theme}/idle-static.webp`} alt="" loading="lazy" decoding="async" />
+          </span>
+        );
+      })}
+    </ComputerGraphic>
   );
 }
 
@@ -57,9 +65,7 @@ export function DeckComputers({ bot }: { bot: Bot }) {
   const computers = getBotComputers(state, bot.id);
   const pin = getPinnedMachine(state, bot);
   const choice = botHasNoComputer(bot) ? NONE : pin ? MACHINE + pin.id : AUTO;
-  // The chosen computer leads the list, so a long one never hides it.
-  const sorted = [...computers].sort((a, b) => Number(b.id === pin?.id) - Number(a.id === pin?.id));
-  const { shown, button } = useMore(sorted, TILES);
+  const { shown, button } = useMore(computers, TILES);
 
   function choose(value: string): void {
     if (value === choice) return;
@@ -69,13 +75,27 @@ export function DeckComputers({ bot }: { bot: Bot }) {
   }
 
   function tile(value: string, name: string, art: ReactNode, status: ReactNode) {
+    const selected = value === choice;
+    const individual = value.startsWith(MACHINE);
     return (
       <Radio key={value} value={value} className="dkTile">
         {art}
         <b>{name}</b>
         {status}
-        <span className="dkPick" aria-hidden="true">
-          <Icon name="check" size={15} />
+        {selected && individual ? <span className="srOnly">Pinned for {bot.name}</span> : null}
+        <span className={cn("dkPick", individual && "isPin")} aria-hidden="true">
+          {selected ? (
+            individual ? (
+              <img
+                src="/assets/computers/pin.webp"
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
+            ) : (
+              <Icon name="check" size={15} />
+            )
+          ) : null}
         </span>
       </Radio>
     );
@@ -87,7 +107,12 @@ export function DeckComputers({ bot }: { bot: Bot }) {
     return tile(
       MACHINE + machine.id,
       machine.name,
-      <Computer art={computerArt(machine)} bots={using} off={status === "disconnected"} />,
+      <Computer
+        art={computerArt(machine)}
+        os={machine.os}
+        bots={using}
+        off={status === "disconnected"}
+      />,
       <span className={cn("dkStat", status === "connected" && "isOn")}>
         <i className={cn("workingDot", using.length === 0 && "isStill")} aria-hidden="true" />
         {using.length > 0

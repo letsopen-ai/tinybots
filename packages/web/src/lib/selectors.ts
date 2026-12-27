@@ -117,6 +117,7 @@ export function botsUsingMachine(state: AppState, machineId: string, firstBotId?
 }
 
 export type ComputerArt = "laptop" | "desktop" | "tower";
+export type ComputerOsBadge = "macos" | "windows" | "linux";
 
 /**
  * Which drawing fits a computer. Only the system is reported, so the name gives
@@ -128,4 +129,14 @@ export function computerArt(machine: Pick<Machine, "name" | "os">): ComputerArt 
   if (machine.os === "macOS" && /studio/i.test(machine.name)) return "desktop";
   if (/mac[ _-]?pro|tower|desktop|server/i.test(machine.name)) return "tower";
   return machine.os === "macOS" ? "laptop" : "tower";
+}
+
+/** Normalize OS labels or protocol platform keys to the badge artwork name. */
+export function computerOsBadge(os: string | null | undefined): ComputerOsBadge | null {
+  const key = os?.trim().toLowerCase();
+  if (!key) return null;
+  if (key === "macos" || key === "darwin" || key === "mac" || key === "osx") return "macos";
+  if (key === "windows" || key === "win32" || key === "win") return "windows";
+  if (key === "linux") return "linux";
+  return null;
 }
