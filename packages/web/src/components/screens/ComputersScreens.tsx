@@ -12,9 +12,11 @@ import {
   machineStatusText,
   machineToolSummary,
 } from "@/lib/api";
+import { computerArt } from "@/lib/selectors";
 import { getActiveBot, getActiveSession, getBot, getBotComputers } from "@/lib/store";
 import { BotCard } from "../BotCard";
 import { ChromeIcon, type ChromeIconName } from "../Art";
+import { ComputerGraphic } from "../ComputerGraphic";
 import { MachineStatus, MascotMoment, Stamp, UsageMarks } from "../BotBits";
 import { Icon } from "../Icon";
 import { buildPairingLink, formatPairingCode } from "@tinybots/protocol";
@@ -122,7 +124,11 @@ export function ConnectionsScreen({ forBotId }: { forBotId?: string }) {
                 aria-label={`${machine.name}, ${status}, ${machine.os}`}
                 onClick={() => openMachine(machine.id)}
               >
-                <ChromeIcon name="computers" size={38} />
+                <ComputerGraphic
+                  art={computerArt(machine)}
+                  os={machine.os}
+                  className="connectionComputer"
+                />
                 <span className="grow">
                   <b>{machine.name}</b>
                   <small className="computerMeta">
