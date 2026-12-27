@@ -36,6 +36,12 @@ interface BotRpc {
   getHistory(botId: string, session: unknown): Promise<ApiHistory>;
   getDebugState(botId: string): Promise<{ parkedTools: unknown[] }>;
   getActiveRuns(botId: string): Promise<ApiRun[]>;
+  setSessionPresence(
+    botId: string,
+    sessionId: string,
+    deviceId: string,
+    viewing: boolean,
+  ): Promise<void>;
   stop(botId: string, sessionId: string): Promise<unknown>;
 }
 
@@ -1106,6 +1112,55 @@ describe("single app event stream", () => {
         event.type === "session.message" && event.message.role === "assistant",
     );
     expect(assistant.map((event) => event.message.text)).toEqual(["Recovered after give-up."]);
+  });
+
+  it("resumes an unforwarded outbox after a Bot DO restart without a new event", async () => {
+    const bot = await setupBot("outbox-restart", "Recovered across restart.");
+    const stream = await openAppStream({ [bot.botId]: 0 });
+    await stream.waitReady();
+    await runInDurableObject(rawBotStub(bot.botId) as never, async (instance) => {
+      const instanceBot = instance as unknown as BotDO;
+      instanceBot.setHubRetryDelayForTests(30);
+      instanceBot.failHubPublishForTests(1_000_000);
+    });
+
+    const sent = await send(bot, "Trigger unforwarded finish");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted) return;
+    await waitForFinished(bot, sent.run.id);
+    expect(
+      stream
+        .botEvents()
+        .some((event) => event.type === "run.finished" && event.runId === sent.run.id),
+    ).toBe(false);
+
+    // An eviction/restart drops the in-memory retry timer while the events
+    // remain persisted with the forwarding cursor still behind them.
+    await restartBot(bot);
+    await runInDurableObject(rawBotStub(bot.botId) as never, async (instance) => {
+      const instanceBot = instance as unknown as BotDO;
+      instanceBot.failHubPublishForTests(0);
+      instanceBot.setHubRetryDelayForTests(10);
+    });
+    // A presence heartbeat is the only traffic until the finish arrives.
+    await bot.stub.setSessionPresence(bot.botId, bot.sessionId, "dev_restart", true);
+
+    await waitUntil(
+      async () =>
+        stream
+          .botEvents()
+          .some((event) => event.type === "run.finished" && event.runId === sent.run.id),
+      3000,
+    );
+    const assistant = stream
+      .botEvents()
+      .find(
+        (event): event is Extract<ApiEvent, { type: "session.message" }> =>
+          event.type === "session.message" &&
+          event.message.role === "assistant" &&
+          event.message.runId === sent.run.id,
+      );
+    expect(assistant?.message.text).toBe("Recovered across restart.");
   });
 
   it("re-enables forwarding when a sync races a no-listener disable", async () => {

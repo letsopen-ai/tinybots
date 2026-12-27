@@ -640,6 +640,7 @@ export class BotDO extends DurableObject<Env> {
   readonly #sessionPromises = new Map<string, Promise<PiSession>>();
   #approvalReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   #hubFlush: Promise<void> | null = null;
+  #hubOutboxResumed = false;
   /** Calls a computer answered "busy" to, as `runId:callId`. Not kept over a restart. */
   readonly #busyCalls = new Set<string>();
   /** Last Deck row sent per active run, so nothing is sent twice. */
@@ -1031,6 +1032,7 @@ export class BotDO extends DurableObject<Env> {
     // while it is held would wait for the gate, and the gate for the turn.
     ctx.waitUntil(
       this.#gate
+        .then(() => this.#resumeHubOutbox())
         .then(() => this.#flushUnknownResults())
         .then(() => this.#continueAfterUnknown())
         .catch(() => undefined),
@@ -1549,6 +1551,18 @@ export class BotDO extends DurableObject<Env> {
       await this.lifecycle.start();
       this.#started = true;
     }
+    this.#resumeHubOutbox();
+  }
+
+  /**
+   * A restart loses the in-memory flush promise and retry timer while
+   * unforwarded events stay in bot_events behind hub_forward_seq. Resume the
+   * outbox on the first wake so a missed run.finished is never stranded.
+   */
+  #resumeHubOutbox(): void {
+    if (this.#hubOutboxResumed) return;
+    this.#hubOutboxResumed = true;
+    this.#scheduleHubFlush();
   }
 
   async #prepareActiveRunModels(): Promise<void> {
@@ -1973,7 +1987,7 @@ export class BotDO extends DurableObject<Env> {
     };
   }
 
-  #appendEvent(
+  #insertEventRow(
     type: ApiEvent["type"],
     data: Record<string, unknown>,
     callId?: string,
@@ -1996,12 +2010,24 @@ export class BotDO extends DurableObject<Env> {
     const seq = this.ctx.storage.sql
       .exec<{ id: number }>("SELECT last_insert_rowid() AS id")
       .toArray()[0]!.id;
-    const event = { seq, botId: this.botId, at, type, ...data } as unknown as ApiEvent;
+    return { seq, botId: this.botId, at, type, ...data } as unknown as ApiEvent;
+  }
+
+  #publishEvent(event: ApiEvent): void {
     this.#broadcast(event);
     if (this.#getKv("app_watch") === "1") {
       this.#hubPendingEvents.push(event);
       this.#scheduleHubFlush();
     }
+  }
+
+  #appendEvent(
+    type: ApiEvent["type"],
+    data: Record<string, unknown>,
+    callId?: string,
+  ): ApiEvent {
+    const event = this.#insertEventRow(type, data, callId);
+    this.#publishEvent(event);
     return event;
   }
 
@@ -3461,19 +3487,24 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /** Sends the run's Deck row when it changed. Only the latest one is stored. */
-  #emitWork(runId: string): void {
+  #insertWorkEvent(runId: string): ApiEvent | null {
     const row = this.#runRow(runId);
     const item = row ? this.#workItem(row) : null;
-    if (!item) return;
+    if (!item) return null;
     const json = JSON.stringify(item);
-    if (this.#lastWork.get(runId) === json) return;
+    if (this.#lastWork.get(runId) === json) return null;
     if (item.finishedAt === null) this.#lastWork.set(runId, json);
     else this.#lastWork.delete(runId);
     this.ctx.storage.sql.exec(
       "DELETE FROM bot_events WHERE event_type = 'work.changed' AND run_id = ?",
       runId,
     );
-    this.#appendEvent("work.changed", { sessionId: item.sessionId, runId, item });
+    return this.#insertEventRow("work.changed", { sessionId: item.sessionId, runId, item });
+  }
+
+  #emitWork(runId: string): void {
+    const event = this.#insertWorkEvent(runId);
+    if (event) this.#publishEvent(event);
   }
 
   /** Stores the result line of a run that just ended, then sends its last row. */
@@ -5441,11 +5472,11 @@ export class BotDO extends DurableObject<Env> {
     return false;
   }
 
-  async #captureUsage(
+  async #readUsageSnapshot(
     run: RunRow,
     before: UsageTotals,
     finishedAt: number,
-  ): Promise<void> {
+  ): Promise<UsageRecordSnapshot> {
     let after: UsageTotals;
     try {
       after = await this.#sumUsage(run.operation_id);
@@ -5465,13 +5496,21 @@ export class BotDO extends DurableObject<Env> {
     } else if (providerDelta > 0) {
       reportedCostUsd = providerDelta;
     }
-    const snapshot: UsageRecordSnapshot = {
+    return {
       inputTokens,
       outputTokens,
       cachedTokens,
       reportedCostUsd,
       finishedAt,
     };
+  }
+
+  async #captureUsage(
+    run: RunRow,
+    before: UsageTotals,
+    finishedAt: number,
+  ): Promise<void> {
+    const snapshot = await this.#readUsageSnapshot(run, before, finishedAt);
     try {
       this.ctx.storage.sql.exec(
         "UPDATE bot_runs SET usage_record_json = ? WHERE id = ?",
@@ -6418,7 +6457,7 @@ export class BotDO extends DurableObject<Env> {
       result.status === "unanswered" &&
       result.reason === "turn_limit";
     const turnLimitMessage = `This run stopped at the turn limit (${maxTurns} turns). You can change limits in Settings → Limits.`;
-    const status: "done" | "stopped" | "failed" = stopped
+    const provisionalStatus: "done" | "stopped" | "failed" = stopped
       ? "stopped"
       : ceilingReason || turnLimited
         ? "failed"
@@ -6428,23 +6467,13 @@ export class BotDO extends DurableObject<Env> {
     const limitReason =
       ceilingReason ?? (turnLimited ? turnLimitMessage : run.limit_reason ?? null);
     const finishedAt = this.#now();
-    const updated = this.ctx.storage.sql.exec(
-      `UPDATE bot_runs SET status = ?, updated_at = ?, retrying = 0, limit_reason = ?,
-         active_machine_id = NULL, active_machine_name = NULL, ${CLOSE_CLOCK}
-       WHERE id = ? AND status IN ${ACTIVE_STATUSES}`,
-      status,
-      finishedAt,
-      limitReason,
-      finishedAt,
-      finishedAt,
-      runId,
-    );
-    if (updated.rowsWritten === 0) return;
 
-    const before = parseUsageTotals(run.usage_before_json);
-    await this.#captureUsage(run, before, finishedAt);
-    this.#logRunTiming(runId, status, finishedAt);
-
+    // Everything that can await happens while the run is still active. If
+    // the object is evicted here, recovery reattaches the run and retries this
+    // finalization instead of stranding a terminal run with no reply/events.
+    let status = provisionalStatus;
+    let saveFailed = false;
+    let doneReply: { validated: ReturnType<typeof validateReply>; streamed: string } | null = null;
     if (status === "done") {
       try {
         const piSession = this.#piSession(run.session_id);
@@ -6453,107 +6482,158 @@ export class BotDO extends DurableObject<Env> {
         const validated = validateReply(turns.length > 0 ? turns : (result.text ?? ""));
         // Card text is left out of the live stream; a card-only reply streams nothing.
         const streamed = validated.prose || (validated.blocks ? "" : validated.text);
-        if (streamed.length > 0 && !this.#storedStream("run.delta", runId)?.text) {
-          this.#appendEvent("run.delta", {
-            sessionId: run.session_id,
-            runId,
-            text: streamed,
-          });
-        }
-        const message = this.ctx.storage.transactionSync(() => {
-          const inserted = this.#insertMessage({
-            sessionId: run.session_id,
-            role: "assistant",
-            text: validated.text,
-            blocks: validated.blocks,
-            runId,
-          });
-          saveArtifacts(this.ctx.storage.sql, {
-            sessionId: run.session_id,
-            messageId: inserted.id,
-            createdAt: inserted.createdAt,
-            artifacts: validated.artifacts,
-          });
-          return inserted;
-        });
-        const images = this.#claimRunImages(runId, message.id);
-        if (images.length > 0) message.images = images;
-        this.#deleteRunDeltas(runId);
-        this.#appendEvent("session.message", { sessionId: run.session_id, message });
-        this.#appendEvent("run.finished", {
-          sessionId: run.session_id,
-          runId,
-          status: "done",
-          text: message.text,
-          message,
-        });
-        this.#finishWork(runId, validated.prose || message.text);
-        const skippedMachines =
-          run.origin === "routine" ? this.#routineSkippedMachines(run.id) : [];
-        if (skippedMachines.length > 0) {
-          await this.#reportRoutineOutcome(
-            run,
-            "skipped_machine_offline",
-            routineOfflineReason(skippedMachines),
-          );
-        } else {
-          await this.#reportRoutineOutcome(run, "finished", null);
-        }
-        await this.#notifyOutcomeForRun(run, "finished", null);
-        return;
+        doneReply = { validated, streamed };
       } catch {
-        const reason = "The reply could not be saved.";
-        this.#deleteRunImages(runId);
-        this.#markRunFailed(runId, this.#now());
-        this.#deleteRunDeltas(runId);
-        this.#setRunOutcome(runId, { status: "failed", text: reason });
-        this.#appendEvent("run.finished", {
-          sessionId: run.session_id,
-          runId,
-          status: "failed",
-          text: reason,
-        });
-        this.#finishWork(runId, reason);
-        await this.#reportRoutineOutcome(run, "failed", reason);
-        await this.#notifyOutcomeForRun(run, "failed", reason);
-        return;
+        status = "failed";
+        saveFailed = true;
       }
     }
+    const reason = saveFailed
+      ? "The reply could not be saved."
+      : ceilingReason ??
+        (turnLimited
+          ? turnLimitMessage
+          : failureText(
+              this.#runFailures.get(runId) ?? result.reason,
+              this.#providerErrors.get(runId),
+            ));
+    const before = parseUsageTotals(run.usage_before_json);
+    const usageSnapshot = await this.#readUsageSnapshot(run, before, finishedAt);
 
-    if (status === "stopped") {
-      const reason = "Stopped before an answer.";
-      this.#deleteRunImages(runId);
-      this.#deleteRunDeltas(runId);
-      this.#setRunOutcome(runId, { status: "stopped", text: reason });
-      this.#appendEvent("run.finished", {
-        sessionId: run.session_id,
+    // Commit the terminal row, the stored reply, and every finish event in one
+    // transaction so a restart cannot leave a done run without its reply or
+    // without the session.message / run.finished events clients wait for.
+    const newEvents: ApiEvent[] = [];
+    let committed = false;
+    this.ctx.storage.transactionSync(() => {
+      const updated = this.ctx.storage.sql.exec(
+        `UPDATE bot_runs SET status = ?, updated_at = ?, retrying = 0, limit_reason = ?,
+           active_machine_id = NULL, active_machine_name = NULL, usage_record_json = ?,
+           ${CLOSE_CLOCK}
+         WHERE id = ? AND status IN ${ACTIVE_STATUSES}`,
+        status,
+        finishedAt,
+        limitReason,
+        JSON.stringify(usageSnapshot),
+        finishedAt,
+        finishedAt,
         runId,
-        status: "stopped",
-        text: reason,
-      });
-      this.#finishWork(runId, reason);
-      await this.#reportRoutineOutcome(run, "failed", reason);
+      );
+      if (updated.rowsWritten === 0) return;
+      committed = true;
+      if (status === "done") {
+        const verified = doneReply!;
+        if (
+          verified.streamed.length > 0 &&
+          !this.#storedStream("run.delta", runId)?.text
+        ) {
+          newEvents.push(
+            this.#insertEventRow("run.delta", {
+              sessionId: run.session_id,
+              runId,
+              text: verified.streamed,
+            }),
+          );
+        }
+        const inserted = this.#insertMessage({
+          sessionId: run.session_id,
+          role: "assistant",
+          text: verified.validated.text,
+          blocks: verified.validated.blocks,
+          runId,
+        });
+        saveArtifacts(this.ctx.storage.sql, {
+          sessionId: run.session_id,
+          messageId: inserted.id,
+          createdAt: inserted.createdAt,
+          artifacts: verified.validated.artifacts,
+        });
+        const images = this.#claimRunImages(runId, inserted.id);
+        if (images.length > 0) inserted.images = images;
+        this.#deleteRunDeltas(runId);
+        newEvents.push(
+          this.#insertEventRow("session.message", {
+            sessionId: run.session_id,
+            message: inserted,
+          }),
+        );
+        newEvents.push(
+          this.#insertEventRow("run.finished", {
+            sessionId: run.session_id,
+            runId,
+            status: "done",
+            text: inserted.text,
+            message: inserted,
+          }),
+        );
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_runs SET result_text = ? WHERE id = ?",
+          resultLine(verified.validated.prose || inserted.text),
+          runId,
+        );
+      } else if (status === "stopped") {
+        const stoppedReason = "Stopped before an answer.";
+        this.#deleteRunImages(runId);
+        this.#deleteRunDeltas(runId);
+        this.#setRunOutcome(runId, { status: "stopped", text: stoppedReason });
+        newEvents.push(
+          this.#insertEventRow("run.finished", {
+            sessionId: run.session_id,
+            runId,
+            status: "stopped",
+            text: stoppedReason,
+          }),
+        );
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_runs SET result_text = ? WHERE id = ?",
+          resultLine(stoppedReason),
+          runId,
+        );
+      } else {
+        this.#deleteRunImages(runId);
+        this.#deleteRunDeltas(runId);
+        this.#setRunOutcome(runId, { status: "failed", text: reason });
+        newEvents.push(
+          this.#insertEventRow("run.finished", {
+            sessionId: run.session_id,
+            runId,
+            status: "failed",
+            text: reason,
+          }),
+        );
+        this.ctx.storage.sql.exec(
+          "UPDATE bot_runs SET result_text = ? WHERE id = ?",
+          resultLine(reason),
+          runId,
+        );
+      }
+      const workEvent = this.#insertWorkEvent(runId);
+      if (workEvent) newEvents.push(workEvent);
+    });
+    if (!committed) return;
+    for (const event of newEvents) this.#publishEvent(event);
+    this.#logRunTiming(runId, status, finishedAt);
+    await this.#sendUsageRecord(runId);
+
+    if (status === "done") {
+      const skippedMachines =
+        run.origin === "routine" ? this.#routineSkippedMachines(run.id) : [];
+      if (skippedMachines.length > 0) {
+        await this.#reportRoutineOutcome(
+          run,
+          "skipped_machine_offline",
+          routineOfflineReason(skippedMachines),
+        );
+      } else {
+        await this.#reportRoutineOutcome(run, "finished", null);
+      }
+      await this.#notifyOutcomeForRun(run, "finished", null);
       return;
     }
-
-    const reason =
-      ceilingReason ??
-      (turnLimited
-        ? turnLimitMessage
-        : failureText(
-            this.#runFailures.get(runId) ?? result.reason,
-            this.#providerErrors.get(runId),
-          ));
-    this.#deleteRunImages(runId);
-    this.#deleteRunDeltas(runId);
-    this.#setRunOutcome(runId, { status: "failed", text: reason });
-    this.#appendEvent("run.finished", {
-      sessionId: run.session_id,
-      runId,
-      status: "failed",
-      text: reason,
-    });
-    this.#finishWork(runId, reason);
+    if (status === "stopped") {
+      await this.#reportRoutineOutcome(run, "failed", "Stopped before an answer.");
+      return;
+    }
     await this.#reportRoutineOutcome(run, "failed", reason);
     await this.#notifyOutcomeForRun(
       run,
