@@ -60,6 +60,13 @@ export const AsyncJobSignal = defineSignal({
   schema: obj({ callId: str() }),
 });
 
+/** Delivered when a parked folder reservation frees up for a waiting Work tool call. */
+export const FolderWaitSignal = defineSignal({
+  name: "tinybot.folder_wait",
+  version: 1,
+  schema: obj({ releasedCallId: str() }),
+});
+
 /** Delivered when a parked screen-lease waiter is granted, timed out, offline, or asked to re-acquire after pause. */
 export const ScreenLeaseSignal = defineSignal({
   name: "tinybot.screen_lease",
@@ -125,19 +132,37 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey?: string | null;
   }): void;
   clearAsyncJob(callId: string): void;
   listAsyncJobs(runId: string): Array<{
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey?: string | null;
   }>;
   listAllAsyncJobs?(): Array<{
     runId: string;
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey?: string | null;
+    workId?: string | null;
   }>;
+  /** Durably records a Work tool call parked behind another job's folder reservation. */
+  recordFolderWait?(input: {
+    callKey: string;
+    runId: string;
+    taskId: TaskId;
+    blockingCallId: string;
+    machineId: string;
+    folderKey: string;
+  }): void;
+  clearFolderWait?(callKey: string): void;
+  clearFolderWaitsForRun?(runId: string): void;
+  wakeFolderWaiters?(blockingCallId: string): Promise<void>;
+  /** Human-readable title for a Work id, used in folder-busy messages. */
+  getWorkTitle?(workId: string): string | null;
   /** Test-only delay after a long-job dispatch and before parking. */
   afterAsyncDispatch?: () => Promise<void>;
   /** Test-only override for long node job deadlines. */

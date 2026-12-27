@@ -16,7 +16,9 @@ use super::cua::{CuaAvailability, CuaTool};
 use super::folders::{
     PathGuard, authorize_file_path, authorize_working_directory, resolve_user_path,
 };
-use super::settings::{Settings, SettingsState, SettingsStatus, load_settings};
+use super::settings::{
+    Settings, SettingsState, SettingsStatus, clamp_concurrency, load_settings,
+};
 use super::tools::{
     AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_OPENCODE, AGENT_PI, FS_LIST, FS_READ,
     FS_WRITE, RUN_EXEC, build_snapshot,
@@ -432,7 +434,7 @@ impl LocalPolicy for PermissionEngine {
 
     fn concurrency(&self) -> usize {
         let state = load_settings(&self.settings_path);
-        state.settings.limits.concurrency.max(1)
+        clamp_concurrency(state.settings.limits.concurrency)
     }
 
     fn subscribe(&self) -> watch::Receiver<u64> {

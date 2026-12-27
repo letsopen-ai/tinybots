@@ -1476,6 +1476,88 @@ async fn concurrency_limit_returns_busy_without_caching_the_call() {
 }
 
 #[tokio::test]
+async fn default_concurrency_16_runs_16_simultaneous_calls_and_clamps_ceiling_at_32() {
+    use tinybots_node::permissions::{DEFAULT_CONCURRENCY, MAX_CONCURRENCY};
+
+    async fn run_wave(policy_limit: usize, expected_cap: usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        let identity = NodeIdentity::generate();
+        let identity_srv = identity.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = TestPolicy::new(vec![click_tool()], policy_limit);
+        let executor = Arc::new(TestExecutor::default());
+        let audit = thread_audit(&dir);
+
+        let server = tokio::spawn(async move {
+            let (mut ws, _) =
+                accept_and_handshake(&listener, "m_self", "hub_main", &identity_srv, "n1").await;
+            for i in 0..expected_cap {
+                send_frame(
+                    &mut ws,
+                    &call_frame(
+                        "m_self",
+                        &format!("run:slot-{i}"),
+                        "click",
+                        json!({"sleep_ms": 200}),
+                    ),
+                )
+                .await;
+            }
+            send_frame(
+                &mut ws,
+                &call_frame("m_self", "run:overflow", "click", json!({"x": 1})),
+            )
+            .await;
+
+            let mut ok_count = 0usize;
+            let mut overflow_busy = false;
+            while ok_count < expected_cap || !overflow_busy {
+                match next_frame(&mut ws, Duration::from_secs(5), true)
+                    .await
+                    .expect("frames")
+                {
+                    Frame::Result { id, status, .. } if id == "run:overflow" => {
+                        assert_eq!(status, ResultStatus::Busy);
+                        overflow_busy = true;
+                    }
+                    Frame::Result { id, status, .. } if id.starts_with("run:slot-") => {
+                        assert_eq!(status, ResultStatus::Ok);
+                        ok_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(ok_count, expected_cap);
+            assert!(overflow_busy);
+        });
+
+        let handle = spawn_test_node(
+            "m_self",
+            format!("ws://127.0.0.1:{port}/ws/node"),
+            identity,
+            policy,
+            executor.clone(),
+            Arc::new(MemoryKeyStore::new()),
+            audit,
+            |_| {},
+        );
+        wait_connected_metric(&handle).await;
+        server.await.expect("server");
+        assert_eq!(executor.calls(), expected_cap);
+        assert_eq!(handle.metrics.calls_busy.load(Ordering::SeqCst), 1);
+        handle.shutdown().await;
+    }
+
+    assert_eq!(DEFAULT_CONCURRENCY, 16);
+    assert_eq!(MAX_CONCURRENCY, 32);
+    // 16 simultaneous calls succeed; 17th returns Busy.
+    run_wave(DEFAULT_CONCURRENCY, 16).await;
+    // Policy reporting above MAX_CONCURRENCY (64) is safely clamped to 32; 33rd returns Busy.
+    run_wave(64, MAX_CONCURRENCY).await;
+}
+
+#[tokio::test]
 async fn idle_heartbeat_is_static_ping_without_ts() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
     let port = listener.local_addr().expect("addr").port();

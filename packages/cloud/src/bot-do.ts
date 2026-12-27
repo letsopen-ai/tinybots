@@ -113,6 +113,7 @@ import {
 } from "./bot/stored-artifacts";
 import {
   AsyncJobSignal,
+  FolderWaitSignal,
   createToolRegistry,
   LEARNING_TOOL_NAMES,
   PauseSignal,
@@ -251,6 +252,17 @@ interface AsyncJobRow extends Record<string, SqlStorageValue> {
   task_id: number;
   machine_id: string;
   tool_name: string;
+  folder_key: string | null;
+  created_at: number;
+}
+
+interface FolderWaitRow extends Record<string, SqlStorageValue> {
+  call_key: string;
+  run_id: string;
+  task_id: number;
+  blocking_call_id: string;
+  machine_id: string;
+  folder_key: string;
   created_at: number;
 }
 
@@ -755,10 +767,23 @@ export class BotDO extends DurableObject<Env> {
         callId: string;
         machineId: string;
         toolName: string;
+        folderKey?: string | null;
       }) => this.#recordAsyncJob(input),
       clearAsyncJob: (callId: string) => this.#clearAsyncJob(callId),
       listAsyncJobs: (runId: string) => this.#listAsyncJobs(runId),
       listAllAsyncJobs: () => this.#listAllAsyncJobs(),
+      recordFolderWait: (input: {
+        callKey: string;
+        runId: string;
+        taskId: number;
+        blockingCallId: string;
+        machineId: string;
+        folderKey: string;
+      }) => this.#recordFolderWait(input),
+      clearFolderWait: (callKey: string) => this.#clearFolderWait(callKey),
+      clearFolderWaitsForRun: (runId: string) => this.#clearFolderWaitsForRun(runId),
+      wakeFolderWaiters: (blockingCallId: string) => this.#wakeFolderWaiters(blockingCallId),
+      getWorkTitle: (workId: string) => this.#workRow(workId)?.title ?? null,
       afterAsyncDispatch: async () => {
         const raw = this.#getKv("test_after_async_dispatch_delay_ms");
         const ms = raw ? Number(raw) : NaN;
@@ -1333,10 +1358,22 @@ export class BotDO extends DurableObject<Env> {
         task_id INTEGER NOT NULL,
         machine_id TEXT NOT NULL,
         tool_name TEXT NOT NULL,
+        folder_key TEXT,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_bot_async_jobs_run
         ON bot_async_jobs (run_id);
+      CREATE TABLE IF NOT EXISTS bot_folder_waits (
+        call_key TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        task_id INTEGER NOT NULL,
+        blocking_call_id TEXT NOT NULL,
+        machine_id TEXT NOT NULL,
+        folder_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_folder_waits_blocking
+        ON bot_folder_waits (blocking_call_id);
       CREATE TABLE IF NOT EXISTS bot_viewers (
         device_id TEXT PRIMARY KEY,
         bot_id TEXT NOT NULL,
@@ -1384,6 +1421,7 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_runs ADD COLUMN finished_at INTEGER",
       "ALTER TABLE bot_runs ADD COLUMN result_text TEXT",
       "ALTER TABLE bot_runs ADD COLUMN soul_hash TEXT",
+      "ALTER TABLE bot_async_jobs ADD COLUMN folder_key TEXT",
     ]) {
       try {
         this.ctx.storage.sql.exec(statement);
@@ -2016,6 +2054,7 @@ export class BotDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM bot_parked_tools WHERE run_id = ?", run.id);
       this.ctx.storage.sql.exec("DELETE FROM connector_parked_approvals WHERE run_id = ?", run.id);
       this.ctx.storage.sql.exec("DELETE FROM bot_async_jobs WHERE run_id = ?", run.id);
+      this.ctx.storage.sql.exec("DELETE FROM bot_folder_waits WHERE run_id = ?", run.id);
       this.ctx.storage.sql.exec(
         "DELETE FROM bot_events WHERE event_type = 'work.changed' AND run_id = ?",
         run.id,
@@ -2683,16 +2722,18 @@ export class BotDO extends DurableObject<Env> {
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey?: string | null;
   }): void {
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO bot_async_jobs
-         (call_id, run_id, task_id, machine_id, tool_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+         (call_id, run_id, task_id, machine_id, tool_name, folder_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       input.callId,
       input.runId,
       input.taskId,
       input.machineId,
       input.toolName,
+      input.folderKey ?? null,
       this.#now(),
     );
   }
@@ -2700,12 +2741,66 @@ export class BotDO extends DurableObject<Env> {
   #clearAsyncJob(callId: string): void {
     this.ctx.storage.sql.exec("DELETE FROM bot_async_jobs WHERE call_id = ?", callId);
     this.#broker.releaseAsyncJobReservation(callId);
+    void this.#wakeFolderWaiters(callId);
+  }
+
+  #recordFolderWait(input: {
+    callKey: string;
+    runId: string;
+    taskId: number;
+    blockingCallId: string;
+    machineId: string;
+    folderKey: string;
+  }): void {
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO bot_folder_waits
+         (call_key, run_id, task_id, blocking_call_id, machine_id, folder_key, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      input.callKey,
+      input.runId,
+      input.taskId,
+      input.blockingCallId,
+      input.machineId,
+      input.folderKey,
+      this.#now(),
+    );
+  }
+
+  #clearFolderWait(callKey: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM bot_folder_waits WHERE call_key = ?", callKey);
+  }
+
+  #clearFolderWaitsForRun(runId: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM bot_folder_waits WHERE run_id = ?", runId);
+  }
+
+  async #wakeFolderWaiters(blockingCallId: string): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec<FolderWaitRow>(
+        "SELECT * FROM bot_folder_waits WHERE blocking_call_id = ? ORDER BY created_at ASC",
+        blockingCallId,
+      )
+      .toArray();
+    for (const row of rows) {
+      this.#clearFolderWait(row.call_key);
+      try {
+        await this.pi.signal(
+          row.task_id as never,
+          FolderWaitSignal,
+          row.call_key,
+          { releasedCallId: blockingCallId },
+        );
+      } catch {
+        // Ignore closed or already-resumed tasks.
+      }
+    }
   }
 
   #listAsyncJobs(runId: string): Array<{
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey: string | null;
   }> {
     return this.ctx.storage.sql
       .exec<AsyncJobRow>(
@@ -2717,6 +2812,7 @@ export class BotDO extends DurableObject<Env> {
         callId: row.call_id,
         machineId: row.machine_id,
         toolName: row.tool_name,
+        folderKey: row.folder_key ?? null,
       }));
   }
 
@@ -2725,6 +2821,8 @@ export class BotDO extends DurableObject<Env> {
     callId: string;
     machineId: string;
     toolName: string;
+    folderKey: string | null;
+    workId: string | null;
   }> {
     return this.ctx.storage.sql
       .exec<AsyncJobRow>("SELECT * FROM bot_async_jobs ORDER BY created_at ASC")
@@ -2734,6 +2832,8 @@ export class BotDO extends DurableObject<Env> {
         callId: row.call_id,
         machineId: row.machine_id,
         toolName: row.tool_name,
+        folderKey: row.folder_key ?? null,
+        workId: this.#runRow(row.run_id)?.work_id ?? null,
       }));
   }
 
@@ -2798,6 +2898,25 @@ export class BotDO extends DurableObject<Env> {
       if (outcome === "closed" || outcome === "not_found") {
         await this.#hub().ackMachineCallResult(job.call_id).catch(() => undefined);
         this.#clearAsyncJob(job.call_id);
+      }
+    }
+    const activeBlockingIds = new Set(
+      this.ctx.storage.sql
+        .exec<{ call_id: string }>("SELECT call_id FROM bot_async_jobs")
+        .toArray()
+        .map((row) => row.call_id),
+    );
+    const folderWaits = this.ctx.storage.sql
+      .exec<FolderWaitRow>("SELECT * FROM bot_folder_waits ORDER BY created_at ASC")
+      .toArray();
+    for (const wait of folderWaits) {
+      const run = this.#runRow(wait.run_id);
+      if (!run || !ACTIVE_STATUSES.includes(`'${run.status}'`)) {
+        this.#clearFolderWait(wait.call_key);
+        continue;
+      }
+      if (!activeBlockingIds.has(wait.blocking_call_id)) {
+        await this.#wakeFolderWaiters(wait.blocking_call_id);
       }
     }
   }

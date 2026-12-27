@@ -27,7 +27,13 @@ import type {
   MachineNoteRecord,
   UsageMarkRecord,
 } from "../hub/store";
-import { AsyncJobSignal, PauseSignal, ScreenLeaseSignal, type ToolDeps } from "../bot/tools";
+import {
+  AsyncJobSignal,
+  FolderWaitSignal,
+  PauseSignal,
+  ScreenLeaseSignal,
+  type ToolDeps,
+} from "../bot/tools";
 import {
   SCREEN_TOOL_PREFIX,
   assembleMachineTools,
@@ -162,7 +168,10 @@ export const MACHINE_NOTE_ADD_TOOL = "machine_note_add";
 const BROKER_OWN_TOOLS = [LIST_COMPUTERS_TOOL, MACHINE_NOTE_ADD_TOOL];
 /** Names the screen meta-tools need; a machine tool never takes them over. */
 const BROKER_RESERVED_TOOLS = [...BROKER_OWN_TOOLS, ...CUA_META_TOOL_NAMES];
-const MAX_IN_FLIGHT = 4;
+/** Active synchronous RPC permits per bot (released as soon as a long job parks). */
+export const MAX_ACTIVE_RPC_CALLS = 16;
+/** Permits reserved exclusively for interactive chat so background Works/routines never starve it. */
+export const RESERVED_CHAT_RPC_PERMITS = 2;
 const MAX_HISTORY_OUTPUT_CHARS = 2000;
 const MAX_PROMPT_NOTE_CHARS = 1500;
 const MAX_NOTE_LINE_CHARS = 240;
@@ -184,6 +193,7 @@ const DEADLINES = {
   agent: 31 * 60_000,
   other: 30_000,
 } as const;
+const FOLDER_WAIT_TIMEOUT_MS = DEADLINES.agent + 30_000;
 
 const IMAGE_MARKER_PREFIX = "[[tinybot-image:";
 const IMAGE_MARKER_SUFFIX = "]]";
@@ -259,61 +269,107 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-interface SemaphoreWaiter {
+type RpcPermitPriority = "chat" | "background";
+
+interface PermitWaiter {
+  priority: RpcPermitPriority;
   resolve: (release: () => void) => void;
   reject: (error: unknown) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
 }
 
-class Semaphore {
+/**
+ * Bounded permit pool for active synchronous RPC calls.
+ * Reserves `reservedForChat` slots exclusively for interactive chat so background
+ * Work/routine runs can never starve main chat, and always wakes chat waiters first.
+ */
+export class RpcPermitPool {
   #active = 0;
-  readonly #waiters: SemaphoreWaiter[] = [];
-  constructor(private readonly max: number) {}
+  #backgroundActive = 0;
+  readonly #chatWaiters: PermitWaiter[] = [];
+  readonly #backgroundWaiters: PermitWaiter[] = [];
+  readonly #backgroundMax: number;
 
-  acquire(signal?: AbortSignal): Promise<() => void> {
+  constructor(
+    private readonly max: number,
+    reservedForChat: number,
+  ) {
+    this.#backgroundMax = Math.max(1, max - Math.max(0, reservedForChat));
+  }
+
+  acquire(priority: RpcPermitPriority, signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) {
       return Promise.reject(new DOMException("aborted", "AbortError"));
     }
-    if (this.#active < this.max) {
-      this.#active += 1;
-      return Promise.resolve(this.#releaseOnce());
+    if (this.#canGrant(priority)) {
+      return Promise.resolve(this.#grant(priority));
     }
+    const queue = priority === "chat" ? this.#chatWaiters : this.#backgroundWaiters;
     return new Promise((resolve, reject) => {
-      const waiter: SemaphoreWaiter = { resolve, reject, signal };
+      const waiter: PermitWaiter = { priority, resolve, reject, signal };
       if (signal) {
         const onAbort = () => {
-          const index = this.#waiters.indexOf(waiter);
-          if (index >= 0) this.#waiters.splice(index, 1);
+          const index = queue.indexOf(waiter);
+          if (index >= 0) queue.splice(index, 1);
           reject(new DOMException("aborted", "AbortError"));
+          this.#drain();
         };
         waiter.onAbort = onAbort;
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      this.#waiters.push(waiter);
+      queue.push(waiter);
     });
   }
 
-  #releaseOnce(): () => void {
+  #canGrant(priority: RpcPermitPriority): boolean {
+    if (this.#active >= this.max) return false;
+    if (priority === "background") {
+      return this.#chatWaiters.length === 0 && this.#backgroundActive < this.#backgroundMax;
+    }
+    return true;
+  }
+
+  #grant(priority: RpcPermitPriority): () => void {
+    this.#active += 1;
+    if (priority === "background") this.#backgroundActive += 1;
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.#active -= 1;
-      while (this.#waiters.length > 0) {
-        const waiter = this.#waiters.shift()!;
-        if (waiter.onAbort && waiter.signal) {
-          waiter.signal.removeEventListener("abort", waiter.onAbort);
-        }
-        if (waiter.signal?.aborted) {
-          waiter.reject(new DOMException("aborted", "AbortError"));
-          continue;
-        }
-        this.#active += 1;
-        waiter.resolve(this.#releaseOnce());
-        break;
-      }
+      if (priority === "background") this.#backgroundActive -= 1;
+      this.#drain();
     };
+  }
+
+  #drain(): void {
+    while (this.#chatWaiters.length > 0 && this.#active < this.max) {
+      const waiter = this.#chatWaiters.shift()!;
+      if (waiter.onAbort && waiter.signal) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      if (waiter.signal?.aborted) {
+        waiter.reject(new DOMException("aborted", "AbortError"));
+        continue;
+      }
+      waiter.resolve(this.#grant("chat"));
+    }
+    while (
+      this.#backgroundWaiters.length > 0 &&
+      this.#active < this.max &&
+      this.#backgroundActive < this.#backgroundMax
+    ) {
+      const waiter = this.#backgroundWaiters.shift()!;
+      if (waiter.onAbort && waiter.signal) {
+        waiter.signal.removeEventListener("abort", waiter.onAbort);
+      }
+      if (waiter.signal?.aborted) {
+        waiter.reject(new DOMException("aborted", "AbortError"));
+        continue;
+      }
+      waiter.resolve(this.#grant("background"));
+    }
   }
 }
 
@@ -325,7 +381,7 @@ interface WriteWaiter {
   onAbort?: () => void;
 }
 
-/** Serializes non-read-only calls to one computer in model call order. */
+/** Serializes brief in-flight writes sharing the same write scope in model call order. */
 class WriteOrderQueue {
   #active = false;
   readonly #waiters: WriteWaiter[] = [];
@@ -375,6 +431,139 @@ class WriteOrderQueue {
       }
     };
   }
+}
+
+function isBroadRootFolder(folder: string): boolean {
+  if (folder === "/" || folder === "~") return true;
+  return /^[a-zA-Z]:\/?$/.test(folder);
+}
+
+/**
+ * Normalizes a working folder or file path into a canonical POSIX-like key for
+ * per-folder write serialization across POSIX, Windows, `~/`, and alias paths.
+ */
+export function normalizeFolderPath(rawPath: string, platform?: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed === "~" || trimmed === "~/") return "~";
+
+  let prefix = "";
+  let rest = trimmed;
+  if (rest === "/" || /^\/+$/.test(rest)) {
+    return "/";
+  } else if (rest.startsWith("~/")) {
+    prefix = "~";
+    rest = rest.slice(2);
+  } else if (/^[a-zA-Z]:/.test(rest)) {
+    const drive = rest.slice(0, 2);
+    prefix = platform === "windows" ? `${drive.toLowerCase()}/` : `${drive}/`;
+    rest = rest.slice(2).replace(/^\/+/, "");
+  } else if (rest.startsWith("/")) {
+    prefix = "/";
+    rest = rest.slice(1);
+  }
+
+  const stack: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push("..");
+      }
+      continue;
+    }
+    stack.push(platform === "windows" ? part.toLowerCase() : part);
+  }
+
+  if (prefix === "~") {
+    return stack.length === 0 ? "~" : `~/${stack.join("/")}`;
+  }
+  if (prefix === "/") {
+    return stack.length === 0 ? "/" : `/${stack.join("/")}`;
+  }
+  if (prefix.endsWith(":/")) {
+    return stack.length === 0 ? prefix : `${prefix}${stack.join("/")}`;
+  }
+  return stack.length === 0 ? "~" : stack.join("/");
+}
+
+/** Returns the normalized parent folder of a file path (used for `fs_write`). */
+export function parentFolderPath(rawPath: string, platform?: string): string {
+  const normalized = normalizeFolderPath(rawPath, platform);
+  if (isBroadRootFolder(normalized)) return normalized;
+  const slash = normalized.lastIndexOf("/");
+  if (slash < 0) return "~";
+  if (slash === 0) return "/";
+  const parent = normalized.slice(0, slash);
+  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}/`;
+  return parent || "/";
+}
+
+/**
+ * Returns true when two normalized folder keys target the same folder or one is
+ * a specific ancestor of the other. Broad roots (`~`, `/`, `c:/`) only match
+ * themselves so a default-cwd command in `~` does not block an agent in `~/repo`.
+ */
+export function foldersOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!isBroadRootFolder(a) && b.startsWith(`${a}/`)) return true;
+  if (!isBroadRootFolder(b) && a.startsWith(`${b}/`)) return true;
+  return false;
+}
+
+function isAgentToolSpec(spec: Pick<AssembledMachineTool, "kind" | "wireName">): boolean {
+  return (
+    spec.kind === "agent" ||
+    spec.wireName === "agent_codex" ||
+    spec.wireName === "agent_claude" ||
+    spec.wireName === "agent_antigravity" ||
+    spec.wireName === "agent_opencode" ||
+    spec.wireName === "agent_pi"
+  );
+}
+
+/**
+ * Extracts the normalized folder key for folder-scoped mutating calls
+ * (`agent_*`, `run_exec`, `fs_write`). Screen and read-only calls return null.
+ */
+export function folderKeyForTool(
+  spec: Pick<AssembledMachineTool, "kind" | "wireName" | "readonly">,
+  wireArgs: Record<string, unknown>,
+  platform?: string,
+): { folderKey: string; displayFolder: string } | null {
+  if (spec.readonly) return null;
+  if (isAgentToolSpec(spec) || spec.kind === "run" || spec.wireName === "run_exec") {
+    const raw =
+      typeof wireArgs.cwd === "string" && wireArgs.cwd.trim().length > 0
+        ? wireArgs.cwd.trim()
+        : "~";
+    return {
+      folderKey: normalizeFolderPath(raw, platform),
+      displayFolder: raw,
+    };
+  }
+  if (spec.kind === "fs" || spec.wireName === "fs_write") {
+    const raw =
+      typeof wireArgs.path === "string" && wireArgs.path.trim().length > 0
+        ? wireArgs.path.trim()
+        : "~";
+    return {
+      folderKey: parentFolderPath(raw, platform),
+      displayFolder: parentFolderPath(raw),
+    };
+  }
+  return null;
+}
+
+interface AsyncReservation {
+  runId: string;
+  workId: string | null;
+  machineId: string;
+  toolName: string;
+  /** Normalized folder key, or null for pre-migration rows (machine-wide fallback). */
+  folderKey: string | null;
+  displayFolder: string | null;
 }
 
 function deadlineForTool(spec: AssembledMachineTool): number {
@@ -713,13 +902,10 @@ export class MachineBroker {
   readonly #controls = new Map<string, AbortController>();
   readonly #activeCalls = new Map<string, ActiveCall>();
   readonly #dispatchers = new Map<string, MachineDispatcher>();
-  readonly #asyncReservations = new Map<
-    string,
-    { runId: string; releaseWrite?: () => void; releasePermit?: () => void }
-  >();
+  readonly #asyncReservations = new Map<string, AsyncReservation>();
   readonly #completedAsyncJobs = new Map<string, string>();
   readonly #writeOrder = new Map<string, WriteOrderQueue>();
-  readonly #semaphore = new Semaphore(MAX_IN_FLIGHT);
+  readonly #permits = new RpcPermitPool(MAX_ACTIVE_RPC_CALLS, RESERVED_CHAT_RPC_PERMITS);
   #seq = 0;
   #orderSeq = 0;
   #latestPreparedRunId: string | null = null;
@@ -730,9 +916,16 @@ export class MachineBroker {
     this.#hub = hub;
   }
 
-  /** Rebuilds per-machine reservations for parked jobs after a Bot DO restart. */
+  /** Rebuilds per-folder reservations for parked jobs after a Bot DO restart. */
   restoreAsyncReservations(): void {
-    let jobs: Array<{ runId: string; callId: string; machineId: string }> = [];
+    let jobs: Array<{
+      runId: string;
+      callId: string;
+      machineId: string;
+      toolName: string;
+      folderKey?: string | null;
+      workId?: string | null;
+    }> = [];
     try {
       jobs = this.#deps.listAllAsyncJobs?.() ?? [];
     } catch {
@@ -740,25 +933,14 @@ export class MachineBroker {
     }
     for (const job of jobs) {
       if (this.#asyncReservations.has(job.callId)) continue;
-      const entry: { runId: string; releaseWrite?: () => void; releasePermit?: () => void } = {
+      this.#asyncReservations.set(job.callId, {
         runId: job.runId,
-      };
-      this.#asyncReservations.set(job.callId, entry);
-      const order = ++this.#orderSeq;
-      void this.#writeQueueFor(job.machineId)
-        .acquire(order)
-        .then((release) => {
-          if (this.#asyncReservations.get(job.callId) === entry) entry.releaseWrite = release;
-          else release();
-        })
-        .catch(() => undefined);
-      void this.#semaphore
-        .acquire()
-        .then((release) => {
-          if (this.#asyncReservations.get(job.callId) === entry) entry.releasePermit = release;
-          else release();
-        })
-        .catch(() => undefined);
+        workId: job.workId ?? this.#deps.currentRunById(job.runId)?.workId ?? null,
+        machineId: job.machineId,
+        toolName: job.toolName,
+        folderKey: job.folderKey ?? null,
+        displayFolder: job.folderKey ?? null,
+      });
     }
   }
 
@@ -1317,13 +1499,68 @@ export class MachineBroker {
     ].join("\n");
   }
 
-  #writeQueueFor(machineId: string): WriteOrderQueue {
-    let queue = this.#writeOrder.get(machineId);
+  #writeQueueFor(writeKey: string): WriteOrderQueue {
+    let queue = this.#writeOrder.get(writeKey);
     if (!queue) {
       queue = new WriteOrderQueue();
-      this.#writeOrder.set(machineId, queue);
+      this.#writeOrder.set(writeKey, queue);
     }
     return queue;
+  }
+
+  #writeScopeFor(
+    target: BrokerMachine,
+    spec: AssembledMachineTool,
+    wireArgs: Record<string, unknown>,
+  ): { writeKey: string; folderKey: string | null; displayFolder: string | null } {
+    const folder = folderKeyForTool(spec, wireArgs, target.platform);
+    if (folder) {
+      return {
+        writeKey: `${target.id}:folder:${folder.folderKey}`,
+        folderKey: folder.folderKey,
+        displayFolder: folder.displayFolder,
+      };
+    }
+    if (spec.kind === "screen") {
+      return { writeKey: `${target.id}:screen`, folderKey: null, displayFolder: null };
+    }
+    return { writeKey: `${target.id}:other`, folderKey: null, displayFolder: null };
+  }
+
+  #findParkedFolderConflict(
+    machineId: string,
+    folderKey: string,
+    selfCallId: string,
+  ): (AsyncReservation & { callId: string }) | null {
+    for (const [callId, reservation] of this.#asyncReservations.entries()) {
+      if (callId === selfCallId) continue;
+      if (reservation.machineId !== machineId) continue;
+      if (reservation.folderKey === null || foldersOverlap(reservation.folderKey, folderKey)) {
+        return { callId, ...reservation };
+      }
+    }
+    return null;
+  }
+
+  #folderBusyMessage(
+    targetName: string,
+    displayFolder: string,
+    conflict: AsyncReservation & { callId: string },
+  ): string {
+    const workTitle = conflict.workId ? this.#deps.getWorkTitle?.(conflict.workId) : null;
+    const ownerLabel = conflict.workId
+      ? workTitle
+        ? `Work '${workTitle}' (${conflict.workId})`
+        : `Work ${conflict.workId}`
+      : null;
+    const conflictSummary = ownerLabel
+      ? `'${conflict.toolName}' (${ownerLabel})`
+      : `'${conflict.toolName}'`;
+    return `Folder '${displayFolder}' on computer '${targetName}' is busy because ${conflictSummary} is already running there. Wait for it to finish or use a different folder; nothing was sent.`;
+  }
+
+  #permitPriorityFor(run: { origin?: string; workId?: string | null } | null): RpcPermitPriority {
+    return run?.workId || run?.origin === "routine" ? "background" : "chat";
   }
 
   async #maybePark(
@@ -1660,6 +1897,9 @@ export class MachineBroker {
           callId?: string;
           machineId?: string;
           machineName?: string;
+          folderKey?: string;
+          blockingCallId?: string;
+          startedAt?: number;
           holderBotId?: string;
           holderBotName?: string;
           holderSessionId?: string;
@@ -1667,6 +1907,15 @@ export class MachineBroker {
           expiresAt?: number;
         }
       | undefined;
+    let folderWaitExpired = false;
+    let folderWaitStartedAt: number | null = null;
+    if (checkpoint?.stage === "folder_wait") {
+      await api.readSignal(FolderWaitSignal, toolKey, context);
+      this.#deps.clearFolderWait?.(toolKey);
+      folderWaitExpired = api.wake?.reason === "expired";
+      folderWaitStartedAt =
+        typeof checkpoint.startedAt === "number" ? checkpoint.startedAt : api.now();
+    }
     const persistedLongJob =
       isLongJob(spec) &&
       (checkpoint?.stage === "async_job" || this.#asyncReservations.has(toolKey));
@@ -1925,7 +2174,17 @@ export class MachineBroker {
     const target = resolved.machine;
 
     if (isLongJob(spec)) {
-      return this.#executeLongJob(prepared, spec, api, context, order, target, wireArgs, runId);
+      return this.#executeLongJob(
+        prepared,
+        spec,
+        api,
+        context,
+        order,
+        target,
+        wireArgs,
+        runId,
+        { expired: folderWaitExpired, startedAt: folderWaitStartedAt },
+      );
     }
 
     let screenLease: MachineCallScreenLease | undefined;
@@ -2159,6 +2418,44 @@ export class MachineBroker {
     };
     this.#activeCalls.set(toolKey, active);
 
+    const writeScope = !spec.readonly ? this.#writeScopeFor(target, spec, wireArgs) : null;
+    const isWorkRun = Boolean(run?.workId);
+    const handleFolderConflict = (): ToolExecutionResult | ToolPark | null => {
+      if (!writeScope?.folderKey) return null;
+      const conflict = this.#findParkedFolderConflict(target.id, writeScope.folderKey, toolKey);
+      if (!conflict) return null;
+      const displayFolder = writeScope.displayFolder ?? writeScope.folderKey;
+      if (isWorkRun && !folderWaitExpired && this.#deps.recordFolderWait) {
+        const startedAt = folderWaitStartedAt ?? api.now();
+        const waitUntilAt = startedAt + FOLDER_WAIT_TIMEOUT_MS;
+        if (api.now() < waitUntilAt) {
+          this.#deps.recordFolderWait({
+            callKey: toolKey,
+            runId,
+            taskId: api.taskId as never,
+            blockingCallId: conflict.callId,
+            machineId: target.id,
+            folderKey: writeScope.folderKey,
+          });
+          return {
+            kind: "sleep",
+            checkpoint: {
+              stage: "folder_wait",
+              machineId: target.id,
+              folderKey: writeScope.folderKey,
+              blockingCallId: conflict.callId,
+              startedAt,
+            },
+            signals: [FolderWaitSignal.key(toolKey)],
+            until: waitUntilAt,
+          };
+        }
+      }
+      const text = this.#folderBusyMessage(target.name, displayFolder, conflict);
+      this.#recordFinished(runId, api.callId, toolName, target.name, "error", text);
+      return { isError: true, output: [{ type: "text", text }] };
+    };
+
     let releaseWrite: (() => void) | undefined;
     let releasePermit: (() => void) | undefined;
     let dispatchedToHub = false;
@@ -2171,15 +2468,20 @@ export class MachineBroker {
       if (control.aborted || controller.signal.aborted) {
         return stoppedEarly();
       }
-      if (!spec.readonly) {
+      if (writeScope) {
         try {
-          releaseWrite = await this.#writeQueueFor(target.id).acquire(order, controller.signal);
+          releaseWrite = await this.#writeQueueFor(writeScope.writeKey).acquire(
+            order,
+            controller.signal,
+          );
         } catch {
           return stoppedEarly();
         }
         if (control.aborted || controller.signal.aborted) {
           return stoppedEarly();
         }
+        const conflictOutcome = handleFolderConflict();
+        if (conflictOutcome) return conflictOutcome;
       }
 
       // Finding 17: acquireScreenLease already checked existence, revocation,
@@ -2216,6 +2518,8 @@ export class MachineBroker {
           this.#recordFinished(runId, api.callId, toolName, target.name, "error", text);
           return { isError: true, output: [{ type: "text", text }] };
         }
+        const postInfoConflict = handleFolderConflict();
+        if (postInfoConflict) return postInfoConflict;
       }
 
       this.#deps.recordToolCall({
@@ -2230,7 +2534,10 @@ export class MachineBroker {
       const deadlineMs = deadlineForTool(spec);
       void this.#markMachineUsed(prepared, target, spec.wireName);
       try {
-        releasePermit = await this.#semaphore.acquire(controller.signal);
+        releasePermit = await this.#permits.acquire(
+          this.#permitPriorityFor(run),
+          controller.signal,
+        );
       } catch {
         return stoppedEarly();
       }
@@ -2364,6 +2671,10 @@ export class MachineBroker {
     target: BrokerMachine,
     wireArgs: Record<string, unknown>,
     runId: string,
+    folderWait: { expired: boolean; startedAt: number | null } = {
+      expired: false,
+      startedAt: null,
+    },
   ): Promise<ToolExecutionResult | ToolPark> {
     const toolName = spec.name;
     const run = this.#deps.currentRun(api.conversationId);
@@ -2439,10 +2750,48 @@ export class MachineBroker {
     };
     this.#activeCalls.set(toolKey, active);
 
+    const writeScope = !spec.readonly ? this.#writeScopeFor(target, spec, wireArgs) : null;
+    const isWorkRun = Boolean(run?.workId);
+    const reuseReservation = this.#asyncReservations.has(toolKey);
+    const handleFolderConflict = (): ToolExecutionResult | ToolPark | null => {
+      if (reuseReservation || !writeScope?.folderKey) return null;
+      const conflict = this.#findParkedFolderConflict(target.id, writeScope.folderKey, toolKey);
+      if (!conflict) return null;
+      const displayFolder = writeScope.displayFolder ?? writeScope.folderKey;
+      if (isWorkRun && !folderWait.expired && this.#deps.recordFolderWait) {
+        const startedAt = folderWait.startedAt ?? api.now();
+        const waitUntilAt = startedAt + FOLDER_WAIT_TIMEOUT_MS;
+        if (api.now() < waitUntilAt) {
+          this.#deps.recordFolderWait({
+            callKey: toolKey,
+            runId,
+            taskId: api.taskId as never,
+            blockingCallId: conflict.callId,
+            machineId: target.id,
+            folderKey: writeScope.folderKey,
+          });
+          return {
+            kind: "sleep",
+            checkpoint: {
+              stage: "folder_wait",
+              machineId: target.id,
+              folderKey: writeScope.folderKey,
+              blockingCallId: conflict.callId,
+              startedAt,
+            },
+            signals: [FolderWaitSignal.key(toolKey)],
+            until: waitUntilAt,
+          };
+        }
+      }
+      const text = this.#folderBusyMessage(target.name, displayFolder, conflict);
+      this.#recordFinished(runId, api.callId, toolName, target.name, "error", text);
+      return { isError: true, output: [{ type: "text", text }] };
+    };
+
     let releaseWrite: (() => void) | undefined;
     let releasePermit: (() => void) | undefined;
     let parked = false;
-    const reuseReservation = this.#asyncReservations.has(toolKey);
     try {
       const stoppedEarly = () => {
         const text = "Run was stopped before the call was sent; the call was not run.";
@@ -2452,15 +2801,20 @@ export class MachineBroker {
       if (control.aborted || controller.signal.aborted) {
         return stoppedEarly();
       }
-      if (!spec.readonly && !reuseReservation) {
+      if (writeScope && !reuseReservation) {
         try {
-          releaseWrite = await this.#writeQueueFor(target.id).acquire(order, controller.signal);
+          releaseWrite = await this.#writeQueueFor(writeScope.writeKey).acquire(
+            order,
+            controller.signal,
+          );
         } catch {
           return stoppedEarly();
         }
         if (control.aborted || controller.signal.aborted) {
           return stoppedEarly();
         }
+        const conflictOutcome = handleFolderConflict();
+        if (conflictOutcome) return conflictOutcome;
       }
 
       if (!reuseReservation) {
@@ -2494,7 +2848,8 @@ export class MachineBroker {
           this.#recordFinished(runId, api.callId, toolName, target.name, "error", text);
           return { isError: true, output: [{ type: "text", text }] };
         }
-
+        const postInfoConflict = handleFolderConflict();
+        if (postInfoConflict) return postInfoConflict;
       }
 
       this.#deps.recordToolCall({
@@ -2506,25 +2861,29 @@ export class MachineBroker {
         machineName: target.name,
       });
       void this.#markMachineUsed(prepared, target, spec.wireName);
-      if (!reuseReservation) {
-        try {
-          releasePermit = await this.#semaphore.acquire(controller.signal);
-        } catch {
-          return stoppedEarly();
-        }
-        if (control.aborted || controller.signal.aborted) {
-          return stoppedEarly();
-        }
+      try {
+        releasePermit = await this.#permits.acquire(
+          this.#permitPriorityFor(run),
+          controller.signal,
+        );
+      } catch {
+        return stoppedEarly();
       }
+      if (control.aborted || controller.signal.aborted) {
+        return stoppedEarly();
+      }
+      const postPermitConflict = handleFolderConflict();
+      if (postPermitConflict) return postPermitConflict;
 
       // Record the parked handle before dispatch, so a result that arrives
-      // immediately can still wake this exact task.
+      // immediately can still wake this exact task and survive a DO restart.
       this.#deps.recordAsyncJob({
         runId,
         taskId: api.taskId as never,
         callId: toolKey,
         machineId: target.id,
         toolName,
+        folderKey: writeScope?.folderKey ?? null,
       });
       const dispatched = await this.#hub.dispatchMachineCall({
         machineId: target.id,
@@ -2572,14 +2931,18 @@ export class MachineBroker {
         );
       }
       parked = true;
+      // Record the durable folder reservation BEFORE releasing the brief in-memory
+      // write lock and synchronous RPC permit, so parked jobs never pin DO memory
+      // or starve other calls while still protecting their working folder.
       if (!reuseReservation) {
         this.#asyncReservations.set(toolKey, {
           runId,
-          releaseWrite,
-          releasePermit,
+          workId: run?.workId ?? null,
+          machineId: target.id,
+          toolName,
+          folderKey: writeScope?.folderKey ?? null,
+          displayFolder: writeScope?.displayFolder ?? null,
         });
-        releaseWrite = undefined;
-        releasePermit = undefined;
       }
       const grace = Math.max(0, this.#deps.asyncJobGraceMs?.() ?? 15_000);
       return {
@@ -2588,6 +2951,7 @@ export class MachineBroker {
           stage: "async_job",
           callId: toolKey,
           machineId: target.id,
+          ...(writeScope?.folderKey ? { folderKey: writeScope.folderKey } : {}),
         },
         signals: [AsyncJobSignal.key(toolKey)],
         until: api.now() + deadlineMs + grace,
@@ -2595,10 +2959,12 @@ export class MachineBroker {
     } finally {
       control.removeEventListener("abort", onRunAbort);
       this.#activeCalls.delete(toolKey);
-      if (!parked) {
-        releasePermit?.();
-        releaseWrite?.();
-        if (reuseReservation) this.#releaseAsyncReservation(toolKey);
+      // Always release both the synchronous RPC permit and brief write lock,
+      // even when parked; folder reservation stays tracked in #asyncReservations.
+      releasePermit?.();
+      releaseWrite?.();
+      if (!parked && reuseReservation) {
+        this.#releaseAsyncReservation(toolKey);
       }
     }
   }
@@ -3376,8 +3742,7 @@ export class MachineBroker {
     const reservation = this.#asyncReservations.get(callId);
     if (!reservation) return;
     this.#asyncReservations.delete(callId);
-    reservation.releasePermit?.();
-    reservation.releaseWrite?.();
+    void this.#deps.wakeFolderWaiters?.(callId);
   }
 
   async #flushCompletedAsyncJobs(runId?: string): Promise<void> {
@@ -3403,6 +3768,7 @@ export class MachineBroker {
   ): Promise<void> {
     this.#deps.clearScreenWait?.(runId, toolCallId);
     const toolKey = `${runId}:${toolCallId}`;
+    this.#deps.clearFolderWait?.(toolKey);
     const active = this.#activeCalls.get(toolKey);
     if (active) {
       active.controller.abort();
@@ -3543,6 +3909,7 @@ export class MachineBroker {
 
   async endRun(runId: string, sessionIdArg?: string): Promise<void> {
     await this.#flushCompletedAsyncJobs(runId).catch(() => undefined);
+    this.#deps.clearFolderWaitsForRun?.(runId);
     for (const [callId, reservation] of [...this.#asyncReservations.entries()]) {
       if (reservation.runId === runId) this.#releaseAsyncReservation(callId);
     }

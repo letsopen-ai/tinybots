@@ -17,9 +17,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CONCURRENCY: usize = 1;
+pub const DEFAULT_CONCURRENCY: usize = 16;
+pub const MAX_CONCURRENCY: usize = 32;
+/// Current `settings.toml` schema version. Files without `schema_version` (or
+/// `< 2`) were written before `DEFAULT_CONCURRENCY` was raised from `1` to `16`
+/// and receive a one-time silent migration on load/startup.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_RUN_TIMEOUT_MIN: u32 = 10;
 pub const DEFAULT_AGENT_TIMEOUT_MIN: u32 = 30;
+
+/// Clamps a positive concurrency limit into the supported `[1, MAX_CONCURRENCY]`
+/// safety range.
+pub fn clamp_concurrency(value: usize) -> usize {
+    value.clamp(1, MAX_CONCURRENCY)
+}
 
 const SETTINGS_FILE_NAME: &str = "settings.toml";
 /// Current and pre-rebrand per-user data folder names.
@@ -105,6 +116,7 @@ pub const DEFAULT_FILES_DENY: &[&str] = &["~/.ssh", "~/.aws"];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
+    pub schema_version: u32,
     pub limits: LimitsSettings,
     pub screen: ScreenSettings,
     pub files: FilesSettings,
@@ -115,6 +127,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
             limits: LimitsSettings::default(),
             screen: ScreenSettings::default(),
             files: FilesSettings::default(),
@@ -129,6 +142,7 @@ impl Settings {
     /// every group is off.
     pub fn all_off() -> Self {
         Self {
+            schema_version: SETTINGS_SCHEMA_VERSION,
             limits: LimitsSettings::default(),
             screen: ScreenSettings { enabled: false },
             files: FilesSettings {
@@ -362,14 +376,18 @@ fn path_from_home(segments: &[&str], file_name: &str) -> Option<PathBuf> {
 /// Parses and validates a new-format settings document. Any failure is
 /// returned as a plain reason and callers must treat every group as off.
 pub fn parse_settings(input: &str) -> Result<Settings, String> {
-    let settings: Settings =
+    let mut settings: Settings =
         toml::from_str(input).map_err(|err| format!("settings file is invalid: {err}"))?;
     validate_settings(&settings)?;
+    settings.limits.concurrency = clamp_concurrency(settings.limits.concurrency);
     Ok(settings)
 }
 
 enum Classified {
     New(Result<Settings, String>),
+    /// Pre-schema_version (or older `schema_version < SETTINGS_SCHEMA_VERSION`)
+    /// settings file needing a one-time silent in-place upgrade.
+    NeedsSchemaMigration(Result<Settings, String>),
     Legacy(Result<Settings, String>),
 }
 
@@ -380,6 +398,36 @@ fn classify_settings(raw: &str) -> Classified {
             if table.contains_key("folders") || table.contains_key("run") =>
         {
             Classified::Legacy(parse_legacy_settings(raw))
+        }
+        Ok(toml::Value::Table(table)) => {
+            let raw_version = match table.get("schema_version") {
+                Some(toml::Value::Integer(version)) => Some(*version),
+                None => None,
+                // Wrong type: let `parse_settings` report the serde type error.
+                Some(_) => return Classified::New(parse_settings(raw)),
+            };
+            let parsed_settings = parse_settings(raw);
+            let needs_migration = match raw_version {
+                None => true,
+                Some(version)
+                    if version >= 1 && (version as u64) < u64::from(SETTINGS_SCHEMA_VERSION) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if needs_migration {
+                Classified::NeedsSchemaMigration(parsed_settings.map(|mut settings| {
+                    if settings.limits.concurrency == 1 {
+                        settings.limits.concurrency = DEFAULT_CONCURRENCY;
+                    }
+                    settings.limits.concurrency = clamp_concurrency(settings.limits.concurrency);
+                    settings.schema_version = SETTINGS_SCHEMA_VERSION;
+                    settings
+                }))
+            } else {
+                Classified::New(parsed_settings)
+            }
         }
         _ => Classified::New(parse_settings(raw)),
     }
@@ -451,8 +499,14 @@ fn parse_legacy_settings(raw: &str) -> Result<Settings, String> {
     if legacy.agents.timeout_min == 0 {
         return Err("settings file is invalid: agents.timeout_min must be at least 1".to_string());
     }
+    let concurrency = if legacy.limits.concurrency == 1 {
+        DEFAULT_CONCURRENCY
+    } else {
+        clamp_concurrency(legacy.limits.concurrency)
+    };
     Ok(Settings {
-        limits: legacy.limits,
+        schema_version: SETTINGS_SCHEMA_VERSION,
+        limits: LimitsSettings { concurrency },
         screen: legacy.screen,
         files: FilesSettings::default(),
         commands: CommandsSettings {
@@ -495,17 +549,20 @@ pub fn load_settings_full(path: &Path) -> SettingsLoad {
             },
             notice: None,
         },
-        Classified::New(Err(reason)) | Classified::Legacy(Err(reason)) => SettingsLoad {
+        Classified::New(Err(reason))
+        | Classified::NeedsSchemaMigration(Err(reason))
+        | Classified::Legacy(Err(reason)) => SettingsLoad {
             state: SettingsState::closed(format!("{reason}; all groups are off")),
             notice: None,
         },
+        Classified::NeedsSchemaMigration(Ok(_)) => migrate_schema_locked(path),
         Classified::Legacy(Ok(_)) => migrate_legacy_locked(path),
     }
 }
 
 static MIGRATION_LOCK: Mutex<()> = Mutex::new(());
 
-fn migrate_legacy_locked(path: &Path) -> SettingsLoad {
+fn migrate_schema_locked(path: &Path) -> SettingsLoad {
     let _guard = match MIGRATION_LOCK.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -536,7 +593,68 @@ fn migrate_legacy_locked(path: &Path) -> SettingsLoad {
             },
             notice: None,
         },
-        Classified::New(Err(reason)) | Classified::Legacy(Err(reason)) => SettingsLoad {
+        Classified::New(Err(reason))
+        | Classified::NeedsSchemaMigration(Err(reason))
+        | Classified::Legacy(Err(reason)) => SettingsLoad {
+            state: SettingsState::closed(format!("{reason}; all groups are off")),
+            notice: None,
+        },
+        Classified::NeedsSchemaMigration(Ok(migrated)) => {
+            // Best-effort persistence: even on a read-only config folder, a
+            // valid settings file stays usable with the upgraded defaults.
+            let _ = write_settings_atomic(path, &migrated);
+            SettingsLoad {
+                state: SettingsState {
+                    settings: migrated,
+                    valid: true,
+                    reason: None,
+                },
+                notice: None,
+            }
+        }
+        Classified::Legacy(Ok(_)) => {
+            drop(_guard);
+            migrate_legacy_locked(path)
+        }
+    }
+}
+
+fn migrate_legacy_locked(path: &Path) -> SettingsLoad {
+    let _guard = match MIGRATION_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return SettingsLoad {
+                state: SettingsState::closed("settings file not found; all groups are off"),
+                notice: None,
+            };
+        }
+        Err(err) => {
+            return SettingsLoad {
+                state: SettingsState::closed(format!(
+                    "settings file could not be read: {err}; all groups are off"
+                )),
+                notice: None,
+            };
+        }
+    };
+    match classify_settings(&raw) {
+        Classified::New(Ok(settings)) | Classified::NeedsSchemaMigration(Ok(settings)) => {
+            SettingsLoad {
+                state: SettingsState {
+                    settings,
+                    valid: true,
+                    reason: None,
+                },
+                notice: None,
+            }
+        }
+        Classified::New(Err(reason))
+        | Classified::NeedsSchemaMigration(Err(reason))
+        | Classified::Legacy(Err(reason)) => SettingsLoad {
             state: SettingsState::closed(format!("{reason}; all groups are off")),
             notice: None,
         },
@@ -640,6 +758,9 @@ pub fn ensure_settings_at_startup(path: &Path) -> Result<Option<String>, String>
 /// Semantic validation beyond serde's structural checks. Any failure makes the
 /// entire file fail closed, matching the "one file, all groups off" rule.
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    if settings.schema_version == 0 {
+        return Err("settings file is invalid: schema_version must be at least 1".to_string());
+    }
     if settings.limits.concurrency == 0 {
         return Err("settings file is invalid: limits.concurrency must be at least 1".to_string());
     }
@@ -894,5 +1015,147 @@ mod tests {
                 "{name} in the old folder must keep the pairing"
             );
         }
+    }
+
+    #[test]
+    fn fresh_install_gets_default_concurrency_16_and_current_schema_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        assert_eq!(ensure_settings_at_startup(&path).expect("ensure"), None);
+        let loaded = load_settings_full(&path);
+        assert!(loaded.state.valid, "{:?}", loaded.state.reason);
+        assert_eq!(loaded.notice, None);
+        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(DEFAULT_CONCURRENCY, 16);
+        assert_eq!(MAX_CONCURRENCY, 32);
+    }
+
+    #[test]
+    fn pre_migration_concurrency_1_upgrades_once_and_preserves_post_migration_choices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        // Pre-migration file written by an older tinybots version (no schema_version).
+        let legacy_default = r#"[limits]
+concurrency = 1
+
+[screen]
+enabled = false
+
+[files]
+enabled = true
+deny = ["~/.ssh"]
+
+[commands]
+enabled = true
+deny = []
+timeout_min = 10
+
+[agents]
+codex = true
+claude = false
+antigravity = false
+opencode = false
+pi = false
+timeout_min = 30
+"#;
+        fs::write(&path, legacy_default).expect("write legacy settings");
+
+        // First load/startup migrates untouched concurrency=1 -> 16 once without a banner or backup.
+        assert_eq!(ensure_settings_at_startup(&path).expect("ensure"), None);
+        assert!(!dir.path().join("settings.toml.v1.bak").exists());
+        let first = load_settings_full(&path);
+        assert!(first.state.valid, "{:?}", first.state.reason);
+        assert_eq!(first.notice, None);
+        assert_eq!(first.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(first.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert!(first.state.settings.agents.codex);
+
+        let persisted = fs::read_to_string(&path).expect("read migrated settings");
+        assert!(
+            persisted.contains(&format!("schema_version = {SETTINGS_SCHEMA_VERSION}")),
+            "expected schema_version on disk: {persisted}"
+        );
+        assert!(
+            persisted.contains(&format!("concurrency = {DEFAULT_CONCURRENCY}")),
+            "expected upgraded concurrency on disk: {persisted}"
+        );
+
+        // Post-migration explicit choice of concurrency = 1 is preserved.
+        let mut explicit_one = first.state.settings.clone();
+        explicit_one.limits.concurrency = 1;
+        write_settings_atomic(&path, &explicit_one).expect("write explicit 1");
+        let reloaded_one = load_settings(&path);
+        assert!(reloaded_one.valid, "{:?}", reloaded_one.reason);
+        assert_eq!(reloaded_one.settings.limits.concurrency, 1);
+
+        // Post-migration explicit choice of concurrency = 4 is preserved.
+        let mut explicit_four = first.state.settings.clone();
+        explicit_four.limits.concurrency = 4;
+        write_settings_atomic(&path, &explicit_four).expect("write explicit 4");
+        let reloaded_four = load_settings(&path);
+        assert!(reloaded_four.valid, "{:?}", reloaded_four.reason);
+        assert_eq!(reloaded_four.settings.limits.concurrency, 4);
+    }
+
+    #[test]
+    fn pre_migration_custom_concurrency_is_preserved_and_clamped_to_max() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "[limits]\nconcurrency = 4\n").expect("write custom");
+        let loaded = load_settings(&path);
+        assert!(loaded.valid, "{:?}", loaded.reason);
+        assert_eq!(loaded.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(loaded.settings.limits.concurrency, 4);
+
+        // Values above MAX_CONCURRENCY are clamped safely to 32.
+        fs::write(
+            &path,
+            format!("schema_version = {SETTINGS_SCHEMA_VERSION}\n[limits]\nconcurrency = 64\n"),
+        )
+        .expect("write over-max");
+        let clamped = load_settings(&path);
+        assert!(clamped.valid, "{:?}", clamped.reason);
+        assert_eq!(clamped.settings.limits.concurrency, MAX_CONCURRENCY);
+        assert_eq!(
+            parse_settings("[limits]\nconcurrency = 999")
+                .expect("parse over-max")
+                .limits
+                .concurrency,
+            MAX_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn v1_legacy_file_with_default_concurrency_1_upgrades_to_16() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let v1 = r#"[limits]
+concurrency = 1
+
+[screen]
+enabled = false
+
+[[folders]]
+alias = "proj"
+path = "/tmp/proj"
+mode = "rw"
+
+[run]
+enabled = true
+allow = []
+timeout_min = 10
+
+[agents]
+codex = false
+claude = false
+timeout_min = 30
+"#;
+        fs::write(&path, v1).expect("write v1");
+        let loaded = load_settings_full(&path);
+        assert!(loaded.state.valid, "{:?}", loaded.state.reason);
+        assert!(loaded.notice.is_some());
+        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
     }
 }

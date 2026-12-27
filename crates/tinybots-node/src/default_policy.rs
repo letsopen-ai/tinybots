@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::identity::compute_tools_hash;
+use crate::permissions::settings::DEFAULT_CONCURRENCY;
 use crate::policy::{Decision, LocalPolicy, ToolSnapshot};
 
 /// The default local policy: nothing is open, every tool call is rejected.
@@ -53,7 +54,7 @@ impl LocalPolicy for DenyAllPolicy {
     }
 
     fn concurrency(&self) -> usize {
-        1
+        DEFAULT_CONCURRENCY
     }
 
     fn subscribe(&self) -> watch::Receiver<u64> {
@@ -80,7 +81,7 @@ mod tests {
         let snapshot = policy.snapshot();
         assert!(snapshot.tools.is_empty());
         assert!(snapshot.tools_hash.starts_with("sha256:"));
-        assert_eq!(policy.concurrency(), 1);
+        assert_eq!(policy.concurrency(), DEFAULT_CONCURRENCY);
     }
 
     #[test]
