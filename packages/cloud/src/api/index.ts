@@ -13,7 +13,10 @@ import {
   type ApiMemoryKind,
   type ApiMemoryReceipt,
   type ApiMemoryScope,
+  type ApiQueuedMessage,
   type ApiRun,
+  type ApiSendMessageResult,
+  type ApiSendMode,
   type ApiSendRequest,
   type ApiSendResult,
   type ApiSession,
@@ -120,7 +123,23 @@ interface BotRpc {
     text: string;
     clientId?: string;
     timeZone?: string;
-  }): Promise<ApiSendResult>;
+    mode?: ApiSendMode;
+  }): Promise<ApiSendMessageResult>;
+  removeQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }>;
+  clearQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }>;
+  dispatchQueuedMessage(
+    botId: string,
+    sessionId: string,
+    sessionTitle: string,
+    id: string,
+  ): Promise<ApiSendResult>;
   clickReply(input: {
     botId: string;
     session: SessionRecord;
@@ -1151,6 +1170,13 @@ export async function handleApi(
         }
         if (method === "POST") {
           const body = await readJson<ApiSendRequest>(request);
+          const rawMode = (body as { mode?: unknown }).mode;
+          if (rawMode !== undefined && rawMode !== "queue" && rawMode !== "interrupt") {
+            return json(
+              errorBody("invalid_request", "mode must be 'queue' or 'interrupt'"),
+              400,
+            );
+          }
           const result = await stub.sendMessage({
             botId,
             sessionId,
@@ -1158,6 +1184,7 @@ export async function handleApi(
             text: typeof body.text === "string" ? body.text : "",
             clientId: stringField(body.clientId),
             timeZone: stringField(body.timeZone),
+            ...(rawMode !== undefined ? { mode: rawMode } : {}),
           });
           if (!result.accepted) {
             return json(result, result.blocked.reason === "invalid_request" ? 400 : 409);
@@ -1218,6 +1245,34 @@ export async function handleApi(
         return json(result, 202);
       }
 
+      if (parts[5] === "queue" && parts.length === 6) {
+        if (method !== "DELETE") return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        return json(await stub.clearQueuedMessages(botId, sessionId));
+      }
+      if (parts[5] === "queue" && parts.length === 7) {
+        if (method !== "DELETE") return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        let queueId: string;
+        try {
+          queueId = decodeURIComponent(parts[6]!);
+        } catch {
+          return json(errorBody("invalid_request", "invalid queued message id"), 400);
+        }
+        return json(await stub.removeQueuedMessage(botId, sessionId, queueId));
+      }
+      if (parts[5] === "queue" && parts.length === 8 && parts[7] === "interrupt") {
+        if (method !== "POST") return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        let queueId: string;
+        try {
+          queueId = decodeURIComponent(parts[6]!);
+        } catch {
+          return json(errorBody("invalid_request", "invalid queued message id"), 400);
+        }
+        const result = await stub.dispatchQueuedMessage(botId, sessionId, session.title, queueId);
+        if (!result.accepted) {
+          return json(result, result.blocked.reason === "invalid_request" ? 400 : 409);
+        }
+        return json(result, 202);
+      }
       if (parts[5] === "stop" && parts.length === 6) {
         if (method !== "POST") return json(errorBody("method_not_allowed", "method not allowed"), 405);
         return json(await stub.stop(botId, sessionId));

@@ -40,6 +40,7 @@ import type {
   ApiProviderModel,
   ApiProviderModelCatalog,
   ApiPushTestResult,
+  ApiQueuedMessage,
   ApiRoutine,
   ApiRun,
   ApiRunRoutineResult,
@@ -48,6 +49,8 @@ import type {
   ApiSecretList,
   ApiSecretRequest,
   ApiSecretWarning,
+  ApiSendMessageResult,
+  ApiSendMode,
   ApiSendResult,
   ApiSession,
   ApiUpdateRoutineRequest,
@@ -344,6 +347,7 @@ export class FakeLiveServer implements LiveTransport {
   bots: ApiBot[] = [];
   sessions = new Map<string, ApiSession[]>();
   messages = new Map<string, ApiMessage[]>();
+  queuedMessages = new Map<string, ApiQueuedMessage[]>();
   runs = new Map<string, ApiRun>();
   events = new Map<string, ApiEvent[]>();
   listeners = new Set<{
@@ -722,6 +726,7 @@ export class FakeLiveServer implements LiveTransport {
       secretRequests: structuredClone(
         this.secretRequests.filter((request) => request.sessionId === sessionId),
       ),
+      queuedMessages: (this.queuedMessages.get(sessionId) ?? []).slice(),
     };
     return history;
   }
@@ -806,13 +811,21 @@ export class FakeLiveServer implements LiveTransport {
       text,
       message: assistant,
     });
+    const queue = this.queuedMessages.get(sessionId) ?? [];
+    const next = queue[0];
+    if (next) {
+      const rest = queue.slice(1);
+      this.queuedMessages.set(sessionId, rest);
+      this.emit(botId, { type: "session.queue", sessionId, queuedMessages: rest.slice() });
+      void this.sendMessage(botId, sessionId, { text: next.text, clientId: next.id });
+    }
   }
 
   async sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string },
-  ): Promise<ApiSendResult> {
+    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+  ): Promise<ApiSendMessageResult> {
     this.record("sendMessage", botId, sessionId, body);
     this.requireAuth();
     if (this.config.sendWait) await this.config.sendWait;
@@ -826,15 +839,32 @@ export class FakeLiveServer implements LiveTransport {
       return { accepted: false, blocked, draft: body.text };
     }
     const existing = this.activeRuns.get(sessionId);
-    if (existing) {
-      const blocked: ApiBlocked = {
-        reason: "bot_busy",
-        message: "This chat is already running a task. Stop it or wait for it to finish.",
-        recovery: "Open the running chat",
-        nothingRan: true,
-        activeRun: existing,
+    const existingQueue = this.queuedMessages.get(sessionId) ?? [];
+    if (body.mode === "queue" && (existing || existingQueue.length > 0)) {
+      const queuedMessage: ApiQueuedMessage = {
+        id: body.clientId ?? this.id("qmsg"),
+        sessionId,
+        text: body.text,
+        createdAt: Date.now(),
       };
-      return { accepted: false, blocked, draft: body.text };
+      const next = [...existingQueue, queuedMessage];
+      this.queuedMessages.set(sessionId, next);
+      this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
+      return { accepted: true, queued: true, queuedMessage };
+    }
+    if (existing) {
+      if (body.mode === "interrupt") {
+        await this.stop(botId, sessionId);
+      } else {
+        const blocked: ApiBlocked = {
+          reason: "bot_busy",
+          message: "This chat is already running a task. Stop it or wait for it to finish.",
+          recovery: "Open the running chat",
+          nothingRan: true,
+          activeRun: existing,
+        };
+        return { accepted: false, blocked, draft: body.text };
+      }
     }
     if (this.activeRunsForBot(botId).length >= 3) {
       const blocked: ApiBlocked = {
@@ -921,7 +951,77 @@ export class FakeLiveServer implements LiveTransport {
     const block = message?.blocks?.find((item) => item.id === blockId);
     const spec = (block?.type === "ui" ? block.spec : message?.rich) as { elements?: Record<string, { on?: { press?: { params?: { message?: string } } } }> } | undefined;
     const text = spec?.elements?.[elementId]?.on?.press?.params?.message ?? "clicked";
-    return this.sendMessage(botId, sessionId, { text });
+    const result = await this.sendMessage(botId, sessionId, { text });
+    if (result.accepted && "queued" in result && result.queued) {
+      throw new Error("clickReply never queues");
+    }
+    return result;
+  }
+
+  async removeQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<{ removed: boolean; queuedMessages: ApiQueuedMessage[] }> {
+    this.record("removeQueuedMessage", botId, sessionId, id);
+    this.requireAuth();
+    const list = this.queuedMessages.get(sessionId) ?? [];
+    const next = list.filter((item) => item.id !== id);
+    const removed = next.length !== list.length;
+    this.queuedMessages.set(sessionId, next);
+    if (removed) {
+      this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
+    }
+    return { removed, queuedMessages: next.slice() };
+  }
+
+  async clearQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ cleared: number; queuedMessages: ApiQueuedMessage[] }> {
+    this.record("clearQueuedMessages", botId, sessionId);
+    this.requireAuth();
+    const list = this.queuedMessages.get(sessionId) ?? [];
+    this.queuedMessages.set(sessionId, []);
+    if (list.length > 0) {
+      this.emit(botId, { type: "session.queue", sessionId, queuedMessages: [] });
+    }
+    return { cleared: list.length, queuedMessages: [] };
+  }
+
+  async dispatchQueuedMessage(
+    botId: string,
+    sessionId: string,
+    id: string,
+  ): Promise<ApiSendResult> {
+    this.record("dispatchQueuedMessage", botId, sessionId, id);
+    this.requireAuth();
+    const list = this.queuedMessages.get(sessionId) ?? [];
+    const target = list.find((item) => item.id === id);
+    if (!target) {
+      return {
+        accepted: false,
+        blocked: {
+          reason: "invalid_request",
+          message: "That queued message is no longer waiting.",
+          recovery: "",
+          nothingRan: true,
+        },
+        draft: "",
+      };
+    }
+    const next = list.filter((item) => item.id !== id);
+    this.queuedMessages.set(sessionId, next);
+    this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
+    const result = await this.sendMessage(botId, sessionId, {
+      text: target.text,
+      clientId: target.id,
+      mode: "interrupt",
+    });
+    if (result.accepted && "queued" in result && result.queued) {
+      throw new Error("dispatchQueuedMessage never queues");
+    }
+    return result;
   }
 
   /** Set to refuse the next form as a busy bot would. */
@@ -948,6 +1048,9 @@ export class FakeLiveServer implements LiveTransport {
       };
     }
     const result = await this.sendMessage(botId, sessionId, { text: Object.values(body.values).join(", ") });
+    if (result.accepted && "queued" in result && result.queued) {
+      throw new Error("submitForm never queues");
+    }
     if (result.accepted) {
       result.message.via = "form";
       result.message.formRef = { messageId, ...body };

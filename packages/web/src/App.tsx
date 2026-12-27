@@ -11,6 +11,7 @@ import { Sidebar } from "@/components/Sidebar";
 import { Thread } from "@/components/Thread";
 import { Deck } from "@/components/deck/Deck";
 import { Composer } from "@/components/Composer";
+import { QueuedMessages } from "@/components/QueuedMessages";
 import { ModalHost } from "@/components/ModalHost";
 import { BootScreen, OnboardingScreen, SignInPage } from "@/components/LiveScreens";
 import { PasskeyNotices } from "@/components/PasskeyNotices";
@@ -152,6 +153,7 @@ function AppView() {
             <>
               <Thread />
               <footer>
+                <QueuedMessages />
                 <Composer />
               </footer>
             </>

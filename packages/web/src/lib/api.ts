@@ -15,9 +15,11 @@ import type {
   ApiImage,
   ApiMessageOutcome,
   ApiPushConfig,
+  ApiQueuedMessage,
   ApiReplyFallback,
   ApiRoutine,
   ApiRunStatus,
+  ApiSendMode,
   ConnectorAuthKind,
   ConnectorToolPolicy,
   ApiUsageNotice,
@@ -195,6 +197,8 @@ export interface Session {
   streamRunId?: string;
   /** The run owned by this chat. Other chats of the same bot keep their own. */
   run?: TaskRun | null;
+  /** Messages queued behind an active run in this session, in FIFO order. */
+  queuedMessages?: ApiQueuedMessage[];
   loaded?: boolean;
   sending?: boolean;
 }
@@ -452,8 +456,10 @@ export interface AppState {
 export type {
   ApiApproval,
   ApiApprovalDecision,
+  ApiQueuedMessage,
   ApiSecretList,
   ApiSecretRequest,
+  ApiSendMode,
   ApiConnector,
   ApiPushConfig,
   ConnectorAuthKind,

@@ -233,6 +233,15 @@ export interface ApiRun {
   waitingOn?: ApiWorkWaiting | null;
 }
 
+export interface ApiQueuedMessage {
+  id: string;
+  sessionId: string;
+  text: string;
+  createdAt: number;
+}
+
+export type ApiSendMode = "queue" | "interrupt";
+
 export interface ApiHistory {
   session: ApiSession;
   messages: ApiMessage[];
@@ -245,12 +254,21 @@ export interface ApiHistory {
   approvals?: ApiApproval[];
   /** Trusted secret requests for this session, surviving reloads. */
   secretRequests?: ApiSecretRequest[];
+  /** Messages queued behind an active run in this session, in FIFO order. */
+  queuedMessages?: ApiQueuedMessage[];
 }
 
 export interface ApiSendAccepted {
   accepted: true;
+  queued?: false;
   message: ApiMessage;
   run: ApiRun;
+}
+
+export interface ApiSendQueued {
+  accepted: true;
+  queued: true;
+  queuedMessage: ApiQueuedMessage;
 }
 
 export interface ApiSendRefused {
@@ -261,6 +279,7 @@ export interface ApiSendRefused {
 }
 
 export type ApiSendResult = ApiSendAccepted | ApiSendRefused;
+export type ApiSendMessageResult = ApiSendAccepted | ApiSendQueued | ApiSendRefused;
 
 export interface ApiConnection {
   id: string;
@@ -416,6 +435,7 @@ export interface ApiAppStreamReady {
 
 export const API_EVENT_TYPES = [
   "session.message",
+  "session.queue",
   "run.started",
   "run.delta",
   "run.spec",
@@ -452,6 +472,12 @@ export type ApiEvent =
       type: "session.message";
       sessionId: string;
       message: ApiMessage;
+    })
+  | (ApiEventBase & {
+      /** Authoritative ordered queue for a session after any queue change. */
+      type: "session.queue";
+      sessionId: string;
+      queuedMessages: ApiQueuedMessage[];
     })
   | (ApiEventBase & {
       type: "run.started";
@@ -614,6 +640,13 @@ export interface ApiSendRequest {
   clientId?: string;
   /** Browser IANA time zone, used for the prompt date and current_time. */
   timeZone?: string;
+  /**
+   * How to handle an active run in this session:
+   * - omitted: refuse with `bot_busy`
+   * - "queue": enqueue in FIFO order to run automatically after normal completion
+   * - "interrupt": stop the active run immediately and start this message
+   */
+  mode?: ApiSendMode;
 }
 
 /** Body for clicking a validated REPLY_ACTION in a stored reply. */

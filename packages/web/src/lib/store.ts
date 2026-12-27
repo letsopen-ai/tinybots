@@ -6,8 +6,10 @@ import {
   type ApiGatewayList,
   type ApiGatewayModelCatalog,
   type ApiProviderModelCatalog,
+  type ApiQueuedMessage,
   type ApiSecretFulfilRequest,
   type ApiSecretWarning,
+  type ApiSendMode,
   type ApiUnknownDecision,
   type ApiUpdateRoutineRequest,
   type ApiUsageSettingsPatch,
@@ -124,7 +126,10 @@ export interface AppActions {
   selectBotTopSession(botId: string): void;
   setDraft(sessionId: string, draft: string): void;
   toggleSessions(botId: string): void;
-  sendMessage(text: string, sessionId?: string): void;
+  sendMessage(text: string, sessionId?: string, mode?: ApiSendMode): void;
+  removeQueuedMessage(sessionId: string, id: string): void;
+  clearQueuedMessages(sessionId: string): void;
+  dispatchQueuedMessage(sessionId: string, id: string): void;
   pauseRun(botId?: string): void;
   resumeRun(botId?: string): void;
   stopRun(botId?: string): void;
@@ -755,11 +760,143 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       finishDemoWork(draft, run, { state: "done", result: copy.completion, at: currentTime });
       session.run = null;
       syncDemoBotRun(draft, session.botId);
+      const nextQueued = session.queuedMessages?.shift();
+      if (nextQueued) {
+        const bot = draft.bots.find((candidate) => candidate.id === session.botId);
+        if (bot) {
+          nextSchedule = runDemoMessageInDraft(draft, bot, session, nextQueued.text, currentTime);
+        }
+      }
     });
     if (nextSchedule) {
       const { botId: nextBotId, runId: nextRunId, delay } = nextSchedule;
       scheduleRun(nextBotId, nextRunId, delay);
     }
+  }
+
+  function runDemoMessageInDraft(
+    draft: AppState,
+    bot: Bot,
+    session: Session,
+    text: string,
+    currentTime: number,
+  ): { botId: string; runId: string; delay: number } | null {
+    const memory = saveMemoryIfNeeded(draft, bot, text, currentTime);
+
+    session.messages.push({
+      id: `msg-${nextId()}`,
+      role: "user",
+      text,
+      createdAt: currentTime,
+    });
+
+    const cli = bot.delegateToCodex;
+    const flight = !cli && /flight|check(?: me)?[ -]?in|seat|boarding/i.test(text);
+    const folder = !cli && !flight && /file|folder|draft|document/i.test(text);
+    const plain =
+      !cli &&
+      !flight &&
+      !folder &&
+      (/^(hi|hello|hey|thanks)[!. ]*$/i.test(text) ||
+        /^(remember|i prefer|i like|i always)\b/i.test(text));
+
+    let replyText = "";
+    let targets: string[] | null = null;
+
+    if (plain) {
+      replyText =
+        memory !== null
+          ? "I’ll keep that in mind."
+          : /^remember\b/i.test(text)
+            ? "No new memory saved. Check your memory settings or use a short, non-sensitive preference."
+            : "I’m here. What would you like to do?";
+    } else {
+      const result = chooseForTask(draft, bot, text, cli, folder);
+      if ("error" in result) {
+        replyText = result.error;
+      } else if ("targets" in result) {
+        targets = result.targets;
+      }
+    }
+
+    let mode: TaskMode = cli ? "cli" : flight ? "flight" : folder ? "folder" : "screen";
+    if (targets) {
+      const names = formatMachineNames(draft.machines, targets);
+      replyText = flight
+        ? `I’ll check you in on ${names} and look for a window seat.`
+        : cli
+          ? `I’ll send this task to Codex on ${names}.`
+          : folder
+            ? `I’ll look on ${names}.`
+            : `I’ll take a look on ${names}.`;
+      const pin = draft.machines.find((machine) => machine.id === bot.pin);
+      if (pin && !targets.includes(pin.id)) {
+        replyText += ` ${pin.name} stays pinned${pin.online ? "." : " but is offline."}`;
+      }
+    } else if (!plain) {
+      mode = "screen";
+    }
+
+    const assistantId = `msg-${nextId()}`;
+    session.messages.push({
+      id: assistantId,
+      role: "assistant",
+      text: replyText,
+      createdAt: currentTime,
+    });
+
+    if (memory) {
+      const receipt: MemoryReceipt = {
+        id: `mr-${nextId()}`,
+        memoryId: memory.id,
+        afterMessageId: assistantId,
+        createdAt: currentTime,
+      };
+      putLearned(deckFor(draft, bot.id), {
+        type: "memory",
+        id: memory.id,
+        botId: bot.id,
+        scope: "bot",
+        text: memory.text,
+        at: memory.createdAt,
+        sessionId: session.id,
+        sessionTitle: session.title,
+      });
+      session.memoryReceipts.push(receipt);
+    }
+
+    if (targets) {
+      const copy = TASK_COPY[mode];
+      const runId = `run-${nextId()}`;
+      const delay = durationForStep(1);
+      const run: TaskRun = {
+        id: runId,
+        botId: bot.id,
+        sessionId: session.id,
+        machines: targets,
+        mode,
+        title: copy.title,
+        toolLabel: copy.toolLabel,
+        paused: false,
+        startedAt: currentTime,
+        activeMs: 0,
+        clockStartedAt: currentTime,
+        action: copy.actions[0],
+        computer: {
+          id: targets[0]!,
+          name: formatMachineNames(draft.machines, targets.slice(0, 1)),
+        },
+      };
+      script.set(runId, { next: 1, dueAt: currentTime + delay, remainingMs: delay });
+      putWork(deckFor(draft, bot.id), demoWorkItem(draft, run));
+      for (const machineId of targets) {
+        bot.lastUsed = { ...bot.lastUsed, [machineId]: currentTime };
+      }
+      session.run = run;
+      syncDemoBotRun(draft, bot.id);
+      return { botId: bot.id, runId, delay };
+    }
+    return null;
   }
 
   function ensurePairing(draft: AppState): void {
@@ -856,10 +993,11 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       });
     },
 
-    sendMessage(rawText, explicitSessionId) {
+    sendMessage(rawText, explicitSessionId, mode) {
       const text = rawText.trim();
       if (!text) return;
       let started: { botId: string; runId: string; delay: number } | null = null;
+      let stoppedRunId: string | null = null;
       setState((draft) => {
         const activeBot = draft.bots.find((bot) => bot.id === draft.activeBotId);
         if (!activeBot) return;
@@ -868,12 +1006,37 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
           : selectorGetTopSessionForBot(draft, activeBot.id);
         if (!session) return;
         const bot = draft.bots.find((candidate) => candidate.id === session.botId);
-        if (!bot || session.run) return;
+        if (!bot) return;
 
         if (looksSensitive(text)) {
           session.draft = "";
           draft.toast = "Keep credentials out of this demo.";
           return;
+        }
+
+        if (session.run) {
+          if (mode === "queue") {
+            session.draft = "";
+            draft.toast = null;
+            const queued: ApiQueuedMessage = {
+              id: `q-${nextId()}`,
+              sessionId: session.id,
+              text,
+              createdAt: now(),
+            };
+            session.queuedMessages = [...(session.queuedMessages ?? []), queued];
+            return;
+          }
+          if (mode !== "interrupt") return;
+          stoppedRunId = session.run.id;
+          script.delete(session.run.id);
+          finishDemoWork(draft, session.run, {
+            state: "stopped",
+            result: "Stopped before an answer.",
+            at: now(),
+          });
+          session.run = null;
+          syncDemoBotRun(draft, session.botId);
         }
 
         const issue = cloudIssue(draft.cloud[bot.model]);
@@ -886,124 +1049,57 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         session.blocked = false;
         session.draft = "";
         draft.toast = null;
-        const currentTime = now();
-
-        const memory = saveMemoryIfNeeded(draft, bot, text, currentTime);
-
-        session.messages.push({
-          id: `msg-${nextId()}`,
-          role: "user",
-          text,
-          createdAt: currentTime,
-        });
-
-        const cli = bot.delegateToCodex;
-        const flight = !cli && /flight|check(?: me)?[ -]?in|seat|boarding/i.test(text);
-        const folder = !cli && !flight && /file|folder|draft|document/i.test(text);
-        const plain =
-          !cli &&
-          !flight &&
-          !folder &&
-          (/^(hi|hello|hey|thanks)[!. ]*$/i.test(text) ||
-            /^(remember|i prefer|i like|i always)\b/i.test(text));
-
-        let replyText = "";
-        let targets: string[] | null = null;
-
-        if (plain) {
-          replyText =
-            memory !== null
-              ? "I’ll keep that in mind."
-              : /^remember\b/i.test(text)
-                ? "No new memory saved. Check your memory settings or use a short, non-sensitive preference."
-                : "I’m here. What would you like to do?";
-        } else {
-          const result = chooseForTask(draft, bot, text, cli, folder);
-          if ("error" in result) {
-            replyText = result.error;
-          } else if ("targets" in result) {
-            targets = result.targets;
-          }
-        }
-
-        let mode: TaskMode = cli ? "cli" : flight ? "flight" : folder ? "folder" : "screen";
-        if (targets) {
-          const names = formatMachineNames(draft.machines, targets);
-          replyText = flight
-            ? `I’ll check you in on ${names} and look for a window seat.`
-            : cli
-              ? `I’ll send this task to Codex on ${names}.`
-              : folder
-                ? `I’ll look on ${names}.`
-                : `I’ll take a look on ${names}.`;
-          const pin = draft.machines.find((machine) => machine.id === bot.pin);
-          if (pin && !targets.includes(pin.id)) {
-            replyText += ` ${pin.name} stays pinned${pin.online ? "." : " but is offline."}`;
-          }
-        } else if (!plain) {
-          mode = "screen";
-        }
-
-        const assistantId = `msg-${nextId()}`;
-        session.messages.push({
-          id: assistantId,
-          role: "assistant",
-          text: replyText,
-          createdAt: currentTime,
-        });
-
-        if (memory) {
-          const receipt: MemoryReceipt = {
-            id: `mr-${nextId()}`,
-            memoryId: memory.id,
-            afterMessageId: assistantId,
-            createdAt: currentTime,
-          };
-          putLearned(deckFor(draft, bot.id), {
-            type: "memory",
-            id: memory.id,
-            botId: bot.id,
-            scope: "bot",
-            text: memory.text,
-            at: memory.createdAt,
-            sessionId: session.id,
-            sessionTitle: session.title,
-          });
-          session.memoryReceipts.push(receipt);
-        }
-
-        if (targets) {
-          const copy = TASK_COPY[mode];
-          const runId = `run-${nextId()}`;
-          const delay = durationForStep(1);
-          const run: TaskRun = {
-            id: runId,
-            botId: bot.id,
-            sessionId: session.id,
-            machines: targets,
-            mode,
-            title: copy.title,
-            toolLabel: copy.toolLabel,
-            paused: false,
-            startedAt: currentTime,
-            activeMs: 0,
-            clockStartedAt: currentTime,
-            action: copy.actions[0],
-            computer: {
-              id: targets[0]!,
-              name: formatMachineNames(draft.machines, targets.slice(0, 1)),
-            },
-          };
-          script.set(runId, { next: 1, dueAt: currentTime + delay, remainingMs: delay });
-          putWork(deckFor(draft, bot.id), demoWorkItem(draft, run));
-          for (const machineId of targets) {
-            bot.lastUsed = { ...bot.lastUsed, [machineId]: currentTime };
-          }
-          session.run = run;
-          syncDemoBotRun(draft, bot.id);
-          started = { botId: bot.id, runId, delay };
-        }
+        started = runDemoMessageInDraft(draft, bot, session, text, now());
       });
+      if (stoppedRunId) clearRunTimer(stoppedRunId);
+      if (started) {
+        const { botId, runId, delay } = started;
+        scheduleRun(botId, runId, delay);
+      }
+    },
+
+    removeQueuedMessage(sessionId, id) {
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!session?.queuedMessages) return;
+        session.queuedMessages = session.queuedMessages.filter((item) => item.id !== id);
+      });
+    },
+
+    clearQueuedMessages(sessionId) {
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!session) return;
+        session.queuedMessages = [];
+      });
+    },
+
+    dispatchQueuedMessage(sessionId, id) {
+      let started: { botId: string; runId: string; delay: number } | null = null;
+      let stoppedRunId: string | null = null;
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const queued = session?.queuedMessages?.find((item) => item.id === id);
+        if (!session || !queued) return;
+        const bot = draft.bots.find((candidate) => candidate.id === session.botId);
+        if (!bot) return;
+        session.queuedMessages = (session.queuedMessages ?? []).filter((item) => item.id !== id);
+        if (session.run) {
+          stoppedRunId = session.run.id;
+          script.delete(session.run.id);
+          finishDemoWork(draft, session.run, {
+            state: "stopped",
+            result: "Stopped before an answer.",
+            at: now(),
+          });
+          session.run = null;
+          syncDemoBotRun(draft, session.botId);
+        }
+        session.blocked = false;
+        draft.toast = null;
+        started = runDemoMessageInDraft(draft, bot, session, queued.text, now());
+      });
+      if (stoppedRunId) clearRunTimer(stoppedRunId);
       if (started) {
         const { botId, runId, delay } = started;
         scheduleRun(botId, runId, delay);
