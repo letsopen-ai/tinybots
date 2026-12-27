@@ -10,12 +10,15 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// The allowed thin-envelope frame types (design v7 §6.4 and remote updates).
+/// The allowed thin-envelope frame types (design v7 §6.4, remote updates,
+/// and local agent availability/limit reporting).
 ///
 /// Explicitly excludes settings mutation, local rule edits, resume-from-pause,
 /// telemetry toggles, and package installation frames. `update` only says
-/// "update now"; it carries no address, key or package.
-pub const FRAME_TYPES: [&str; 14] = [
+/// "update now"; it carries no address, key or package. `agent_usage` is
+/// narrower than telemetry: operational agent availability state for the
+/// owner's own Hub, derived locally and visible in the app.
+pub const FRAME_TYPES: [&str; 15] = [
     "hello",
     "challenge",
     "auth",
@@ -30,6 +33,7 @@ pub const FRAME_TYPES: [&str; 14] = [
     "update",
     "update_info",
     "update_status",
+    "agent_usage",
 ];
 
 #[derive(Debug)]
@@ -197,9 +201,75 @@ pub enum UpdateUnsupportedReason {
     UnsupportedPlatform,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentUsageId {
+    Codex,
+    Claude,
+    Antigravity,
+    Opencode,
+    Pi,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentReadyState {
+    Yes,
+    NotInstalled,
+    SignedOut,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentUsageStatus {
+    Ok,
+    Low,
+    Exhausted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentUsageSource {
+    Probe,
+    RunError,
+    Manual,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentUsageConfidence {
+    High,
+    Low,
+}
+
+pub const MAX_AGENT_USAGE_ENTRIES: usize = 5;
+
+/// Privacy-safe local agent availability and usage snapshot.
+/// Fixed enums and numbers only: never carries task text, paths, outputs, or error strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentUsageEntry {
+    pub agent_id: AgentUsageId,
+    pub ready: AgentReadyState,
+    pub status: AgentUsageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<u64>,
+    pub source: AgentUsageSource,
+    pub confidence: AgentUsageConfidence,
+    pub watching: bool,
+    pub measured_at: u64,
+}
+
 /// Request header on the node's WebSocket upgrade listing the extras it accepts.
 pub const NODE_CAPS_HEADER: &str = "x-tinybots-node-caps";
-pub const NODE_CAPS: &str = "bot-avatar";
+pub const NODE_CAPS: &str = "bot-avatar,agent-usage";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
@@ -263,6 +333,9 @@ pub enum Frame {
     },
     HubFeatures {
         remote_update: bool,
+        /// Only sent to nodes that advertise `agent-usage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_usage: Option<bool>,
     },
     Update {
         m: String,
@@ -283,6 +356,10 @@ pub enum Frame {
     UpdateStatus {
         m: String,
         job: UpdateJob,
+    },
+    AgentUsage {
+        m: String,
+        agents: Vec<AgentUsageEntry>,
     },
 }
 
@@ -419,6 +496,30 @@ impl Frame {
                 require_non_empty("m", m)?;
                 require_non_empty("job.id", &job.id)?;
             }
+            Self::AgentUsage { m, agents } => {
+                require_non_empty("m", m)?;
+                if agents.len() > MAX_AGENT_USAGE_ENTRIES {
+                    return Err(ProtocolError::Validation(format!(
+                        "field 'agents' must contain at most {MAX_AGENT_USAGE_ENTRIES} entries"
+                    )));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for entry in agents {
+                    if !seen.insert(entry.agent_id) {
+                        return Err(ProtocolError::Validation(
+                            "field 'agents' must not contain duplicate agent_id entries"
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(pct) = entry.remaining_pct
+                        && pct > 100
+                    {
+                        return Err(ProtocolError::Validation(
+                            "field 'remaining_pct' must be between 0 and 100".to_string(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -439,6 +540,7 @@ impl Frame {
             Self::Update { .. } => "update",
             Self::UpdateInfo { .. } => "update_info",
             Self::UpdateStatus { .. } => "update_status",
+            Self::AgentUsage { .. } => "agent_usage",
         }
     }
 
@@ -452,7 +554,8 @@ impl Frame {
             | Self::Revoked { m }
             | Self::Update { m, .. }
             | Self::UpdateInfo { m, .. }
-            | Self::UpdateStatus { m, .. } => Some(m),
+            | Self::UpdateStatus { m, .. }
+            | Self::AgentUsage { m, .. } => Some(m),
             Self::Challenge { .. }
             | Self::Auth { .. }
             | Self::Ping { .. }
@@ -479,6 +582,7 @@ impl Frame {
                 | Self::Result { .. }
                 | Self::UpdateInfo { .. }
                 | Self::UpdateStatus { .. }
+                | Self::AgentUsage { .. }
         )
     }
 

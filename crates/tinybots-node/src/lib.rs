@@ -4,6 +4,7 @@
 //! the private `cua-driver` daemon) are spawned directly from Rust without
 //! `tauri-plugin-shell`.
 
+pub mod agent_usage;
 pub mod audit;
 pub mod autostart;
 pub mod client;

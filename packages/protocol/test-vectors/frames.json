@@ -362,11 +362,52 @@
       }
     },
     {"name": "hub_features", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true}},
+    {"name": "hub_features_with_agent_usage", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true, "agent_usage": true}},
     {"name": "update", "direction": "hub_to_node", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "version": "0.3.0"}},
     {"name": "update without version", "direction": "hub_to_node", "frame": {"t": "update", "m": "m_1", "id": "upd_1"}},
     {"name": "update_info", "direction": "node_to_hub", "frame": {"t": "update_info", "m": "m_1", "remote": true, "target": "darwin-aarch64", "job": {"id": "upd_1", "phase": "downloading", "version": "0.3.0", "progress": 40}}},
     {"name": "update_info unsupported", "direction": "node_to_hub", "frame": {"t": "update_info", "m": "m_1", "remote": false, "reason": "deb"}},
-    {"name": "update_status", "direction": "node_to_hub", "frame": {"t": "update_status", "m": "m_1", "job": {"id": "upd_1", "phase": "failed", "error": "busy"}}}
+    {"name": "update_status", "direction": "node_to_hub", "frame": {"t": "update_status", "m": "m_1", "job": {"id": "upd_1", "phase": "failed", "error": "busy"}}},
+    {
+      "name": "agent_usage",
+      "direction": "node_to_hub",
+      "frame": {
+        "t": "agent_usage",
+        "m": "m_01JFK8X9Q2N5M7P3R4T6V8W0YZ",
+        "agents": [
+          {
+            "agent_id": "codex",
+            "ready": "yes",
+            "status": "exhausted",
+            "used_tokens": 210000,
+            "reset_at": 1798380000000,
+            "source": "run_error",
+            "confidence": "high",
+            "watching": false,
+            "measured_at": 1798372800000
+          },
+          {
+            "agent_id": "claude",
+            "ready": "yes",
+            "status": "low",
+            "remaining_pct": 10,
+            "source": "run_error",
+            "confidence": "high",
+            "watching": false,
+            "measured_at": 1798372800000
+          },
+          {
+            "agent_id": "pi",
+            "ready": "signed_out",
+            "status": "unknown",
+            "source": "run_error",
+            "confidence": "high",
+            "watching": false,
+            "measured_at": 1798372800000
+          }
+        ]
+      }
+    }
   ],
   "invalid": [
     {
@@ -495,6 +536,11 @@
     },
     {"name": "update with url", "reason": "the Hub cannot choose where an update comes from", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "url": "https://example.test/latest.json"}},
     {"name": "update with public key", "reason": "the Hub cannot choose the signing key", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "pubkey": "abc"}},
-    {"name": "update_status unknown phase", "reason": "phase", "frame": {"t": "update_status", "m": "m_1", "job": {"id": "upd_1", "phase": "done"}}}
+    {"name": "update_status unknown phase", "reason": "phase", "frame": {"t": "update_status", "m": "m_1", "job": {"id": "upd_1", "phase": "done"}}},
+    {"name": "agent_usage unknown agent_id", "reason": "agent_id must be a known local agent enum", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "cursor", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
+    {"name": "agent_usage free text rejected", "reason": "agent_usage must never carry free-text fields", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "exhausted", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000, "message": "raw error text"}]}},
+    {"name": "agent_usage remaining_pct out of range", "reason": "remaining_pct must be 0..=100", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "remaining_pct": 105, "source": "probe", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
+    {"name": "agent_usage duplicate agent_id", "reason": "agent_id entries must be unique", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}, {"agent_id": "codex", "ready": "yes", "status": "low", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
+    {"name": "agent_usage too many rows", "reason": "at most 5 agent rows allowed", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "claude", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "antigravity", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "opencode", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "pi", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}]}}
   ]
 }

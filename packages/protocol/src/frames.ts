@@ -11,6 +11,11 @@ import { z } from "zod";
  * from its built-in signed feed. A node sends `update_info` and `update_status`
  * only after the Hub has sent `hub_features`, so an older Hub (which closes the
  * socket on unknown frames) never sees them. Older apps ignore unknown frames.
+ *
+ * `agent_usage` is narrower than telemetry: operational local-agent availability
+ * state for the owner's own Hub, derived locally and visible in the app. A node
+ * sends it only after advertising `agent-usage` in `x-tinybots-node-caps` and
+ * receiving `hub_features.agent_usage === true`.
  */
 export const FRAME_TYPES = [
   "hello",
@@ -27,6 +32,7 @@ export const FRAME_TYPES = [
   "update",
   "update_info",
   "update_status",
+  "agent_usage",
 ] as const;
 
 export type FrameType = (typeof FRAME_TYPES)[number];
@@ -40,6 +46,7 @@ export const NODE_TO_HUB_FRAME_TYPES = [
   "result",
   "update_info",
   "update_status",
+  "agent_usage",
 ] as const;
 
 export type NodeToHubFrameType = (typeof NODE_TO_HUB_FRAME_TYPES)[number];
@@ -60,6 +67,7 @@ export type HubToNodeFrameType = (typeof HUB_TO_NODE_FRAME_TYPES)[number];
 /** Request header on the node's WebSocket upgrade: comma-separated extras it accepts. */
 export const NODE_CAPS_HEADER = "x-tinybots-node-caps";
 export const NODE_CAP_BOT_AVATAR = "bot-avatar";
+export const NODE_CAP_AGENT_USAGE = "agent-usage";
 
 export const PLATFORMS = ["macos", "windows", "linux"] as const;
 export type Platform = (typeof PLATFORMS)[number];
@@ -223,6 +231,8 @@ export type RevokedFrame = z.infer<typeof RevokedFrameSchema>;
 export const HubFeaturesFrameSchema = z.strictObject({
   t: z.literal("hub_features"),
   remote_update: z.boolean(),
+  /** Only sent to nodes that advertise `agent-usage`. */
+  agent_usage: z.boolean().optional(),
 });
 export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
 
@@ -279,6 +289,55 @@ export const UpdateStatusFrameSchema = z.strictObject({
 });
 export type UpdateStatusFrame = z.infer<typeof UpdateStatusFrameSchema>;
 
+export const AGENT_USAGE_IDS = ["codex", "claude", "antigravity", "opencode", "pi"] as const;
+export type AgentUsageId = (typeof AGENT_USAGE_IDS)[number];
+export const AgentUsageIdSchema = z.enum(AGENT_USAGE_IDS);
+
+export const AGENT_READY_STATES = ["yes", "not_installed", "signed_out", "unknown"] as const;
+export type AgentUsageReady = (typeof AGENT_READY_STATES)[number];
+export const AgentUsageReadySchema = z.enum(AGENT_READY_STATES);
+
+export const AGENT_USAGE_STATUSES = ["ok", "low", "exhausted", "unknown"] as const;
+export type AgentUsageStatus = (typeof AGENT_USAGE_STATUSES)[number];
+export const AgentUsageStatusSchema = z.enum(AGENT_USAGE_STATUSES);
+
+export const AGENT_USAGE_SOURCES = ["probe", "run_error", "manual", "unknown"] as const;
+export type AgentUsageSource = (typeof AGENT_USAGE_SOURCES)[number];
+export const AgentUsageSourceSchema = z.enum(AGENT_USAGE_SOURCES);
+
+export const AGENT_USAGE_CONFIDENCES = ["high", "low"] as const;
+export type AgentUsageConfidence = (typeof AGENT_USAGE_CONFIDENCES)[number];
+export const AgentUsageConfidenceSchema = z.enum(AGENT_USAGE_CONFIDENCES);
+
+export const MAX_AGENT_USAGE_ENTRIES = 5;
+
+export const AgentUsageEntrySchema = z.strictObject({
+  agent_id: AgentUsageIdSchema,
+  ready: AgentUsageReadySchema,
+  status: AgentUsageStatusSchema,
+  remaining_pct: z.number().int().min(0).max(100).optional(),
+  used_tokens: z.number().int().nonnegative().optional(),
+  reset_at: z.number().int().nonnegative().optional(),
+  source: AgentUsageSourceSchema,
+  confidence: AgentUsageConfidenceSchema,
+  watching: z.boolean(),
+  measured_at: z.number().int().nonnegative(),
+});
+export type AgentUsageEntry = z.infer<typeof AgentUsageEntrySchema>;
+
+export const AgentUsageFrameSchema = z.strictObject({
+  t: z.literal("agent_usage"),
+  m: NonEmptyStringSchema,
+  agents: z
+    .array(AgentUsageEntrySchema)
+    .max(MAX_AGENT_USAGE_ENTRIES)
+    .refine(
+      (entries) => new Set(entries.map((entry) => entry.agent_id)).size === entries.length,
+      { message: "field 'agents' must not contain duplicate agent_id entries" },
+    ),
+});
+export type AgentUsageFrame = z.infer<typeof AgentUsageFrameSchema>;
+
 export const FrameSchema = z.discriminatedUnion("t", [
   HelloFrameSchema,
   ChallengeFrameSchema,
@@ -294,6 +353,7 @@ export const FrameSchema = z.discriminatedUnion("t", [
   UpdateFrameSchema,
   UpdateInfoFrameSchema,
   UpdateStatusFrameSchema,
+  AgentUsageFrameSchema,
 ]);
 export type Frame = z.infer<typeof FrameSchema>;
 
@@ -306,6 +366,7 @@ export const NodeToHubFrameSchema = z.discriminatedUnion("t", [
   ResultFrameSchema,
   UpdateInfoFrameSchema,
   UpdateStatusFrameSchema,
+  AgentUsageFrameSchema,
 ]);
 export type NodeToHubFrame = z.infer<typeof NodeToHubFrameSchema>;
 

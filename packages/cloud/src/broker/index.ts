@@ -47,6 +47,10 @@ import {
   type FrozenBrokerPrefix,
 } from "./model";
 import {
+  formatCoarseAgentStatusLine,
+  localAgentFromWireTool,
+} from "../work/executor";
+import {
   compactCoreInputSchema,
   compactInputSchema,
 } from "../tools/compact-schema";
@@ -1059,6 +1063,7 @@ export class MachineBroker {
           lastSeen: info?.lastSeen ?? record.lastSeen,
           tools: [],
           capabilities: machine.capabilities,
+          agentUsage: info?.agentUsage ?? [],
         });
       }
       const rawFrozenSpecs = frozen.specs.map((spec) =>
@@ -1133,6 +1138,7 @@ export class MachineBroker {
             agentOpencode: record.capabilities.agentOpencode,
             agentPi: record.capabilities.agentPi,
           },
+          agentUsage: info?.agentUsage ?? [],
         });
       }
       const reserved = new Set<string>([
@@ -1430,6 +1436,7 @@ export class MachineBroker {
             lastSeen: info?.lastSeen ?? record?.lastSeen ?? null,
             tools: [],
             capabilities: machine.capabilities,
+            agentUsage: info?.agentUsage ?? [],
           } satisfies BrokerMachine;
         })
       : machines;
@@ -1494,13 +1501,20 @@ export class MachineBroker {
       // Bot names are only a nicety for notes.
     }
 
+    let hasAgentStatusLine = false;
     const statusParts = statusMachines.map((machine) => {
       const state = machine.online
         ? machine.paused
           ? "online, paused"
           : "online"
         : formatLastSeen(machine.lastSeen, now.getTime());
-      return `${machine.name} (${platformLabel(machine.platform)}, ${state}; ${capabilityLabels(machine.capabilities).join(" · ") || "no tools"})`;
+      const base = `${machine.name} (${platformLabel(machine.platform)}, ${state}; ${capabilityLabels(machine.capabilities).join(" · ") || "no tools"})`;
+      const agentLine = formatCoarseAgentStatusLine(machine, now.getTime());
+      if (agentLine) {
+        hasAgentStatusLine = true;
+        return `${base}\n  agents: ${agentLine}`;
+      }
+      return base;
     });
 
     const noteLines: string[] = [];
@@ -1532,8 +1546,15 @@ export class MachineBroker {
       noteLines.push(`- (${omitted} more note${omitted === 1 ? "" : "s"} omitted to keep the prompt small)`);
     }
 
+    const statusSeparator = hasAgentStatusLine ? "\n" : " · ";
+    const statusHeader =
+      statusParts.length > 0
+        ? hasAgentStatusLine
+          ? `Computer status (agent availability is advice only; owner choice wins):\n${statusParts.join(statusSeparator)}`
+          : `Computer status: ${statusParts.join(statusSeparator)}.`
+        : "Computer status: none.";
     return [
-      `Computer status: ${statusParts.length > 0 ? statusParts.join(" · ") : "none"}.`,
+      statusHeader,
       `Machine notes: ${noteLines.length > 0 ? `\n${noteLines.join("\n")}` : "none."}`,
     ].join("\n");
   }
@@ -2979,6 +3000,17 @@ export class MachineBroker {
         toolName,
         folderKey: writeScope?.folderKey ?? null,
       });
+      const localAgent = localAgentFromWireTool(spec.wireName);
+      if (localAgent) {
+        const cwdArg = typeof wireArgs.cwd === "string" ? wireArgs.cwd : "";
+        this.#deps.onWorkAgentJobStart?.({
+          runId,
+          callId: toolKey,
+          agentId: localAgent,
+          machineId: target.id,
+          cwd: cwdArg,
+        });
+      }
       const dispatched = await this.#hub.dispatchMachineCall({
         machineId: target.id,
         botId: prepared.botId,
@@ -3682,6 +3714,7 @@ export class MachineBroker {
           lastSeenText: formatLastSeen(lastSeen, Date.now()),
           paused,
           can: capabilityLabels(capabilities),
+          ...(info?.agentUsage && info.agentUsage.length > 0 ? { agentUsage: info.agentUsage } : {}),
           usedBy,
         };
       });
@@ -3815,13 +3848,36 @@ export class MachineBroker {
     if (skippedOffline) {
       await this.#recordSkippedAction(prepared, runId, callId, toolName, target.id, target.name);
     }
+    const localAgent = localAgentFromWireTool(spec.wireName);
+    let output = formatted.output;
+    if (localAgent && this.#deps.onWorkAgentJobComplete) {
+      const formattedText = output
+        .filter((part): part is TextContent => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      const completion = await this.#deps
+        .onWorkAgentJobComplete({
+          runId,
+          callId,
+          agentId: localAgent,
+          machineId: target.id,
+          machineName: target.name,
+          result,
+          formattedText,
+          isError: formatted.isError,
+        })
+        .catch(() => null);
+      if (completion?.fallbackNote) {
+        output = [...output, { type: "text", text: completion.fallbackNote }];
+      }
+    }
     this.#recordFinished(
       runId,
       toolCallId,
       toolName,
       target.name,
       skippedOffline ? "skipped_machine_offline" : formatted.isError ? "error" : "finished",
-      summarizeForHistory(formatted.output),
+      summarizeForHistory(output),
     );
     this.#completedAsyncJobs.set(callId, runId);
     this.#releaseAsyncReservation(callId);
@@ -3830,7 +3886,7 @@ export class MachineBroker {
       callId: toolCallId,
       fallbackDurationMs: result.ok && typeof result.ms === "number" ? result.ms : undefined,
     });
-    return { isError: formatted.isError, output: formatted.output };
+    return { isError: formatted.isError, output };
   }
 
   releaseAsyncJobReservation(callId: string): void {
@@ -3873,6 +3929,7 @@ export class MachineBroker {
       active.controller.abort();
       await this.#hub.cancelMachineCall(active.machineId, active.callId).catch(() => undefined);
       this.#deps.clearAsyncJob(active.callId);
+      this.#deps.onWorkAgentJobCancel?.({ runId, callId: active.callId });
       this.#releaseAsyncReservation(active.callId);
     }
     if (
@@ -3886,6 +3943,7 @@ export class MachineBroker {
       if (!callId || !machineId) return;
       await this.#hub.cancelMachineCall(machineId, callId).catch(() => undefined);
       this.#deps.clearAsyncJob(callId);
+      this.#deps.onWorkAgentJobCancel?.({ runId, callId });
       await this.#hub.ackMachineCallResult(callId).catch(() => undefined);
       this.#releaseAsyncReservation(callId);
       const machineName =

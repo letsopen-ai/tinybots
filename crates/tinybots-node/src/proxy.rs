@@ -760,14 +760,14 @@ mod tests {
         let wss_port = wss_listener.local_addr().expect("addr").port();
         let wss_task = tokio::spawn(async move {
             let (tcp, _) = wss_listener.accept().await.expect("accept");
-            // The Hub reads this header to decide whether to send `bot_avatar`.
+            // The Hub reads this header to decide which extra fields/features the node accepts.
             #[allow(clippy::result_large_err)]
             let check = |req: &Request, res: Response| {
                 assert_eq!(
                     req.headers()
                         .get("x-tinybots-node-caps")
                         .and_then(|value| value.to_str().ok()),
-                    Some("bot-avatar")
+                    Some(tinybots_protocol::NODE_CAPS)
                 );
                 Ok(res)
             };

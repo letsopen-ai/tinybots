@@ -18,6 +18,7 @@ interface MachineInfoLike {
   updatedAt: number;
   toolsJson: string;
   update?: ApiMachine["update"];
+  agentUsage?: ApiMachine["agentUsage"];
 }
 
 export function toApiBot(bot: BotRecord, activeRuns?: ApiBot["activeRuns"]): ApiBot {

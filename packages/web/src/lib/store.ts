@@ -255,6 +255,11 @@ export interface AppActions {
   removeMachine(machineId: string): boolean | Promise<boolean>;
   /** Ask a computer to update to the version the owner confirmed. Returns an error. */
   updateMachine(machineId: string, version: string): Promise<string | null>;
+  /** Clears a mistaken exhausted signal for a local agent (`source: manual`). */
+  resetMachineAgentUsage?(
+    machineId: string,
+    agentId: import("@tinybots/protocol").AgentUsageId,
+  ): Promise<string | null>;
   loadMemories(botId?: string): void;
   addMemory(input: {
     text: string;
@@ -1886,6 +1891,32 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     updateMachine() {
       return Promise.resolve("Updates are available for paired computers only.");
+    },
+
+    resetMachineAgentUsage(machineId, agentId) {
+      const now = Date.now();
+      setState((draft) => {
+        const machine = draft.machines.find((item) => item.id === machineId);
+        if (!machine) return;
+        const list = machine.agentUsage ?? [];
+        const existing = list.find((entry) => entry.agentId === agentId);
+        const updated = {
+          agentId,
+          ready: "yes" as const,
+          status: "ok" as const,
+          remainingPct: null,
+          usedTokens: existing?.usedTokens ?? null,
+          resetAt: null,
+          source: "manual" as const,
+          confidence: "high" as const,
+          watching: false,
+          measuredAt: now,
+        };
+        machine.agentUsage = existing
+          ? list.map((entry) => (entry.agentId === agentId ? updated : entry))
+          : [...list, updated];
+      });
+      return Promise.resolve(null);
     },
 
     loadMemories() {
