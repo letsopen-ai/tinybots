@@ -393,6 +393,16 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
   };
 }
 
+/** Clear streaming state only when it belongs to this run. */
+function clearRunStreaming(session: Session, runId: string): void {
+  if (session.streamRunId && session.streamRunId !== runId) return;
+  delete session.streamText;
+  delete session.streamSpec;
+  delete session.streamRunId;
+  session.liveImages = session.liveImages?.filter((image) => image.runId !== runId);
+  if (session.liveImages?.length === 0) delete session.liveImages;
+}
+
 /** Keep the legacy bot-level mirror for card badges while chats own their runs. */
 function syncBotRun(draft: AppState, botId: string): void {
   const bot = draft.bots.find((candidate) => candidate.id === botId);
@@ -1040,7 +1050,12 @@ export function createLiveStore(
   const listeners = new Set<() => void>();
   const cursorByBot = new Map<string, number>();
   const includedSeqBySession = new Map<string, number>();
+  // Last live event applied per chat, so a history snapshot taken before a
+  // race is not applied over newer stream state.
+  const lastEventSeqBySession = new Map<string, number>();
   const earlyEventsByBot = new Map<string, ApiEvent[]>();
+  const ACTIVE_RUN_RECONCILE_MS = 10_000;
+  let runReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   const finishedRunIds = new Set<string>();
   // One in-flight send per session, keyed by session id. The entry keeps the
   // optimistic message visible across a history refresh and rejects a second
@@ -1065,6 +1080,44 @@ export function createLiveStore(
 
   function emitChange(): void {
     for (const listener of listeners) listener();
+    if (hasTrackedActiveState()) scheduleRunReconcile();
+  }
+
+  function hasTrackedActiveState(): boolean {
+    return state.sessions.some(
+      (session) =>
+        session.run !== null ||
+        session.streamRunId !== undefined ||
+        session.streamText !== undefined ||
+        session.streamSpec !== undefined ||
+        (session.liveImages?.length ?? 0) > 0,
+    );
+  }
+
+  /**
+   * Safety net for a finish event that never arrives even though the socket
+   * stayed open (for example a lost Bot outbox batch). Poll the open chats
+   * that still claim to be working until history shows them settled.
+   */
+  function scheduleRunReconcile(): void {
+    if (destroyed || runReconcileTimer !== null) return;
+    runReconcileTimer = setTimeout(() => {
+      runReconcileTimer = null;
+      if (!destroyed && streamActive && state.auth === "ready") {
+        for (const session of state.sessions) {
+          if (
+            session.run !== null ||
+            session.streamRunId !== undefined ||
+            session.streamText !== undefined ||
+            session.streamSpec !== undefined ||
+            (session.liveImages?.length ?? 0) > 0
+          ) {
+            void loadHistory(session.botId, session.id);
+          }
+        }
+      }
+      if (!destroyed && hasTrackedActiveState()) scheduleRunReconcile();
+    }, ACTIVE_RUN_RECONCILE_MS);
   }
 
   function setState(updater: (draft: AppState) => void): void {
@@ -1237,7 +1290,7 @@ export function createLiveStore(
     draft: AppState,
     botId: string,
     history: ApiHistory,
-    options: { initial?: boolean } = {},
+    options: { initial?: boolean; preserveLiveState?: boolean } = {},
   ): void {
     if (options.initial || !streamActive) {
       cursorByBot.set(botId, Math.max(cursorByBot.get(botId) ?? 0, history.lastSeq));
@@ -1248,9 +1301,19 @@ export function createLiveStore(
     );
     const session = ensureSession(draft, botId, history.session.id, history.session.title);
     const existingStreamRunId = session.streamRunId;
+    // A live event for this chat that landed while the history request was
+    // in flight is newer than the snapshot: keep it instead of overwriting it.
+    const newerLiveEvent = options.preserveLiveState === true;
     session.title = history.session.title;
     session.lastOpenedAt = history.session.lastOpenedAt;
-    session.messages = history.messages.map(mapApiMessage);
+    const historyMessages = history.messages.map(mapApiMessage);
+    if (newerLiveEvent) {
+      const known = new Set(historyMessages.map((message) => message.id));
+      for (const message of session.messages) {
+        if (!known.has(message.id)) historyMessages.push(message);
+      }
+    }
+    session.messages = historyMessages;
     session.blocked = false;
     delete session.blockedResult;
     session.loaded = true;
@@ -1273,27 +1336,29 @@ export function createLiveStore(
     session.memoryReceipts = receipts;
     session.approvals = (history.approvals ?? []).slice();
     session.secretRequests = (history.secretRequests ?? []).slice();
-    const activeRun = history.activeRun;
-    if (activeRun && activeRun.sourceSessionId === session.id) {
-      session.streamRunId = activeRun.id;
-      session.run = mapApiRun(activeRun, session.run);
-      if (activeRun.streamText !== undefined) {
-        session.streamText = activeRun.streamText;
-      } else if (existingStreamRunId !== activeRun.id) {
+    if (!newerLiveEvent) {
+      const activeRun = history.activeRun;
+      if (activeRun && activeRun.sourceSessionId === session.id) {
+        session.streamRunId = activeRun.id;
+        session.run = mapApiRun(activeRun, session.run);
+        if (activeRun.streamText !== undefined) {
+          session.streamText = activeRun.streamText;
+        } else if (existingStreamRunId !== activeRun.id) {
+          delete session.streamText;
+          delete session.liveImages;
+        }
+        if (activeRun.streamSpec !== undefined) {
+          session.streamSpec = activeRun.streamSpec;
+        } else if (existingStreamRunId !== activeRun.id) {
+          delete session.streamSpec;
+        }
+      } else {
         delete session.streamText;
-        delete session.liveImages;
-      }
-      if (activeRun.streamSpec !== undefined) {
-        session.streamSpec = activeRun.streamSpec;
-      } else if (existingStreamRunId !== activeRun.id) {
         delete session.streamSpec;
+        delete session.streamRunId;
+        delete session.liveImages;
+        session.run = null;
       }
-    } else {
-      delete session.streamText;
-      delete session.streamSpec;
-      delete session.streamRunId;
-      delete session.liveImages;
-      session.run = null;
     }
     syncBotRun(draft, botId);
   }
@@ -1419,6 +1484,12 @@ export function createLiveStore(
     }
     if (event.seq <= cursor) return;
     cursorByBot.set(botId, event.seq);
+    if (eventSessionId) {
+      lastEventSeqBySession.set(
+        eventSessionId,
+        Math.max(lastEventSeqBySession.get(eventSessionId) ?? 0, event.seq),
+      );
+    }
 
     if (event.type === "connection.status") {
       setState((draft) => {
@@ -1527,15 +1598,29 @@ export function createLiveStore(
           const session = ensureSession(draft, botId, event.sessionId);
           const message = mapApiMessage(event.message);
           upsertMessage(session, message);
-          if (message.role === "assistant" && message.images?.length) {
-            const shown = new Set(message.images.map((image) => image.id));
-            session.liveImages = session.liveImages?.filter((image) => !shown.has(image.id));
-            if (session.liveImages?.length === 0) delete session.liveImages;
+          if (message.role === "assistant") {
+            if (message.runId) {
+              // The saved reply is the run's final output. Even when
+              // run.finished is dropped or delayed, the chat must stop
+              // waiting and drop its streaming previews for this run.
+              finishedRunIds.add(message.runId);
+              clearRunStreaming(session, message.runId);
+              if (session.run?.id === message.runId) {
+                session.run = null;
+                syncBotRun(draft, botId);
+              }
+            }
+            if (message.images?.length) {
+              const shown = new Set(message.images.map((image) => image.id));
+              session.liveImages = session.liveImages?.filter((image) => !shown.has(image.id));
+              if (session.liveImages?.length === 0) delete session.liveImages;
+            }
           }
           break;
         }
         case "run.started": {
           const session = ensureSession(draft, botId, event.sessionId, event.run.sessionTitle);
+          if (finishedRunIds.has(event.run.id)) break;
           if (session.streamRunId && session.streamRunId !== event.run.id) {
             delete session.streamText;
             delete session.streamSpec;
@@ -1547,7 +1632,13 @@ export function createLiveStore(
           break;
         }
         case "run.delta": {
+          if (finishedRunIds.has(event.runId)) break;
           const session = ensureSession(draft, botId, event.sessionId);
+          if (session.streamRunId && session.streamRunId !== event.runId) {
+            delete session.streamText;
+            delete session.streamSpec;
+            delete session.liveImages;
+          }
           session.streamRunId = event.runId;
           session.streamText = event.replace
             ? event.text
@@ -1563,7 +1654,13 @@ export function createLiveStore(
           break;
         }
         case "run.spec": {
+          if (finishedRunIds.has(event.runId)) break;
           const session = ensureSession(draft, botId, event.sessionId);
+          if (session.streamRunId && session.streamRunId !== event.runId) {
+            delete session.streamText;
+            delete session.streamSpec;
+            delete session.liveImages;
+          }
           session.streamRunId = event.runId;
           if (event.replace && !event.text && !event.done) {
             delete session.streamSpec;
@@ -1576,7 +1673,13 @@ export function createLiveStore(
           break;
         }
         case "run.image": {
+          if (finishedRunIds.has(event.runId)) break;
           const session = ensureSession(draft, botId, event.sessionId);
+          if (session.streamRunId && session.streamRunId !== event.runId) {
+            delete session.streamText;
+            delete session.streamSpec;
+            delete session.liveImages;
+          }
           session.streamRunId = event.runId;
           const live = session.liveImages ?? [];
           if (!live.some((image) => image.id === event.image.id)) {
@@ -1654,13 +1757,7 @@ export function createLiveStore(
           finishedRunIds.add(event.runId);
           const session = ensureSession(draft, botId, event.sessionId);
           if (event.message) upsertMessage(session, mapApiMessage(event.message));
-          delete session.streamText;
-          delete session.streamSpec;
-          delete session.streamRunId;
-          session.liveImages = session.liveImages?.filter(
-            (image) => image.runId !== event.runId,
-          );
-          if (session.liveImages?.length === 0) delete session.liveImages;
+          clearRunStreaming(session, event.runId);
           if (event.status !== "done") {
             const text =
               event.text ??
@@ -1746,6 +1843,7 @@ export function createLiveStore(
   function connectAppStream(): void {
     if (streamCloser || destroyed) return;
     streamActive = true;
+    let openedOnce = false;
     const close = transport.connectStream(
       () => Object.fromEntries(cursorByBot),
       {
@@ -1755,6 +1853,8 @@ export function createLiveStore(
           streamStatus = status;
           if (status === "open") {
             hadOpenStream = true;
+            if (openedOnce) reconcileAfterReconnect();
+            openedOnce = true;
             if (pendingPushTarget) void resolvePushTarget(pendingPushTarget);
           }
           updateReconnecting();
@@ -1762,6 +1862,35 @@ export function createLiveStore(
       },
     );
     streamCloser = close;
+  }
+
+  /**
+   * A socket that dropped may have missed finish events (for example, a Bot DO
+   * restart lost or delayed its outbox). Refresh the histories that can carry
+   * stale active-run or streaming state so the UI cannot stay stuck on
+   * Working / card ready.
+   */
+  function reconcileAfterReconnect(): void {
+    if (destroyed) return;
+    const targets = new Map<string, string>();
+    for (const [botId, sessionId] of Object.entries(state.openSessionByBot)) {
+      const session = state.sessions.find(
+        (candidate) => candidate.id === sessionId && candidate.botId === botId,
+      );
+      if (session && session.loaded !== false) targets.set(session.id, session.botId);
+    }
+    for (const session of state.sessions) {
+      if (
+        session.run !== null ||
+        session.streamRunId !== undefined ||
+        session.streamText !== undefined ||
+        session.streamSpec !== undefined ||
+        (session.liveImages?.length ?? 0) > 0
+      ) {
+        targets.set(session.id, session.botId);
+      }
+    }
+    for (const [sessionId, botId] of targets) void loadHistory(botId, sessionId);
   }
 
   function flushEarlyEvents(botId: string): void {
@@ -2366,6 +2495,7 @@ export function createLiveStore(
         closeStreams();
         cursorByBot.clear();
         includedSeqBySession.clear();
+        lastEventSeqBySession.clear();
         setState((draft) => {
           draft.cloud = cloud;
           draft.aiGateway = aiGateway;
@@ -2454,6 +2584,7 @@ export function createLiveStore(
       };
       cursorByBot.clear();
       includedSeqBySession.clear();
+      lastEventSeqBySession.clear();
       // The bot detail lists every active run, so chats that are not open
       // still know their own run is working. Open histories then confirm it.
       {
@@ -2505,10 +2636,14 @@ export function createLiveStore(
   }
 
   async function loadHistory(botId: string, sessionId: string): Promise<void> {
+    const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
       const history = await transport.getHistory(botId, sessionId);
       setState((draft) => {
-        applyHistoryToDraft(draft, botId, history);
+        applyHistoryToDraft(draft, botId, history, {
+          preserveLiveState:
+            (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
+        });
       });
     } catch (error) {
       if (handleAuthError(error)) return;
@@ -3051,6 +3186,7 @@ export function createLiveStore(
     forgetPasskeyState();
     cursorByBot.clear();
     includedSeqBySession.clear();
+    lastEventSeqBySession.clear();
     finishedRunIds.clear();
     setState((draft) => {
       draft.auth = "signin";
@@ -4577,6 +4713,10 @@ export function createLiveStore(
       if (machineReloadTimer !== null) {
         clearTimeout(machineReloadTimer);
         machineReloadTimer = null;
+      }
+      if (runReconcileTimer !== null) {
+        clearTimeout(runReconcileTimer);
+        runReconcileTimer = null;
       }
       machineReloadQueued = false;
       machineReloadInFlight = false;
