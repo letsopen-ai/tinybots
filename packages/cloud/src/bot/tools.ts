@@ -39,7 +39,9 @@ import {
 } from "../ask-first/tool";
 import {
   createWorkTools,
+  WORK_THREAD_TOOL_NAMES,
   WORK_TOOL_NAMES,
+  type WorkThreadToolName,
   type WorkToolDeps,
   type WorkToolName,
 } from "../work/tools";
@@ -229,7 +231,8 @@ export type BotToolName =
   | "request_secret"
   | "ask_owner_first"
   | RoutineToolName
-  | WorkToolName;
+  | WorkToolName
+  | WorkThreadToolName;
 
 /** Tools a bot learns with. Turning automatic memory off removes all of them. */
 export const LEARNING_TOOL_NAMES: readonly BotToolName[] = [
@@ -237,7 +240,7 @@ export const LEARNING_TOOL_NAMES: readonly BotToolName[] = [
   "memory_forget",
   "soul_propose",
 ];
-export { ROUTINE_TOOL_NAMES, WORK_TOOL_NAMES };
+export { ROUTINE_TOOL_NAMES, WORK_THREAD_TOOL_NAMES, WORK_TOOL_NAMES };
 
 /** Typed registry that later tasks extend with memory, MCP and computer tools. */
 export interface BotToolRegistry {

@@ -49,6 +49,7 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       owner_message_id TEXT,
       mode             TEXT NOT NULL,
       status           TEXT NOT NULL,
+      submitted_run_id TEXT,
       created_at       INTEGER NOT NULL,
       delivered_at     INTEGER
     );
@@ -88,7 +89,9 @@ export function ensureWorkSchema(sql: SqlStorage): void {
   for (const statement of [
     "ALTER TABLE bot_runs ADD COLUMN work_id TEXT",
     "ALTER TABLE bot_runs ADD COLUMN chain_depth INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE bot_runs ADD COLUMN pending_question TEXT",
     "ALTER TABLE bot_work ADD COLUMN tool_rounds INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE bot_work_messages ADD COLUMN submitted_run_id TEXT",
   ]) {
     try {
       sql.exec(statement);
