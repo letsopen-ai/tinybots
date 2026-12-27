@@ -58,6 +58,27 @@ export type WorkMessageMode = (typeof WORK_MESSAGE_MODES)[number];
 export const WORK_MESSAGE_STATUSES = ["waiting", "delivered", "withdrawn"] as const;
 export type WorkMessageStatus = (typeof WORK_MESSAGE_STATUSES)[number];
 
+export const WORK_SEND_STATUSES = [
+  "will_be_read_next",
+  "restarted",
+  "reopened",
+  "queued",
+] as const;
+export type WorkSendStatus = (typeof WORK_SEND_STATUSES)[number];
+
+export interface ApiSendToWorkResult {
+  ok: boolean;
+  workId?: string;
+  messageId?: string;
+  status?: WorkSendStatus;
+  waitingBehind?: string;
+  note?: string;
+  deduplicated?: boolean;
+  work?: ApiWorkV2;
+  message?: ApiWorkMessage;
+  error?: string;
+}
+
 export const WORK_JOB_STATES = [
   "running",
   "done",
