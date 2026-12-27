@@ -37,6 +37,12 @@ import {
   askOwnerFirstTool,
   type StepApprovalToolDeps,
 } from "../ask-first/tool";
+import {
+  createWorkTools,
+  WORK_TOOL_NAMES,
+  type WorkToolDeps,
+  type WorkToolName,
+} from "../work/tools";
 
 /** Delivered when a paused run resumes, or a test releases a held tool call. */
 // The signal name is a persisted workflow identifier; it stays unchanged so
@@ -88,6 +94,8 @@ export interface ToolRun {
   timeZone: string;
   /** Chat runs and scheduled routine runs share the loop; tools see the origin. */
   origin: Origin;
+  /** Set when this run executes inside a first-class Work thread. */
+  workId?: string | null;
 }
 
 /**
@@ -100,7 +108,7 @@ export interface MemoryToolOutcome {
   text: string;
 }
 
-export interface ToolDeps extends RoutineToolDeps {
+export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   now(): Date;
   /** The active run for one Pi conversation, or a single active run when no conversation is given. */
   currentRun(conversationId?: string | number): ToolRun | null;
@@ -220,7 +228,8 @@ export type BotToolName =
   | "ui_help"
   | "request_secret"
   | "ask_owner_first"
-  | RoutineToolName;
+  | RoutineToolName
+  | WorkToolName;
 
 /** Tools a bot learns with. Turning automatic memory off removes all of them. */
 export const LEARNING_TOOL_NAMES: readonly BotToolName[] = [
@@ -228,7 +237,7 @@ export const LEARNING_TOOL_NAMES: readonly BotToolName[] = [
   "memory_forget",
   "soul_propose",
 ];
-export { ROUTINE_TOOL_NAMES };
+export { ROUTINE_TOOL_NAMES, WORK_TOOL_NAMES };
 
 /** Typed registry that later tasks extend with memory, MCP and computer tools. */
 export interface BotToolRegistry {
@@ -916,6 +925,7 @@ export function createToolRegistry(deps: ToolDeps): BotToolRegistry {
     request_secret: requestSecretTool(deps),
     [ASK_OWNER_FIRST_TOOL]: askOwnerFirstTool(deps),
     ...createRoutineTools(deps),
+    ...createWorkTools(deps),
   } as const;
   return {
     names: Object.keys(tools) as BotToolName[],

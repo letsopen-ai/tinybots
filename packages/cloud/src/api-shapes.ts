@@ -38,6 +38,7 @@ export function toApiBot(bot: BotRecord, activeRuns?: ApiBot["activeRuns"]): Api
     runTokenLimit: bot.runTokenLimit,
     runMoneyLimitUsd: bot.runMoneyLimitUsd,
     routineCaps: bot.routineCaps,
+    workEnabled: bot.workEnabled,
     createdAt: bot.createdAt,
     updatedAt: bot.updatedAt,
     ...(activeRuns === undefined

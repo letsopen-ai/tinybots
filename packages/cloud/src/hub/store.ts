@@ -3,6 +3,7 @@ import {
   API_COMPUTER_MODES,
   APPROVAL_WINDOW_SESSION,
   MAX_APPROVAL_WINDOW_MS,
+  SESSION_KINDS,
   STEP_GRANT_TTL_MS,
   isApprovalWindowChoice,
   isApprovalWindowMinutes,
@@ -21,6 +22,7 @@ import {
   type ApprovalWindowMinutes,
   type Origin,
   type Platform,
+  type SessionKind,
   type StepApprovalResult,
   type StepKind,
   type ToolDescriptor,
@@ -270,6 +272,8 @@ export interface BotRecord {
   runMoneyLimitUsd: number | null;
   /** Whether the default routine run caps apply. Default true. */
   routineCaps: boolean;
+  /** Whether the first-class Work runtime is enabled for this bot. Default false. */
+  workEnabled: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -278,6 +282,7 @@ export interface SessionRecord {
   id: string;
   botId: string;
   title: string;
+  kind: SessionKind;
   lastOpenedAt: number;
   createdAt: number;
   updatedAt: number;
@@ -791,6 +796,7 @@ type BotRow = {
   run_token_limit: number | null;
   run_money_limit_usd: number | null;
   routine_caps: number;
+  work_enabled: number;
   created_at: number;
   updated_at: number;
 } & Record<string, SqlStorageValue>;
@@ -799,6 +805,7 @@ type SessionRow = {
   id: string;
   bot_id: string;
   title: string;
+  kind: string;
   last_opened_at: number;
   created_at: number;
   updated_at: number;
@@ -1154,6 +1161,14 @@ function normalizeComputerMode(value: unknown): ApiComputerMode {
   throw new HubError("invalid_setting", "computerMode must be 'auto' or 'none'");
 }
 
+function normalizeSessionKind(value: unknown): SessionKind {
+  if (value === undefined) return "chat";
+  if (typeof value === "string" && (SESSION_KINDS as readonly string[]).includes(value)) {
+    return value as SessionKind;
+  }
+  throw new HubError("invalid_setting", "session kind must be 'chat' or 'work'");
+}
+
 function normalizeMaxTurns(value: number | null | undefined): number | null {
   if (value === undefined || value === null) return null;
   if (!Number.isInteger(value) || value < 1 || value > 1000) {
@@ -1196,6 +1211,7 @@ function rowToBot(row: BotRow): BotRecord {
     runTokenLimit: row.run_token_limit ?? null,
     runMoneyLimitUsd: row.run_money_limit_usd ?? null,
     routineCaps: row.routine_caps !== 0,
+    workEnabled: row.work_enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1206,6 +1222,7 @@ function rowToSession(row: SessionRow): SessionRecord {
     id: row.id,
     botId: row.bot_id,
     title: row.title,
+    kind: row.kind === "work" ? "work" : "chat",
     lastOpenedAt: row.last_opened_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -1723,6 +1740,7 @@ export class HubStore {
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
+    workEnabled?: boolean;
     createdAt?: number;
   }): BotRecord {
     const name = input.name.trim();
@@ -1748,14 +1766,15 @@ export class HubStore {
     const runTokenLimit = normalizeRunTokenLimit(input.runTokenLimit);
     const runMoneyLimitUsd = normalizeRunMoneyLimit(input.runMoneyLimitUsd);
     const routineCaps = input.routineCaps !== false;
+    const workEnabled = input.workEnabled === true;
     const id = input.id ?? newId("bot_");
     const timestamp = input.createdAt ?? this.now();
     this.sql.exec(
       `INSERT INTO bots
          (id, name, theme_color, avatar, personality, soul, model_connection_id, model_id,
           auto_memory, computer_mode, pinned_machine_id, max_turns, run_token_limit,
-          run_money_limit_usd, routine_caps, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+          run_money_limit_usd, routine_caps, work_enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       name,
       themeColor,
@@ -1770,6 +1789,7 @@ export class HubStore {
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,
+      workEnabled ? 1 : 0,
       timestamp,
       timestamp,
     );
@@ -1807,6 +1827,7 @@ export class HubStore {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
+      workEnabled?: boolean;
     },
   ): BotRecord {
     const current = this.getBot(botId);
@@ -1888,13 +1909,14 @@ export class HubStore {
         ? current.runMoneyLimitUsd
         : normalizeRunMoneyLimit(patch.runMoneyLimitUsd);
     const routineCaps = patch.routineCaps === undefined ? current.routineCaps : patch.routineCaps;
+    const workEnabled = patch.workEnabled === undefined ? current.workEnabled : patch.workEnabled;
     const updatedAt = this.now();
     this.sql.exec(
       `UPDATE bots
          SET name = ?, theme_color = ?, avatar = ?, personality = ?, soul = ?, soul_version = ?,
              model_connection_id = ?, model_id = ?, auto_memory = ?, computer_mode = ?,
              pinned_machine_id = ?, max_turns = ?, run_token_limit = ?, run_money_limit_usd = ?,
-             routine_caps = ?, updated_at = ?
+             routine_caps = ?, work_enabled = ?, updated_at = ?
        WHERE id = ?`,
       name,
       themeColor,
@@ -1911,6 +1933,7 @@ export class HubStore {
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,
+      workEnabled ? 1 : 0,
       updatedAt,
       botId,
     );
@@ -1921,6 +1944,7 @@ export class HubStore {
     id?: string;
     botId: string;
     title?: string;
+    kind?: SessionKind;
     lastOpenedAt?: number;
     createdAt?: number;
   }): SessionRecord {
@@ -1929,15 +1953,17 @@ export class HubStore {
     if (title.length === 0) {
       throw new HubError("invalid_session_title", "session title must be non-empty");
     }
+    const kind = normalizeSessionKind(input.kind);
     const id = input.id ?? newId("sess_");
     const timestamp = input.createdAt ?? this.now();
     const lastOpenedAt = input.lastOpenedAt ?? timestamp;
     this.sql.exec(
-      `INSERT INTO sessions (id, bot_id, title, last_opened_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO sessions (id, bot_id, title, kind, last_opened_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.botId,
       title,
+      kind,
       lastOpenedAt,
       timestamp,
       timestamp,
@@ -1957,7 +1983,7 @@ export class HubStore {
     return this.sql
       .exec<SessionRow>(
         `SELECT * FROM sessions
-         WHERE bot_id = ?
+         WHERE bot_id = ? AND kind = 'chat'
          ORDER BY last_opened_at DESC, rowid DESC`,
         botId,
       )

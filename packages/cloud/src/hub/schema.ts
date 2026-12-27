@@ -1658,6 +1658,23 @@ export function initializeSchema(
     });
   }
 
+  // v31: first-class Work runtime foundation.
+  // - sessions.kind ('chat' | 'work') hides Work threads from sidebar chat lists
+  //   while reusing existing session history, approvals, secrets, and artifacts.
+  // - bots.work_enabled (default 0) gates the Work runtime per bot so existing
+  //   bots keep identical behavior until explicitly enabled.
+  if (!applied.has(31)) {
+    transaction(() => {
+      sql.exec(`
+        ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'
+          CHECK (kind IN ('chat', 'work'));
+        ALTER TABLE bots ADD COLUMN work_enabled INTEGER NOT NULL DEFAULT 0
+          CHECK (work_enabled IN (0, 1));
+      `);
+      recordMigration(31, "work_runtime_v1");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,
