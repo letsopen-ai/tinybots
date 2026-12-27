@@ -62,25 +62,6 @@ export function JumpToSheet({
       hint: "Providers & devices",
       action: () => store.openRoot({ name: "appSettings", page: "providers", hub: true }),
     },
-    {
-      key: "routines",
-      icon: "routines",
-      title: "Routines",
-      hint: `${bot.name}’s routines`,
-      action: () => {
-        store.openRoot({ name: "bots", view: "overview" });
-        store.openScreen({ name: "bots", view: "bot", botId: bot.id, page: "routines" });
-      },
-    },
-    {
-      key: "computers",
-      icon: "computers",
-      title: "Computers",
-      action: () => {
-        store.openRoot({ name: "appSettings", page: "providers", hub: true });
-        store.openScreen({ name: "appSettings", page: "computers" });
-      },
-    },
   ];
 
   return (

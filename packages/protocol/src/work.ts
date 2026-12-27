@@ -107,6 +107,8 @@ export interface ApiWorkV2 {
   whenDone: WorkWhenDone;
   executor: WorkExecutor;
   executorLocked: boolean;
+  /** Set when fallback switched away from a previous local agent (e.g. after a limit). */
+  switchedFrom?: string | null;
   targetMachineId: string | null;
   targetCwd: string | null;
   currentRunId: string | null;
@@ -143,6 +145,34 @@ export interface ApiWorkJob {
   usedTokens: number | null;
   startedAt: number;
   endedAt: number | null;
+}
+
+export type ApiWorkControlAction = "pause" | "resume" | "stop";
+
+export interface ApiWorkListResponse {
+  works: ApiWorkV2[];
+}
+
+export interface ApiWorkDetailResponse {
+  work: ApiWorkV2;
+  messages: ApiWorkMessage[];
+  jobs: ApiWorkJob[];
+}
+
+export interface ApiWorkMessageRequest {
+  text: string;
+  mode?: WorkMessageMode;
+  messageId?: string;
+}
+
+export interface ApiWorkControlRequest {
+  action: ApiWorkControlAction;
+}
+
+export interface ApiWorkControlResult {
+  ok: boolean;
+  work?: ApiWorkV2;
+  error?: string;
 }
 
 export function isTerminalWorkState(state: WorkState): boolean {

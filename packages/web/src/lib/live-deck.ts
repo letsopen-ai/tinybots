@@ -1,16 +1,31 @@
-import type { ApiApproval, ApiEvent, ApiInboxPage, ApiUnknownDecision, ApiWorkItem } from "@tinybots/protocol";
+import type {
+  ApiApproval,
+  ApiEvent,
+  ApiInboxPage,
+  ApiSendToWorkResult,
+  ApiUnknownDecision,
+  ApiWorkControlAction,
+  ApiWorkControlResult,
+  ApiWorkDetailResponse,
+  ApiWorkItem,
+  WorkMessageMode,
+} from "@tinybots/protocol";
 import { DECK_PAGE_DEFAULT, DECK_PAGE_MAX } from "@tinybots/protocol";
 import type { AppState, TaskRun } from "./api";
 import {
   type DeckList,
   applyLearnedPage,
+  applyOutputsList,
   applyWorkPage,
+  applyWorksList,
   deckFor,
   markForgotten,
   putLearned,
   putLearnedMemory,
   putSoul,
   putWork,
+  putWorkV2,
+  removeWorkV2,
   setDeckRead,
 } from "./deck";
 import { LiveApiError, type LiveTransport } from "./live";
@@ -135,9 +150,51 @@ export function createLiveDeck(deps: LiveDeckDeps) {
     if (current.again && !deps.isDestroyed()) await load(botId, list);
   }
 
+  async function loadWorks(botId: string): Promise<void> {
+    if (!transport.listWorks) {
+      setState((draft) => applyWorksList(deckFor(draft, botId), []));
+      return;
+    }
+    const gone = (): boolean =>
+      deps.isDestroyed() || !getState().bots.some((bot) => bot.id === botId);
+    try {
+      const { works } = await transport.listWorks(botId);
+      if (!gone()) setState((draft) => applyWorksList(deckFor(draft, botId), works));
+    } catch (error) {
+      if (deps.handleAuthError(error)) return;
+      if (error instanceof LiveApiError && error.status === 404) {
+        if (!gone()) setState((draft) => applyWorksList(deckFor(draft, botId), []));
+        return;
+      }
+      if (!gone()) setState((draft) => setDeckRead(draft, botId, "works", false));
+    }
+  }
+
+  async function loadOutputs(botId: string): Promise<void> {
+    if (!transport.getOutputs) {
+      setState((draft) => applyOutputsList(deckFor(draft, botId), []));
+      return;
+    }
+    const gone = (): boolean =>
+      deps.isDestroyed() || !getState().bots.some((bot) => bot.id === botId);
+    try {
+      const { items } = await transport.getOutputs(botId);
+      if (!gone()) setState((draft) => applyOutputsList(deckFor(draft, botId), items));
+    } catch (error) {
+      if (deps.handleAuthError(error)) return;
+      if (error instanceof LiveApiError && error.status === 404) {
+        if (!gone()) setState((draft) => applyOutputsList(deckFor(draft, botId), []));
+        return;
+      }
+      if (!gone()) setState((draft) => setDeckRead(draft, botId, "outputs", false));
+    }
+  }
+
   function reload(lists: readonly DeckList[]): void {
     for (const [botId, deck] of Object.entries(getState().decks ?? {})) {
       for (const list of lists) if (deck.loaded[list] || deck.failed[list]) void load(botId, list);
+      if (lists.includes("work") && (deck.loaded.works || deck.failed.works)) void loadWorks(botId);
+      if (lists.includes("work") && (deck.loaded.outputs || deck.failed.outputs)) void loadOutputs(botId);
     }
   }
 
@@ -160,8 +217,16 @@ export function createLiveDeck(deps: LiveDeckDeps) {
 
   return {
     load(botId: string): Promise<void> {
-      return Promise.all(LISTS.map((list) => load(botId, list))).then(() => undefined);
+      return Promise.all([
+        ...LISTS.map((list) => load(botId, list)),
+        loadWorks(botId),
+        loadOutputs(botId),
+      ]).then(() => undefined);
     },
+
+    loadWorks,
+
+    loadOutputs,
 
     loadMore(botId: string, list: DeckList): Promise<void> {
       return load(botId, list, true);
@@ -199,6 +264,10 @@ export function createLiveDeck(deps: LiveDeckDeps) {
         setState((draft) => {
           applyToRun(draft, event.item);
           const deck = deckFor(draft, botId);
+          if (event.work) {
+            putWorkV2(deck, event.work);
+            deck.loaded.works = true;
+          }
           if (event.seq <= deck.workSeq) return;
           deck.workSeqByRun[event.runId] = event.seq;
           putWork(deck, event.item);
@@ -206,10 +275,16 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       } else if (event.type === "work.removed") {
         setState((draft) => {
           const deck = draft.decks?.[botId];
-          if (deck) deck.work = deck.work.filter((item) => item.sessionId !== event.sessionId);
+          if (!deck) return;
+          deck.work = deck.work.filter((item) => item.sessionId !== event.sessionId);
+          deck.works = deck.works.filter((item) => item.threadSessionId !== event.sessionId);
         });
         const reading = reads.get(`work:${botId}`);
         if (reading) reading.again = true;
+      } else if (event.type === "secret.requested" || event.type === "secret.resolved") {
+        if (getState().decks?.[botId]?.loaded.inbox || reads.has(`inbox:${botId}`)) {
+          void load(botId, "inbox");
+        }
       } else if (event.type === "memory.changed" || event.type === "soul.changed") {
         setState((draft) => {
           if (event.type === "soul.changed") {
@@ -289,6 +364,92 @@ export function createLiveDeck(deps: LiveDeckDeps) {
         if (deps.handleAuthError(error)) return "Signed out.";
         void load(botId, "learned");
         return error instanceof Error ? error.message : "Could not undo that.";
+      }
+    },
+
+    async getWorkDetail(botId: string, workId: string): Promise<ApiWorkDetailResponse | null> {
+      if (!transport.getWorkDetail) return null;
+      try {
+        const detail = await transport.getWorkDetail(botId, workId);
+        setState((draft) => {
+          const deck = deckFor(draft, botId);
+          putWorkV2(deck, detail.work);
+          deck.workMessages[workId] = detail.messages;
+          deck.workJobs[workId] = detail.jobs;
+        });
+        return detail;
+      } catch (error) {
+        deps.handleAuthError(error);
+        return null;
+      }
+    },
+
+    async sendWorkMessage(
+      botId: string,
+      workId: string,
+      text: string,
+      mode: WorkMessageMode = "next_step",
+    ): Promise<ApiSendToWorkResult> {
+      if (!transport.sendWorkMessage) {
+        return { ok: false, error: "Work guidance is not available on this server." };
+      }
+      try {
+        const result = await transport.sendWorkMessage(botId, workId, { text, mode });
+        setState((draft) => {
+          const deck = deckFor(draft, botId);
+          if (result.work) putWorkV2(deck, result.work);
+          if (result.message) {
+            const list = deck.workMessages[workId] ?? [];
+            const idx = list.findIndex((m) => m.id === result.message!.id);
+            if (idx === -1) list.push(result.message);
+            else list[idx] = result.message;
+            deck.workMessages[workId] = list;
+          }
+        });
+        return result;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return { ok: false, error: "Signed out." };
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : "Could not send guidance.",
+        };
+      }
+    },
+
+    async controlWork(
+      botId: string,
+      workId: string,
+      action: ApiWorkControlAction,
+    ): Promise<ApiWorkControlResult> {
+      if (!transport.controlWork) {
+        return { ok: false, error: "Work controls are not available on this server." };
+      }
+      try {
+        const result = await transport.controlWork(botId, workId, action);
+        if (result.work) {
+          setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
+        }
+        return result;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return { ok: false, error: "Signed out." };
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : "Could not update Work.",
+        };
+      }
+    },
+
+    async deleteWork(botId: string, workId: string): Promise<boolean> {
+      if (!transport.deleteWork) return false;
+      try {
+        const { deleted } = await transport.deleteWork(botId, workId);
+        if (deleted) {
+          setState((draft) => removeWorkV2(deckFor(draft, botId), workId));
+        }
+        return deleted;
+      } catch (error) {
+        deps.handleAuthError(error);
+        return false;
       }
     },
   };

@@ -1,8 +1,18 @@
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
-import { type AppState, type Bot, sortedSessionsForBot } from "@/lib/api";
+import {
+  type AppState,
+  type Bot,
+  type Session,
+  botHasNoComputer,
+  machineConnectionStatus,
+  modelLabelForBot,
+  sortedSessionsForBot,
+} from "@/lib/api";
+import { sessionAwaitingApproval } from "@/lib/approvals";
 import { useResolvedScheme } from "@/lib/appearance";
-import { selectInboxCount, selectWork, workActionText } from "@/lib/deck";
+import { selectInboxCount, selectWork, selectWorksV2, workActionText } from "@/lib/deck";
+import { getBotComputers } from "@/lib/store";
 import { deckAccent, getBotTheme } from "@/lib/theme";
 import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { ChromeIcon } from "../Art";
@@ -13,21 +23,70 @@ import { Icon } from "../Icon";
 import { DeckComputers } from "./DeckComputers";
 import { DeckInbox } from "./DeckInbox";
 import { DeckLearned } from "./DeckLearned";
+import { DeckOutputs } from "./DeckOutputs";
 import { DeckScheduled } from "./DeckScheduled";
 import { DeckWork } from "./DeckWork";
 import { DeckSectionBox, isOffline, useMore, useOffline } from "./parts";
 
 const CHAT_ROWS = 8;
 
+function isSessionWorking(session: Session): boolean {
+  const run = session.run ?? null;
+  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
+}
+
+function sessionAwaitingSecret(session: Session, now = Date.now()): boolean {
+  return (session.secretRequests ?? []).some(
+    (request) => request.status === "pending" && request.expiresAt > now,
+  );
+}
+
 /** What the bot is doing, in one line. `mode` picks the matching character animation. */
 export function deckStatus(
   state: AppState,
   bot: Bot,
 ): { text: string; working: boolean; mode: BotActorMode } {
-  const { active, finished, loaded } = selectWork(state, bot.id);
-  const running = active.filter((item) => item.state === "running" || item.state === "stopping");
   const count = selectInboxCount(state, bot.id);
   const offline = isOffline(state);
+
+  if (bot.workEnabled) {
+    const { active, finished, loaded } = selectWorksV2(state, bot.id);
+    const running = active.filter((item) => item.state === "running");
+    const needsYou = active.filter((item) => item.state === "needs_you");
+    const paused = active.filter((item) => item.state === "paused");
+    const queued = active.filter((item) => item.state === "queued");
+    const waitingCount = Math.max(count, needsYou.length);
+    const text = offline
+      ? state.online === false
+        ? "You’re offline"
+        : "Reconnecting…"
+      : running.length > 1
+        ? `Working on ${running.length} tasks`
+        : running.length === 1
+          ? `Working on ${running[0]!.title}`
+          : waitingCount > 0
+            ? waitingCount === 1
+              ? "One thing needs you"
+              : `${waitingCount} things need you`
+            : paused.length > 0
+              ? "Paused"
+              : queued.length > 0
+                ? queued.length === 1
+                  ? `Queued: ${queued[0]!.title}`
+                  : `${queued.length} tasks queued`
+                : loaded && finished.length === 0
+                  ? "Ready when you are"
+                  : loaded
+                    ? `${finished.length} completed · Ready`
+                    : "Ready";
+    const working = running.length > 0 && !offline;
+    const waiting = !offline && !working && (waitingCount > 0 || active.length > 0);
+    const mode: BotActorMode = working ? "working" : waiting ? "waiting" : "idle";
+    return { text, working, mode };
+  }
+
+  const { active, finished, loaded } = selectWork(state, bot.id);
+  const running = active.filter((item) => item.state === "running" || item.state === "stopping");
   const text = offline
     ? state.online === false
       ? "You’re offline"
@@ -55,27 +114,122 @@ export function deckStatus(
   return { text, working, mode };
 }
 
+function DeckGlancePills({ bot }: { bot: Bot }) {
+  const state = useAppState();
+  const modelLabel = modelLabelForBot(bot, state.cloud);
+  const computers = getBotComputers(state, bot.id);
+  const noComputer = botHasNoComputer(bot);
+  const onlineComputers = computers.filter(
+    (machine) => machineConnectionStatus(machine) === "connected",
+  ).length;
+  const enabledConnectors = (state.connectors ?? []).filter((connector) =>
+    connector.bots.some((entry) => entry.botId === bot.id && entry.enabled),
+  );
+  const connectorIssues = enabledConnectors.filter((connector) => connector.status !== "ready").length;
+
+  return (
+    <div className="dkGlance" aria-label="Bot status summary">
+      <span className="dkGlancePill">
+        <Icon name="model" size={13} />
+        <span>{modelLabel}</span>
+      </span>
+      {enabledConnectors.length > 0 ? (
+        <span className={`dkGlancePill${connectorIssues > 0 ? " isWarn" : ""}`}>
+          <Icon name="link" size={13} />
+          <span>
+            {enabledConnectors.length}{" "}
+            {enabledConnectors.length === 1 ? "connector" : "connectors"}
+            {connectorIssues > 0 ? ` · ${connectorIssues} issue` : ""}
+          </span>
+        </span>
+      ) : null}
+      {noComputer ? (
+        <span className="dkGlancePill">
+          <Icon name="chat" size={13} />
+          <span>No computer</span>
+        </span>
+      ) : computers.length > 0 ? (
+        <span className={`dkGlancePill${onlineComputers > 0 ? " isOk" : ""}`}>
+          <Icon name="laptop" size={13} />
+          <span>
+            {onlineComputers > 0
+              ? `${onlineComputers} ${onlineComputers === 1 ? "computer" : "computers"} online`
+              : "Computers offline"}
+          </span>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function DeckChats({ bot }: { bot: Bot }) {
   const state = useAppState();
   const store = useAppStore();
   const sessions = sortedSessionsForBot(state.sessions, bot.id);
+  const routineSessions = new Set(
+    (state.routines ?? [])
+      .map((routine) => routine.sessionId)
+      .filter((id): id is string => Boolean(id)),
+  );
   const { shown, button } = useMore(sessions, CHAT_ROWS);
   return (
-    <DeckSectionBox icon="chat" title="Chats">
-      <div className="dkRows isPlain">
-        {shown.map((session) => (
-          <button
-            type="button"
-            className="dkRow"
-            key={session.id}
-            onClick={() => store.selectSession(session.id)}
-          >
-            <Icon name="chat" />
-            <b className="grow">{session.title}</b>
-            <Icon name="right" size={17} />
-          </button>
-        ))}
-      </div>
+    <DeckSectionBox
+      icon="chat"
+      title="Chats"
+      className="dkChats"
+      action={
+        <button
+          type="button"
+          className="dkText"
+          onClick={() => store.createSession(bot.id)}
+        >
+          + New chat
+        </button>
+      }
+    >
+      {sessions.length === 0 ? (
+        <p className="dkEmpty">No chats yet. Start one below.</p>
+      ) : (
+        <div className="dkRows isPlain">
+          {shown.map((session) => {
+            const working = isSessionWorking(session);
+            const awaitingApproval = sessionAwaitingApproval(session);
+            const awaitingSecret = sessionAwaitingSecret(session);
+            const awaiting = awaitingApproval || awaitingSecret;
+            const isRoutine = routineSessions.has(session.id);
+            return (
+              <button
+                type="button"
+                className="dkRow"
+                key={session.id}
+                onClick={() => store.selectSession(session.id)}
+              >
+                <Icon name="chat" />
+                <span className="grow">
+                  <b>{session.title}</b>
+                  {awaiting ? (
+                    <small className="dkChatWait">
+                      {awaitingApproval ? "Approval needed" : "Secret needed"}
+                    </small>
+                  ) : null}
+                </span>
+                {working ? (
+                  <span className="dkChatWorking" title="Working">
+                    <i className="workingDot" aria-hidden="true" />
+                    <span className="srOnly">Working</span>
+                  </span>
+                ) : null}
+                {isRoutine ? (
+                  <span className="dkChatRoutine" role="img" aria-label="Routine chat">
+                    <Icon name="clock" size={14} />
+                  </span>
+                ) : null}
+                <Icon name="right" size={17} />
+              </button>
+            );
+          })}
+        </div>
+      )}
       {button}
     </DeckSectionBox>
   );
@@ -108,7 +262,7 @@ function DeckComposer({ bot }: { bot: Bot }) {
       <ComposerBox
         botName={bot.name}
         label={`Message ${bot.name} in a new chat`}
-        placeholder={`Ask ${bot.name} something new…`}
+        placeholder={`Start a new chat with ${bot.name}…`}
         value={state.deckDrafts?.[bot.id] ?? ""}
         disabled={busy || offline}
         onChange={(text) => store.setDeckDraft(bot.id, text)}
@@ -118,7 +272,7 @@ function DeckComposer({ bot }: { bot: Bot }) {
   );
 }
 
-/** One bot's home: what it needs, does, uses, learned and has planned. */
+/** One bot's home: what it needs, does, created, has planned, learned and uses. */
 export function Deck({ bot }: { bot: Bot }) {
   const state = useAppState();
   const store = useAppStore();
@@ -189,6 +343,7 @@ export function Deck({ bot }: { bot: Bot }) {
               {bot.name}
             </h1>
             <p>{bot.role}</p>
+            <DeckGlancePills bot={bot} />
           </div>
           <div className="dkFloor">
             {status.working ? <i className="workingDot" aria-hidden="true" /> : null}
@@ -201,9 +356,10 @@ export function Deck({ bot }: { bot: Bot }) {
         <div className="dkGrid">
           <DeckInbox bot={bot} announce={announce} />
           <DeckWork bot={bot} announce={announce} />
-          <DeckComputers bot={bot} />
-          <DeckLearned bot={bot} announce={announce} />
+          <DeckOutputs bot={bot} />
           <DeckScheduled bot={bot} announce={announce} />
+          <DeckLearned bot={bot} announce={announce} />
+          <DeckComputers bot={bot} />
           {isMobile ? <DeckChats bot={bot} /> : null}
         </div>
       </div>

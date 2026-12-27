@@ -33,6 +33,9 @@ import type {
   ApiApproval,
   ApiApprovalDecision,
   ApiInboxCallDetails,
+  ApiOutputArtifact,
+  ApiOutputImage,
+  ApiOutputItem,
   ApiQueuedMessage,
   ApiRun,
   ApiSecretRequest,
@@ -41,11 +44,13 @@ import type {
   ApiUsageDailyLimit,
   ApiUsagePrices,
   ApiWorkItem,
+  ApiWorkJob,
   ApiWorkMessage,
   ApiWorkPage,
   ApiWorkState,
   ApiWorkV2,
   ApiWorkWaiting,
+  ArtifactKind,
   Origin,
   ReplyBlock,
   WorkExecutor,
@@ -164,6 +169,7 @@ import {
   MAX_WORK_QUESTION_CHARS,
   MAX_WORK_TITLE_CHARS,
   MAX_WORKS_PER_TURN,
+  rowToApiWorkJob,
   rowToApiWorkMessage,
   rowToApiWorkV2,
   workToLegacyWorkItem,
@@ -9828,6 +9834,25 @@ export class BotDO extends DurableObject<Env> {
     });
   }
 
+  #switchedFromForWork(workId: string, currentExecutor: string): string | null {
+    const row = this.ctx.storage.sql
+      .exec<{ agent_id: string }>(
+        `SELECT agent_id FROM bot_work_jobs
+          WHERE work_id = ? AND state = 'limit_hit'
+          ORDER BY started_at DESC LIMIT 1`,
+        workId,
+      )
+      .toArray()[0];
+    if (!row || row.agent_id === currentExecutor) return null;
+    return row.agent_id;
+  }
+
+  #enrichWorkV2(row: WorkRow): ApiWorkV2 {
+    const work = rowToApiWorkV2(this.botId, row);
+    const switchedFrom = this.#switchedFromForWork(row.id, row.executor);
+    return switchedFrom ? { ...work, switchedFrom } : work;
+  }
+
   async listWorks(botId: string): Promise<ApiWorkV2[]> {
     if (botId !== this.botId) return [];
     await this.#ensureReady();
@@ -9840,14 +9865,110 @@ export class BotDO extends DurableObject<Env> {
             id DESC`,
       )
       .toArray()
-      .map((row) => rowToApiWorkV2(this.botId, row));
+      .map((row) => this.#enrichWorkV2(row));
   }
 
   async getWork(botId: string, workId: string): Promise<ApiWorkV2 | null> {
     if (botId !== this.botId) return null;
     await this.#ensureReady();
     const row = this.#workRow(workId);
-    return row ? rowToApiWorkV2(this.botId, row) : null;
+    return row ? this.#enrichWorkV2(row) : null;
+  }
+
+  async listWorkJobs(botId: string, workId: string): Promise<ApiWorkJob[]> {
+    if (botId !== this.botId) return [];
+    await this.#ensureReady();
+    const work = this.#workRow(workId);
+    if (!work) return [];
+    return this.ctx.storage.sql
+      .exec<WorkJobRow>(
+        "SELECT * FROM bot_work_jobs WHERE work_id = ? ORDER BY started_at ASC, call_id ASC",
+        workId,
+      )
+      .toArray()
+      .map((row) => rowToApiWorkJob(row));
+  }
+
+  /** Recent secret-safe metadata for stored artifacts and shown images on this bot. */
+  async listOutputs(botId: string, rawLimit = 12): Promise<ApiOutputItem[]> {
+    if (botId !== this.botId) return [];
+    await this.#ensureReady();
+    const limit = Math.max(1, Math.min(50, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 12)));
+    const artifacts = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        session_id: string;
+        session_title: string | null;
+        message_id: string;
+        kind: string;
+        title: string;
+        created_at: number;
+      }>(
+        `SELECT a.id, a.session_id, s.title AS session_title, a.message_id, a.kind, a.title, a.created_at
+          FROM bot_artifacts a
+          LEFT JOIN bot_sessions s ON s.hub_id = a.session_id
+          ORDER BY a.created_at DESC, a.rowid DESC
+          LIMIT ?`,
+        limit,
+      )
+      .toArray()
+      .map(
+        (row): ApiOutputArtifact => ({
+          type: "artifact",
+          id: row.id,
+          botId: this.botId,
+          sessionId: row.session_id,
+          sessionTitle: row.session_title ?? "",
+          messageId: row.message_id,
+          kind: row.kind as ArtifactKind,
+          title: row.title,
+          createdAt: row.created_at,
+        }),
+      );
+    const images = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        session_id: string;
+        session_title: string | null;
+        message_id: string | null;
+        mime_type: string;
+        width: number;
+        height: number;
+        caption: string | null;
+        source_kind: string;
+        source_label: string;
+        created_at: number;
+      }>(
+        `SELECT i.id, i.session_id, s.title AS session_title, i.message_id, i.mime_type,
+                i.width, i.height, i.caption, i.source_kind, i.source_label, i.created_at
+          FROM bot_images i
+          LEFT JOIN bot_sessions s ON s.hub_id = i.session_id
+          WHERE i.data IS NOT NULL
+          ORDER BY i.created_at DESC, i.rowid DESC
+          LIMIT ?`,
+        limit,
+      )
+      .toArray()
+      .map(
+        (row): ApiOutputImage => ({
+          type: "image",
+          id: row.id,
+          botId: this.botId,
+          sessionId: row.session_id,
+          sessionTitle: row.session_title ?? "",
+          messageId: row.message_id,
+          mimeType: row.mime_type as ApiOutputImage["mimeType"],
+          width: row.width,
+          height: row.height,
+          ...(row.caption ? { caption: row.caption } : {}),
+          source: row.source_kind === "connector" ? "connector" : "computer",
+          sourceLabel: row.source_label,
+          createdAt: row.created_at,
+        }),
+      );
+    return [...artifacts, ...images]
+      .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .slice(0, limit);
   }
 
   async controlWork(

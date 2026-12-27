@@ -13,14 +13,23 @@ import {
   type ApiMemoryKind,
   type ApiMemoryReceipt,
   type ApiMemoryScope,
+  type ApiOutputItem,
   type ApiQueuedMessage,
   type ApiRun,
   type ApiSendMessageResult,
   type ApiSendMode,
   type ApiSendRequest,
   type ApiSendResult,
+  type ApiSendToWorkResult,
   type ApiSession,
   type ApiRoutineAction,
+  type ApiWorkControlAction,
+  type ApiWorkControlResult,
+  type ApiWorkJob,
+  type ApiWorkMessage,
+  type ApiWorkV2,
+  type WorkMessageAuthor,
+  type WorkMessageMode,
 } from "@tinybots/protocol";
 import type { Env } from "../env";
 import { getHub } from "../auth/session";
@@ -169,6 +178,25 @@ interface BotRpc {
     replaced?: ApiMemory;
   }): Promise<ApiMemoryReceipt>;
   recordRoutineEvent(input: Record<string, unknown>): Promise<void>;
+  listWorks(botId: string): Promise<ApiWorkV2[]>;
+  getWork(botId: string, workId: string): Promise<ApiWorkV2 | null>;
+  listWorkMessages(botId: string, workId: string): Promise<ApiWorkMessage[]>;
+  listWorkJobs(botId: string, workId: string): Promise<ApiWorkJob[]>;
+  controlWork(
+    botId: string,
+    workId: string,
+    action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult>;
+  sendToWork(
+    botId: string,
+    workId: string,
+    text: string,
+    mode?: WorkMessageMode,
+    author?: WorkMessageAuthor,
+    options?: { messageId?: string; ownerMessageId?: string | null },
+  ): Promise<ApiSendToWorkResult>;
+  deleteWork(botId: string, workId: string): Promise<boolean>;
+  listOutputs(botId: string, limit?: number): Promise<ApiOutputItem[]>;
   fetch(request: Request): Promise<Response>;
 }
 
@@ -1011,6 +1039,131 @@ export async function handleApi(
     if (parts[1] === "bots" && parts.length >= 4) {
       const deckResponse = await handleDeckApi(request, env, hub, parts);
       if (deckResponse) return deckResponse;
+    }
+
+    // /api/bots/:botId/outputs
+    if (parts[1] === "bots" && parts[3] === "outputs" && parts.length === 4) {
+      if (method !== "GET") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit ? Number(rawLimit) : undefined;
+      const items = await botStub(env, botId).listOutputs(botId, limit);
+      return json({ items });
+    }
+
+    // /api/bots/:botId/works[/:workId[/(messages|control)]]
+    if (parts[1] === "bots" && parts[3] === "works") {
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      const stub = botStub(env, botId);
+
+      if (parts.length === 4) {
+        if (method !== "GET") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const works = await stub.listWorks(botId);
+        return json({ works });
+      }
+
+      let workId: string;
+      try {
+        workId = decodeURIComponent(parts[4] ?? "");
+      } catch {
+        return json(errorBody("work_not_found", "work not found"), 404);
+      }
+      if (!workId) {
+        return json(errorBody("work_not_found", "work not found"), 404);
+      }
+
+      if (parts.length === 5) {
+        if (method === "GET") {
+          const work = await stub.getWork(botId, workId);
+          if (!work) {
+            return json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+          }
+          const [messages, jobs] = await Promise.all([
+            stub.listWorkMessages(botId, workId),
+            stub.listWorkJobs(botId, workId),
+          ]);
+          return json({ work, messages, jobs });
+        }
+        if (method === "DELETE") {
+          const deleted = await stub.deleteWork(botId, workId);
+          if (!deleted) {
+            return json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+          }
+          return json({ deleted: true });
+        }
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+
+      if (parts.length === 6 && parts[5] === "messages") {
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const existing = await stub.getWork(botId, workId);
+        if (!existing) {
+          return json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+        }
+        const body = await readJson<Record<string, unknown>>(request);
+        const text = typeof body.text === "string" ? body.text : "";
+        const rawMode = body.mode;
+        if (rawMode !== undefined && rawMode !== "next_step" && rawMode !== "now") {
+          return json(
+            errorBody("invalid_request", "mode must be 'next_step' or 'now'"),
+            400,
+          );
+        }
+        const messageId = stringField(body.messageId);
+        const result = await stub.sendToWork(
+          botId,
+          workId,
+          text,
+          rawMode ?? "next_step",
+          "owner",
+          messageId ? { messageId } : undefined,
+        );
+        if (!result.ok) {
+          const notFound = /not found/i.test(result.error ?? "");
+          return json(
+            errorBody(notFound ? "work_not_found" : "invalid_request", result.error ?? "Could not send to Work."),
+            notFound ? 404 : 400,
+          );
+        }
+        return json(result, 202);
+      }
+
+      if (parts.length === 6 && parts[5] === "control") {
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const existing = await stub.getWork(botId, workId);
+        if (!existing) {
+          return json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+        }
+        const body = await readJson<Record<string, unknown>>(request);
+        const action = body.action;
+        if (action !== "pause" && action !== "resume" && action !== "stop") {
+          return json(
+            errorBody("invalid_request", "action must be 'pause', 'resume', or 'stop'"),
+            400,
+          );
+        }
+        const result = await stub.controlWork(botId, workId, action);
+        if (!result.ok) {
+          const notFound = /not found/i.test(result.error ?? "");
+          return json(
+            errorBody(notFound ? "work_not_found" : "work_control_rejected", result.error ?? "Could not control Work."),
+            notFound ? 404 : 409,
+          );
+        }
+        return json(result);
+      }
+
+      return json(errorBody("not_found", "not found"), 404);
     }
 
     // /api/bots/:botId/memories

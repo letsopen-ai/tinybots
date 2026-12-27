@@ -29,7 +29,7 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
   const offline = useOffline();
   const now = serverNow(state, useNow(60_000));
   const [root, focusNext] = useFocusNext<HTMLElement>();
-  /** Tasks cancelled here, with their place in the list. */
+  /** One-time items cancelled here, with their place in the list. */
   const [cancelled, setCancelled] = useState<Array<{ row: ScheduledRow; index: number }>>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [problem, setProblem] = useState<{ id: string; text: string } | null>(null);
@@ -79,7 +79,30 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
   }
 
   return (
-    <DeckSectionBox icon="routines" title="Scheduled" sectionRef={root}>
+    <DeckSectionBox
+      icon="routines"
+      title="Scheduled"
+      sectionRef={root}
+      action={
+        <>
+          <button
+            type="button"
+            className="dkText"
+            disabled={offline}
+            onClick={() => store.openScreen({ name: "routineEdit", botId: bot.id })}
+          >
+            + New
+          </button>
+          <button
+            type="button"
+            className="dkText"
+            onClick={() => store.openBots("bot", bot.id, "routines")}
+          >
+            Manage
+          </button>
+        </>
+      }
+    >
       <DeckBody
         read={selectDeckRead(state, bot.id, "scheduled")}
         botId={bot.id}
@@ -87,16 +110,19 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
         empty={`Nothing scheduled. Ask ${bot.name} to do something later.`}
       >
         <div className="dkRows isPlain">
-          {shown.map(({ row, isGone }) => (
-            <div className={isGone ? "dkRow isGone" : "dkRow"} key={row.id} data-scheduled-id={row.id}>
-              <span className="grow">
+          {shown.map(({ row, isGone }) => {
+            const sessionId = row.routine.sessionId;
+            const body = (
+              <>
                 <b>{isGone ? "Cancelled" : row.title}</b>
                 <small>
                   {isGone ? (
                     <s>{row.title}</s>
                   ) : (
                     <>
-                      {row.kind === "routine" ? <span className="dkTag">Routine</span> : null}
+                      <span className={row.kind === "routine" ? "dkTag" : "dkTag isOnce"}>
+                        {row.kind === "routine" ? "Routine" : "One-time"}
+                      </span>
                       {whenText(row, now)}
                     </>
                   )}
@@ -109,48 +135,63 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
                     {problem.text}
                   </small>
                 ) : null}
-              </span>
-              {isGone ? (
-                <button
-                  type="button"
-                  className="pill"
-                  data-focus={row.id}
-                  aria-label={`Undo, keep ${row.title}`}
-                  disabled={offline || busyId === row.id}
-                  onClick={() =>
-                    void run(row.id, () => store.restoreTask(row.id), `Back on: ${row.title}`)
-                  }
-                >
-                  Undo
-                </button>
-              ) : row.kind === "task" ? (
-                <button
-                  type="button"
-                  className="dkIcon"
-                  data-focus={row.id}
-                  aria-label={`${row.missedReason === null ? "Cancel" : "Remove"}: ${row.title}`}
-                  title={row.missedReason === null ? "Cancel" : "Remove"}
-                  disabled={offline || busyId === row.id}
-                  onClick={() => cancel(row)}
-                >
-                  <Icon name="x" size={16} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  role="switch"
-                  className="dkSwitch"
-                  data-focus={row.id}
-                  aria-checked={row.on}
-                  aria-label={row.title}
-                  disabled={offline || busyId === row.id}
-                  onClick={() => flip(row)}
-                >
-                  <span className="switch" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          ))}
+              </>
+            );
+            return (
+              <div className={isGone ? "dkRow isGone" : "dkRow"} key={row.id} data-scheduled-id={row.id}>
+                {!isGone && sessionId ? (
+                  <button
+                    type="button"
+                    className="grow dkOpen"
+                    onClick={() => store.openRoutineChat(bot.id, sessionId)}
+                  >
+                    {body}
+                  </button>
+                ) : (
+                  <span className="grow">{body}</span>
+                )}
+                {isGone ? (
+                  <button
+                    type="button"
+                    className="pill"
+                    data-focus={row.id}
+                    aria-label={`Undo, keep ${row.title}`}
+                    disabled={offline || busyId === row.id}
+                    onClick={() =>
+                      void run(row.id, () => store.restoreTask(row.id), `Back on: ${row.title}`)
+                    }
+                  >
+                    Undo
+                  </button>
+                ) : row.kind === "task" ? (
+                  <button
+                    type="button"
+                    className="dkIcon"
+                    data-focus={row.id}
+                    aria-label={`${row.missedReason === null ? "Cancel" : "Remove"}: ${row.title}`}
+                    title={row.missedReason === null ? "Cancel" : "Remove"}
+                    disabled={offline || busyId === row.id}
+                    onClick={() => cancel(row)}
+                  >
+                    <Icon name="x" size={16} />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    role="switch"
+                    className="dkSwitch"
+                    data-focus={row.id}
+                    aria-checked={row.on}
+                    aria-label={row.title}
+                    disabled={offline || busyId === row.id}
+                    onClick={() => flip(row)}
+                  >
+                    <span className="switch" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
         {button}
       </DeckBody>

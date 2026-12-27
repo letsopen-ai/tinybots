@@ -24,6 +24,8 @@ import { UsageScreen } from "./screens/UsageScreens";
 import { Icon } from "./Icon";
 import { BotsPanel } from "./BotsPanel";
 import { botSettingsPageLabel } from "./bots/BotPages";
+import { WorkThreadDrawer } from "./deck/WorkThreadDrawer";
+import { selectWorksV2 } from "@/lib/deck";
 import { AppSettingsPageBody, AppSettingsPanel, appSettingsItem } from "./AppSettingsPanel";
 import { MobileBotsPanel, MobileSettingsHub } from "./MobileSettings";
 import { ChromeIcon } from "./Art";
@@ -78,6 +80,11 @@ function titleForScreen(screen: Screen, state: AppState, isMobile: boolean): str
       return screen.routineId ? "Edit routine" : "New routine";
     case "usage":
       return "Usage";
+    case "workThread":
+      return (
+        selectWorksV2(state, screen.botId).all.find((work) => work.id === screen.workId)?.title ??
+        "Work"
+      );
     default:
       return "tinybots";
   }
@@ -144,6 +151,14 @@ function bodyForScreen(screen: Screen) {
       return <RoutineEditScreen botId={screen.botId} routineId={screen.routineId} />;
     case "usage":
       return <UsageScreen />;
+    case "workThread":
+      return (
+        <WorkThreadDrawer
+          botId={screen.botId}
+          workId={screen.workId}
+          focusGuidance={screen.focusGuidance}
+        />
+      );
     default:
       return null;
   }
@@ -190,7 +205,8 @@ export function ModalHost() {
     screen.name === "routineEdit" ||
     screen.name === "devices" ||
     screen.name === "cloud";
-  const isWideModal = screen.name === "connector" || screen.name === "usage";
+  const isWideModal =
+    screen.name === "connector" || screen.name === "usage" || screen.name === "workThread";
   const isBotsSheet = screen.name === "bots" && !("view" in screen);
 
   // Once a full-screen hub/page is in the stack on mobile, everything above it

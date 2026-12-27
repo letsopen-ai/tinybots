@@ -396,7 +396,13 @@ export class HubDO extends DurableObject<Env> {
       now: () => this.now(),
       transactionSync,
     });
-    this.deck = new DeckStore(ctx.storage.sql, this.store, () => this.now(), transactionSync);
+    this.deck = new DeckStore(
+      ctx.storage.sql,
+      this.store,
+      () => this.now(),
+      transactionSync,
+      (id) => this.secrets.getRequest(id),
+    );
     this.push = new PushService({
       store: this.store,
       env,
@@ -2595,7 +2601,9 @@ export class HubDO extends DurableObject<Env> {
   // -------------------------------------------------------------------------
 
   async createSecretRequest(input: SecretRequestInput): Promise<CreateSecretRequestResult> {
-    return this.secrets.createRequest(input);
+    const result = await this.secrets.createRequest(input);
+    if (result.ok) this.broadcastInbox(input.botId);
+    return result;
   }
 
   async getSecretRequest(id: string): Promise<ApiSecretRequest | null> {
@@ -2612,7 +2620,7 @@ export class HubDO extends DurableObject<Env> {
     auth: AccessProofInput,
     baseUrl?: string,
   ): Promise<SecretWriteResult> {
-    return this.secrets.fulfil(id, input, auth.deviceId, baseUrl, (changeDigest) =>
+    const result = await this.secrets.fulfil(id, input, auth.deviceId, baseUrl, (changeDigest) =>
       this.proofs.verifyAccessChange({
         deviceId: auth.deviceId,
         changeDigest,
@@ -2620,10 +2628,14 @@ export class HubDO extends DurableObject<Env> {
         site: auth.site,
       }),
     );
+    if (result.ok) this.broadcastInbox(result.request.botId);
+    return result;
   }
 
   async cancelSecretRequest(id: string): Promise<SecretWriteResult> {
-    return this.secrets.cancel(id);
+    const result = await this.secrets.cancel(id);
+    if (result.ok) this.broadcastInbox(result.request.botId);
+    return result;
   }
 
   async claimSecretAutoContinue(id: string): Promise<boolean> {

@@ -1,4 +1,12 @@
-import type { ApiLearnedMemory, ApiRoutine, ApiWorkItem } from "@tinybots/protocol";
+import type {
+  ApiLearnedMemory,
+  ApiOutputItem,
+  ApiRoutine,
+  ApiSecretRequest,
+  ApiWorkItem,
+  ApiWorkMessage,
+  ApiWorkV2,
+} from "@tinybots/protocol";
 import type { AppSnapshot, AppState, TaskRun } from "./api";
 import { type DeckData, emptyDeck } from "./deck";
 
@@ -75,7 +83,7 @@ export function createDemoDecks(
   });
   const ready = (deck: Partial<DeckData>): DeckData => ({
     ...emptyDeck(),
-    loaded: { work: true, inbox: true, learned: true, scheduled: true },
+    loaded: { work: true, inbox: true, learned: true, scheduled: true, works: true, outputs: true },
     ...deck,
   });
 
@@ -422,4 +430,329 @@ export function addBusyDemo(state: AppState, now: number): void {
       sessionTitle: "Hotel in Kyoto",
     });
   });
+}
+
+/**
+ * Dev-only Work Phase 1 demo state for `?demo=1&work=1`:
+ * - Sunny: workEnabled=true, expanded Inbox (approval + pending secret request),
+ *   running + needs_you (Switched) + done Works, Outputs strip, origin-chat result cards.
+ * - Pip: workEnabled=true, empty collapsed Inbox bar + full-width Work list.
+ */
+export function addWorkDemo(state: AppState, now: number): void {
+  const sunny = state.bots.find((bot) => bot.id === "sunny");
+  const pip = state.bots.find((bot) => bot.id === "pip");
+  const sunnyDeck = state.decks?.sunny;
+  const pipDeck = state.decks?.pip;
+
+  if (sunny && sunnyDeck) {
+    sunny.workEnabled = true;
+    const secretRequest: ApiSecretRequest = {
+      id: "demo-secret-linear",
+      botId: "sunny",
+      sessionId: "wt_demo_linear",
+      runId: "run_demo_linear",
+      purpose: "Need your Linear API key to file the Tokyo trip budget ticket.",
+      target: {
+        kind: "connector",
+        label: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        origin: "https://mcp.linear.app",
+        hostname: "mcp.linear.app",
+        verified: true,
+        sentAs: "API key · Bearer",
+        help: "Linear → Settings → Security & access → Personal API keys.",
+      },
+      fields: [
+        {
+          key: "secret",
+          label: "Linear API key",
+          secret: true,
+          optional: false,
+          placeholder: "lin_api_…",
+        },
+      ],
+      status: "pending",
+      createdAt: now - 20_000,
+      expiresAt: now + 24 * HOUR,
+      resolvedAt: null,
+      testedOk: null,
+    };
+
+    sunnyDeck.inbox = [
+      {
+        type: "secret",
+        id: secretRequest.id,
+        botId: "sunny",
+        sessionId: secretRequest.sessionId,
+        sessionTitle: "File travel budget ticket",
+        runId: secretRequest.runId,
+        createdAt: secretRequest.createdAt,
+        request: secretRequest,
+      },
+      ...sunnyDeck.inbox,
+    ];
+    state.inboxCounts = { ...state.inboxCounts, sunny: sunnyDeck.inbox.length };
+
+    const sunnyWorks: ApiWorkV2[] = [
+      {
+        id: "work_demo_audit",
+        botId: "sunny",
+        title: "Compare nonstop flights & rail pass",
+        brief: "Check nonstop SFO→HND fares, compare JR Pass vs single tickets, and summarize the best option.",
+        source: "chat",
+        originSessionId: "tokyo",
+        originRunId: "run_demo_origin_1",
+        originCallId: "call_demo_1",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_demo_audit",
+        state: "running",
+        needs: null,
+        whenDone: "continue",
+        executor: "codex",
+        executorLocked: false,
+        targetMachineId: "mbp",
+        targetCwd: "/Users/owner/trips",
+        currentRunId: "run_demo_w1",
+        resultSummary: null,
+        resultMessageId: null,
+        toolRounds: 6,
+        chainDepth: 0,
+        reportedAt: null,
+        createdAt: now - 3 * MINUTE,
+        startedAt: now - 2 * MINUTE - 15_000,
+        finishedAt: null,
+      },
+      {
+        id: "work_demo_linear",
+        botId: "sunny",
+        title: "File travel budget ticket",
+        brief: "Create a Linear issue with itemized Tokyo flight and hotel estimates.",
+        source: "chat",
+        originSessionId: "tokyo",
+        originRunId: "run_demo_origin_2",
+        originCallId: "call_demo_2",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_demo_linear",
+        state: "needs_you",
+        needs: "secret",
+        whenDone: "card",
+        executor: "claude",
+        executorLocked: false,
+        switchedFrom: "codex",
+        targetMachineId: "mbp",
+        targetCwd: "/Users/owner/trips",
+        currentRunId: "run_demo_w2",
+        resultSummary: null,
+        resultMessageId: null,
+        toolRounds: 3,
+        chainDepth: 0,
+        reportedAt: null,
+        createdAt: now - 5 * MINUTE,
+        startedAt: now - 4 * MINUTE,
+        finishedAt: null,
+      },
+      {
+        id: "work_demo_hotels",
+        botId: "sunny",
+        title: "Shortlist Kyoto Station hotels",
+        brief: "Find three quiet hotels under $220/night within 10 minutes of Kyoto Station.",
+        source: "chat",
+        originSessionId: "tokyo",
+        originRunId: "run_demo_origin_3",
+        originCallId: "call_demo_3",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_demo_hotels",
+        state: "done",
+        needs: null,
+        whenDone: "continue",
+        executor: "cloud_pi",
+        executorLocked: false,
+        targetMachineId: null,
+        targetCwd: null,
+        currentRunId: null,
+        resultSummary: "Shortlisted 3 quiet hotels under $210/night — Hotel The Mitsui Annex is 6 min from Kyoto Station.",
+        resultMessageId: null,
+        toolRounds: 4,
+        chainDepth: 0,
+        reportedAt: now - 9 * MINUTE,
+        createdAt: now - 14 * MINUTE,
+        startedAt: now - 13 * MINUTE,
+        finishedAt: now - 9 * MINUTE,
+      },
+    ];
+    sunnyDeck.works = sunnyWorks;
+
+    const demoGuidance: ApiWorkMessage[] = [
+      {
+        id: "wmsg_demo_1",
+        workId: "work_demo_audit",
+        author: "owner",
+        text: "Prefer evening departures and window seats.",
+        ownerMessageId: null,
+        mode: "next_step",
+        status: "delivered",
+        createdAt: now - 90_000,
+        deliveredAt: now - 85_000,
+      },
+    ];
+    sunnyDeck.workMessages = { work_demo_audit: demoGuidance };
+
+    state.sessions.push({
+      id: "wt_demo_audit",
+      botId: "sunny",
+      title: "Work: Compare nonstop flights & rail pass",
+      kind: "work",
+      lastOpenedAt: now - 60_000,
+      draft: "",
+      blocked: false,
+      loaded: true,
+      messages: [
+        {
+          id: "wt_m1",
+          role: "assistant",
+          text: "Checked ANA, JAL, and United nonstop fares from SFO to HND. TB 104 is $842 round-trip with evening departure.",
+          createdAt: now - 75_000,
+        },
+        {
+          id: "wt_m2",
+          role: "assistant",
+          text: "Comparing 7-day JR Pass against point-to-point Shinkansen tickets for Tokyo ↔ Kyoto.",
+          createdAt: now - 30_000,
+        },
+      ],
+      memoryReceipts: [],
+      taskReceipts: [],
+    });
+
+    const sunnyOutputs: ApiOutputItem[] = [
+      {
+        type: "artifact",
+        id: "demo-art-1",
+        botId: "sunny",
+        sessionId: "tokyo",
+        sessionTitle: "Tokyo trip",
+        messageId: "m-tokyo-1",
+        kind: "mermaid",
+        title: "Tokyo & Kyoto itinerary map",
+        createdAt: now - 18 * MINUTE,
+      },
+      {
+        type: "artifact",
+        id: "demo-art-2",
+        botId: "sunny",
+        sessionId: "kyoto",
+        sessionTitle: "Hotel in Kyoto",
+        messageId: "m-kyoto-1",
+        kind: "html",
+        title: "Hotel comparison matrix",
+        createdAt: now - 42 * MINUTE,
+      },
+    ];
+    sunnyDeck.outputs = sunnyOutputs;
+    sunnyDeck.loaded.works = true;
+    sunnyDeck.loaded.outputs = true;
+
+    state.connectors = [
+      {
+        id: "con_cal",
+        name: "Calendar",
+        url: "https://calendar.example.com/mcp",
+        host: "calendar.example.com",
+        authKind: "bearer",
+        status: "ready",
+        tools: [],
+        bots: [{ botId: "sunny", enabled: true, tools: {} }],
+        createdAt: now - 48 * HOUR,
+        updatedAt: now - HOUR,
+      } as never,
+      {
+        id: "con_mail",
+        name: "Mail",
+        url: "https://mail.example.com/mcp",
+        host: "mail.example.com",
+        authKind: "bearer",
+        status: "ready",
+        tools: [],
+        bots: [{ botId: "sunny", enabled: true, tools: {} }],
+        createdAt: now - 48 * HOUR,
+        updatedAt: now - HOUR,
+      } as never,
+    ];
+  }
+
+  if (pip && pipDeck) {
+    pip.workEnabled = true;
+    pipDeck.inbox = [];
+    state.inboxCounts = { ...state.inboxCounts, pip: 0 };
+    pipDeck.works = [
+      {
+        id: "work_pip_1",
+        botId: "pip",
+        title: "Audit Q4 release checklist & CI flakes",
+        brief: "Inspect CI logs across the last 20 builds and list every flaky test with root cause.",
+        source: "chat",
+        originSessionId: "weekly-report",
+        originRunId: "run_pip_o1",
+        originCallId: "call_pip_1",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_pip_1",
+        state: "running",
+        needs: null,
+        whenDone: "continue",
+        executor: "codex",
+        executorLocked: false,
+        targetMachineId: "office",
+        targetCwd: "/workspace/app",
+        currentRunId: "run_pip_w1",
+        resultSummary: null,
+        resultMessageId: null,
+        toolRounds: 9,
+        chainDepth: 0,
+        reportedAt: null,
+        createdAt: now - 4 * MINUTE,
+        startedAt: now - 3 * MINUTE - 20_000,
+        finishedAt: null,
+      },
+      {
+        id: "work_pip_2",
+        botId: "pip",
+        title: "Generate weekly milestone summary",
+        brief: "Compile completed PRs and highlight next week's blockers.",
+        source: "schedule",
+        originSessionId: "weekly-report",
+        originRunId: null,
+        originCallId: null,
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_pip_2",
+        state: "done",
+        needs: null,
+        whenDone: "card",
+        executor: "cloud_pi",
+        executorLocked: false,
+        targetMachineId: null,
+        targetCwd: null,
+        currentRunId: null,
+        resultSummary: "Compiled 18 merged PRs; flagged 2 open migrations for Monday review.",
+        resultMessageId: null,
+        toolRounds: 3,
+        chainDepth: 0,
+        reportedAt: now - 16 * MINUTE,
+        createdAt: now - 20 * MINUTE,
+        startedAt: now - 19 * MINUTE,
+        finishedAt: now - 16 * MINUTE,
+      },
+    ];
+    pipDeck.loaded.works = true;
+    pipDeck.loaded.outputs = true;
+  }
 }

@@ -6,10 +6,21 @@ import type {
   ApiLearnedItem,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiOutputItem,
+  ApiOutputsResponse,
   ApiResolveUnknownResult,
+  ApiSendToWorkResult,
   ApiUnknownDecision,
+  ApiWorkControlAction,
+  ApiWorkControlResult,
+  ApiWorkDetailResponse,
   ApiWorkItem,
+  ApiWorkJob,
+  ApiWorkListResponse,
+  ApiWorkMessage,
+  ApiWorkMessageRequest,
   ApiWorkPage,
+  ApiWorkV2,
   ApiAppEvent,
   ApiApproval,
   ApiApprovalDecision,
@@ -412,6 +423,11 @@ export class FakeLiveServer implements LiveTransport {
   work: ApiWorkItem[] = [];
   inbox: ApiInboxItem[] = [];
   learned: ApiLearnedItem[] = [];
+  works: ApiWorkV2[] = [];
+  workMessages = new Map<string, ApiWorkMessage[]>();
+  workJobs = new Map<string, ApiWorkJob[]>();
+  outputs: ApiOutputItem[] = [];
+  nextWaitingBehind: string | undefined = undefined;
   usage: ApiUsageSummary | null = null;
   devices: LiveDevice[] = [];
   passkeys: LivePasskey[] = [];
@@ -591,6 +607,7 @@ export class FakeLiveServer implements LiveTransport {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
+      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }> {
     this.record("updateBot", botId, patch);
@@ -616,6 +633,7 @@ export class FakeLiveServer implements LiveTransport {
     if (patch.modelId !== undefined) bot.modelId = patch.modelId;
     if (patch.autoMemory !== undefined) bot.autoMemory = patch.autoMemory;
     if (patch.computerMode !== undefined) bot.computerMode = patch.computerMode;
+    if (patch.workEnabled !== undefined) bot.workEnabled = patch.workEnabled;
     if (patch.pinnedMachineId !== undefined) {
       bot.pinnedMachineId = patch.pinnedMachineId;
       if (patch.pinnedMachineId !== null && patch.computerMode === undefined) {
@@ -2483,6 +2501,109 @@ export class FakeLiveServer implements LiveTransport {
       soul: bot.soul,
       soulVersion: bot.soulVersion,
     };
+  }
+
+  async listWorks(botId: string): Promise<ApiWorkListResponse> {
+    this.record("listWorks", botId);
+    this.requireAuth();
+    await this.holdDeckReads;
+    return { works: structuredClone(this.works.filter((work) => work.botId === botId)) };
+  }
+
+  async getWorkDetail(botId: string, workId: string): Promise<ApiWorkDetailResponse> {
+    this.record("getWorkDetail", botId, workId);
+    this.requireAuth();
+    const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
+    if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    return {
+      work: structuredClone(work),
+      messages: structuredClone(this.workMessages.get(workId) ?? []),
+      jobs: structuredClone(this.workJobs.get(workId) ?? []),
+    };
+  }
+
+  async sendWorkMessage(
+    botId: string,
+    workId: string,
+    body: ApiWorkMessageRequest,
+  ): Promise<ApiSendToWorkResult> {
+    this.record("sendWorkMessage", botId, workId, body);
+    this.requireAuth();
+    const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
+    if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    const createdAt = Date.now();
+    const mode = body.mode ?? "next_step";
+    const msg: ApiWorkMessage = {
+      id: body.messageId ?? `wmsg_${createdAt}`,
+      workId,
+      author: "owner",
+      text: body.text.trim(),
+      ownerMessageId: null,
+      mode,
+      status: "waiting",
+      createdAt,
+      deliveredAt: null,
+    };
+    const list = this.workMessages.get(workId) ?? [];
+    list.push(msg);
+    this.workMessages.set(workId, list);
+    if (work.state === "done" || work.state === "failed" || work.state === "stopped") {
+      work.state = "running";
+      work.finishedAt = null;
+    } else if (work.state === "needs_you" && work.needs === "question") {
+      work.state = "running";
+      work.needs = null;
+    }
+    const waitingBehind = this.nextWaitingBehind;
+    this.nextWaitingBehind = undefined;
+    return {
+      ok: true,
+      workId,
+      messageId: msg.id,
+      status: mode === "now" ? "restarted" : "will_be_read_next",
+      ...(waitingBehind ? { waitingBehind } : {}),
+      work: structuredClone(work),
+      message: structuredClone(msg),
+    };
+  }
+
+  async controlWork(
+    botId: string,
+    workId: string,
+    action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult> {
+    this.record("controlWork", botId, workId, action);
+    this.requireAuth();
+    const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
+    if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    if (action === "pause") work.state = "paused";
+    else if (action === "resume") work.state = "running";
+    else if (action === "stop") {
+      work.state = "stopped";
+      work.finishedAt = Date.now();
+    }
+    return { ok: true, work: structuredClone(work) };
+  }
+
+  async deleteWork(botId: string, workId: string): Promise<{ deleted: boolean }> {
+    this.record("deleteWork", botId, workId);
+    this.requireAuth();
+    const before = this.works.length;
+    this.works = this.works.filter((candidate) => !(candidate.botId === botId && candidate.id === workId));
+    if (this.works.length === before) {
+      throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    }
+    this.workMessages.delete(workId);
+    this.workJobs.delete(workId);
+    return { deleted: true };
+  }
+
+  async getOutputs(botId: string, limit?: number): Promise<ApiOutputsResponse> {
+    this.record("getOutputs", botId, limit);
+    this.requireAuth();
+    await this.holdDeckReads;
+    const filtered = this.outputs.filter((item) => item.botId === botId);
+    return { items: structuredClone(limit ? filtered.slice(0, limit) : filtered) };
   }
 
   async runRoutine(id: string): Promise<ApiRunRoutineResult> {

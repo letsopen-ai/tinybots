@@ -2,15 +2,21 @@ import {
   type ApiApproval,
   type ApiInboxApproval,
   type ApiInboxItem,
+  type ApiInboxSecret,
   type ApiInboxUnknown,
   type ApiLearnedItem,
   type ApiLearnedPage,
   type ApiMemory,
+  type ApiOutputItem,
   type ApiRoutine,
   type ApiWorkItem,
+  type ApiWorkJob,
+  type ApiWorkMessage,
   type ApiWorkPage,
+  type ApiWorkV2,
   type ApiWorkWaiting,
   isActiveWork,
+  isTerminalWorkState,
 } from "@tinybots/protocol";
 import type { AppState, Bot, TaskRun } from "./api";
 import { sessionsAwaitingApproval } from "./approvals";
@@ -20,11 +26,19 @@ export type DeckLearnedItem = ApiLearnedItem & { forgotten?: boolean };
 
 export type DeckList = "work" | "inbox" | "learned";
 /** Everything a Deck loads. Scheduled rows live in `AppState.routines`. */
-export type DeckSection = DeckList | "scheduled";
+export type DeckSection = DeckList | "scheduled" | "works" | "outputs";
 
 /** What this device has loaded for one bot's Deck. */
 export interface DeckData {
   work: ApiWorkItem[];
+  /** First-class `bot_work` records for bots with `workEnabled = true`. */
+  works: ApiWorkV2[];
+  /** Lazy-loaded Work thread guidance messages keyed by work id. */
+  workMessages: Record<string, ApiWorkMessage[]>;
+  /** Lazy-loaded Work local-agent jobs keyed by work id. */
+  workJobs: Record<string, ApiWorkJob[]>;
+  /** Recent artifacts and images created by this bot. */
+  outputs: ApiOutputItem[];
   /** Bot event sequence the loaded work page includes; -1 until it is loaded. */
   workSeq: number;
   /** Newest `work.changed` applied per run, so an older page can not undo it. */
@@ -40,12 +54,16 @@ export interface DeckData {
 export function emptyDeck(): DeckData {
   return {
     work: [],
+    works: [],
+    workMessages: {},
+    workJobs: {},
+    outputs: [],
     workSeq: -1,
     workSeqByRun: {},
     inbox: [],
     learned: [],
-    loaded: { work: false, inbox: false, learned: false, scheduled: false },
-    failed: { work: false, inbox: false, learned: false, scheduled: false },
+    loaded: { work: false, inbox: false, learned: false, scheduled: false, works: false, outputs: false },
+    failed: { work: false, inbox: false, learned: false, scheduled: false, works: false, outputs: false },
     cursor: { work: null, inbox: null, learned: null },
   };
 }
@@ -118,6 +136,30 @@ export function putWork(deck: DeckData, item: ApiWorkItem): void {
   const index = deck.work.findIndex((candidate) => candidate.runId === item.runId);
   if (index === -1) deck.work.push(item);
   else deck.work[index] = item;
+}
+
+export function putWorkV2(deck: DeckData, work: ApiWorkV2): void {
+  const index = deck.works.findIndex((candidate) => candidate.id === work.id);
+  if (index === -1) deck.works.push(work);
+  else deck.works[index] = work;
+}
+
+export function removeWorkV2(deck: DeckData, workId: string): void {
+  deck.works = deck.works.filter((candidate) => candidate.id !== workId);
+  delete deck.workMessages[workId];
+  delete deck.workJobs[workId];
+}
+
+export function applyWorksList(deck: DeckData, works: readonly ApiWorkV2[]): void {
+  deck.works = works.slice();
+  deck.loaded.works = true;
+  deck.failed.works = false;
+}
+
+export function applyOutputsList(deck: DeckData, items: readonly ApiOutputItem[]): void {
+  deck.outputs = items.slice();
+  deck.loaded.outputs = true;
+  deck.failed.outputs = false;
 }
 
 /** A page read before some events arrived must not put older rows back. */
@@ -250,8 +292,66 @@ export function selectWork(state: AppState, botId: string): WorkView {
   };
 }
 
-/** An inbox row. An approval row brings its card once this device knows it. */
-export type InboxRow = ApiInboxUnknown | (ApiInboxApproval & { approval: ApiApproval | null });
+export interface WorksV2View {
+  active: ApiWorkV2[];
+  finished: ApiWorkV2[];
+  all: ApiWorkV2[];
+  loaded: boolean;
+}
+
+const ACTIVE_WORK_STATE_ORDER: Record<ApiWorkV2["state"], number> = {
+  running: 0,
+  needs_you: 1,
+  paused: 2,
+  queued: 3,
+  done: 4,
+  failed: 5,
+  stopped: 6,
+};
+
+export function selectWorksV2(state: AppState, botId: string): WorksV2View {
+  const deck = state.decks?.[botId];
+  const all = (deck?.works ?? []).slice();
+  const active = all
+    .filter((item) => !isTerminalWorkState(item.state))
+    .sort(
+      (a, b) =>
+        ACTIVE_WORK_STATE_ORDER[a.state] - ACTIVE_WORK_STATE_ORDER[b.state] ||
+        newestFirst(
+          { at: a.startedAt ?? a.createdAt, id: a.id },
+          { at: b.startedAt ?? b.createdAt, id: b.id },
+        ),
+    );
+  const finished = all
+    .filter((item) => isTerminalWorkState(item.state))
+    .sort((a, b) =>
+      newestFirst(
+        { at: a.finishedAt ?? a.createdAt, id: a.id },
+        { at: b.finishedAt ?? b.createdAt, id: b.id },
+      ),
+    );
+  return {
+    active,
+    finished,
+    all: [...active, ...finished],
+    loaded: deck?.loaded.works ?? false,
+  };
+}
+
+export function selectOutputs(state: AppState, botId: string): { items: ApiOutputItem[]; loaded: boolean } {
+  const deck = state.decks?.[botId];
+  const items = (deck?.outputs ?? []).map((item) => ({
+    ...item,
+    sessionTitle: sessionTitle(state, item.sessionId, item.sessionTitle) ?? item.sessionTitle,
+  }));
+  return { items, loaded: deck?.loaded.outputs ?? false };
+}
+
+/** An inbox row. Approvals bring their card once this device knows it; secrets carry theirs directly. */
+export type InboxRow =
+  | ApiInboxUnknown
+  | ApiInboxSecret
+  | (ApiInboxApproval & { approval: ApiApproval | null });
 
 export interface InboxView {
   items: InboxRow[];
@@ -270,6 +370,13 @@ export function selectInbox(state: AppState, botId: string, now = Date.now()): I
       if (row.status === "pending" || row.status === "already_ran") items.push(row);
       continue;
     }
+    if (row.type === "secret") {
+      const liveRequest =
+        session?.secretRequests?.find((candidate) => candidate.id === row.id) ?? row.request;
+      if (liveRequest.status !== "pending" || liveRequest.expiresAt <= at) continue;
+      items.push({ ...row, request: liveRequest });
+      continue;
+    }
     const approval = session?.approvals?.find((candidate) => candidate.id === row.id) ?? null;
     // Answered here, or run out, before the server's next word about it.
     if (row.expiresAt <= at || (approval && approval.status !== "pending")) continue;
@@ -283,11 +390,15 @@ export function selectInbox(state: AppState, botId: string, now = Date.now()): I
 
 /** Pending inbox items of one bot. Known for every bot, also with its Deck closed. */
 export function selectInboxCount(state: AppState, botId: string, now = Date.now()): number {
-  // An older Worker sends no counts, but this device still knows the approvals.
-  return (
-    state.inboxCounts?.[botId] ??
-    sessionsAwaitingApproval(state.sessions, botId, serverNow(state, now)).size
-  );
+  const at = serverNow(state, now);
+  if (state.inboxCounts?.[botId] !== undefined) return state.inboxCounts[botId]!;
+  // An older Worker sends no counts, so fall back to pending approvals + secret requests on sessions.
+  const approvalsCount = sessionsAwaitingApproval(state.sessions, botId, at).size;
+  const secretsCount = state.sessions
+    .filter((session) => session.botId === botId)
+    .flatMap((session) => session.secretRequests ?? [])
+    .filter((req) => req.status === "pending" && req.expiresAt > at).length;
+  return approvalsCount + secretsCount;
 }
 
 export interface LearnedView {

@@ -284,16 +284,12 @@ describe("mobile chat header", () => {
       "Sunny’s Deck3 waiting for you",
       "BotsShared memory & settings",
       "SettingsProviders & devices",
-      "RoutinesSunny’s routines",
-      "Computers",
     ]);
   });
 
   it.each([
     ["Bots", /Bots/, "bots"],
     ["Settings", /^Settings/, "appSettings"],
-    ["Computers", /^Computers/, "appSettings"],
-    ["Routines", /^Routines/, "bots"],
   ])("%s row routes and closes the sheet", async (_name, label, screenName) => {
     const { user, store } = setup();
     await user.click(screen.getByRole("button", { name: "Jump to" }));
@@ -301,30 +297,6 @@ describe("mobile chat header", () => {
     await user.click(within(sheet).getByRole("button", { name: label }));
     expect(store.getState().modalStack[0]?.name).toBe(screenName);
     expect(screen.queryByRole("dialog", { name: "Jump to" })).toBeNull();
-  });
-
-  it("Computers opens the computers settings page", async () => {
-    const { user, store } = setup();
-    await user.click(screen.getByRole("button", { name: "Jump to" }));
-    await user.click(
-      within(await screen.findByRole("dialog", { name: "Jump to" })).getByRole("button", {
-        name: /^Computers/,
-      }),
-    );
-    expect(store.getState().modalStack.at(-1)).toMatchObject({ page: "computers" });
-    expect(store.getState().modalStack).toHaveLength(2);
-  });
-
-  it("Routines opens the active bot's routines page", async () => {
-    const { user, store } = setup();
-    await user.click(screen.getByRole("button", { name: "Jump to" }));
-    await user.click(
-      within(await screen.findByRole("dialog", { name: "Jump to" })).getByRole("button", {
-        name: /^Routines/,
-      }),
-    );
-    expect(store.getState().modalStack.at(-1)).toMatchObject({ view: "bot", page: "routines" });
-    expect(store.getState().modalStack).toHaveLength(2);
   });
 
   it("closes with Escape, the close button and a drag down, returning focus to Jump to", async () => {

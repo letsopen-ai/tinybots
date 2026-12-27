@@ -10,13 +10,18 @@ import {
   type ApiSecretFulfilRequest,
   type ApiSecretWarning,
   type ApiSendMode,
+  type ApiSendToWorkResult,
   type ApiUnknownDecision,
   type ApiUpdateRoutineRequest,
   type ApiUsageSettingsPatch,
+  type ApiWorkControlAction,
+  type ApiWorkControlResult,
+  type ApiWorkDetailResponse,
   type ApiFormSubmitRequest,
   type ApiPasskeyNotice,
   type SecretConsumerKind,
   type ApprovalWindowChoice,
+  type WorkMessageMode,
 } from "@tinybots/protocol";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
@@ -27,9 +32,18 @@ import {
   putLearned,
   putRoutine,
   putWork,
+  putWorkV2,
+  removeWorkV2,
   resumeClock,
 } from "./deck";
-import { DEMO_CALL_ARGUMENTS, addBusyDemo, addDemoApproval, createDemoDecks, demoWorkItem } from "./demo-deck";
+import {
+  DEMO_CALL_ARGUMENTS,
+  addBusyDemo,
+  addDemoApproval,
+  addWorkDemo,
+  createDemoDecks,
+  demoWorkItem,
+} from "./demo-deck";
 import type { InboxCallDetails, UnknownAnswer } from "./live-deck";
 import { createLiveStore } from "./live-store";
 import {
@@ -139,6 +153,7 @@ export interface AppActions {
   setTheme(botId: string, theme: ThemeId): void;
   selectModel(botId: string, connectionId: CloudConnectionId): boolean;
   setAutoMemory(botId: string, enabled: boolean): void;
+  setWorkEnabled(botId: string, enabled: boolean): Promise<string | null>;
   updateBotLimits(
     botId: string,
     patch: {
@@ -361,6 +376,25 @@ export interface AppActions {
   inboxCallDetails(botId: string, itemId: string): Promise<InboxCallDetails>;
   /** Puts back the exact soul from before a learned change. */
   undoSoulChange(botId: string, changeId: string): Promise<string | null>;
+  /** Opens a Work thread drawer/view (from Deck or an origin-chat result card). */
+  openWorkThread(botId: string, workId: string, options?: { focusGuidance?: boolean }): void;
+  /** Lazy-loads a Work's details, messages, jobs, and thread history. */
+  loadWorkDetail(botId: string, workId: string): Promise<ApiWorkDetailResponse | null>;
+  /** Sends owner guidance (`next_step` or `now`) to a Work thread. */
+  sendWorkMessage(
+    botId: string,
+    workId: string,
+    text: string,
+    mode?: WorkMessageMode,
+  ): Promise<ApiSendToWorkResult>;
+  /** Pauses, resumes, or stops a Work by id. */
+  controlWork(
+    botId: string,
+    workId: string,
+    action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult>;
+  /** Deletes a Work and its thread. */
+  deleteWork(botId: string, workId: string): Promise<boolean>;
   loadUsage(): void;
   saveUsageSettings(patch: ApiUsageSettingsPatch): Promise<string | null>;
   acknowledgeUsageNotices(ids: string[]): Promise<void>;
@@ -635,6 +669,11 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     !options.snapshot &&
     typeof location !== "undefined" &&
     new URLSearchParams(location.search).get("bots") === "4";
+  const workDemo =
+    import.meta.env.DEV &&
+    !options.snapshot &&
+    typeof location !== "undefined" &&
+    new URLSearchParams(location.search).get("work") === "1";
   let snapshot = options.snapshot ?? api.loadSnapshot() ?? createDemoSnapshot(now());
   if (fourBots) snapshot = withExtraDemoBots(snapshot, now());
   let state: AppState = {
@@ -656,6 +695,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
   };
   addDemoApproval(state);
   if (fourBots) addBusyDemo(state, now());
+  if (workDemo) addWorkDemo(state, now());
   const listeners = new Set<() => void>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** What the demo script does next for each run. Only its action is shown. */
@@ -1229,6 +1269,14 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
         if (bot) bot.autoMemory = enabled;
       });
+    },
+
+    setWorkEnabled(botId, enabled) {
+      setState((draft) => {
+        const bot = draft.bots.find((candidate) => candidate.id === botId);
+        if (bot) bot.workEnabled = enabled;
+      });
+      return Promise.resolve(null);
     },
 
     updateBotLimits(botId, patch) {
@@ -2173,6 +2221,90 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         change.undoneAt = now();
       });
       return Promise.resolve(null);
+    },
+
+    openWorkThread(botId, workId, options) {
+      actions.openScreen({
+        name: "workThread",
+        botId,
+        workId,
+        ...(options?.focusGuidance ? { focusGuidance: true } : {}),
+      });
+    },
+
+    loadWorkDetail(botId, workId) {
+      const deck = state.decks?.[botId];
+      const work = deck?.works.find((candidate) => candidate.id === workId);
+      if (!work) return Promise.resolve(null);
+      return Promise.resolve({
+        work,
+        messages: deck?.workMessages[workId] ?? [],
+        jobs: deck?.workJobs[workId] ?? [],
+      });
+    },
+
+    sendWorkMessage(botId, workId, text, mode = "next_step") {
+      const trimmed = text.trim();
+      if (!trimmed) return Promise.resolve({ ok: false, error: "Message is required." });
+      const existing = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!existing) return Promise.resolve({ ok: false, error: "Work not found." });
+      const createdAt = now();
+      const message = {
+        id: `wmsg_${createdAt}`,
+        workId,
+        author: "owner" as const,
+        text: trimmed,
+        ownerMessageId: null,
+        mode,
+        status: "waiting" as const,
+        createdAt,
+        deliveredAt: null,
+      };
+      const nextWork = {
+        ...existing,
+        state: existing.state === "needs_you" || existing.state === "done" || existing.state === "stopped" || existing.state === "failed"
+          ? ("running" as const)
+          : existing.state,
+        needs: existing.state === "needs_you" ? null : existing.needs,
+      };
+      setState((draft) => {
+        const deck = deckFor(draft, botId);
+        putWorkV2(deck, nextWork);
+        deck.workMessages[workId] = [...(deck.workMessages[workId] ?? []), message];
+      });
+      return Promise.resolve({
+        ok: true,
+        workId,
+        messageId: message.id,
+        status: mode === "now" ? "restarted" : "will_be_read_next",
+        work: nextWork,
+        message,
+      });
+    },
+
+    controlWork(botId, workId, action) {
+      const existing = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!existing) return Promise.resolve({ ok: false, error: "Work not found." });
+      const nextState =
+        action === "pause"
+          ? "paused"
+          : action === "resume"
+            ? "running"
+            : "stopped";
+      const nextWork = {
+        ...existing,
+        state: nextState as typeof existing.state,
+        ...(nextState === "stopped" ? { finishedAt: now() } : {}),
+      };
+      setState((draft) => putWorkV2(deckFor(draft, botId), nextWork));
+      return Promise.resolve({ ok: true, work: nextWork });
+    },
+
+    deleteWork(botId, workId) {
+      const existing = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!existing) return Promise.resolve(false);
+      setState((draft) => removeWorkV2(deckFor(draft, botId), workId));
+      return Promise.resolve(true);
     },
 
     loadUsage() {

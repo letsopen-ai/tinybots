@@ -61,8 +61,15 @@ import type {
   ApiInboxPage,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiOutputsResponse,
   ApiResolveUnknownResult,
+  ApiSendToWorkResult,
   ApiUnknownDecision,
+  ApiWorkControlAction,
+  ApiWorkControlResult,
+  ApiWorkDetailResponse,
+  ApiWorkListResponse,
+  ApiWorkMessageRequest,
   ApiWorkPage,
   MachineDeleteResponse,
   MachineListResponse,
@@ -193,6 +200,7 @@ export interface LiveTransport {
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
+    workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }>;
   updateBot(
     botId: string,
@@ -213,6 +221,7 @@ export interface LiveTransport {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
+      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }>;
   getSessions(botId: string): Promise<{ sessions: ApiSession[] }>;
@@ -443,6 +452,20 @@ export interface LiveTransport {
     botId: string,
     changeId: string,
   ): Promise<{ change: ApiLearnedSoul; soul: string; soulVersion: number }>;
+  listWorks?(botId: string): Promise<ApiWorkListResponse>;
+  getWorkDetail?(botId: string, workId: string): Promise<ApiWorkDetailResponse>;
+  sendWorkMessage?(
+    botId: string,
+    workId: string,
+    body: ApiWorkMessageRequest,
+  ): Promise<ApiSendToWorkResult>;
+  controlWork?(
+    botId: string,
+    workId: string,
+    action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult>;
+  deleteWork?(botId: string, workId: string): Promise<{ deleted: boolean }>;
+  getOutputs?(botId: string, limit?: number): Promise<ApiOutputsResponse>;
   getUsage(timeZone?: string): Promise<{ usage: ApiUsageSummary }>;
   saveUsageSettings(
     patch: ApiUsageSettingsPatch,
@@ -549,6 +572,7 @@ export class LiveClient implements LiveTransport {
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
+    workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }> {
     return this.request("/api/bots", { method: "POST", body: this.jsonBody(input) });
   }
@@ -572,6 +596,7 @@ export class LiveClient implements LiveTransport {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
+      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}`, {
@@ -1280,6 +1305,50 @@ export class LiveClient implements LiveTransport {
       `/api/bots/${encodeURIComponent(botId)}/soul-changes/${encodeURIComponent(changeId)}/undo`,
       { method: "POST" },
     );
+  }
+
+  listWorks(botId: string): Promise<ApiWorkListResponse> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/works`);
+  }
+
+  getWorkDetail(botId: string, workId: string): Promise<ApiWorkDetailResponse> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}`,
+    );
+  }
+
+  sendWorkMessage(
+    botId: string,
+    workId: string,
+    body: ApiWorkMessageRequest,
+  ): Promise<ApiSendToWorkResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/messages`,
+      { method: "POST", body: this.jsonBody(body) },
+    );
+  }
+
+  controlWork(
+    botId: string,
+    workId: string,
+    action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/control`,
+      { method: "POST", body: this.jsonBody({ action }) },
+    );
+  }
+
+  deleteWork(botId: string, workId: string): Promise<{ deleted: boolean }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}`,
+      { method: "DELETE" },
+    );
+  }
+
+  getOutputs(botId: string, limit?: number): Promise<ApiOutputsResponse> {
+    const suffix = limit ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/outputs${suffix}`);
   }
 
   getUsage(timeZone?: string): Promise<{ usage: ApiUsageSummary }> {

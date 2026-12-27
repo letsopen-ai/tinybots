@@ -2,11 +2,15 @@ import type {
   ApiInboxApproval,
   ApiInboxItem,
   ApiInboxPage,
+  ApiInboxSecret,
   ApiInboxUnknown,
   ApiLearnedItem,
   ApiLearnedPage,
   ApiLearnedSoul,
   ApiMemoryScope,
+  ApiSecretField,
+  ApiSecretRequest,
+  ApiSecretRequestStatus,
   ApiUnknownDecision,
   ApiUnknownReason,
   ResultFrame,
@@ -15,6 +19,7 @@ import { filterMemoryText, isStepKind, parseStepApprovalArguments } from "@tinyb
 import type { SqlDatabase } from "../hub/schema";
 import type { HubStore } from "../hub/store";
 import { newId } from "../hub/store";
+import type { StoredSecretTarget } from "../secrets/store";
 import { type DeckCursor, clampPageSize, pageOf } from "./cursor";
 import { soulChangeText, soulHash } from "./soul";
 import { sha256Hex } from "../hub/capabilities";
@@ -112,6 +117,10 @@ const SOUL_SELECT = `SELECT c.*, s.title AS session_title
 const OPEN_APPROVALS = `FROM approvals a JOIN sessions s ON s.id = a.session_id
   WHERE a.status = 'pending' AND (a.expires_at IS NULL OR a.expires_at > ?)`;
 
+/** Pending secret requests that the owner can still answer, in chats/work threads that exist. */
+const OPEN_SECRETS = `FROM credential_requests r JOIN sessions s ON s.id = r.session_id
+  WHERE r.status = 'pending' AND r.expires_at > ?`;
+
 /** Providers choose call ids, so an odd or very long one is replaced by its hash. */
 export function unknownResultId(runId: string, callId: string): string {
   return `${runId}:${/^[\x21-\x7e]{1,128}$/.test(callId) ? callId : sha256Hex(callId)}`;
@@ -147,6 +156,7 @@ export class DeckStore {
     private readonly hub: HubStore,
     private readonly now: () => number,
     private readonly tx: <T>(fn: () => T) => T,
+    private readonly secretToApi?: (id: string) => ApiSecretRequest | null,
   ) {}
 
   // -------------------------------------------------------------------------
@@ -336,14 +346,18 @@ export class DeckStore {
   inboxCounts(): Record<string, number> {
     const counts: Record<string, number> = {};
     for (const bot of this.hub.listBots()) counts[bot.id] = 0;
+    const now = this.now();
     const rows = this.sql
       .exec<{ bot_id: string; n: number }>(
         `SELECT bot_id, COUNT(*) AS n FROM (
            SELECT a.bot_id AS bot_id ${OPEN_APPROVALS}
            UNION ALL
            SELECT bot_id FROM unknown_results WHERE ${OPEN_UNKNOWN}
+           UNION ALL
+           SELECT r.bot_id AS bot_id ${OPEN_SECRETS}
          ) GROUP BY bot_id`,
-        this.now(),
+        now,
+        now,
       )
       .toArray();
     for (const row of rows) {
@@ -438,10 +452,84 @@ export class DeckStore {
       )
       .toArray()
       .map(toUnknown);
-    const page = pageOf(newestFirst<ApiInboxItem>([...approvals, ...unknown], (i) => i.createdAt), limit, (item) => ({
-      at: item.createdAt,
-      id: item.id,
-    }));
+    const secrets = this.sql
+      .exec<{
+        id: string;
+        bot_id: string;
+        session_id: string;
+        session_title: string;
+        run_id: string;
+        purpose: string;
+        target_json: string;
+        fields_json: string;
+        status: string;
+        tested_ok: number | null;
+        created_at: number;
+        expires_at: number;
+        resolved_at: number | null;
+      }>(
+        `SELECT r.id, r.bot_id, r.session_id, s.title AS session_title, r.run_id,
+                r.purpose, r.target_json, r.fields_json, r.status, r.tested_ok,
+                r.created_at, r.expires_at, r.resolved_at
+         ${OPEN_SECRETS} AND r.bot_id = ?
+           AND (r.created_at < ? OR (r.created_at = ? AND r.id < ?))
+         ORDER BY r.created_at DESC, r.id DESC LIMIT ?`,
+        this.now(),
+        input.botId,
+        at,
+        at,
+        after,
+        limit + 1,
+      )
+      .toArray()
+      .flatMap((row): ApiInboxSecret[] => {
+        const fromService = this.secretToApi?.(row.id) ?? null;
+        let request = fromService;
+        if (!request) {
+          try {
+            const storedTarget = JSON.parse(row.target_json) as StoredSecretTarget;
+            const { consumerId: _c, header: _h, ...target } = storedTarget;
+            const fields = JSON.parse(row.fields_json) as ApiSecretField[];
+            request = {
+              id: row.id,
+              botId: row.bot_id,
+              sessionId: row.session_id,
+              runId: row.run_id,
+              purpose: row.purpose,
+              target,
+              fields,
+              status: row.status as ApiSecretRequestStatus,
+              createdAt: row.created_at,
+              expiresAt: row.expires_at,
+              resolvedAt: row.resolved_at,
+              testedOk: row.tested_ok === null ? null : row.tested_ok === 1,
+            };
+          } catch {
+            return [];
+          }
+        }
+        if (request.status !== "pending") return [];
+        return [
+          {
+            type: "secret",
+            id: row.id,
+            botId: input.botId,
+            sessionId: row.session_id,
+            sessionTitle: row.session_title,
+            runId: row.run_id,
+            createdAt: row.created_at,
+            request,
+          },
+        ];
+      });
+    const page = pageOf(
+      newestFirst<ApiInboxItem>([...approvals, ...unknown, ...secrets], (i) => i.createdAt),
+      limit,
+      (item) => ({
+        at: item.createdAt,
+        id: item.id,
+      }),
+    );
     return {
       items: page.rows,
       nextCursor: page.nextCursor,

@@ -61,6 +61,7 @@ export function useFocusNext<T extends HTMLElement>(): [RefObject<T | null>, (ke
 }
 
 export function DeckSectionBox({
+  id,
   icon,
   title,
   note,
@@ -69,6 +70,7 @@ export function DeckSectionBox({
   sectionRef,
   children,
 }: {
+  id?: string;
   icon: ChromeIconName;
   title: string;
   note?: string;
@@ -78,14 +80,14 @@ export function DeckSectionBox({
   children: ReactNode;
 }) {
   return (
-    <section className={cn("dkSection", className)} aria-label={title} ref={sectionRef}>
+    <section id={id} className={cn("dkSection", className)} aria-label={title} ref={sectionRef}>
       <div className="dkHead">
         <ChromeIcon name={icon} size={32} />
         <h2 tabIndex={-1} data-focus="heading">
           {title}
         </h2>
         {note ? <small>{note}</small> : null}
-        {action}
+        {action ? <div className="dkHeadActions">{action}</div> : null}
       </div>
       {children}
     </section>

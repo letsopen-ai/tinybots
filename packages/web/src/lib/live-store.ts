@@ -349,6 +349,7 @@ function mapApiBot(
     runTokenLimit: bot.runTokenLimit ?? null,
     runMoneyLimitUsd: bot.runMoneyLimitUsd ?? null,
     routineCaps: bot.routineCaps !== false,
+    workEnabled: bot.workEnabled === true,
     delegateToCodex: false,
     pin: bot.pinnedMachineId,
     lastUsed: existing?.lastUsed ?? {},
@@ -379,6 +380,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     id: session.id,
     botId: session.botId,
     title: session.title,
+    ...(session.kind ? { kind: session.kind } : existing?.kind ? { kind: existing.kind } : {}),
     messages: existing?.messages ?? [],
     draft: existing?.draft ?? draft,
     blocked: existing?.blocked ?? false,
@@ -1244,10 +1246,14 @@ export function createLiveStore(
   function ensureSession(draft: AppState, botId: string, sessionId: string, title?: string): Session {
     let session = draft.sessions.find((candidate) => candidate.id === sessionId);
     if (!session) {
+      const isWorkThread = (draft.decks?.[botId]?.works ?? []).some(
+        (work) => work.threadSessionId === sessionId,
+      );
       session = {
         id: sessionId,
         botId,
         title: title ?? "New chat",
+        ...(isWorkThread ? { kind: "work" as const } : {}),
         messages: [],
         draft: draftFor(sessionId),
         blocked: false,
@@ -1310,6 +1316,7 @@ export function createLiveStore(
     // in flight is newer than the snapshot: keep it instead of overwriting it.
     const newerLiveEvent = options.preserveLiveState === true;
     session.title = history.session.title;
+    if (history.session.kind) session.kind = history.session.kind;
     session.lastOpenedAt = history.session.lastOpenedAt;
     const historyMessages = history.messages.map(mapApiMessage);
     if (newerLiveEvent) {
@@ -2647,6 +2654,9 @@ export function createLiveStore(
       connectAppStream();
       emitChange();
       deck.reloadAll();
+      for (const bot of nextState.bots) {
+        if (bot.workEnabled) void deck.loadWorks(bot.id);
+      }
 
       await loadMemories(activeBotId);
       await loadConnectors();
@@ -2677,6 +2687,10 @@ export function createLiveStore(
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
       });
+      const targetBot = state.bots.find((candidate) => candidate.id === botId);
+      if (targetBot?.workEnabled && !state.decks?.[botId]?.loaded.works) {
+        void deck.loadWorks(botId);
+      }
     } catch (error) {
       if (handleAuthError(error)) return;
       updateToast(error instanceof Error ? error.message : "Could not load this chat.");
@@ -3324,6 +3338,16 @@ export function createLiveStore(
       if (session) upsertSecretRequest(session, request);
       if (draft.secrets && request.status !== "pending") {
         draft.secrets.requests = draft.secrets.requests.filter((item) => item.id !== request.id);
+      }
+      if (request.status !== "pending") {
+        const botDeck = draft.decks?.[request.botId];
+        if (botDeck) {
+          const before = botDeck.inbox.length;
+          botDeck.inbox = botDeck.inbox.filter((item) => item.id !== request.id);
+          if (botDeck.inbox.length < before && draft.inboxCounts?.[request.botId] !== undefined) {
+            draft.inboxCounts[request.botId] = Math.max(0, draft.inboxCounts[request.botId]! - 1);
+          }
+        }
       }
     });
   }
@@ -4296,6 +4320,30 @@ export function createLiveStore(
       void updateBotPatch(botId, { autoMemory: enabled });
     },
 
+    async setWorkEnabled(botId, enabled) {
+      const previous = state.bots.find((candidate) => candidate.id === botId)?.workEnabled === true;
+      setState((draft) => {
+        const bot = draft.bots.find((candidate) => candidate.id === botId);
+        if (bot) bot.workEnabled = enabled;
+      });
+      try {
+        const { bot: updated } = await transport.updateBot(botId, { workEnabled: enabled });
+        setState((draft) => {
+          const bot = draft.bots.find((candidate) => candidate.id === botId);
+          if (bot) bot.workEnabled = updated.workEnabled === true;
+        });
+        if (enabled) void deck.loadWorks(botId);
+        return null;
+      } catch (error) {
+        setState((draft) => {
+          const bot = draft.bots.find((candidate) => candidate.id === botId);
+          if (bot) bot.workEnabled = previous;
+        });
+        if (handleAuthError(error)) return "Sign in again to update Background Work.";
+        return error instanceof Error ? error.message : "Could not update Background Work.";
+      }
+    },
+
     updateBotLimits(botId, patch) {
       return saveBotLimits(botId, patch);
     },
@@ -4577,6 +4625,35 @@ export function createLiveStore(
 
     undoSoulChange(botId, changeId) {
       return deck.undoSoulChange(botId, changeId);
+    },
+
+    openWorkThread(botId, workId, options) {
+      actions.openScreen({
+        name: "workThread",
+        botId,
+        workId,
+        ...(options?.focusGuidance ? { focusGuidance: true } : {}),
+      });
+    },
+
+    async loadWorkDetail(botId, workId) {
+      const detail = await deck.getWorkDetail(botId, workId);
+      if (detail?.work.threadSessionId) {
+        await loadHistory(botId, detail.work.threadSessionId);
+      }
+      return detail;
+    },
+
+    sendWorkMessage(botId, workId, text, mode) {
+      return deck.sendWorkMessage(botId, workId, text, mode);
+    },
+
+    controlWork(botId, workId, action) {
+      return deck.controlWork(botId, workId, action);
+    },
+
+    deleteWork(botId, workId) {
+      return deck.deleteWork(botId, workId);
     },
 
     openRoutineChat(botId, sessionId) {
@@ -5622,7 +5699,12 @@ export function createLiveStore(
         state.secrets?.requests.find((candidate) => candidate.id === requestId) ??
         state.sessions
           .flatMap((session) => session.secretRequests ?? [])
-          .find((candidate) => candidate.id === requestId);
+          .find((candidate) => candidate.id === requestId) ??
+        Object.values(state.decks ?? {})
+          .flatMap((entry) => entry.inbox)
+          .flatMap((item) =>
+            item.type === "secret" && item.id === requestId ? [item.request] : [],
+          )[0];
       const isModel = pendingRequest?.target.kind === "model";
       try {
         const result = isModel
