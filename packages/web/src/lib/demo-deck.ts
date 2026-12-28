@@ -1,5 +1,7 @@
 import type {
   ApiLearnedMemory,
+  ApiMemory,
+  ApiMemoryBatch,
   ApiOutputItem,
   ApiRoutine,
   ApiSecretRequest,
@@ -7,6 +9,7 @@ import type {
   ApiWorkMessage,
   ApiWorkV2,
 } from "@tinybots/protocol";
+import { memoryBatchText } from "@tinybots/protocol";
 import type { AppSnapshot, AppState, TaskRun } from "./api";
 import { type DeckData, emptyDeck } from "./deck";
 
@@ -18,6 +21,65 @@ export const DEMO_CALL_ARGUMENTS = {
   to: "passport-office@example.com",
   subject: "Renewal appointment",
 };
+
+const DEMO_BATCH = "demo-memory-batch";
+
+/** The demo's one batch: a memory added, one updated and one removed. */
+export function demoMemoryBatch(state: AppState, batchId: string): ApiMemoryBatch | null {
+  const receipt = state.sessions
+    .flatMap((session) => session.memoryBatches ?? [])
+    .find((item) => item.batchId === batchId);
+  return receipt ? demoBatch(receipt.at, receipt.undone) : null;
+}
+
+function demoBatch(at: number, undone: boolean): ApiMemoryBatch {
+  const memory = (id: string, text: string): ApiMemory => ({
+    id,
+    botId: "sunny",
+    scope: "bot",
+    kind: "fact",
+    text,
+    sourceSessionId: "tokyo",
+    author: "bot",
+    authorBotId: "sunny",
+    createdAt: at,
+    updatedAt: at,
+  });
+  const evidence = (quote: string) => [
+    { sessionId: "tokyo", messageId: "tokyo-u1", start: 0, end: quote.length, quote },
+  ];
+  return {
+    id: DEMO_BATCH,
+    botId: "sunny",
+    modelId: "google/sample",
+    messageCount: 6,
+    createdAt: at,
+    undoneAt: undone ? at : null,
+    changes: [
+      {
+        action: "added",
+        memory: memory("mem-aisle", "Wants an aisle seat on flights over six hours."),
+        previous: null,
+        evidence: evidence("On long flights I always need the aisle"),
+        current: !undone,
+      },
+      {
+        action: "updated",
+        memory: memory("mem-hotel-new", "Stays near Ueno station when in Tokyo."),
+        previous: memory("mem-hotel-old", "Stays near Shinjuku station when in Tokyo."),
+        evidence: evidence("I switched to hotels near Ueno"),
+        current: !undone,
+      },
+      {
+        action: "removed",
+        memory: null,
+        previous: memory("mem-osaka", "Is planning a trip to Osaka in May 2026."),
+        evidence: evidence("Osaka is cancelled"),
+        current: !undone,
+      },
+    ],
+  };
+}
 
 /** Deck data for the demo bots, matching the chats in the demo snapshot. */
 export function createDemoDecks(
@@ -447,6 +509,34 @@ export function addWorkDemo(state: AppState, now: number): void {
 
   if (sunny && sunnyDeck) {
     sunny.workEnabled = true;
+    const batch = demoBatch(now - 20_000, false);
+    const text = memoryBatchText(batch.changes);
+    const tokyo = state.sessions.find((session) => session.id === "tokyo");
+    if (tokyo) {
+      tokyo.memoryBatches = [{ batchId: batch.id, text, undone: false, at: batch.createdAt }];
+      sunnyDeck.learned.unshift({
+        type: "batch",
+        id: batch.id,
+        botId: "sunny",
+        text,
+        at: batch.createdAt,
+        sessionId: null,
+        sessionTitle: null,
+      });
+      for (const { memory, previous } of batch.changes) {
+        for (const item of [memory, previous]) {
+          if (!item) continue;
+          state.memories.push({
+            id: item.id,
+            ownerBotId: "sunny",
+            text: item.text,
+            source: "",
+            deleted: item === previous,
+            createdAt: item.createdAt,
+          });
+        }
+      }
+    }
     const secretRequest: ApiSecretRequest = {
       id: "demo-secret-linear",
       botId: "sunny",

@@ -5929,6 +5929,51 @@ html:where([data-scheme="dark"]),
 .soulNotice button:disabled {
   opacity: 0.5;
 }
+.memoryNotice {
+  width: 100%;
+  min-width: 0;
+}
+.memoryNotice .soulNoticeText {
+  white-space: normal;
+}
+.memoryChanges {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--frost);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.45;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.memoryNotice .memoryChanges {
+  max-width: 560px;
+  margin-inline: auto;
+}
+.memoryChanges small {
+  display: block;
+  margin-top: 2px;
+  padding-left: 18px;
+  color: var(--secondary);
+  font-size: 12.5px;
+}
+.memoryLine {
+  display: grid;
+  grid-template-columns: 10px 1fr;
+  gap: 8px;
+  margin: 0;
+  font-weight: 650;
+}
+.memoryLine.isOld {
+  color: var(--secondary);
+}
+.memoryLine.isOld span:last-child {
+  text-decoration: line-through;
+}
 .botPageActions {
   display: flex;
   flex-wrap: wrap;

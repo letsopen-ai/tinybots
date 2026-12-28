@@ -51,6 +51,11 @@ const ELIGIBLE = "role = 'user' AND source_kind IN ('owner_chat', 'owner_form_va
 export const DREAM_INDEX_SQL =
   "CREATE INDEX IF NOT EXISTS idx_bot_messages_time ON bot_messages (created_at, id)";
 
+/** The owner's words in a stored message. Evidence positions count from here. */
+export function dreamText(row: { source: string; text: string; own: string | null }): string {
+  return ownerWords({ ...row, via: null, origin: null, workId: null }).join("\n").trim();
+}
+
 export interface DreamCursor {
   at: number;
   id: string;
@@ -170,16 +175,7 @@ export function gatherDream(
   let tokens = 0;
   for (const row of rows) {
     if (row.at > forgottenAt) {
-      const text = ownerWords({
-        source: row.source,
-        text: row.text,
-        via: null,
-        own: row.own,
-        origin: null,
-        workId: null,
-      })
-        .join("\n")
-        .trim();
+      const text = dreamText(row);
       const cost = estimateMemoryTokens(text);
       // A message that can never fit, such as a pasted document, is skipped.
       if (text && cost <= DREAM_MAX_MESSAGE_TOKENS) {

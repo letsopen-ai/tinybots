@@ -26,6 +26,8 @@ import type {
   ApiFormRef,
   ApiMemory,
   ApiMemoryAction,
+  ApiMemoryBatchReceipt,
+  ApiMemoryEvidence,
   ApiMemoryReceipt,
   ApiSoulReceipt,
   ApiImage,
@@ -66,6 +68,7 @@ import type {
 } from "@tinybots/protocol";
 import {
   extractStreamingSpec,
+  memoryBatchText,
   stripSpecFences,
   type StreamingSpec,
 } from "@tinybots/protocol";
@@ -76,6 +79,7 @@ import {
   normalizeCanonicalMemory,
   type BotRecord,
   type MemoryKind,
+  type MemoryBatchRecord,
   type MemoryRecord,
   type MemoryScope,
   type ModelConnectionRecord,
@@ -222,6 +226,7 @@ import {
   DREAM_REST_MS,
   DREAM_SYSTEM_PROMPT,
   dreamPrompt,
+  dreamText,
   firstDreamState,
   gatherDream,
   lastEligible,
@@ -8661,6 +8666,7 @@ export class BotDO extends DurableObject<Env> {
       lastSeq: this.#lastSeq(),
       memoryReceipts: this.#memoryReceiptsForSession(session.id),
       soulReceipts: this.#soulReceiptsForSession(session.id),
+      memoryBatches: this.#memoryBatchesForSession(session.id),
       approvals: approvals.map(toApiApproval),
       secretRequests,
       queuedMessages: this.#listQueuedMessages(session.id),
@@ -10956,6 +10962,7 @@ export class BotDO extends DurableObject<Env> {
     };
 
     const earlier = await hub.findDreamBatch(this.botId, cursor.id);
+    if (earlier) this.#emitMemoryTidied(earlier);
     if (earlier) return finish(earlier.through, false, 0, earlier.changes.length);
     const base = await hub.readDreamBase(this.botId);
     if (!base) {
@@ -10982,9 +10989,89 @@ export class BotDO extends DurableObject<Env> {
         ops,
       });
       if (result.status === "stale") throw new Error("memory changed meanwhile");
-      if (result.status === "committed") changed = result.batch.changes.length;
+      if (result.status === "committed") {
+        changed = result.batch.changes.length;
+        this.#emitMemoryTidied(result.batch);
+      }
     }
     return finish(through, more, messages.length, changed);
+  }
+
+  /**
+   * Tells open pages what happened to a batch, once for the change and once for
+   * its undo. Holds counts and ids, never memory text. Safe to repeat.
+   */
+  #emitMemoryTidied(batch: MemoryBatchRecord): void {
+    const cited = batch.changes.flatMap((change) => change.evidence);
+    for (const action of ["applied", "undone"] as const) {
+      if (action === "undone" && batch.undoneAt === null) return;
+      const key = `${action}:${batch.id}`;
+      const sent = this.ctx.storage.sql
+        .exec("SELECT 1 FROM bot_events WHERE event_type = 'memory.tidied' AND call_id = ?", key)
+        .toArray();
+      if (sent.length > 0) continue;
+      this.#appendEvent(
+        "memory.tidied",
+        {
+          action,
+          batchId: batch.id,
+          sessionIds: [...new Set(cited.map((evidence) => evidence.sessionId))],
+          text: memoryBatchText(batch.changes),
+        },
+        key,
+      );
+    }
+  }
+
+  /** The batches that read this chat, from the same events that open pages get. */
+  #memoryBatchesForSession(sessionId: string): ApiMemoryBatchReceipt[] {
+    return this.ctx.storage.sql
+      .exec<{ batch_id: string; text: string; undone: number; created_at: number }>(
+        `SELECT json_extract(e.data_json, '$.batchId') AS batch_id,
+                json_extract(e.data_json, '$.text') AS text,
+                EXISTS (SELECT 1 FROM bot_events u WHERE u.event_type = 'memory.tidied'
+                          AND u.call_id = 'undone:' || json_extract(e.data_json, '$.batchId')) AS undone,
+                e.created_at
+         FROM bot_events e
+         WHERE e.event_type = 'memory.tidied'
+           AND json_extract(e.data_json, '$.action') = 'applied'
+           AND EXISTS (SELECT 1 FROM json_each(e.data_json, '$.sessionIds') WHERE value = ?)
+         ORDER BY e.seq ASC`,
+        sessionId,
+      )
+      .toArray()
+      .map((row) => ({
+        batchId: row.batch_id,
+        text: row.text,
+        undone: row.undone === 1,
+        at: row.created_at,
+      }));
+  }
+
+  /** Called by the Worker after the owner undid a batch. Safe to repeat. */
+  async recordMemoryUndo(botId: string, batch: MemoryBatchRecord): Promise<void> {
+    if (botId !== this.botId) return;
+    await this.#ensureReady();
+    this.#emitMemoryTidied(batch);
+  }
+
+  /** The words behind a change, for the owner. Null where the message is gone. */
+  async ownerQuotes(
+    botId: string,
+    cited: readonly ApiMemoryEvidence[],
+  ): Promise<(string | null)[]> {
+    if (botId !== this.botId) return cited.map(() => null);
+    await this.#ensureReady();
+    return cited.map(({ messageId, start, end }) => {
+      const row = this.ctx.storage.sql
+        .exec<{ source: string; text: string; own: string | null }>(
+          `SELECT source_kind AS source, text, own_words_json AS own FROM bot_messages
+            WHERE id = ? AND role = 'user' AND source_kind IS NOT NULL`,
+          messageId,
+        )
+        .toArray()[0];
+      return (row && dreamText(row).slice(start, end)) || null;
+    });
   }
 
   /** One call without tools, on the connection and model the owner chose for this bot. */

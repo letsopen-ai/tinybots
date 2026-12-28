@@ -6,6 +6,9 @@ import type {
   ApiLearnedItem,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiMemoryBatch,
+  ApiMemoryBatchReceipt,
+  ApiMemoryBatchUndo,
   ApiOutputItem,
   ApiOutputsResponse,
   ApiResolveUnknownResult,
@@ -368,6 +371,9 @@ export class FakeLiveServer implements LiveTransport {
     handlers: LiveStreamHandlers;
     connected: boolean;
   }>();
+  memoryBatches = new Map<string, ApiMemoryBatch>();
+  /** Batch lines by chat. */
+  batchReceipts = new Map<string, ApiMemoryBatchReceipt[]>();
   /** Soul history by bot, newest first. */
   soulVersions = new Map<string, ApiSoulVersion[]>();
   streamConnections = 0;
@@ -783,6 +789,7 @@ export class FakeLiveServer implements LiveTransport {
         : null,
       lastSeq: (this.events.get(botId) ?? []).at(-1)?.seq ?? 0,
       memoryReceipts: receipts,
+      memoryBatches: this.batchReceipts.get(sessionId) ?? [],
       soulReceipts: (this.events.get(botId) ?? []).flatMap((event, _index, all) =>
         event.type === "soul.changed" && event.action === "learned" && event.sessionId === sessionId
           ? [
@@ -2592,6 +2599,24 @@ export class FakeLiveServer implements LiveTransport {
       soul: bot.soul,
       soulVersion: bot.soulVersion,
     };
+  }
+
+  async getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }> {
+    this.record("getMemoryBatch", botId, batchId);
+    this.requireAuth();
+    const batch = this.memoryBatches.get(batchId);
+    if (!batch) throw new LiveApiError(404, "memory_batch_not_found", "gone");
+    return { batch };
+  }
+
+  async undoMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatchUndo> {
+    this.record("undoMemoryBatch", botId, batchId);
+    this.requireAuth();
+    const { batch } = await this.getMemoryBatch(botId, batchId);
+    const undone = { ...batch, undoneAt: Date.now() };
+    this.memoryBatches.set(batchId, undone);
+    this.learned = this.learned.filter((item) => item.id !== batchId);
+    return { batch: undone, kept: batch.changes.filter((change) => !change.current).length };
   }
 
   async listWorks(botId: string): Promise<ApiWorkListResponse> {

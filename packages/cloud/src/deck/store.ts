@@ -19,6 +19,7 @@ import {
   MAX_BOT_SOUL_CHARS,
   filterMemoryText,
   isStepKind,
+  memoryBatchText,
   parseStepApprovalArguments,
 } from "@tinybots/protocol";
 import type { SqlDatabase } from "../hub/schema";
@@ -601,7 +602,10 @@ export class DeckStore {
     return result?.soulVersion === this.hub.getBot(botId)?.soulVersion ? result : null;
   }
 
-  /** What this bot saved by itself, newest first. The owner's own notes are not here. */
+  /**
+   * What this bot learned by itself, newest first. The owner's own notes are not
+   * here. Memories that a batch added are part of its row.
+   */
   listLearned(input: {
     botId: string;
     cursor?: DeckCursor | null;
@@ -623,6 +627,8 @@ export class DeckStore {
                 s.title AS session_title
          FROM memories m LEFT JOIN sessions s ON s.id = m.source_session_id
          WHERE m.author = 'bot' AND m.author_bot_id = ? AND m.deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM memory_batch_ops o JOIN memory_batches b ON b.id = o.batch_id
+                            WHERE o.memory_id = m.id AND b.bot_id = m.bot_id AND b.undone_at IS NULL)
            AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?))
          ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
         input.botId,
@@ -658,7 +664,20 @@ export class DeckStore {
       )
       .toArray()
       .map((row) => this.#toLearnedSoul(row, currentSoul));
-    const page = pageOf(newestFirst<ApiLearnedItem>([...memories, ...souls], (i) => i.at), limit, (item) => ({
+    const batches = this.hub
+      .pageMemoryBatches(input.botId, { at, id: after }, limit + 1)
+      .map(
+        (batch): ApiLearnedItem => ({
+          type: "batch",
+          id: batch.id,
+          botId: batch.botId,
+          text: memoryBatchText(batch.changes),
+          at: batch.createdAt,
+          sessionId: null,
+          sessionTitle: null,
+        }),
+      );
+    const page = pageOf(newestFirst<ApiLearnedItem>([...memories, ...souls, ...batches], (i) => i.at), limit, (item) => ({
       at: item.at,
       id: item.id,
     }));

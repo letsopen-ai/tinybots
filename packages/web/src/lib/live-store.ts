@@ -22,6 +22,7 @@ import {
   putRoutine,
   putSoul,
   putSoulReceipt,
+  putMemoryBatch,
   resumeClock,
   serverNow,
   setDeckRead,
@@ -397,6 +398,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     lastOpenedAt: session.lastOpenedAt,
     memoryReceipts: existing?.memoryReceipts ?? [],
     ...(existing?.soulReceipts ? { soulReceipts: existing.soulReceipts } : {}),
+    ...(existing?.memoryBatches ? { memoryBatches: existing.memoryBatches } : {}),
     taskReceipts: existing?.taskReceipts ?? [],
     approvals: existing?.approvals ?? [],
     ...(existing?.streamText !== undefined ? { streamText: existing.streamText } : {}),
@@ -1250,6 +1252,9 @@ export function createLiveStore(
     now,
     handleAuthError,
     isDestroyed: () => destroyed,
+    reloadMemories: (botId) => {
+      if (botId === state.activeBotId) void loadMemories(botId);
+    },
     addApprovals: (draft, approvals) => {
       for (const approval of approvals) {
         const session = ensureSession(draft, approval.botId, approval.sessionId);
@@ -1364,6 +1369,7 @@ export function createLiveStore(
     session.memoryReceipts = receipts;
     // Merged: a change made after this history was read must not disappear.
     for (const receipt of history.soulReceipts ?? []) putSoulReceipt(session, receipt);
+    for (const receipt of history.memoryBatches ?? []) putMemoryBatch(session, receipt);
     session.approvals = (history.approvals ?? []).slice();
     session.secretRequests = (history.secretRequests ?? []).slice();
     if (!newerLiveEvent) {
@@ -4643,6 +4649,14 @@ export function createLiveStore(
 
     undoSoulChange(botId, changeId) {
       return deck.undoSoulChange(botId, changeId);
+    },
+
+    loadMemoryBatch(botId, batchId) {
+      return deck.memoryBatch(botId, batchId);
+    },
+
+    undoMemoryBatch(botId, batchId) {
+      return deck.undoMemoryBatch(botId, batchId);
     },
 
     async loadSoulVersions(botId, before) {

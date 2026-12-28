@@ -224,7 +224,12 @@ export interface ApiLearnedSoul extends ApiLearnedBase {
   canUndo: boolean;
 }
 
-export type ApiLearnedItem = ApiLearnedMemory | ApiLearnedSoul;
+/** Changes to the bot's memory made together. `id` is the batch id, `text` counts them. */
+export interface ApiLearnedBatch extends ApiLearnedBase {
+  type: "batch";
+}
+
+export type ApiLearnedItem = ApiLearnedMemory | ApiLearnedSoul | ApiLearnedBatch;
 
 export interface ApiLearnedPage {
   items: ApiLearnedItem[];

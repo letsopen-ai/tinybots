@@ -2,6 +2,7 @@ import type {
   ApiApproval,
   ApiEvent,
   ApiInboxPage,
+  ApiMemoryBatch,
   ApiSendToWorkResult,
   ApiUnknownDecision,
   ApiWorkControlAction,
@@ -25,6 +26,8 @@ import {
   markSoulUndone,
   putSoul,
   putSoulReceipt,
+  putMemoryBatch,
+  markMemoryBatchUndone,
   putWork,
   putWorkV2,
   removeWorkV2,
@@ -50,6 +53,8 @@ export interface LiveDeckDeps {
   /** True when the error signed the owner out, so nothing else should be said. */
   handleAuthError(error: unknown): boolean;
   isDestroyed(): boolean;
+  /** Reads the memories again, if this bot's are on screen. */
+  reloadMemories(botId: string): void;
   /** Adds approvals this device has not heard of. Known ones stay as they are. */
   addApprovals(draft: AppState, approvals: readonly ApiApproval[]): void;
 }
@@ -200,6 +205,14 @@ export function createLiveDeck(deps: LiveDeckDeps) {
     }
   }
 
+  /** The event names no memories, so what is on screen is read again. */
+  function memoriesChanged(botId: string): void {
+    if (getState().decks?.[botId]?.loaded.learned || reads.has(`learned:${botId}`)) {
+      void load(botId, "learned");
+    }
+    deps.reloadMemories(botId);
+  }
+
   /** The chat's own progress line shows the same clock and step as the Deck. */
   function applyToRun(draft: AppState, item: ApiWorkItem): void {
     const session = draft.sessions.find((candidate) => candidate.id === item.sessionId);
@@ -287,6 +300,20 @@ export function createLiveDeck(deps: LiveDeckDeps) {
         if (getState().decks?.[botId]?.loaded.inbox || reads.has(`inbox:${botId}`)) {
           void load(botId, "inbox");
         }
+      } else if (event.type === "memory.tidied") {
+        setState((draft) => {
+          if (event.action === "undone") return markMemoryBatchUndone(draft, event.batchId);
+          for (const session of draft.sessions) {
+            if (!event.sessionIds.includes(session.id)) continue;
+            putMemoryBatch(session, {
+              batchId: event.batchId,
+              text: event.text,
+              undone: false,
+              at: event.at,
+            });
+          }
+        });
+        memoriesChanged(botId);
       } else if (event.type === "memory.changed" || event.type === "soul.changed") {
         setState((draft) => {
           if (event.type === "soul.changed") {
@@ -380,6 +407,31 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       } catch (error) {
         if (deps.handleAuthError(error)) return "Signed out.";
         void load(botId, "learned");
+        return error instanceof Error ? error.message : "Could not undo that.";
+      }
+    },
+
+    /** Read when the owner looks, and not kept: it holds old and removed memories. */
+    async memoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatch | string> {
+      try {
+        return (await transport.getMemoryBatch(botId, batchId)).batch;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return "Signed out.";
+        return error instanceof LiveApiError && error.status === 404
+          ? "These details are gone. They are kept for 30 days."
+          : "Could not load the changes.";
+      }
+    },
+
+    /** How many changes stayed because they changed again, or an error text. */
+    async undoMemoryBatch(botId: string, batchId: string): Promise<number | string> {
+      try {
+        const { kept } = await transport.undoMemoryBatch(botId, batchId);
+        setState((draft) => markMemoryBatchUndone(draft, batchId));
+        memoriesChanged(botId);
+        return kept;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return "Signed out.";
         return error instanceof Error ? error.message : "Could not undo that.";
       }
     },
