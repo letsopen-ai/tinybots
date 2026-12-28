@@ -270,6 +270,8 @@ export const DEFAULT_ROUTINE_RUN_TOKENS = 250_000;
 export const DEFAULT_ROUTINE_RUN_USD = 2;
 export const LONG_CHAT_NOTIFY_MS = 30_000;
 const VIEWER_TTL_MS = 60_000;
+const WORK_WAKE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const WORK_WAKE_MAX_RETRY_ATTEMPTS = 6;
 const MODEL_RETRY = {
   enabled: true,
   maxRetries: 3,
@@ -773,6 +775,8 @@ export class BotDO extends DurableObject<Env> {
   readonly #lastWork = new Map<string, string>();
   #unknownRetry: ReturnType<typeof setTimeout> | null = null;
   #unknownRetryAttempts = 0;
+  #workWakeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  #workWakeRetryAttempts = 0;
   /** Settles when the constructor's gate opens. No turn may start before that. */
   readonly #gate: Promise<void>;
   #hubPendingEvents: ApiEvent[] = [];
@@ -1246,6 +1250,7 @@ export class BotDO extends DurableObject<Env> {
         .then(() => this.#resumeHubOutbox())
         .then(() => this.#flushUnknownResults())
         .then(() => this.#continueAfterUnknown())
+        .then(() => this.#wakeAllPendingWorkOrigins())
         .catch(() => undefined),
     );
   }
@@ -2422,6 +2427,11 @@ export class BotDO extends DurableObject<Env> {
     else this.#setKv("test_hub_publish_fail", String(Math.floor(count)));
   }
 
+  failWorkWakeLookupForTests(count: number): void {
+    if (count <= 0) this.#deleteKv("test_work_wake_lookup_fail");
+    else this.#setKv("test_work_wake_lookup_fail", String(Math.floor(count)));
+  }
+
   setHubRetryDelayForTests(ms: number | null): void {
     if (ms === null) this.#deleteKv("test_hub_retry_delay_ms");
     else this.#setKv("test_hub_retry_delay_ms", String(Math.max(1, Math.floor(ms))));
@@ -2618,11 +2628,21 @@ export class BotDO extends DurableObject<Env> {
   }
 
   setWorkLimitsForTests(input: {
+    maxConcurrentRuns?: number | null;
     maxActiveWorks?: number | null;
     maxToolRounds?: number | null;
     mainChatMaxExternalRounds?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): void {
+    if (input.maxConcurrentRuns !== undefined) {
+      if (input.maxConcurrentRuns === null) this.#deleteKv("test_max_concurrent_runs");
+      else {
+        this.#setKv(
+          "test_max_concurrent_runs",
+          String(Math.max(1, Math.floor(input.maxConcurrentRuns))),
+        );
+      }
+    }
     if (input.maxActiveWorks !== undefined) {
       if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
       else this.#setKv("test_max_active_works", String(Math.max(1, Math.floor(input.maxActiveWorks))));
@@ -7761,14 +7781,7 @@ export class BotDO extends DurableObject<Env> {
         await this.#continueAfterSecret(run.session_id).catch(() => undefined);
         await this.#continueAfterUnknown().catch(() => undefined);
         await this.#dispatchQueuedWorks().catch(() => undefined);
-        if (run.work_id) {
-          const work = this.#workRow(run.work_id);
-          if (work?.origin_session_id) {
-            await this.#wakeOriginForPendingWorkNotes(work.origin_session_id).catch(() => undefined);
-          }
-        } else {
-          await this.#wakeOriginForPendingWorkNotes(run.session_id).catch(() => undefined);
-        }
+        await this.#wakeAllPendingWorkOrigins().catch(() => undefined);
       })
       .catch(() => undefined);
   }
@@ -8771,6 +8784,10 @@ export class BotDO extends DurableObject<Env> {
     if (this.#approvalReconcileTimer !== null) {
       clearTimeout(this.#approvalReconcileTimer);
       this.#approvalReconcileTimer = null;
+    }
+    if (this.#workWakeRetryTimer !== null) {
+      clearTimeout(this.#workWakeRetryTimer);
+      this.#workWakeRetryTimer = null;
     }
     await this.pi.dispose();
   }
@@ -10138,42 +10155,97 @@ export class BotDO extends DurableObject<Env> {
     return { status: "failed", reason };
   }
 
-  async #wakeOriginForPendingWorkNotes(originSessionId: string): Promise<void> {
+  #consumeWorkWakeLookupFailure(): boolean {
+    const raw = this.#getKv("test_work_wake_lookup_fail");
+    const remaining = raw ? Number(raw) : NaN;
+    if (!Number.isFinite(remaining) || remaining <= 0) return false;
+    const next = Math.floor(remaining) - 1;
+    if (next <= 0) this.#deleteKv("test_work_wake_lookup_fail");
+    else this.#setKv("test_work_wake_lookup_fail", String(next));
+    return true;
+  }
+
+  #scheduleWorkWakeRetry(): void {
+    if (this.#workWakeRetryTimer !== null) return;
+    if (this.#workWakeRetryAttempts >= WORK_WAKE_MAX_RETRY_ATTEMPTS) return;
+    const delay = Math.min(
+      60_000,
+      this.#hubRetryDelayMs() * 2 ** this.#workWakeRetryAttempts,
+    );
+    this.#workWakeRetryAttempts += 1;
+    this.#workWakeRetryTimer = setTimeout(() => {
+      this.#workWakeRetryTimer = null;
+      this.ctx.waitUntil(this.#wakeAllPendingWorkOrigins().catch(() => undefined));
+    }, delay);
+  }
+
+  async #wakeAllPendingWorkOrigins(): Promise<void> {
+    await this.#gate;
+    const origins = this.ctx.storage.sql
+      .exec<{ origin_session_id: string }>(
+        `SELECT origin_session_id FROM bot_work_notes
+          WHERE needs_wake = 1 AND delivered_at IS NULL AND created_at >= ?
+          GROUP BY origin_session_id
+          ORDER BY MIN(created_at) ASC`,
+        this.#now() - WORK_WAKE_MAX_AGE_MS,
+      )
+      .toArray();
+    let lookupError = false;
+    for (const origin of origins) {
+      const result = await this.#wakeOriginForPendingWorkNotes(origin.origin_session_id).catch(
+        () => undefined,
+      );
+      if (result === false) lookupError = true;
+    }
+    if (!lookupError) this.#workWakeRetryAttempts = 0;
+  }
+
+  async #wakeOriginForPendingWorkNotes(originSessionId: string): Promise<boolean> {
     await this.#gate;
     if (this.#pendingWorkNotes(originSessionId).every((note) => note.needs_wake !== 1)) {
-      return;
+      return true;
     }
-    await this.#withSessionLock(originSessionId, async () => {
+    return this.#withSessionLock(originSessionId, async () => {
       const notes = this.#pendingWorkNotes(originSessionId);
       const wakeNotes = notes.filter((note) => note.needs_wake === 1);
-      if (wakeNotes.length === 0) return;
+      if (wakeNotes.length === 0) return true;
       // Wait for main chat to be idle and queue behind any owner messages.
       if (
         this.#activeRunRowForSession(originSessionId) ||
         this.#queuedCountForSession(originSessionId) > 0
       ) {
-        return;
+        return true;
       }
-      const hub = this.#hub();
-      const [bot, session] = await Promise.all([
-        hub.getBot(this.botId).catch(() => null),
-        hub.getSession(originSessionId).catch(() => null),
-      ]);
+      let bot: BotRecord | null;
+      let session: SessionRecord | null;
+      try {
+        if (this.#consumeWorkWakeLookupFailure()) {
+          throw new Error("forced work wake lookup failure");
+        }
+        const hub = this.#hub();
+        [bot, session] = await Promise.all([
+          hub.getBot(this.botId),
+          hub.getSession(originSessionId),
+        ]);
+      } catch {
+        this.#scheduleWorkWakeRetry();
+        return false;
+      }
       if (!bot || !bot.workEnabled || !session || session.botId !== this.botId) {
         this.ctx.storage.sql.exec(
           "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
           originSessionId,
         );
-        return;
+        return true;
       }
-      if (!this.#canAdmitChatRun(true)) return;
+      if (!this.#canAdmitChatRun(true)) return true;
       const nextChainDepth = Math.max(...wakeNotes.map((note) => note.chain_depth ?? 0)) + 1;
       if (nextChainDepth > MAX_WORK_CHAIN_DEPTH) {
         this.ctx.storage.sql.exec(
           "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
           originSessionId,
         );
-        return;
+        return true;
       }
       const lastOriginRun = this.ctx.storage.sql
         .exec<{ timezone: string }>(
@@ -10197,6 +10269,7 @@ export class BotDO extends DurableObject<Env> {
           workNoteIds: notes.map((note) => note.work_id),
         },
       );
+      return true;
     });
   }
 
