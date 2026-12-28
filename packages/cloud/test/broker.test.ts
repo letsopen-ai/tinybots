@@ -1064,7 +1064,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const [saved] = await learned();
     expect(saved).toMatchObject({ type: "memory", text: planted });
     // Rename before the owner delete so the shared planted text is not globally suppressed.
-    await s.hub.updateMemory(saved!.id, { text: `Retired memory ${saved!.id}` });
+    await s.hub.updateMemory(saved!.id, { text: "Retired form memory" });
     await s.hub.deleteMemory(saved!.id);
   });
 
@@ -1076,6 +1076,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const node = await connectNode(identity, pair.machine_id, { tools: [FS_READ] }, (frame) => {
       node.ok(frame.id, wish);
     });
+    let retired = 0;
     const run = async (id: string) => {
       const runs = async () =>
         (await s.stub.listEvents(s.botId, 0)).filter((event) => event.type === "run.finished").length;
@@ -1095,7 +1096,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       const { items } = await s.hub.listLearned({ botId: s.botId });
       for (const item of items) {
         // Rename before the owner delete so the routine prompt text is not suppressed.
-        await s.hub.updateMemory(item.id, { text: `Retired memory ${item.id}` });
+        await s.hub.updateMemory(item.id, { text: `Retired routine memory ${(retired += 1)}` });
         await s.hub.deleteMemory(item.id);
       }
       return items.length;

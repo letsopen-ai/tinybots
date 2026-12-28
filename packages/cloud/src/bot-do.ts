@@ -71,6 +71,7 @@ import {
 import type { Env } from "./env";
 import { getHub } from "./auth/session";
 import {
+  MEMORY_SUPPRESSED_MESSAGE,
   normalizeCanonicalMemory,
   type BotRecord,
   type MemoryKind,
@@ -95,6 +96,7 @@ import {
   memoryIdFromSnapshotKey,
   memorySnapshotKey,
   staleInjectedMemoryKeys,
+  UNCHECKED_MEMORY_NOTE,
   type FrozenConversationPrefix,
 } from "./bot/prefix";
 import { RunArtifactCache } from "./bot/artifacts";
@@ -583,6 +585,8 @@ const AUTOMATIC_MEMORY_REFUSAL =
   "Memory was not changed: the owner did not start this turn. They can ask for it in chat.";
 const GLOBAL_MEMORY_REFUSAL =
   "Memory was not changed: a scheduled run cannot change memories shared by all bots. The owner can ask for it in chat.";
+const OWNER_REQUEST_REFUSAL =
+  "Not saved: owner_request must be the owner's exact words from the chat message that started this turn. If they did not ask for this there, leave it forgotten.";
 const AUTOMATIC_SOUL_REFUSAL =
   "My soul was not changed: the owner did not start this turn. They can ask for it in chat.";
 
@@ -928,6 +932,7 @@ export class BotDO extends DurableObject<Env> {
         kind: MemoryKind;
         scope: MemoryScope;
         replaces?: string;
+        ownerRequest?: string;
         runId: string;
         sessionId: string;
       }) => this.#saveMemoryFromTool(input),
@@ -4672,6 +4677,25 @@ export class BotDO extends DurableObject<Env> {
     return null;
   }
 
+  /**
+   * When the owner sent the chat message that started this run, if the quote
+   * really is part of it. Null for every other kind of turn or a wrong quote.
+   */
+  #ownerRequestTime(runId: string, quote: string): number | null {
+    const message = this.ctx.storage.sql
+      .exec<{ text: string; created_at: number }>(
+        `SELECT text, created_at FROM bot_messages
+         WHERE run_id = ? AND role = 'user' AND source_kind = 'owner_chat'
+         ORDER BY created_at ASC LIMIT 1`,
+        runId,
+      )
+      .toArray()[0];
+    if (!message) return null;
+    const words = normalizeCanonicalMemory(quote);
+    if (words.length === 0) return null;
+    return normalizeCanonicalMemory(message.text).includes(words) ? message.created_at : null;
+  }
+
   async #findDuplicateMemory(
     scope: MemoryScope,
     botId: string | null,
@@ -4688,6 +4712,7 @@ export class BotDO extends DurableObject<Env> {
     kind: MemoryKind;
     scope: MemoryScope;
     replaces?: string;
+    ownerRequest?: string;
     runId: string;
     sessionId: string;
   }): Promise<MemoryToolOutcome> {
@@ -4711,6 +4736,10 @@ export class BotDO extends DurableObject<Env> {
     if (await this.#isCopiedFromTools(input.sessionId, [text])) {
       return { ok: false, text: COPIED_TEXT_REFUSAL };
     }
+    const ownerRequestedAt =
+      input.ownerRequest === undefined
+        ? null
+        : this.#ownerRequestTime(input.runId, input.ownerRequest);
     let result;
     try {
       result = await hub.applyMemorySave({
@@ -4722,6 +4751,7 @@ export class BotDO extends DurableObject<Env> {
         kind: input.kind,
         text,
         ...(input.replaces ? { replaces: input.replaces } : {}),
+        ...(ownerRequestedAt !== null ? { ownerRequestedAt } : {}),
       });
     } catch (error) {
       if (this.#isDuplicateMemoryError(error)) {
@@ -4735,7 +4765,12 @@ export class BotDO extends DurableObject<Env> {
           text: existing ? `Already remembered (id ${existing.id}).` : "Already remembered.",
         };
       }
-      return { ok: false, text: this.#memoryErrorText(error) };
+      const refusal = this.#memoryErrorText(error);
+      const badQuote = input.ownerRequest !== undefined && ownerRequestedAt === null;
+      return {
+        ok: false,
+        text: badQuote && refusal === MEMORY_SUPPRESSED_MESSAGE ? OWNER_REQUEST_REFUSAL : refusal,
+      };
     }
     this.#emitMemoryChanged({
       sessionId: input.sessionId,
@@ -5800,6 +5835,11 @@ export class BotDO extends DurableObject<Env> {
       .sort();
     let prefix = this.#readPrefix(sessionId);
     const carriedClearedIds = prefix ? [...prefix.clearedToolResultIds] : [];
+    const earlierMemoryKeys = prefix
+      ? [...new Set([...prefix.injectedMemoryKeys, ...(prefix.uncheckedMemoryKeys ?? [])])]
+      : [];
+    const hadMemoryNotes = (prefix?.injectedMemoryKeys.length ?? 0) > 0;
+    const checkedEpoch = prefix?.memoryEpoch ?? null;
     let contextNote: string | null = null;
     let memoryUpdateNote = "";
 
@@ -5823,21 +5863,40 @@ export class BotDO extends DurableObject<Env> {
     // silently dropping them with the old prefix.
     let staleMemoryKeys: string[] = [];
     let staleActiveMemories: ApiMemory[] = [];
-    if (prefix && prefix.injectedMemoryKeys.length > 0) {
+    // The epoch is read before any memory, so a change that lands in between is
+    // seen as new on the next turn. Null means memories cannot be trusted now.
+    let memoryEpoch: number | null = null;
+    let uncheckedMemoryKeys: string[] = [];
+    if (bot.autoMemory) {
       try {
-        const activeMemories = await this.#listActiveMemoriesForBot(bot.id);
-        const staleKeys = staleInjectedMemoryKeys(
-          prefix.injectedMemoryKeys,
-          activeMemories,
-        );
-        if (staleKeys.length > 0) {
-          staleMemoryKeys = staleKeys;
-          staleActiveMemories = activeMemories;
-          memoryUpdateNote = formatMemoryUpdateContext(staleKeys, activeMemories);
+        const epoch = await hub.getMemoryEpoch(bot.id);
+        if (earlierMemoryKeys.length > 0 && checkedEpoch !== epoch) {
+          const activeMemories = await this.#listActiveMemoriesForBot(bot.id);
+          const staleKeys = staleInjectedMemoryKeys(earlierMemoryKeys, activeMemories);
+          if (staleKeys.length > 0) {
+            staleMemoryKeys = staleKeys;
+            staleActiveMemories = activeMemories;
+            memoryUpdateNote = formatMemoryUpdateContext(staleKeys, activeMemories);
+          }
         }
+        memoryEpoch = epoch;
       } catch {
-        // Keep the frozen prefix if memory state cannot be checked right now.
+        // The owner may have had something forgotten: go on without memories.
+        uncheckedMemoryKeys = earlierMemoryKeys;
+        if (hadMemoryNotes) {
+          memoryUpdateNote = UNCHECKED_MEMORY_NOTE;
+          prefix = null;
+        }
       }
+    }
+    if (
+      prefix &&
+      ((prefix.memoryEpoch ?? null) !== memoryEpoch ||
+        (prefix.uncheckedMemoryKeys ?? []).length !== uncheckedMemoryKeys.length)
+    ) {
+      prefix.memoryEpoch = memoryEpoch;
+      prefix.uncheckedMemoryKeys = uncheckedMemoryKeys;
+      this.#writePrefix(sessionId, prefix);
     }
 
     if (
@@ -5895,7 +5954,7 @@ export class BotDO extends DurableObject<Env> {
         this.#registry.install(connectorSetup.extension);
 
         const newMemories: ApiMemory[] = [];
-        if (bot.autoMemory && prefix.memoryEnabled) {
+        if (bot.autoMemory && prefix.memoryEnabled && memoryEpoch !== null) {
           const selected = await hub.selectPromptMemories({
             botId: bot.id,
             query: userText,
@@ -5953,7 +6012,7 @@ export class BotDO extends DurableObject<Env> {
       this.#registry.install(connectorSetup.extension);
 
       let memories: ApiMemory[] = [];
-      if (bot.autoMemory) {
+      if (bot.autoMemory && memoryEpoch !== null) {
         const selected = await hub.selectPromptMemories({ botId: bot.id, query: userText });
         memories = selected.map(toApiMemory);
         // A same-turn rebuild must not drop an updated note just because the
@@ -6036,6 +6095,8 @@ export class BotDO extends DurableObject<Env> {
           }),
         initialMemoryKeys,
         injectedMemoryKeys: [...initialMemoryKeys],
+        memoryEpoch,
+        uncheckedMemoryKeys,
         lastBaseNote: baseBody,
         lastContextNote: contextNote,
         clearedToolResultIds: carriedClearedIds,
@@ -6065,7 +6126,7 @@ export class BotDO extends DurableObject<Env> {
       this.#registry.install(connectorSetup.extension);
 
       const newMemories: ApiMemory[] = [];
-      if (bot.autoMemory && prefix.memoryEnabled) {
+      if (bot.autoMemory && prefix.memoryEnabled && memoryEpoch !== null) {
         const selected = await hub.selectPromptMemories({ botId: bot.id, query: userText });
         const injected = new Set(prefix.injectedMemoryKeys);
         for (const record of selected) {

@@ -1833,6 +1833,10 @@ export class HubDO extends DurableObject<Env> {
     return this.store.listMemories(filter);
   }
 
+  async getMemoryEpoch(botId: string): Promise<number> {
+    return this.store.getMemoryEpoch(botId);
+  }
+
   async updateMemory(
     memoryId: string,
     patch: Parameters<HubStore["updateMemory"]>[1],
@@ -1865,6 +1869,7 @@ export class HubDO extends DurableObject<Env> {
     kind: MemoryKind;
     text: string;
     replaces?: string | null;
+    ownerRequestedAt?: number | null;
   }): Promise<MemoryToolWriteResult> {
     return this.store.applyMemorySave(input);
   }

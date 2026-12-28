@@ -41,6 +41,10 @@ export interface FrozenConversationPrefix {
   boundaryFingerprint: string;
   initialMemoryKeys: string[];
   injectedMemoryKeys: string[];
+  /** The Hub's memory epoch when these keys were last checked. Missing: check again. */
+  memoryEpoch?: number | null;
+  /** Notes given earlier that were dropped because the Hub could not confirm them. */
+  uncheckedMemoryKeys?: string[];
   /** Last base runtime-context note body (date, status, notes, routine). */
   lastBaseNote: string | null;
   /** Last emitted context note, for observability/tests. */
@@ -115,6 +119,10 @@ export function formatMemoryUpdateContext(
     ...lines,
   ].join("\n");
 }
+
+/** Replaces the remembered notes for a turn in which the Hub could not confirm them. */
+export const UNCHECKED_MEMORY_NOTE =
+  "Remembered notes could not be checked for this turn. Do not use or repeat any remembered note given earlier in this conversation.";
 
 export interface PrefixBoundaryMachine {
   id: string;
