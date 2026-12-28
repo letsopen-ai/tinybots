@@ -766,6 +766,36 @@
   font-weight: 650;
   color: var(--secondary);
 }
+.wkSwitch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--frost);
+  font-size: 14px;
+}
+.wkDrawer .wkSwitch p {
+  margin: 0;
+  color: var(--secondary);
+}
+.wkSwitchTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.wkSwitchAgents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wkSwitchAgents .pill {
+  background: var(--paper);
+}
+.wkSwitchAgents small {
+  font-weight: 600;
+}
 .wkBrief {
   padding: 12px 14px;
   border-radius: 16px;

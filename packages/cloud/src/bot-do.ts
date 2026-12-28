@@ -50,7 +50,9 @@ import type {
   ApiWorkJob,
   ApiWorkMessage,
   ApiWorkPage,
+  ApiWorkControlResult,
   ApiWorkState,
+  ApiWorkSwitchOptions,
   ApiWorkV2,
   ApiWorkWaiting,
   ArtifactKind,
@@ -149,6 +151,12 @@ import {
   type UnknownResultReport,
 } from "./bot/tools";
 import { handoffForCall, storedJobAnswer, storedJobTask } from "./work/handoff";
+import {
+  isSwitchableWork,
+  workComputerId,
+  workSwitchNote,
+  workSwitchOptions,
+} from "./work/switch";
 import { ensureWorkSchema } from "./work/schema";
 import {
   dismissWorkStall,
@@ -172,6 +180,7 @@ import {
   extractAgentMetaFromMcpResult,
   resolveWorkExecutor,
   selectLimitFallback,
+  type RoutingMachineCapabilities,
 } from "./work/executor";
 import {
   DEFAULT_MAX_ACTIVE_WORKS,
@@ -9105,11 +9114,8 @@ export class BotDO extends DurableObject<Env> {
     }
   }
 
-  async #resolveExecutorForWork(
-    bot: BotRecord,
-    requestedExecutor: WorkExecutor,
-    source: "chat" | "schedule" | "owner",
-  ) {
+  /** The computers this bot may use now, with their agents. Empty when that can not be read. */
+  async #routingMachines(bot: BotRecord): Promise<RoutingMachineCapabilities[]> {
     const hub = this.#hub();
     const [allowedMachines, allMachineInfo] =
       bot.computerMode === "none"
@@ -9119,11 +9125,9 @@ export class BotDO extends DurableObject<Env> {
             hub.listMachineInfo().catch(() => []),
           ]);
     const infoById = new Map(allMachineInfo.map((info) => [info.id, info]));
-    const machineNamesById = new Map<string, string>();
-    const routingMachines = allowedMachines
+    return allowedMachines
       .filter((machine) => machine.state === "active")
       .map((machine) => {
-        machineNamesById.set(machine.id, machine.name);
         const info = infoById.get(machine.id);
         return {
           id: machine.id,
@@ -9134,6 +9138,15 @@ export class BotDO extends DurableObject<Env> {
           agentUsage: info?.agentUsage ?? [],
         };
       });
+  }
+
+  async #resolveExecutorForWork(
+    bot: BotRecord,
+    requestedExecutor: WorkExecutor,
+    source: "chat" | "schedule" | "owner",
+  ) {
+    const routingMachines = await this.#routingMachines(bot);
+    const machineNamesById = new Map(routingMachines.map(({ id, name }) => [id, name] as const));
     const lastUsedRows = this.ctx.storage.sql
       .exec<{ machine_id: string; agent_id: string; last_started_at: number }>(
         `SELECT machine_id, agent_id, MAX(started_at) AS last_started_at
@@ -10321,6 +10334,17 @@ export class BotDO extends DurableObject<Env> {
       }
     }
 
+    if (fresh.switched_from) {
+      const machine = fresh.target_machine_id
+        ? await this.#hub().getMachineInfo(fresh.target_machine_id).catch(() => null)
+        : null;
+      text += `\n\n${workSwitchNote({
+        from: fresh.switched_from,
+        to: fresh.executor as WorkExecutor,
+        computer: machine?.name ?? null,
+      })}`;
+    }
+
     const result = await this.#sendMessage(
       {
         botId: this.botId,
@@ -10765,7 +10789,7 @@ export class BotDO extends DurableObject<Env> {
 
   #enrichWorkV2(row: WorkRow): ApiWorkV2 {
     const work = rowToApiWorkV2(this.botId, row);
-    const switchedFrom = this.#switchedFromForWork(row.id, row.executor);
+    const switchedFrom = row.switched_from ?? this.#switchedFromForWork(row.id, row.executor);
     const stalled = workStall(this.ctx.storage.sql, row.id);
     return {
       ...work,
@@ -11268,6 +11292,90 @@ export class BotDO extends DurableObject<Env> {
     }
     await this.#ensureReady();
     return this.#controlWork(workId, action);
+  }
+
+  /** The owner's own API only: a bot must not move its own Work past a lock. */
+  async workSwitchOptions(
+    botId: string,
+    workId: string,
+  ): Promise<ApiWorkSwitchOptions | null> {
+    if (botId !== this.botId) return null;
+    await this.#ensureReady();
+    const row = this.#workRow(workId);
+    return row ? (await this.#switchTargets(row)).options : null;
+  }
+
+  async #switchTargets(row: WorkRow) {
+    const bot = await this.#hub().getBot(this.botId);
+    const computerId = workComputerId(this.ctx.storage.sql, row);
+    const machines = bot?.workEnabled ? await this.#routingMachines(bot) : [];
+    const machine = machines.find(({ id }) => id === computerId) ?? null;
+    return {
+      computerId,
+      options: workSwitchOptions(row.executor, computerId, machine, this.#now()),
+    };
+  }
+
+  /**
+   * Moves a paused or stopped Work to another agent on the same computer, and
+   * starts it. The next agent call gets the background of the earlier ones as
+   * usual. This gives no access: the new run and its calls are checked like any other.
+   */
+  async switchWorkAgent(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
+  ): Promise<ApiWorkControlResult | null> {
+    if (botId !== this.botId) return null;
+    await this.#ensureReady();
+    const found = this.#workRow(workId);
+    if (!found) return null;
+    const refuse = (error: string): ApiWorkControlResult => ({ ok: false, error });
+    return this.#withSessionLock(found.thread_session_id, async () => {
+      const { computerId, options } = await this.#switchTargets(found);
+      // Read after the wait: the owner may have resumed it meanwhile.
+      const row = this.#workRow(workId);
+      if (!row) return null;
+      if (!isSwitchableWork(row.state)) return refuse("Pause or stop this Work first.");
+      if (options.problem) return refuse(options.problem);
+      const target = options.agents.find((item) => item.agent === agent);
+      if (!target || target.blocked) {
+        return refuse(`That agent can't take over on ${options.computer} now.`);
+      }
+      // A paused run still holds its place in the old agent's turn.
+      this.#restartingWorks.add(workId);
+      try {
+        await this.#stopAndWaitForSession(row.thread_session_id);
+      } finally {
+        this.#restartingWorks.delete(workId);
+      }
+      if (!this.#workRow(workId)) return null;
+      let event: ApiEvent | null = null;
+      this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        sql.exec(
+          `UPDATE bot_work
+              SET state = 'queued', needs = NULL, current_run_id = NULL,
+                  finished_at = NULL, reported_at = NULL,
+                  executor = ?, executor_locked = 1, target_machine_id = ?, switched_from = ?
+            WHERE id = ?`,
+          agent,
+          computerId,
+          row.executor,
+          workId,
+        );
+        // The stopped run may not have read these.
+        sql.exec(
+          "UPDATE bot_work_messages SET submitted_run_id = NULL WHERE work_id = ? AND status = 'waiting'",
+          workId,
+        );
+        sql.exec("DELETE FROM bot_work_notes WHERE work_id = ?", workId);
+        event = this.#insertWorkV2Event(workId);
+      });
+      if (event) this.#publishEvent(event);
+      this.#scheduleWorkDispatch();
+      return { ok: true, work: this.#enrichWorkV2(this.#workRow(workId)!) };
+    });
   }
 
   /** The owner's own API only: a bot must not hide its own stuck Work. */

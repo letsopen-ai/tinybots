@@ -71,6 +71,9 @@ import type {
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
+  ApiWorkSwitchOptions,
+  ApiWorkSwitchRequest,
+  WorkLocalAgent,
   ApiWorkDismissRequest,
   ApiWorkDetailResponse,
   ApiWorkListResponse,
@@ -474,6 +477,15 @@ export interface LiveTransport {
     botId: string,
     workId: string,
     action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult>;
+  getWorkSwitchOptions?(
+    botId: string,
+    workId: string,
+  ): Promise<{ options: ApiWorkSwitchOptions }>;
+  switchWorkAgent?(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
   ): Promise<ApiWorkControlResult>;
   dismissWorkStall?(botId: string, workId: string, since: number): Promise<ApiWorkControlResult>;
   deleteWork?(botId: string, workId: string): Promise<{ deleted: boolean }>;
@@ -1383,6 +1395,26 @@ export class LiveClient implements LiveTransport {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/control`,
       { method: "POST", body: this.jsonBody({ action }) },
+    );
+  }
+
+  getWorkSwitchOptions(
+    botId: string,
+    workId: string,
+  ): Promise<{ options: ApiWorkSwitchOptions }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/switch`,
+    );
+  }
+
+  switchWorkAgent(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
+  ): Promise<ApiWorkControlResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/switch`,
+      { method: "POST", body: this.jsonBody({ agent } satisfies ApiWorkSwitchRequest) },
     );
   }
 

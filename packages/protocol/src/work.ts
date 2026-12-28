@@ -111,7 +111,7 @@ export interface ApiWorkV2 {
   whenDone: WorkWhenDone;
   executor: WorkExecutor;
   executorLocked: boolean;
-  /** Set when fallback switched away from a previous local agent (e.g. after a limit). */
+  /** The executor before the last switch, by the owner or after a limit. */
   switchedFrom?: string | null;
   /** Set when the Work has been stuck for too long, until the owner dismisses it. `since` is when that began. */
   stalled?: { reason: WorkStallReason; since: number };
@@ -178,6 +178,25 @@ export interface ApiWorkControlRequest {
 /** Hides one stalled notice. `since` names it, so a newer one stays. */
 export interface ApiWorkDismissRequest {
   since: number;
+}
+
+/** Who could take over a paused or stopped Work, on the computer that has its files. */
+export interface ApiWorkSwitchOptions {
+  /** That computer's name, if this bot may use it. */
+  computer: string | null;
+  agents: {
+    agent: WorkLocalAgent;
+    /** Why it can not take over now. */
+    blocked: "signed_out" | "not_installed" | "limit" | null;
+    /** When a used-up limit resets, if known. */
+    resetAt: number | null;
+  }[];
+  /** Why nobody can take over, in one sentence. */
+  problem: string | null;
+}
+
+export interface ApiWorkSwitchRequest {
+  agent: WorkLocalAgent;
 }
 
 export interface ApiWorkControlResult {

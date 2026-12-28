@@ -7,6 +7,8 @@ import type {
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
+  ApiWorkSwitchOptions,
+  WorkLocalAgent,
   ApiWorkDetailResponse,
   ApiWorkItem,
   WorkMessageMode,
@@ -505,6 +507,39 @@ export function createLiveDeck(deps: LiveDeckDeps) {
           ok: false,
           error: error instanceof Error ? error.message : "Could not update Work.",
         };
+      }
+    },
+
+    async loadWorkSwitchOptions(
+      botId: string,
+      workId: string,
+    ): Promise<ApiWorkSwitchOptions | string> {
+      if (!transport.getWorkSwitchOptions) return "Update the server to switch agents.";
+      try {
+        return (await transport.getWorkSwitchOptions(botId, workId)).options;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return "Signed out.";
+        return error instanceof Error ? error.message : "Could not read the agents.";
+      }
+    },
+
+    async switchWorkAgent(
+      botId: string,
+      workId: string,
+      agent: WorkLocalAgent,
+    ): Promise<ApiWorkControlResult> {
+      if (!transport.switchWorkAgent) {
+        return { ok: false, error: "Update the server to switch agents." };
+      }
+      try {
+        const result = await transport.switchWorkAgent(botId, workId, agent);
+        if (result.work) {
+          setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
+        }
+        return result;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return { ok: false, error: "Signed out." };
+        return { ok: false, error: error instanceof Error ? error.message : "Could not switch." };
       }
     },
 

@@ -19,6 +19,8 @@ import {
   type ApiUsageSettingsPatch,
   type ApiWorkControlAction,
   type ApiWorkControlResult,
+  type ApiWorkSwitchOptions,
+  type WorkLocalAgent,
   type ApiWorkDetailResponse,
   type ApiFormSubmitRequest,
   type ApiPasskeyNotice,
@@ -416,6 +418,14 @@ export interface AppActions {
     botId: string,
     workId: string,
     action: ApiWorkControlAction,
+  ): Promise<ApiWorkControlResult>;
+  /** Who could take over this Work on its computer, or an error text. */
+  loadWorkSwitchOptions(botId: string, workId: string): Promise<ApiWorkSwitchOptions | string>;
+  /** Moves a paused or stopped Work to another agent and starts it. */
+  switchWorkAgent(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
   ): Promise<ApiWorkControlResult>;
   /** Hides the stalled notice that began at `since`. The Work itself does not change. */
   dismissWorkStall(botId: string, workId: string, since: number): Promise<ApiWorkControlResult>;
@@ -2433,6 +2443,38 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         state: nextState as typeof existing.state,
         stalled: undefined,
         ...(nextState === "stopped" ? { finishedAt: now() } : {}),
+      };
+      setState((draft) => putWorkV2(deckFor(draft, botId), nextWork));
+      return Promise.resolve({ ok: true, work: nextWork });
+    },
+
+    loadWorkSwitchOptions(botId, workId) {
+      const work = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!work) return Promise.resolve("Work not found.");
+      const agents: ApiWorkSwitchOptions["agents"] = [
+        { agent: "codex", blocked: null, resetAt: null },
+        { agent: "claude", blocked: null, resetAt: null },
+        { agent: "antigravity", blocked: "signed_out", resetAt: null },
+        { agent: "opencode", blocked: "limit", resetAt: now() + 2 * 60 * 60_000 },
+      ];
+      return Promise.resolve({
+        computer: "MacBook Pro",
+        agents: agents.filter(({ agent }) => agent !== work.executor),
+        problem: null,
+      });
+    },
+
+    switchWorkAgent(botId, workId, agent) {
+      const existing = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!existing) return Promise.resolve({ ok: false, error: "Work not found." });
+      const nextWork = {
+        ...existing,
+        state: "queued" as const,
+        needs: null,
+        finishedAt: null,
+        executor: agent,
+        executorLocked: true,
+        switchedFrom: existing.executor,
       };
       setState((draft) => putWorkV2(deckFor(draft, botId), nextWork));
       return Promise.resolve({ ok: true, work: nextWork });

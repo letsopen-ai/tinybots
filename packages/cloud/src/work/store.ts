@@ -64,6 +64,8 @@ export interface WorkRow extends Record<string, SqlStorageValue> {
   routine_scheduled_for: number | null;
   routine_timezone: string | null;
   routine_prompt_author: string | null;
+  /** What the owner last switched it from. The executor is locked since then. */
+  switched_from: string | null;
 }
 
 export interface WorkMessageRow extends Record<string, SqlStorageValue> {

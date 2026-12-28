@@ -16,6 +16,8 @@ import type {
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
+  ApiWorkSwitchOptions,
+  WorkLocalAgent,
   ApiWorkDetailResponse,
   ApiWorkItem,
   ApiWorkJob,
@@ -2699,6 +2701,43 @@ export class FakeLiveServer implements LiveTransport {
       work.state = "stopped";
       work.finishedAt = Date.now();
     }
+    return { ok: true, work: structuredClone(work) };
+  }
+
+  switchOptions: ApiWorkSwitchOptions = {
+    computer: "Office Mac",
+    agents: [
+      { agent: "claude", blocked: null, resetAt: null },
+      { agent: "opencode", blocked: "signed_out", resetAt: null },
+    ],
+    problem: null,
+  };
+
+  async getWorkSwitchOptions(
+    botId: string,
+    workId: string,
+  ): Promise<{ options: ApiWorkSwitchOptions }> {
+    this.record("getWorkSwitchOptions", botId, workId);
+    this.requireAuth();
+    return { options: structuredClone(this.switchOptions) };
+  }
+
+  async switchWorkAgent(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
+  ): Promise<ApiWorkControlResult> {
+    this.record("switchWorkAgent", botId, workId, agent);
+    this.requireAuth();
+    const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
+    if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    Object.assign(work, {
+      state: "queued",
+      finishedAt: null,
+      switchedFrom: work.executor,
+      executor: agent,
+      executorLocked: true,
+    });
     return { ok: true, work: structuredClone(work) };
   }
 

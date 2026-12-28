@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 import { Icon } from "../Icon";
 import { Markdown } from "../Markdown";
 import { isOffline, useNow } from "./parts";
+import { SwitchAgent } from "./SwitchAgent";
 import {
   executorLabel,
   workDurationLabel,
@@ -47,6 +48,7 @@ export function WorkThreadDrawer({
   const [sendingMode, setSendingMode] = useState<WorkMessageMode | null>(null);
   const [controlBusy, setControlBusy] = useState<ApiWorkControlAction | "delete" | null>(null);
   const [feedback, setFeedback] = useState<GuidanceFeedback | null>(null);
+  const [switching, setSwitching] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const deck = state.decks?.[botId];
@@ -94,6 +96,7 @@ export function WorkThreadDrawer({
   const needsInbox = workNeedsInbox(work);
   const stall = work.stalled ? workStallText(work.stalled, now) : null;
   const canResume = work.state === "paused" || work.stalled?.reason === "no_run";
+  const canSwitch = work.state === "paused" || work.state === "stopped";
   const duration = stall ? null : workDurationLabel(work, now);
   const switchedFrom =
     work.switchedFrom ??
@@ -216,6 +219,20 @@ export function WorkThreadDrawer({
               Delete
             </button>
           )}
+          {canSwitch ? (
+            <button
+              type="button"
+              className="pill small"
+              aria-expanded={switching}
+              disabled={offline || controlBusy !== null}
+              onClick={() => {
+                setFeedback(null);
+                setSwitching(!switching);
+              }}
+            >
+              Switch agent
+            </button>
+          ) : null}
           {work.originSessionId ? (
             <button
               type="button"
@@ -230,6 +247,18 @@ export function WorkThreadDrawer({
           ) : null}
         </div>
       </div>
+
+      {canSwitch && switching ? (
+        <SwitchAgent
+          work={work}
+          now={now}
+          onClose={() => setSwitching(false)}
+          onDone={(text) => {
+            setSwitching(false);
+            setFeedback({ kind: "info", text });
+          }}
+        />
+      ) : null}
 
       <div className="wkBrief">
         <small>Brief</small>
