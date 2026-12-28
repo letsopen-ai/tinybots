@@ -11,6 +11,7 @@ import {
   type ApiSecretWarning,
   type ApiSendMode,
   type ApiSendToWorkResult,
+  type ApiMemoryBatch,
   type ApiSoulHistory,
   type ApiSoulVersion,
   type ApiUnknownDecision,
@@ -31,6 +32,7 @@ import {
   deckFor,
   markForgotten,
   markSoulUndone,
+  markMemoryBatchUndone,
   pauseClock,
   putLearned,
   putRoutine,
@@ -46,6 +48,7 @@ import {
   addWorkDemo,
   createDemoDecks,
   demoWorkItem,
+  demoMemoryBatch,
 } from "./demo-deck";
 import type { InboxCallDetails, UnknownAnswer } from "./live-deck";
 import { createLiveStore } from "./live-store";
@@ -389,6 +392,10 @@ export interface AppActions {
   inboxCallDetails(botId: string, itemId: string): Promise<InboxCallDetails>;
   /** Puts back the exact soul from before a learned change. */
   undoSoulChange(botId: string, changeId: string): Promise<string | null>;
+  /** One batch of memory changes with old and new texts, or an error text. */
+  loadMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatch | string>;
+  /** Undoes a batch. Resolves to how many changes stayed, or an error text. */
+  undoMemoryBatch(botId: string, batchId: string): Promise<number | string>;
   /** One page of the soul's history, newest first. Null when it could not be read. */
   loadSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory | null>;
   /** Puts an older soul back as a new version. Resolves to an error text or null. */
@@ -2318,6 +2325,25 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         markSoulUndone(draft, changeId);
       });
       return Promise.resolve(null);
+    },
+
+    loadMemoryBatch(_botId, batchId) {
+      return Promise.resolve(demoMemoryBatch(state, batchId) ?? "These details are gone.");
+    },
+
+    undoMemoryBatch(_botId, batchId) {
+      const batch = demoMemoryBatch(state, batchId);
+      if (!batch) return Promise.resolve("These details are gone.");
+      setState((draft) => {
+        for (const { memory, previous } of batch.changes) {
+          for (const item of draft.memories) {
+            if (item.id === memory?.id) item.deleted = true;
+            if (item.id === previous?.id) item.deleted = false;
+          }
+        }
+        markMemoryBatchUndone(draft, batchId);
+      });
+      return Promise.resolve(0);
     },
 
     loadSoulVersions(botId) {

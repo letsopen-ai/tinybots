@@ -9,6 +9,7 @@ import {
   type ApiMemory,
   type ApiOutputItem,
   type ApiRoutine,
+  type ApiMemoryBatchReceipt,
   type ApiSoulReceipt,
   type ApiWorkItem,
   type ApiWorkJob,
@@ -95,6 +96,26 @@ export function markSoulUndone(draft: AppState, changeId: string): void {
     for (const receipt of session.soulReceipts ?? []) {
       if (receipt.changeId === changeId) receipt.undone = true;
     }
+  }
+}
+
+/** Adds or updates one batch of memory changes in a chat. An undone one stays undone. */
+export function putMemoryBatch(session: Session, receipt: ApiMemoryBatchReceipt): void {
+  const batches = (session.memoryBatches ??= []);
+  const index = batches.findIndex((item) => item.batchId === receipt.batchId);
+  if (index === -1) batches.push(receipt);
+  else batches[index] = { ...receipt, undone: receipt.undone || batches[index]!.undone };
+}
+
+/** Marks a batch undone in every chat, and takes it off the Learned list. */
+export function markMemoryBatchUndone(draft: AppState, batchId: string): void {
+  for (const session of draft.sessions) {
+    for (const receipt of session.memoryBatches ?? []) {
+      if (receipt.batchId === batchId) receipt.undone = true;
+    }
+  }
+  for (const deck of Object.values(draft.decks ?? {})) {
+    deck.learned = deck.learned.filter((item) => item.type !== "batch" || item.id !== batchId);
   }
 }
 

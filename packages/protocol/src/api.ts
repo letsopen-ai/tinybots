@@ -10,7 +10,7 @@ import type { ReplyBlock } from "./reply";
 import type { FormValues } from "./ui/form";
 import type { ApiApproval } from "./connectors";
 import type { ApiSecretRequest, ApiSecretResolution } from "./secrets";
-import type { ApiMemoryReceipt } from "./memory";
+import type { ApiMemoryBatchReceipt, ApiMemoryReceipt } from "./memory";
 import type { ApiModelConnectionsCapabilities } from "./model-catalog";
 import type { ApiRoutine, ApiRoutineAction } from "./routines";
 import type { ApiMachine, ApiScreenLeaseHolder } from "./machines";
@@ -273,6 +273,8 @@ export interface ApiHistory {
   memoryReceipts: ApiMemoryReceipt[];
   /** Changes the bot made to its own soul in this chat, oldest first. */
   soulReceipts?: ApiSoulReceipt[];
+  /** Batches of memory changes that came from this chat, oldest first. */
+  memoryBatches?: ApiMemoryBatchReceipt[];
   /** Trusted connector approvals for this session, surviving reloads. */
   approvals?: ApiApproval[];
   /** Trusted secret requests for this session, surviving reloads. */
@@ -480,6 +482,7 @@ export const API_EVENT_TYPES = [
   "work.changed",
   "work.removed",
   "soul.changed",
+  "memory.tidied",
 ] as const;
 export type ApiEventType = (typeof API_EVENT_TYPES)[number];
 
@@ -660,6 +663,16 @@ export type ApiEvent =
       soul: string;
       /** `ApiBot.soulVersion` after this event; an older one must not replace a newer soul. */
       soulVersion: number;
+    })
+  | (ApiEventBase & {
+      /** The bot tidied its own memory while the owner was away, or the owner undid that. */
+      type: "memory.tidied";
+      action: "applied" | "undone";
+      batchId: string;
+      /** The chats it came from. Each shows one line. */
+      sessionIds: string[];
+      /** From `memoryBatchText`. */
+      text: string;
     });
 
 /** Body for `POST /api/bots/:botId/sessions/:sessionId/messages`. */

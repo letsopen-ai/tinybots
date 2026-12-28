@@ -62,6 +62,8 @@ import type {
   ApiInboxPage,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiMemoryBatch,
+  ApiMemoryBatchUndo,
   ApiSoulHistory,
   ApiOutputsResponse,
   ApiResolveUnknownResult,
@@ -458,6 +460,8 @@ export interface LiveTransport {
     changeId: string,
   ): Promise<{ change: ApiLearnedSoul; soul: string; soulVersion: number }>;
   listSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory>;
+  getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }>;
+  undoMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatchUndo>;
   restoreSoul(botId: string, version: number, soulVersion: number): Promise<{ bot: ApiBot }>;
   listWorks?(botId: string): Promise<ApiWorkListResponse>;
   getWorkDetail?(botId: string, workId: string): Promise<ApiWorkDetailResponse>;
@@ -1321,6 +1325,19 @@ export class LiveClient implements LiveTransport {
   ): Promise<{ change: ApiLearnedSoul; soul: string; soulVersion: number }> {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/soul-changes/${encodeURIComponent(changeId)}/undo`,
+      { method: "POST" },
+    );
+  }
+
+  getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/memory-batches/${encodeURIComponent(batchId)}`,
+    );
+  }
+
+  undoMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatchUndo> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/memory-batches/${encodeURIComponent(batchId)}/undo`,
       { method: "POST" },
     );
   }

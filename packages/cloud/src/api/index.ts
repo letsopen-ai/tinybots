@@ -17,6 +17,7 @@ import {
   type ApiOutputItem,
   type ApiQueuedMessage,
   type ApiRun,
+  type ApiMemoryEvidence,
   type ApiSendMessageResult,
   type ApiSendMode,
   type ApiSendRequest,
@@ -36,6 +37,7 @@ import type { Env } from "../env";
 import { getHub } from "../auth/session";
 import type {
   BotRecord,
+  MemoryBatchRecord,
   MemoryRecord,
   ModelConnectionKind,
   RoutineRecord,
@@ -112,6 +114,8 @@ interface ShownImageBytes {
 }
 
 interface BotRpc {
+  ownerQuotes(botId: string, cited: readonly ApiMemoryEvidence[]): Promise<(string | null)[]>;
+  recordMemoryUndo(botId: string, batch: MemoryBatchRecord): Promise<void>;
   getActiveRun(botId: string): Promise<ApiRun | null>;
   getActiveRuns(botId: string): Promise<ApiRun[]>;
   setSessionPresence(
@@ -1237,7 +1241,7 @@ export async function handleApi(
       return json(errorBody("method_not_allowed", "method not allowed"), 405);
     }
 
-    // /api/bots/:botId/memory-batches[/:batchId/undo]
+    // /api/bots/:botId/memory-batches[/:batchId[/undo]]
     if (parts[1] === "bots" && parts[3] === "memory-batches") {
       const botId = parts[2]!;
       await getBotOrThrow(hub, botId);
@@ -1248,11 +1252,23 @@ export async function handleApi(
         const batches = await hub.listMemoryBatches(botId);
         return json({ batches: batches.map(toApiMemoryBatch) });
       }
+      if (parts.length === 5) {
+        if (method !== "GET") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const batch = toApiMemoryBatch(await hub.getMemoryBatch(botId, parts[4]!));
+        const cited = batch.changes.flatMap((change) => change.evidence);
+        const quotes = await botStub(env, botId).ownerQuotes(botId, cited);
+        cited.forEach((evidence, index) => (evidence.quote = quotes[index] ?? null));
+        return json({ batch });
+      }
       if (parts.length === 6 && parts[5] === "undo") {
         if (method !== "POST") {
           return json(errorBody("method_not_allowed", "method not allowed"), 405);
         }
         const { batch, kept } = await hub.undoMemoryBatch(botId, parts[4]!);
+        // Other open pages learn it from this event; the memories are already back.
+        await botStub(env, botId).recordMemoryUndo(botId, batch).catch(() => undefined);
         return json({ batch: toApiMemoryBatch(batch), kept } satisfies ApiMemoryBatchUndo);
       }
     }

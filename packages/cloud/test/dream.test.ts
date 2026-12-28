@@ -440,6 +440,7 @@ describe("a whole dream", () => {
     expect(batch!.changes[0]).toEqual({
       action: "added", memory: expect.objectContaining({ text: "Lives in Oslo" }), previous: null,
       evidence: [{ sessionId: s.ids.main, messageId: id, start: 7, end: 20 }],
+      current: true,
     });
     // Only adding does not rebuild a prompt.
     expect(await s.hub.getMemoryEpoch(s.botId)).toBe(epoch);

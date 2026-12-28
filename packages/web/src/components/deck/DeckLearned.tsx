@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import type { ApiLearnedItem } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot } from "@/lib/api";
 import { selectDeckRead, selectLearned, serverNow } from "@/lib/deck";
 import { agoLabel } from "@/lib/when";
 import { Icon } from "../Icon";
+import { keptText, MemoryChanges } from "../MemoryBatch";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
 
 const ROWS = 3;
@@ -19,7 +20,10 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
   /** Forgotten or undone here. They keep their place, and memories can come back. */
   const [gone, setGone] = useState<ApiLearnedItem[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [problem, setProblem] = useState<{ id: string; text: string } | null>(null);
+  const [problem, setProblem] = useState<{ id: string; text: string; ok?: true } | null>(null);
+
+  /** The batch whose changes are shown. */
+  const [openId, setOpenId] = useState<string | null>(null);
 
   const here = new Set(learned.items.map((item) => item.id));
   const rows = [
@@ -61,6 +65,23 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
     focusNext("heading");
   }
 
+  async function undoBatch(item: ApiLearnedItem): Promise<void> {
+    setBusyId(item.id);
+    setProblem(null);
+    const result = await store.undoMemoryBatch(bot.id, item.id);
+    setBusyId(null);
+    if (typeof result === "string") {
+      setProblem({ id: item.id, text: result });
+      return;
+    }
+    const kept = keptText(result);
+    if (kept) setProblem({ id: item.id, text: kept, ok: true });
+    setOpenId(null);
+    markGone(item);
+    announce([`Undone: ${item.text}.`, kept].filter(Boolean).join(" "));
+    focusNext("heading");
+  }
+
   return (
     <DeckSectionBox
       icon="learned"
@@ -86,29 +107,54 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
           {shown.map(({ item, isGone }) => {
             const body = (
               <>
-                <b>{isGone ? (item.type === "soul" ? "Undone" : "Forgotten") : item.text}</b>
+                <b>
+                  {isGone
+                    ? item.type === "memory"
+                      ? "Forgotten"
+                      : "Undone"
+                    : item.type === "batch"
+                      ? "Memory updated"
+                      : item.text}
+                </b>
                 <small>
                   {isGone ? (
                     <s>{item.text}</s>
                   ) : (
                     <>
                       {item.type === "soul" ? <span className="dkTag">Soul</span> : null}
-                      {[agoLabel(item.at, serverNow(state, now)), item.sessionTitle]
+                      {[
+                        item.type === "batch" ? item.text : null,
+                        agoLabel(item.at, serverNow(state, now)),
+                        item.sessionTitle,
+                      ]
                         .filter(Boolean)
                         .join(" · ")}
                     </>
                   )}
                 </small>
                 {problem?.id === item.id ? (
-                  <small className="dkError" role="alert">
+                  <small
+                    className={problem.ok ? undefined : "dkError"}
+                    role={problem.ok ? undefined : "alert"}
+                  >
                     {problem.text}
                   </small>
                 ) : null}
               </>
             );
-            return (
-              <div className={isGone ? "dkRow isGone" : "dkRow"} key={item.id} data-learned-id={item.id}>
-                {!isGone && item.sessionId ? (
+            const isOpen = !isGone && openId === item.id;
+            const row = (
+              <div className={isGone ? "dkRow isGone" : "dkRow"} data-learned-id={item.id}>
+                {!isGone && item.type === "batch" ? (
+                  <button
+                    type="button"
+                    className="grow dkOpen"
+                    aria-expanded={isOpen}
+                    onClick={() => setOpenId(isOpen ? null : item.id)}
+                  >
+                    {body}
+                  </button>
+                ) : !isGone && item.sessionId ? (
                   <button
                     type="button"
                     className="grow dkOpen"
@@ -144,6 +190,18 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
                       <Icon name="x" size={16} />
                     </button>
                   )
+                ) : item.type === "batch" ? (
+                  isGone ? null : (
+                    <button
+                      type="button"
+                      className="pill"
+                      aria-label={`Undo the memory change: ${item.text}`}
+                      disabled={offline || busyId === item.id}
+                      onClick={() => void undoBatch(item)}
+                    >
+                      Undo
+                    </button>
+                  )
                 ) : !isGone && item.canUndo ? (
                   <button
                     type="button"
@@ -156,6 +214,12 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
                   </button>
                 ) : null}
               </div>
+            );
+            return (
+              <Fragment key={item.id}>
+                {row}
+                {isOpen ? <MemoryChanges botId={bot.id} batchId={item.id} /> : null}
+              </Fragment>
             );
           })}
         </div>

@@ -1962,6 +1962,10 @@ export class HubDO extends DurableObject<Env> {
     return this.store.listMemoryBatches(botId);
   }
 
+  async getMemoryBatch(botId: string, batchId: string): Promise<MemoryBatchRecord> {
+    return this.store.getMemoryBatch(botId, batchId);
+  }
+
   async undoMemoryBatch(
     botId: string,
     batchId: string,

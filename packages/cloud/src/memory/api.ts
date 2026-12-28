@@ -25,7 +25,7 @@ export function toApiMemoryBatch(batch: MemoryBatchRecord): ApiMemoryBatch {
     messageCount: batch.messageCount,
     createdAt: batch.createdAt,
     undoneAt: batch.undoneAt,
-    changes: batch.changes.map(({ action, memory, previous, evidence }) => ({
+    changes: batch.changes.map(({ action, memory, previous, evidence, current }) => ({
       action,
       memory: memory && toApiMemory(memory),
       previous: previous && toApiMemory(previous),
@@ -35,6 +35,7 @@ export function toApiMemoryBatch(batch: MemoryBatchRecord): ApiMemoryBatch {
         start,
         end,
       })),
+      current,
     })),
   };
 }

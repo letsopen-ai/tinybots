@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
+  MEMORY_RETENTION_MS,
   type ApiSoulHistory,
   type ApiSoulVersion,
   type SoulAuthor,
@@ -199,7 +200,7 @@ export function isReservedSettingKey(key: string): boolean {
 export const MACHINE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,15}$/;
 export const MAX_MEMORY_TEXT_CHARS = 300;
 export const MAX_MEMORIES_PER_SCOPE = 200;
-export const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export { MEMORY_RETENTION_MS };
 export const MEMORY_SUPPRESSED_MESSAGE =
   "The owner had this forgotten. If their latest chat message asks you to remember it again, call memory_save again with owner_request set to their exact words. Otherwise leave it forgotten.";
 const MEMORY_SUPPRESSION_KEY_SETTING = "__memory_suppression_key";
@@ -1231,6 +1232,8 @@ export interface MemoryBatchChange {
   memory: MemoryRecord | null;
   previous: MemoryRecord | null;
   evidence: DreamEvidence[];
+  /** Nothing touched these memories since, so Undo can put this change back. */
+  current: boolean;
 }
 
 export interface MemoryBatchRecord {
@@ -5845,12 +5848,23 @@ export class HubStore {
         row.id,
       )
       .toArray()
-      .map((op): MemoryBatchChange => ({
-        action: op.memory_id === null ? "removed" : op.previous_id === null ? "added" : "updated",
-        memory: op.memory_id === null ? null : this.getMemory(op.memory_id),
-        previous: op.previous_id === null ? null : this.getMemory(op.previous_id),
-        evidence: JSON.parse(op.evidence_json) as DreamEvidence[],
-      }));
+      .map((op): MemoryBatchChange => {
+        const memory = op.memory_id === null ? null : this.getMemory(op.memory_id);
+        const previous = op.previous_id === null ? null : this.getMemory(op.previous_id);
+        return {
+          action: op.memory_id === null ? "removed" : op.previous_id === null ? "added" : "updated",
+          memory,
+          previous,
+          evidence: JSON.parse(op.evidence_json) as DreamEvidence[],
+          current:
+            row.undone_at === null &&
+            (op.memory_id === null ||
+              (memory !== null &&
+                memory.deletedAt === null &&
+                memory.updatedAt === row.created_at)) &&
+            (op.previous_id === null || previous?.deletedAt === row.created_at),
+        };
+      });
     return {
       id: row.id,
       botId: row.bot_id,
@@ -5864,7 +5878,7 @@ export class HubStore {
     };
   }
 
-  private getMemoryBatch(botId: string, batchId: string): MemoryBatchRecord {
+  getMemoryBatch(botId: string, batchId: string): MemoryBatchRecord {
     const row = this.sql
       .exec<MemoryBatchRow>(
         "SELECT * FROM memory_batches WHERE id = ? AND bot_id = ?",
@@ -5876,6 +5890,24 @@ export class HubStore {
       throw new HubError("memory_not_found", `memory batch ${batchId} does not exist`);
     }
     return this.memoryBatch(row);
+  }
+
+  /** One page of batches that were not undone, newest first. */
+  pageMemoryBatches(botId: string, before: DreamCursor, limit: number): MemoryBatchRecord[] {
+    return this.sql
+      .exec<MemoryBatchRow>(
+        `SELECT * FROM memory_batches
+          WHERE bot_id = ? AND undone_at IS NULL
+            AND (created_at < ? OR (created_at = ? AND id < ?))
+          ORDER BY created_at DESC, id DESC LIMIT ?`,
+        botId,
+        before.at,
+        before.at,
+        before.id,
+        limit,
+      )
+      .toArray()
+      .map((row) => this.memoryBatch(row));
   }
 
   listMemoryBatches(botId: string): MemoryBatchRecord[] {
@@ -5899,14 +5931,8 @@ export class HubStore {
       if (batch.undoneAt !== null) return { batch, kept: batch.undoKept };
       const at = this.now();
       let kept = 0;
-      for (const { action, memory, previous } of [...batch.changes].reverse()) {
-        const untouched =
-          (action === "removed" ||
-            (memory !== null &&
-              memory.deletedAt === null &&
-              memory.updatedAt === batch.createdAt)) &&
-          (action === "added" || (previous !== null && previous.deletedAt === batch.createdAt));
-        if (!untouched || !this.undoDreamChange(memory, previous, batch.createdAt, at)) kept += 1;
+      for (const { current, memory, previous } of [...batch.changes].reverse()) {
+        if (!current || !this.undoDreamChange(memory, previous, batch.createdAt, at)) kept += 1;
       }
       this.raiseMemoryEpoch(`bot:${botId}`);
       this.sql.exec(

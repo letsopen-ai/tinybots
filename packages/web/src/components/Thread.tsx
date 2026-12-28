@@ -23,6 +23,7 @@ import { BotActor } from "./BotActor";
 import { StateMascot } from "./BotBits";
 import { Icon } from "./Icon";
 import { ApprovalCard } from "./ApprovalCard";
+import { MemoryNotice } from "./MemoryBatch";
 import { SoulNotice } from "./SoulNotice";
 import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
@@ -422,12 +423,19 @@ export function Thread() {
       receipt,
     };
   });
+  const batchEntries = (session.memoryBatches ?? []).map((receipt, index) => ({
+    kind: "memory" as const,
+    at: receipt.at,
+    tie: session.messages.length + 0.5 + index * 0.001,
+    receipt,
+  }));
   const orderedEntries = [
     ...messageEntries,
     ...approvalEntries,
     ...secretEntries,
     ...workEntries,
     ...soulEntries,
+    ...batchEntries,
   ].sort((a, b) => a.at - b.at || a.tie - b.tie);
 
   const sampleLabel = bot.delegateToCodex
@@ -489,6 +497,7 @@ export function Thread() {
     (session.secretRequests?.length ?? 0) === 0 &&
     workEntries.length === 0 &&
     soulEntries.length === 0 &&
+    batchEntries.length === 0 &&
     (session.queuedMessages?.length ?? 0) === 0 &&
     (session.liveImages?.length ?? 0) === 0 &&
     !session.streamText &&
@@ -577,6 +586,13 @@ export function Thread() {
             return (
               <div className="entry soulNoticeEntry" key={`soul-${entry.receipt.changeId}`}>
                 <SoulNotice bot={bot} receipt={entry.receipt} />
+              </div>
+            );
+          }
+          if (entry.kind === "memory") {
+            return (
+              <div className="entry soulNoticeEntry" key={`memory-${entry.receipt.batchId}`}>
+                <MemoryNotice bot={bot} receipt={entry.receipt} />
               </div>
             );
           }

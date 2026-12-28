@@ -9,6 +9,7 @@ import type {
   ApiPasskeyStep,
   ApiSecretList,
   ApiSecretRequest,
+  ApiMemoryBatchReceipt,
   ApiSoulReceipt,
   ApiBlocked,
   ApiConnection,
@@ -202,6 +203,8 @@ export interface Session {
   memoryReceipts: MemoryReceipt[];
   /** Changes the bot made to its own soul in this chat. */
   soulReceipts?: ApiSoulReceipt[];
+  /** Memory changes the bot made from this chat while the owner was away. */
+  memoryBatches?: ApiMemoryBatchReceipt[];
   taskReceipts: TaskReceipt[];
   approvals?: ApiApproval[];
   /** Trusted secret requests from the Hub. Cards are drawn only from these. */
