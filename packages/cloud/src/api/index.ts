@@ -377,6 +377,9 @@ function stringField(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string");
+
 function numberField(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
@@ -871,6 +874,9 @@ export async function handleApi(
         if (Object.hasOwn(body, "computerMode") && !isComputerMode(body.computerMode)) {
           return json(errorBody("invalid_setting", "computerMode must be 'auto' or 'none'"), 400);
         }
+        if (Object.hasOwn(body, "soulLocks") && !isStringArray(body.soulLocks)) {
+          return json(errorBody("invalid_setting", "soulLocks must be a list of titles"), 400);
+        }
         const updated = await hub.updateBot(botId, {
           name: stringField(body.name),
           themeColor,
@@ -878,6 +884,7 @@ export async function handleApi(
           ...(typeof body.personality === "string" ? { personality: body.personality } : {}),
           ...(typeof body.soul === "string" ? { soul: body.soul } : {}),
           ...(typeof body.soulVersion === "number" ? { baseSoulVersion: body.soulVersion } : {}),
+          ...(isStringArray(body.soulLocks) ? { soulLocks: body.soulLocks } : {}),
           modelConnectionId:
             body.modelConnectionId === null
               ? null
@@ -1045,7 +1052,7 @@ export async function handleApi(
       return json(errorBody("method_not_allowed", "method not allowed"), 405);
     }
 
-    // /api/bots/:botId/{work,inbox,learned,soul-changes}
+    // /api/bots/:botId/{work,inbox,learned,soul-changes,soul-versions}
     if (parts[1] === "bots" && parts.length >= 4) {
       const deckResponse = await handleDeckApi(request, env, hub, parts);
       if (deckResponse) return deckResponse;

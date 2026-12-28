@@ -3,5 +3,5 @@ export {
   DEFAULT_BOT_PERSONALITY,
   MAX_BOT_PERSONALITY_CHARS,
   MAX_BOT_SOUL_CHARS,
-  defaultBotSoul,
+  DEFAULT_BOT_SOUL,
 } from "@tinybots/protocol";

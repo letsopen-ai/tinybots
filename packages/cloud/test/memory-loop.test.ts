@@ -7,6 +7,7 @@ import {
 } from "cloudflare:test";
 import { createExecutionContext } from "cloudflare:test";
 import type { ApiEvent, ApiHistory, ApiMemory, ApiMemoryReceipt } from "@tinybots/protocol";
+import { DEFAULT_BOT_SOUL } from "@tinybots/protocol";
 import type { BotDO } from "../src/bot-do";
 import { handleApi } from "../src/api/index";
 import { setModelFetchForTests } from "../src/models/connections";
@@ -1038,7 +1039,7 @@ describe("per-bot soul and memory isolation", () => {
     const stub = hubStub("hub-soul-limits");
     const created = await stub.createBot({ id: "bot_soul_default", name: "Nova" });
     expect(created.personality).toBe("Warm, curious and concise.");
-    expect(created.soul).toContain("You are Nova, a helpful personal assistant.");
+    expect(created.soul).toBe(DEFAULT_BOT_SOUL);
     await expectHubError(
       stub,
       (hub) => hub.updateBot("bot_soul_default", { soul: "x".repeat(4001) }),
@@ -1050,7 +1051,7 @@ describe("per-bot soul and memory isolation", () => {
       /bot personality must/,
     );
     const renamed = await stub.updateBot("bot_soul_default", { name: "Nova Prime" });
-    expect(renamed.soul).toContain("You are Nova Prime, a helpful personal assistant.");
+    expect(renamed).toMatchObject({ soul: DEFAULT_BOT_SOUL, soulVersion: 1 });
   });
 });
 

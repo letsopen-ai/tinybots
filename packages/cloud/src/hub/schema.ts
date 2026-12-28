@@ -1,4 +1,4 @@
-import type { Platform } from "@tinybots/protocol";
+import { soulSections, type Platform } from "@tinybots/protocol";
 
 /**
  * Versioned SQLite schema for the singleton Hub Durable Object.
@@ -55,6 +55,7 @@ export const SCHEMA_TABLES = [
   "credential_events",
   "unknown_results",
   "soul_changes",
+  "soul_versions",
   "screen_lease_fences",
   "screen_leases",
   "screen_lease_queue",
@@ -66,6 +67,23 @@ export const SCHEMA_TABLES = [
   "step_ended_runs",
   "schema_migrations",
 ] as const;
+
+/** The default soul up to v34, and the one v35 moves it to. Frozen: never edit these. */
+function soulBeforeV35(name: string): string {
+  return [
+    `You are ${name.trim() || "this bot"}, a helpful personal assistant.`,
+    "Be direct and kind. Answer concisely unless the task needs detail.",
+    "Use the tools you are given when they genuinely help, and say what you actually did.",
+    "Never claim to have run a tool or completed an action that you did not.",
+    "If a task needs a computer, use a machine from the list; do not silently switch machines.",
+    "Interactive reply blocks are presentational only: never create approval, pause, stop, receipt, or undo controls.",
+  ].join("\n");
+}
+const SOUL_V35 = `## Purpose
+Help with whatever comes up, from small questions to longer tasks.
+
+## Voice
+Direct and kind. Short by default, with more detail when the task needs it.`;
 
 export type SchemaTable = (typeof SCHEMA_TABLES)[number];
 
@@ -1743,6 +1761,60 @@ export function initializeSchema(
           ON due_intents (due_at) WHERE parked_at IS NULL;
       `);
       recordMigration(34, "due_intents");
+    });
+  }
+
+  // v35: soul history and locked sections. The old default repeated the app's
+  // fixed rules, so bots that never changed it move to the new one. Any other
+  // soul may hold the owner's words: it stays byte for byte, with every section
+  // locked against the bot.
+  if (!applied.has(35)) {
+    transaction(() => {
+      sql.exec(`
+        ALTER TABLE bots ADD COLUMN soul_locks TEXT NOT NULL DEFAULT '[]';
+        CREATE TABLE IF NOT EXISTS soul_versions (
+          bot_id        TEXT NOT NULL,
+          version       INTEGER NOT NULL,
+          soul          TEXT NOT NULL,
+          locks_json    TEXT NOT NULL,
+          author        TEXT,
+          restored_from INTEGER,
+          change_id     TEXT,
+          created_at    INTEGER NOT NULL,
+          PRIMARY KEY (bot_id, version)
+        );
+      `);
+      const now = Date.now();
+      const bots = sql
+        .exec<{ id: string; name: string; soul: string; soul_version: number }>(
+          "SELECT id, name, soul, soul_version FROM bots",
+        )
+        .toArray();
+      for (const bot of bots) {
+        const plain = bot.soul === "" || bot.soul === soulBeforeV35(bot.name);
+        const locks = plain ? "[]" : JSON.stringify([...new Set(soulSections(bot.soul).map((section) => section.title))]);
+        const record = (version: number, soul: string, author: string | null) =>
+          sql.exec(
+            `INSERT INTO soul_versions (bot_id, version, soul, locks_json, author, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            bot.id,
+            version,
+            soul,
+            locks,
+            author,
+            now,
+          );
+        if (bot.soul !== "") record(bot.soul_version, bot.soul, null);
+        if (plain) record(bot.soul_version + 1, SOUL_V35, "app");
+        sql.exec(
+          "UPDATE bots SET soul = ?, soul_version = ?, soul_locks = ? WHERE id = ?",
+          plain ? SOUL_V35 : bot.soul,
+          bot.soul_version + (plain ? 1 : 0),
+          locks,
+          bot.id,
+        );
+      }
+      recordMigration(35, "soul_versions");
     });
   }
 

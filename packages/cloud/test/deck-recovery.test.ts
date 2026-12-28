@@ -446,6 +446,7 @@ describe("soul versions", () => {
       callId: "c",
       soul,
       baseHash: soulHash(original),
+      baseVersion: 1,
     });
     expect(applied.ok).toBe(true);
     const propose: Turn = { kind: "toolCall", name: "soul_propose", args: { soul }, id: "c" };
@@ -467,6 +468,7 @@ describe("soul versions", () => {
       callId: "c",
       soul: "Learned.",
       baseHash: soulHash(soul),
+      baseVersion: soulVersion,
     });
     const refused = await patch({ soul: "Mine.", soulVersion });
     expect(refused.status).toBe(409);

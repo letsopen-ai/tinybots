@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  type ApiSoulHistory,
   MACHINE_ONLINE_WINDOW_MS,
   isNodeToHubFrame,
   parseFrameJson,
@@ -1148,6 +1149,14 @@ export class HubDO extends DurableObject<Env> {
     input: Parameters<DeckStore["applySoulChange"]>[0],
   ): Promise<ReturnType<DeckStore["applySoulChange"]>> {
     return this.deck.applySoulChange(input);
+  }
+
+  async listSoulVersions(botId: string, before: number | null): Promise<ApiSoulHistory> {
+    return this.store.listSoulVersions(botId, before);
+  }
+
+  async restoreSoul(botId: string, version: number, baseVersion: number): Promise<BotRecord | null> {
+    return this.store.restoreSoul(botId, version, baseVersion);
   }
 
   async undoSoulChange(

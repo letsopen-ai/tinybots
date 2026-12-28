@@ -101,6 +101,8 @@ export interface ApiBot {
   soul: string;
   /** Goes up with every change of `soul`. Absent from an older Worker. */
   soulVersion?: number;
+  /** Titles of soul sections the bot may not change ("" is the text before the first heading). */
+  soulLocks?: string[];
   modelConnectionId: string | null;
   modelId: string | null;
   autoMemory: boolean;

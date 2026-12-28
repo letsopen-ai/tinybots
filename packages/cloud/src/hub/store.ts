@@ -1,5 +1,8 @@
 import { createHmac, randomBytes } from "node:crypto";
 import {
+  type ApiSoulHistory,
+  type ApiSoulVersion,
+  type SoulAuthor,
   AGENT_USAGE_IDS,
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
@@ -62,8 +65,9 @@ import {
   DEFAULT_BOT_PERSONALITY,
   MAX_BOT_PERSONALITY_CHARS,
   MAX_BOT_SOUL_CHARS,
-  defaultBotSoul,
+  DEFAULT_BOT_SOUL,
 } from "../bot/soul";
+import { keptLocks, locksAfterOwnerEdit } from "../deck/soul";
 import { connectorHostOnly } from "../connectors/address";
 import {
   describeNextRun,
@@ -273,6 +277,8 @@ export interface BotRecord {
   soul: string;
   /** Goes up with every change of `soul`. */
   soulVersion: number;
+  /** Titles of soul sections only the owner may change. */
+  soulLocks: string[];
   modelConnectionId: string | null;
   modelId: string | null;
   autoMemory: boolean;
@@ -806,6 +812,7 @@ type BotRow = {
   personality: string;
   soul: string;
   soul_version: number;
+  soul_locks: string;
   model_connection_id: string | null;
   model_id: string | null;
   auto_memory: number;
@@ -819,6 +826,34 @@ type BotRow = {
   created_at: number;
   updated_at: number;
 } & Record<string, SqlStorageValue>;
+
+type SoulVersionRow = {
+  bot_id: string;
+  version: number;
+  soul: string;
+  locks_json: string;
+  author: SoulAuthor | null;
+  restored_from: number | null;
+  change_id: string | null;
+  created_at: number;
+};
+
+/** Versions kept per bot, and versions in one page of history. */
+export const SOUL_HISTORY_LIMIT = 200;
+const SOUL_HISTORY_PAGE = 20;
+const SOUL_STALE_MESSAGE = "The soul changed since you opened it. Nothing was saved.";
+
+function toSoulVersion(row: SoulVersionRow): ApiSoulVersion {
+  return {
+    version: row.version,
+    soul: row.soul,
+    locks: JSON.parse(row.locks_json) as string[],
+    author: row.author,
+    restoredFrom: row.restored_from,
+    changeId: row.change_id,
+    at: row.created_at,
+  };
+}
 
 type SessionRow = {
   id: string;
@@ -1245,8 +1280,9 @@ function rowToBot(row: BotRow): BotRecord {
     themeColor: row.theme_color as ThemeColor,
     avatar: isBotAvatar(row.avatar) ? row.avatar : "auto",
     personality: row.personality ?? DEFAULT_BOT_PERSONALITY,
-    soul: row.soul || defaultBotSoul(row.name),
+    soul: row.soul || DEFAULT_BOT_SOUL,
     soulVersion: row.soul_version,
+    soulLocks: JSON.parse(row.soul_locks ?? "[]") as string[],
     modelConnectionId: row.model_connection_id,
     modelId: row.model_id,
     autoMemory: row.auto_memory === 1,
@@ -1820,7 +1856,7 @@ export class HubStore {
     );
     const soul = this.validateSoul(
       input.soul === undefined || input.soul.trim().length === 0
-        ? defaultBotSoul(name)
+        ? DEFAULT_BOT_SOUL
         : input.soul,
     );
     if (input.modelConnectionId) {
@@ -1859,7 +1895,103 @@ export class HubStore {
       timestamp,
       timestamp,
     );
+    this.#saveSoul(id, soul, locksAfterOwnerEdit(DEFAULT_BOT_SOUL, soul, []), {
+      author: input.soul?.trim() ? "owner" : "app",
+    });
     return this.getBot(id)!;
+  }
+
+  /**
+   * The only way a soul changes after its bot exists. Every new text gets the
+   * next version and one history row; a change of locks alone gets neither.
+   */
+  #saveSoul(
+    botId: string,
+    soul: string,
+    locks: readonly string[],
+    by: { author: SoulAuthor; restoredFrom?: number; changeId?: string },
+  ): void {
+    const locksJson = JSON.stringify(keptLocks(soul, locks));
+    const now = this.now();
+    this.sql.exec(
+      `UPDATE bots SET soul_version = soul_version + (soul <> ?1), soul = ?1, soul_locks = ?2, updated_at = ?3
+        WHERE id = ?4`,
+      soul,
+      locksJson,
+      now,
+      botId,
+    );
+    this.sql.exec(
+      `INSERT INTO soul_versions
+         (bot_id, version, soul, locks_json, author, restored_from, change_id, created_at)
+       SELECT id, soul_version, soul, soul_locks, ?, ?, ?, ? FROM bots WHERE id = ?
+       ON CONFLICT (bot_id, version) DO UPDATE SET locks_json = excluded.locks_json`,
+      by.author,
+      by.restoredFrom ?? null,
+      by.changeId ?? null,
+      now,
+      botId,
+    );
+    this.sql.exec(
+      `DELETE FROM soul_versions WHERE bot_id = ?1
+         AND version <= (SELECT soul_version FROM bots WHERE id = ?1) - ?2`,
+      botId,
+      SOUL_HISTORY_LIMIT,
+    );
+  }
+
+  /** A bot's own change. The caller has checked it (`DeckStore.applySoulChange`). */
+  applyBotSoul(botId: string, soul: string, changeId: string): BotRecord {
+    const bot = this.getBot(botId)!;
+    this.#saveSoul(botId, this.validateSoul(soul), bot.soulLocks, { author: "bot", changeId });
+    return this.getBot(botId)!;
+  }
+
+  /** The owner took back the bot's last change. The caller has checked that it is the last. */
+  undoBotSoul(botId: string, soul: string, version: number): void {
+    const bot = this.getBot(botId)!;
+    this.#saveSoul(botId, soul, bot.soulLocks, { author: "owner", restoredFrom: version });
+  }
+
+  listSoulVersions(botId: string, before: number | null): ApiSoulHistory {
+    const versions = this.sql
+      .exec<SoulVersionRow>(
+        "SELECT * FROM soul_versions WHERE bot_id = ? AND version < ? ORDER BY version DESC LIMIT ?",
+        botId,
+        before ?? Number.MAX_SAFE_INTEGER,
+        SOUL_HISTORY_PAGE + 1,
+      )
+      .toArray()
+      .map(toSoulVersion);
+    const more = versions.length > SOUL_HISTORY_PAGE;
+    if (more) versions.pop();
+    return { versions, nextBefore: more ? versions.at(-1)!.version : null };
+  }
+
+  /**
+   * Puts an older soul back as a new version, over the version the owner saw.
+   * It never unlocks anything: sections locked then or now stay locked.
+   */
+  restoreSoul(botId: string, version: number, baseVersion: number): BotRecord | null {
+    return this.tx(() => {
+      const bot = this.getBot(botId);
+      if (!bot) return null;
+      if (bot.soulVersion !== baseVersion) throw new HubError("soul_stale", SOUL_STALE_MESSAGE);
+      const row = this.sql
+        .exec<SoulVersionRow>(
+          "SELECT * FROM soul_versions WHERE bot_id = ? AND version = ?",
+          botId,
+          version,
+        )
+        .toArray()[0];
+      if (!row) return null;
+      const old = toSoulVersion(row);
+      this.#saveSoul(botId, old.soul, [...old.locks, ...bot.soulLocks], {
+        author: "owner",
+        restoredFrom: version,
+      });
+      return this.getBot(botId)!;
+    });
   }
 
   getBot(botId: string): BotRecord | null {
@@ -1884,6 +2016,8 @@ export class HubStore {
       soul?: string;
       /** The version the new soul was written from; refused when it is not current. */
       baseSoulVersion?: number;
+      /** Exactly these sections are locked from now on. Absent: what the owner changed is locked too. */
+      soulLocks?: readonly string[];
       modelConnectionId?: string | null;
       modelId?: string | null;
       autoMemory?: boolean;
@@ -1917,16 +2051,14 @@ export class HubStore {
     const soul =
       patch.soul !== undefined
         ? this.validateSoul(patch.soul)
-        : patch.name !== undefined && current.soul === defaultBotSoul(current.name)
-          ? defaultBotSoul(name)
-          : current.soul;
+        : current.soul;
     if (
       patch.soul !== undefined &&
       patch.baseSoulVersion !== undefined &&
       patch.baseSoulVersion !== current.soulVersion &&
       soul !== current.soul
     ) {
-      throw new HubError("soul_stale", "The soul changed since you opened it. Nothing was saved.");
+      throw new HubError("soul_stale", SOUL_STALE_MESSAGE);
     }
     const modelConnectionId =
       patch.modelConnectionId === undefined ? current.modelConnectionId : patch.modelConnectionId;
@@ -1979,7 +2111,7 @@ export class HubStore {
     const updatedAt = this.now();
     this.sql.exec(
       `UPDATE bots
-         SET name = ?, theme_color = ?, avatar = ?, personality = ?, soul = ?, soul_version = ?,
+         SET name = ?, theme_color = ?, avatar = ?, personality = ?,
              model_connection_id = ?, model_id = ?, auto_memory = ?, computer_mode = ?,
              pinned_machine_id = ?, max_turns = ?, run_token_limit = ?, run_money_limit_usd = ?,
              routine_caps = ?, work_enabled = ?, updated_at = ?
@@ -1988,8 +2120,6 @@ export class HubStore {
       themeColor,
       avatar,
       personality,
-      soul,
-      current.soulVersion + (soul === current.soul ? 0 : 1),
       modelConnectionId,
       modelId,
       autoMemory ? 1 : 0,
@@ -2003,6 +2133,11 @@ export class HubStore {
       updatedAt,
       botId,
     );
+    if (soul !== current.soul || patch.soulLocks !== undefined) {
+      const locks =
+        patch.soulLocks ?? locksAfterOwnerEdit(current.soul, soul, current.soulLocks);
+      this.#saveSoul(botId, soul, locks, { author: "owner" });
+    }
     return this.getBot(botId)!;
   }
 
@@ -6371,6 +6506,7 @@ export class HubStore {
       this.sql.exec("DELETE FROM credential_requests WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM unknown_results WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM soul_changes WHERE bot_id = ?", botId);
+      this.sql.exec("DELETE FROM soul_versions WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM sessions WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM machine_usage_marks WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM machine_notes WHERE author_bot_id = ?", botId);

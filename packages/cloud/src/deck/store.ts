@@ -15,13 +15,19 @@ import type {
   ApiUnknownReason,
   ResultFrame,
 } from "@tinybots/protocol";
-import { filterMemoryText, isStepKind, parseStepApprovalArguments } from "@tinybots/protocol";
+import {
+  MAX_BOT_SOUL_CHARS,
+  filterMemoryText,
+  isStepKind,
+  parseStepApprovalArguments,
+} from "@tinybots/protocol";
 import type { SqlDatabase } from "../hub/schema";
 import type { HubStore } from "../hub/store";
 import { newId } from "../hub/store";
 import type { StoredSecretTarget } from "../secrets/store";
 import { type DeckCursor, clampPageSize, pageOf } from "./cursor";
-import { soulChangeText, soulHash } from "./soul";
+import { addedLines } from "./provenance";
+import { soulChangeText, soulHash, triesToChangePolicy, withLockedSections } from "./soul";
 import { sha256Hex } from "../hub/capabilities";
 
 export interface UnknownResultInput {
@@ -672,6 +678,8 @@ export class DeckStore {
     soul: string;
     /** Hash of the soul this draft was based on, recorded by the run. */
     baseHash: string;
+    /** Its version. An edit and its undo give the same hash but not the same version. */
+    baseVersion: number;
   }): DeckResult<SoulChange & { replayed: boolean }> {
     return this.tx(() => {
       // Some providers reuse call ids in a run, so a replay is the same edit of the same soul.
@@ -698,14 +706,43 @@ export class DeckStore {
           message: "Automatic memory is off for this bot, so it may not change its own soul.",
         };
       }
-      if (soulHash(bot.soul) !== input.baseHash) {
+      if (soulHash(bot.soul) !== input.baseHash || bot.soulVersion !== input.baseVersion) {
         return {
           ok: false as const,
           code: "soul_stale",
           message: "My soul changed after this was drafted, so nothing was saved.",
         };
       }
-      const filtered = filterMemoryText(input.soul);
+      const merged = withLockedSections(bot.soul, input.soul, bot.soulLocks);
+      if (!merged.ok) {
+        const name = merged.title ? `The section "${merged.title}"` : "The text before the first ## heading";
+        return {
+          ok: false as const,
+          code: "soul_locked",
+          message: `${name} is locked by the owner, so nothing was saved. Keep it word for word and add or change another ## section. Only the owner can unlock it, in Settings.`,
+        };
+      }
+      if (merged.soul === bot.soul || [...merged.soul].length > MAX_BOT_SOUL_CHARS) {
+        const same = merged.soul === bot.soul;
+        return {
+          ok: false as const,
+          code: same ? "soul_unchanged" : "soul_too_long",
+          message: same
+            ? "That is already my soul; nothing changed."
+            : `Soul text must be 1–${MAX_BOT_SOUL_CHARS} characters.`,
+        };
+      }
+      const added = addedLines(bot.soul, merged.soul);
+      if (triesToChangePolicy(added)) {
+        return {
+          ok: false as const,
+          code: "soul_policy",
+          message:
+            "My soul cannot change app rules, approvals or access, so nothing was saved. Leave that part out.",
+        };
+      }
+      // Only new lines: old text must not block every later change.
+      const filtered = filterMemoryText(added.join("\n"));
       if (!filtered.allowed) {
         return {
           ok: false as const,
@@ -713,8 +750,8 @@ export class DeckStore {
           message: `Soul text was rejected: ${filtered.reason ?? "sensitive content"}.`,
         };
       }
-      const { soul, soulVersion } = this.hub.updateBot(input.botId, { soul: input.soul });
       const id = newId("soul_");
+      const { soul, soulVersion } = this.hub.applyBotSoul(input.botId, merged.soul, id);
       this.sql.exec(
         `INSERT INTO soul_changes
            (id, bot_id, session_id, run_id, call_id, previous_soul, soul, soul_version, created_at,
@@ -757,12 +794,7 @@ export class DeckStore {
         };
       }
       const now = this.now();
-      this.sql.exec(
-        "UPDATE bots SET soul = ?, soul_version = soul_version + 1, updated_at = ? WHERE id = ?",
-        change.previousSoul,
-        now,
-        botId,
-      );
+      this.hub.undoBotSoul(botId, change.previousSoul, this.#soulResult(id).soulVersion - 1);
       this.sql.exec(
         `UPDATE soul_changes SET undone_at = ?,
            undone_version = (SELECT soul_version FROM bots WHERE id = bot_id) WHERE id = ?`,

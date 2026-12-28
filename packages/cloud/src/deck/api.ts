@@ -1,6 +1,7 @@
 import type { ApiInboxCallDetails, ApiWorkPage } from "@tinybots/protocol";
 import type { getHub } from "../auth/session";
 import type { Env } from "../env";
+import { toApiBot } from "../api-shapes";
 import type { SoulChange } from "./store";
 import { type DeckCursor, decodeCursor } from "./cursor";
 
@@ -28,7 +29,7 @@ interface BotDeckRpc {
 }
 
 /**
- * `/api/bots/:botId/{work,inbox,learned,soul-changes}`. The Worker has already
+ * `/api/bots/:botId/{work,inbox,learned,soul-changes,soul-versions}`. The Worker has already
  * authenticated the owner's device.
  */
 export async function handleDeckApi(
@@ -38,11 +39,20 @@ export async function handleDeckApi(
   parts: string[],
 ): Promise<Response | null> {
   const [, , botId = "", section = "", rawId, action] = parts;
-  if (!["work", "inbox", "learned", "soul-changes"].includes(section)) return null;
+  if (!["work", "inbox", "learned", "soul-changes", "soul-versions"].includes(section)) return null;
   if (!(await hub.getBot(botId))) {
     return fail(404, "bot_not_found", `bot ${botId} does not exist`);
   }
   const bot = env.BOT.get(env.BOT.idFromName(botId)) as unknown as BotDeckRpc;
+
+  if (parts.length === 4 && section === "soul-versions") {
+    if (request.method !== "GET") return fail(405, "method_not_allowed", "method not allowed");
+    const before = new URL(request.url).searchParams.get("before");
+    if (before !== null && !/^\d{1,15}$/.test(before)) {
+      return fail(400, "invalid_cursor", "before must be a version number");
+    }
+    return json(await hub.listSoulVersions(botId, before === null ? null : Number(before)));
+  }
 
   if (parts.length === 4 && section !== "soul-changes") {
     if (request.method !== "GET") return fail(405, "method_not_allowed", "method not allowed");
@@ -97,6 +107,17 @@ export async function handleDeckApi(
     // Other open pages learn it from this event; the soul itself is already back.
     await bot.recordSoulUndo(botId, result.value).catch(() => undefined);
     return json({ change, soul: change.previousSoul, soulVersion });
+  }
+  if (section === "soul-versions" && parts.length === 6 && action === "restore") {
+    if (request.method !== "POST") return fail(405, "method_not_allowed", "method not allowed");
+    if (!/^\d{1,15}$/.test(id)) return fail(404, "soul_version_not_found", "not found");
+    const body = (await request.json().catch(() => null)) as { soulVersion?: unknown } | null;
+    if (!Number.isSafeInteger(body?.soulVersion)) {
+      return fail(400, "invalid_request", "soulVersion must be the current version number");
+    }
+    const bot = await hub.restoreSoul(botId, Number(id), body!.soulVersion as number);
+    if (!bot) return fail(404, "soul_version_not_found", "That version no longer exists.");
+    return json({ bot: toApiBot(bot) });
   }
   return fail(404, "not_found", "not found");
 }

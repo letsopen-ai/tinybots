@@ -12,7 +12,7 @@ import {
 } from "@tinybots/protocol";
 import type { MachineForBot } from "../hub/store";
 import { formatPromptMemoryBlock, formatPromptMemoryLine } from "../memory/selection";
-import { defaultBotSoul } from "./soul";
+import { DEFAULT_BOT_SOUL } from "./soul";
 
 /**
  * These rules are unconditional. A bot's soul is owner-configured persona and
@@ -45,7 +45,7 @@ const LEARNING_SOURCE_GUIDE = [
 ].join(" ");
 
 const SOUL_GUIDE = [
-  "Your soul says who you are and how you work with the owner. When the owner tells you to change that for good, call soul_propose with the complete new text: keep the rest as it is and change only what they asked. It applies at once, shows up in what you learned, and the owner can undo it. Never claim it changed unless soul_propose succeeded.",
+  "Your soul says who you are and how you work with the owner. When the owner tells you to change that for good, call soul_propose with the complete new text: keep the rest as it is and change only what they asked. It applies at once, shows up in what you learned, and the owner can undo it. Write it as short sections with ## headings. The owner can lock sections: keep a locked one word for word and add or change another section instead. Never claim it changed unless soul_propose succeeded.",
 ].join(" ");
 
 const IMAGE_GUIDE = [
@@ -248,7 +248,7 @@ function buildPrompt(input: PromptParts, volatile: {
     ? formatPromptMemoryBlock(input.memories ?? [])
     : "";
   const botName = input.botName?.trim() || "tinybots";
-  const soul = input.botSoul?.trim() || defaultBotSoul(botName);
+  const soul = input.botSoul?.trim() || DEFAULT_BOT_SOUL;
   const personality = input.botPersonality?.trim();
   const coreRules = input.noComputer
     ? CORE_RULES.replace(
