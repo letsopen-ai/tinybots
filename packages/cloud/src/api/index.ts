@@ -2,6 +2,7 @@ import {
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   API_RECOMMENDED_MODELS,
+  WORK_LOCAL_AGENTS,
   type ApiBlocked,
   type ApiBotAvatar,
   type ApiConnectionKind,
@@ -29,7 +30,9 @@ import {
   type ApiWorkControlResult,
   type ApiWorkJob,
   type ApiWorkMessage,
+  type ApiWorkSwitchOptions,
   type ApiWorkV2,
+  type WorkLocalAgent,
   type WorkMessageAuthor,
   type WorkMessageMode,
 } from "@tinybots/protocol";
@@ -200,6 +203,12 @@ interface BotRpc {
     author?: WorkMessageAuthor,
     options?: { messageId?: string; ownerMessageId?: string | null },
   ): Promise<ApiSendToWorkResult>;
+  workSwitchOptions(botId: string, workId: string): Promise<ApiWorkSwitchOptions | null>;
+  switchWorkAgent(
+    botId: string,
+    workId: string,
+    agent: WorkLocalAgent,
+  ): Promise<ApiWorkControlResult | null>;
   dismissWorkStall(botId: string, workId: string, since: number): Promise<ApiWorkV2 | null>;
   deleteWork(botId: string, workId: string): Promise<boolean>;
   listOutputs(botId: string, limit?: number): Promise<ApiOutputItem[]>;
@@ -1076,7 +1085,7 @@ export async function handleApi(
       return json({ items });
     }
 
-    // /api/bots/:botId/works[/:workId[/(messages|control|dismiss)]]
+    // /api/bots/:botId/works[/:workId[/(messages|control|dismiss|switch)]]
     if (parts[1] === "bots" && parts[3] === "works") {
       const botId = parts[2]!;
       await getBotOrThrow(hub, botId);
@@ -1183,6 +1192,27 @@ export async function handleApi(
           );
         }
         return json(result);
+      }
+
+      if (parts.length === 6 && parts[5] === "switch") {
+        const missing = () =>
+          json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+        if (method === "GET") {
+          const options = await stub.workSwitchOptions(botId, workId);
+          return options ? json({ options }) : missing();
+        }
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const { agent } = await readJson<Record<string, unknown>>(request);
+        if (!WORK_LOCAL_AGENTS.includes(agent as WorkLocalAgent)) {
+          return json(errorBody("invalid_request", "agent must be a local agent"), 400);
+        }
+        const result = await stub.switchWorkAgent(botId, workId, agent as WorkLocalAgent);
+        if (!result) return missing();
+        return result.ok
+          ? json(result)
+          : json(errorBody("work_control_rejected", result.error ?? "Could not switch."), 409);
       }
 
       if (parts.length === 6 && parts[5] === "dismiss") {

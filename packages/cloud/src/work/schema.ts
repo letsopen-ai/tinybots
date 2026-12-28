@@ -35,6 +35,7 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       routine_scheduled_for INTEGER,
       routine_timezone      TEXT,
       routine_prompt_author TEXT,
+      switched_from         TEXT,
       UNIQUE (origin_run_id, origin_call_id)
     );
     CREATE INDEX IF NOT EXISTS idx_bot_work_state_created
@@ -119,6 +120,7 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     "ALTER TABLE bot_work ADD COLUMN routine_scheduled_for INTEGER",
     "ALTER TABLE bot_work ADD COLUMN routine_timezone TEXT",
     "ALTER TABLE bot_work ADD COLUMN routine_prompt_author TEXT",
+    "ALTER TABLE bot_work ADD COLUMN switched_from TEXT",
     "ALTER TABLE bot_work_messages ADD COLUMN submitted_run_id TEXT",
     "ALTER TABLE bot_work_jobs ADD COLUMN task TEXT",
     "ALTER TABLE bot_work_jobs ADD COLUMN final_answer TEXT",

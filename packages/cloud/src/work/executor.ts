@@ -10,6 +10,7 @@ import {
   type AgentUsageSource,
   type AgentUsageStatus,
   type ApiMachineAgentUsage,
+  type ApiWorkSwitchOptions,
   type WorkExecutor,
   type WorkLocalAgent,
   type WorkSource,
@@ -168,6 +169,25 @@ function effectiveAgentUsage(
     resetAt: expiredExhausted ? null : usage.resetAt,
     remainingPct: expiredExhausted ? null : usage.remainingPct,
   };
+}
+
+/** Every agent that is turned on for this computer, and why one can not start now. */
+export function localAgentStates(
+  machine: Pick<RoutingMachineCapabilities, "capabilities" | "agentUsage">,
+  now: number,
+): ApiWorkSwitchOptions["agents"] {
+  return CAPABILITY_AGENT_ENTRIES.filter(({ key }) => machine.capabilities[key]).map(
+    ({ agentId }) => {
+      const usage = machine.agentUsage?.find((entry) => entry.agentId === agentId);
+      const { ready, status, resetAt } = effectiveAgentUsage(usage, now);
+      if (ready === "signed_out" || ready === "not_installed") {
+        return { agent: agentId, blocked: ready, resetAt: null };
+      }
+      return status === "exhausted"
+        ? { agent: agentId, blocked: "limit", resetAt }
+        : { agent: agentId, blocked: null, resetAt: null };
+    },
+  );
 }
 
 function formatUtcClock(epochMs: number): string {

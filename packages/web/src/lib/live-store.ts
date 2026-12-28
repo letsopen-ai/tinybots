@@ -4711,6 +4711,14 @@ export function createLiveStore(
       return deck.controlWork(botId, workId, action);
     },
 
+    loadWorkSwitchOptions(botId, workId) {
+      return deck.loadWorkSwitchOptions(botId, workId);
+    },
+
+    switchWorkAgent(botId, workId, agent) {
+      return deck.switchWorkAgent(botId, workId, agent);
+    },
+
     dismissWorkStall(botId, workId, since) {
       return deck.dismissWorkStall(botId, workId, since);
     },
