@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
   type ApiSoulHistory,
   type ApiSoulVersion,
@@ -54,6 +54,7 @@ import type { VerifiedAssertion } from "../auth/assertion";
 import { hasMemoriesFts, type SqlDatabase } from "./schema";
 import { knownPasskeyUse, sameDeviceIds } from "./passkey-usage";
 import { filterMemoryText } from "../memory/filter";
+import type { DreamCursor, DreamEvidence, DreamOp } from "../memory/dream";
 import {
   PROMPT_MEMORY_TOKEN_BUDGET,
   estimateMemoryTokens,
@@ -1221,6 +1222,53 @@ export function normalizeCanonicalMemory(text: string): string {
     .replace(/\s+/g, " ")
     .replace(/[\s.!?,;:]+$/u, "");
 }
+
+/** Dream may replace or remove at most this share of a bot's memories at once. */
+export const DREAM_MAX_LOSS = 0.25;
+
+export interface MemoryBatchChange {
+  action: "added" | "updated" | "removed";
+  memory: MemoryRecord | null;
+  previous: MemoryRecord | null;
+  evidence: DreamEvidence[];
+}
+
+export interface MemoryBatchRecord {
+  id: string;
+  botId: string;
+  modelId: string;
+  messageCount: number;
+  through: DreamCursor;
+  createdAt: number;
+  undoneAt: number | null;
+  /** Changes that Undo left alone. */
+  undoKept: number;
+  changes: MemoryBatchChange[];
+}
+
+/** What a Dream starts from. `version` changes when any of it does. */
+export interface DreamBase {
+  memories: MemoryRecord[];
+  version: string;
+  /** When the owner or the bot last forgot something this bot could see. 0 for never. */
+  forgottenAt: number;
+}
+
+export type DreamCommit =
+  | { status: "committed"; batch: MemoryBatchRecord }
+  | { status: "empty" | "stale" | "off" };
+
+type MemoryBatchRow = Record<string, string | number | null> & {
+  id: string;
+  bot_id: string;
+  through_at: number;
+  through_id: string;
+  message_count: number;
+  model_id: string;
+  created_at: number;
+  undone_at: number | null;
+  undo_kept: number | null;
+};
 
 type MemorySuppressionReason = "bot_forget" | "owner_delete";
 
@@ -5410,13 +5458,17 @@ export class HubStore {
     });
   }
 
-  private softDeleteMemory(memoryId: string, timestamp: number): MemoryRecord {
+  private markMemoryDeleted(memoryId: string, timestamp: number): void {
     this.sql.exec(
       "UPDATE memories SET deleted_at = ?, updated_at = ? WHERE id = ?",
       timestamp,
       timestamp,
       memoryId,
     );
+  }
+
+  private softDeleteMemory(memoryId: string, timestamp: number): MemoryRecord {
+    this.markMemoryDeleted(memoryId, timestamp);
     const deleted = this.getMemory(memoryId)!;
     this.raiseMemoryEpoch(memoryScopeKey(deleted.scope, deleted.botId));
     return deleted;
@@ -5644,6 +5696,272 @@ export class HubStore {
     });
   }
 
+  // -------------------------------------------------------------------------
+  // Dream batches
+  // -------------------------------------------------------------------------
+
+  /** What a Dream may read, or null when this bot does not learn. */
+  readDreamBase(botId: string): DreamBase | null {
+    if (!this.getBot(botId)?.autoMemory) return null;
+    const memories = this.listMemories({ scope: "bot", botId });
+    const forgottenAt = this.sql
+      .exec<{ at: number | null }>(
+        "SELECT MAX(created_at) AS at FROM memory_suppressions WHERE scope_key IN ('global', ?)",
+        `bot:${botId}`,
+      )
+      .one().at;
+    return {
+      memories,
+      forgottenAt: forgottenAt ?? 0,
+      version: createHash("sha256")
+        .update(
+          JSON.stringify([
+            this.readMemoryEpoch(`bot:${botId}`),
+            forgottenAt,
+            memories.map((memory) => [memory.id, memory.updatedAt]),
+          ]),
+        )
+        .digest("hex"),
+    };
+  }
+
+  /** The batch that already read on from this message, when its answer was lost. */
+  findDreamBatch(botId: string, fromMessage: string): MemoryBatchRecord | null {
+    const row = this.sql
+      .exec<MemoryBatchRow>(
+        "SELECT * FROM memory_batches WHERE bot_id = ? AND from_message = ?",
+        botId,
+        fromMessage,
+      )
+      .toArray()[0];
+    return row ? this.memoryBatch(row) : null;
+  }
+
+  /**
+   * Applies a Dream in one transaction, only when nothing changed since
+   * `readDreamBase`. A change that breaks a rule is left out and the rest stay.
+   * All of them raise the memory epoch once, so prompts are rebuilt once.
+   */
+  commitDream(input: {
+    botId: string;
+    version: string;
+    fromMessage: string;
+    through: DreamCursor;
+    messageCount: number;
+    modelId: string;
+    ops: readonly DreamOp[];
+  }): DreamCommit {
+    return this.tx(() => {
+      const repeated = this.findDreamBatch(input.botId, input.fromMessage);
+      if (repeated) return { status: "committed", batch: repeated };
+      const base = this.readDreamBase(input.botId);
+      if (!base) return { status: "off" };
+      if (base.version !== input.version) return { status: "stale" };
+
+      const { botId } = input;
+      const at = this.now();
+      const batchId = newId("mbt_");
+      const active = new Map(base.memories.map((memory) => [memory.id, memory]));
+      let losses = Math.floor(active.size * DREAM_MAX_LOSS);
+      let seq = 0;
+      let changedOld = false;
+      for (const op of input.ops) {
+        // Words from before the last forget could bring back what was forgotten.
+        if (op.evidence.length === 0 || op.evidence.some((item) => item.at <= base.forgottenAt)) {
+          continue;
+        }
+        const previous = op.op === "add" ? null : active.get(op.memoryId);
+        if (previous === undefined) continue;
+        if (previous && (previous.author !== "bot" || losses === 0)) continue;
+        const memory = this.applyDreamOp(op, botId, at);
+        if (memory === undefined) continue;
+        if (previous) {
+          active.delete(previous.id);
+          losses -= 1;
+          changedOld = true;
+        }
+        this.sql.exec(
+          `INSERT INTO memory_batch_ops (batch_id, seq, memory_id, previous_id, evidence_json)
+           VALUES (?, ?, ?, ?, ?)`,
+          batchId,
+          seq,
+          memory?.id ?? null,
+          previous?.id ?? null,
+          JSON.stringify(op.evidence),
+        );
+        seq += 1;
+      }
+      if (seq === 0) return { status: "empty" };
+      this.sql.exec(
+        `INSERT INTO memory_batches
+           (id, bot_id, from_message, through_at, through_id, message_count, model_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        batchId,
+        botId,
+        input.fromMessage,
+        input.through.at,
+        input.through.id,
+        input.messageCount,
+        input.modelId,
+        at,
+      );
+      if (changedOld) this.raiseMemoryEpoch(`bot:${botId}`);
+      this.purgeDeletedMemories(at - MEMORY_RETENTION_MS);
+      return { status: "committed", batch: this.getMemoryBatch(botId, batchId) };
+    });
+  }
+
+  /** The new memory, null after a removal, or undefined when the change was refused. */
+  private applyDreamOp(op: DreamOp, botId: string, at: number): MemoryRecord | null | undefined {
+    try {
+      // Its own transaction, so a refused update keeps the old memory.
+      return this.tx(() => {
+        if (op.op !== "add") this.markMemoryDeleted(op.memoryId, at);
+        if (op.op === "remove") return null;
+        this.assertNoActiveMemoryDuplicate("global", null, normalizeCanonicalMemory(op.text));
+        // Not an owner request: anything they forgot stays forgotten.
+        return this.createMemoryInTx({
+          scope: "bot",
+          botId,
+          kind: op.kind,
+          text: op.text,
+          sourceMsgId: op.evidence[0]!.messageId,
+          sourceSessionId: op.evidence[0]!.sessionId,
+          author: "bot",
+          authorBotId: botId,
+          createdAt: at,
+        });
+      });
+    } catch (error) {
+      if (error instanceof HubError) return undefined;
+      throw error;
+    }
+  }
+
+  private memoryBatch(row: MemoryBatchRow): MemoryBatchRecord {
+    const changes = this.sql
+      .exec<{ memory_id: string | null; previous_id: string | null; evidence_json: string }>(
+        "SELECT * FROM memory_batch_ops WHERE batch_id = ? ORDER BY seq",
+        row.id,
+      )
+      .toArray()
+      .map((op): MemoryBatchChange => ({
+        action: op.memory_id === null ? "removed" : op.previous_id === null ? "added" : "updated",
+        memory: op.memory_id === null ? null : this.getMemory(op.memory_id),
+        previous: op.previous_id === null ? null : this.getMemory(op.previous_id),
+        evidence: JSON.parse(op.evidence_json) as DreamEvidence[],
+      }));
+    return {
+      id: row.id,
+      botId: row.bot_id,
+      modelId: row.model_id,
+      messageCount: row.message_count,
+      through: { at: row.through_at, id: row.through_id },
+      createdAt: row.created_at,
+      undoneAt: row.undone_at,
+      undoKept: row.undo_kept ?? 0,
+      changes,
+    };
+  }
+
+  private getMemoryBatch(botId: string, batchId: string): MemoryBatchRecord {
+    const row = this.sql
+      .exec<MemoryBatchRow>(
+        "SELECT * FROM memory_batches WHERE id = ? AND bot_id = ?",
+        batchId,
+        botId,
+      )
+      .toArray()[0];
+    if (!row) {
+      throw new HubError("memory_not_found", `memory batch ${batchId} does not exist`);
+    }
+    return this.memoryBatch(row);
+  }
+
+  listMemoryBatches(botId: string): MemoryBatchRecord[] {
+    return this.sql
+      .exec<MemoryBatchRow>(
+        "SELECT * FROM memory_batches WHERE bot_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50",
+        botId,
+      )
+      .toArray()
+      .map((row) => this.memoryBatch(row));
+  }
+
+  /**
+   * Puts memory back as it was before a batch, in one transaction, and stops the
+   * bot from saving the same text again. A memory that changed again since then
+   * is left alone. Undoing twice does nothing the second time.
+   */
+  undoMemoryBatch(botId: string, batchId: string): { batch: MemoryBatchRecord; kept: number } {
+    return this.tx(() => {
+      const batch = this.getMemoryBatch(botId, batchId);
+      if (batch.undoneAt !== null) return { batch, kept: batch.undoKept };
+      const at = this.now();
+      let kept = 0;
+      for (const { action, memory, previous } of [...batch.changes].reverse()) {
+        const untouched =
+          (action === "removed" ||
+            (memory !== null &&
+              memory.deletedAt === null &&
+              memory.updatedAt === batch.createdAt)) &&
+          (action === "added" || (previous !== null && previous.deletedAt === batch.createdAt));
+        if (!untouched || !this.undoDreamChange(memory, previous, batch.createdAt, at)) kept += 1;
+      }
+      this.raiseMemoryEpoch(`bot:${botId}`);
+      this.sql.exec(
+        "UPDATE memory_batches SET undone_at = ?, undo_kept = ? WHERE id = ?",
+        at,
+        kept,
+        batchId,
+      );
+      return { batch: this.getMemoryBatch(botId, batchId), kept };
+    });
+  }
+
+  private undoDreamChange(
+    memory: MemoryRecord | null,
+    previous: MemoryRecord | null,
+    batchAt: number,
+    at: number,
+  ): boolean {
+    // Forgotten after the batch, so it must not come back.
+    if (
+      previous &&
+      this.isMemorySuppressed(
+        previous.canonicalText,
+        ["global", `bot:${previous.botId}`],
+        batchAt,
+      )
+    ) {
+      return false;
+    }
+    try {
+      return this.tx(() => {
+        if (memory) {
+          this.markMemoryDeleted(memory.id, at);
+          this.addMemorySuppression(`bot:${memory.botId}`, memory.canonicalText, "owner_delete");
+        }
+        if (previous) {
+          this.assertNoActiveMemoryDuplicate(
+            previous.scope,
+            previous.botId,
+            previous.canonicalText,
+          );
+          this.sql.exec(
+            "UPDATE memories SET deleted_at = NULL, updated_at = ? WHERE id = ?",
+            at,
+            previous.id,
+          );
+        }
+        return true;
+      });
+    } catch (error) {
+      if (error instanceof HubError) return false;
+      throw error;
+    }
+  }
+
   purgeDeletedMemories(olderThan: number): number {
     const rows = this.sql
       .exec<{
@@ -5661,6 +5979,12 @@ export class HubStore {
       );
     }
     this.sql.exec("DELETE FROM memory_tool_calls WHERE created_at < ?", olderThan);
+    // Undo needs the old text, so a batch lasts as long as that does.
+    this.sql.exec(
+      "DELETE FROM memory_batch_ops WHERE batch_id IN (SELECT id FROM memory_batches WHERE created_at < ?)",
+      olderThan,
+    );
+    this.sql.exec("DELETE FROM memory_batches WHERE created_at < ?", olderThan);
     return count;
   }
 
@@ -6515,6 +6839,11 @@ export class HubStore {
       this.sql.exec("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?", botId);
       this.sql.exec("DELETE FROM memory_tool_calls WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM due_intents WHERE bot_id = ?", botId);
+      this.sql.exec(
+        "DELETE FROM memory_batch_ops WHERE batch_id IN (SELECT id FROM memory_batches WHERE bot_id = ?)",
+        botId,
+      );
+      this.sql.exec("DELETE FROM memory_batches WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM memory_suppressions WHERE scope_key = ?", `bot:${botId}`);
       this.sql.exec(
         "DELETE FROM hub_settings WHERE key = ?",

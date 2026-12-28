@@ -165,7 +165,11 @@ import {
   type UsageRecord,
   type UsageReservationRecord,
   type UsageSummary,
+  type DreamBase,
+  type DreamCommit,
+  type MemoryBatchRecord,
 } from "./hub/store";
+import { DREAM_INTENT_KIND } from "./memory/dream";
 import type { Env } from "./env";
 import { isValidTimeZone } from "./routines/schedule";
 import {
@@ -968,7 +972,19 @@ export class HubDO extends DurableObject<Env> {
   }
 
   async updateBot(botId: string, patch: Parameters<HubStore["updateBot"]>[1]): Promise<BotRecord> {
-    return this.store.updateBot(botId, patch);
+    const before = this.store.getBot(botId)?.autoMemory;
+    const bot = this.store.updateBot(botId, patch);
+    if (bot.autoMemory !== before) {
+      if (!bot.autoMemory) {
+        this.dueIntents.replace(botId, [DREAM_INTENT_KIND], [], this.now());
+        await this.refreshAlarm();
+      }
+      const stub = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
+        autoMemoryChanged(botId: string): Promise<void>;
+      };
+      this.ctx.waitUntil(stub.autoMemoryChanged(botId).catch(() => undefined));
+    }
+    return bot;
   }
 
   async deleteBot(botId: string): Promise<boolean> {
@@ -1928,6 +1944,29 @@ export class HubDO extends DurableObject<Env> {
 
   async restoreMemory(memoryId: string): Promise<MemoryRecord> {
     return this.store.restoreMemory(memoryId);
+  }
+
+  async readDreamBase(botId: string): Promise<DreamBase | null> {
+    return this.store.readDreamBase(botId);
+  }
+
+  async findDreamBatch(botId: string, fromMessage: string): Promise<MemoryBatchRecord | null> {
+    return this.store.findDreamBatch(botId, fromMessage);
+  }
+
+  async commitDream(input: Parameters<HubStore["commitDream"]>[0]): Promise<DreamCommit> {
+    return this.store.commitDream(input);
+  }
+
+  async listMemoryBatches(botId: string): Promise<MemoryBatchRecord[]> {
+    return this.store.listMemoryBatches(botId);
+  }
+
+  async undoMemoryBatch(
+    botId: string,
+    batchId: string,
+  ): Promise<{ batch: MemoryBatchRecord; kept: number }> {
+    return this.store.undoMemoryBatch(botId, batchId);
   }
 
   async purgeDeletedMemories(olderThan: number): Promise<number> {

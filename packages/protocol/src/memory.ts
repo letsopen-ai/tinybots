@@ -46,6 +46,42 @@ export interface ApiMemoryReceipt {
   at?: number;
 }
 
+/** Where the owner said something: a range in one of their messages. */
+export interface ApiMemoryEvidence {
+  sessionId: string;
+  messageId: string;
+  start: number;
+  end: number;
+}
+
+export interface ApiMemoryBatchChange {
+  action: "added" | "updated" | "removed";
+  /** The memory now. Null when it was removed, or its text is gone. */
+  memory: ApiMemory | null;
+  /** The memory before. Null when it was added, or its text is gone. */
+  previous: ApiMemory | null;
+  evidence: ApiMemoryEvidence[];
+}
+
+/** Changes a bot made to its own memory while the owner was away. */
+export interface ApiMemoryBatch {
+  id: string;
+  botId: string;
+  /** The model that suggested the changes. */
+  modelId: string;
+  /** How many owner messages it read. */
+  messageCount: number;
+  createdAt: number;
+  undoneAt: number | null;
+  changes: ApiMemoryBatchChange[];
+}
+
+export interface ApiMemoryBatchUndo {
+  batch: ApiMemoryBatch;
+  /** Changes left alone because the memory was changed again later. */
+  kept: number;
+}
+
 export interface ApiCreateMemoryRequest {
   text: string;
   kind: ApiMemoryKind;

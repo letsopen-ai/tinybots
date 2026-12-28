@@ -1,5 +1,5 @@
-import type { ApiMemory, ApiMemoryAction, ApiMemoryReceipt } from "@tinybots/protocol";
-import type { MemoryRecord } from "../hub/store";
+import type { ApiMemory, ApiMemoryAction, ApiMemoryBatch, ApiMemoryReceipt } from "@tinybots/protocol";
+import type { MemoryBatchRecord, MemoryRecord } from "../hub/store";
 
 export function toApiMemory(record: MemoryRecord): ApiMemory {
   return {
@@ -14,6 +14,28 @@ export function toApiMemory(record: MemoryRecord): ApiMemory {
     authorBotId: record.authorBotId,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+  };
+}
+
+export function toApiMemoryBatch(batch: MemoryBatchRecord): ApiMemoryBatch {
+  return {
+    id: batch.id,
+    botId: batch.botId,
+    modelId: batch.modelId,
+    messageCount: batch.messageCount,
+    createdAt: batch.createdAt,
+    undoneAt: batch.undoneAt,
+    changes: batch.changes.map(({ action, memory, previous, evidence }) => ({
+      action,
+      memory: memory && toApiMemory(memory),
+      previous: previous && toApiMemory(previous),
+      evidence: evidence.map(({ sessionId, messageId, start, end }) => ({
+        sessionId,
+        messageId,
+        start,
+        end,
+      })),
+    })),
   };
 }
 

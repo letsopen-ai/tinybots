@@ -281,6 +281,8 @@ describe("stuck Work", () => {
     syncs = 0;
     failing = false;
     HubDO.prototype.syncDueIntents = async function (input) {
+      // These tests are about Work. Dream has its own.
+      if (input.kinds.includes("memory.dream")) return;
       syncs += 1;
       if (failing) throw new Error("Hub is away");
       return originalSync.call(this, input);
