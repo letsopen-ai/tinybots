@@ -78,6 +78,15 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     CREATE INDEX IF NOT EXISTS idx_bot_work_jobs_work
       ON bot_work_jobs (work_id, started_at ASC);
 
+    CREATE TABLE IF NOT EXISTS bot_work_handoffs (
+      call_id    TEXT PRIMARY KEY,
+      work_id    TEXT NOT NULL,
+      background TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_work_handoffs_work
+      ON bot_work_handoffs (work_id);
+
     CREATE TABLE IF NOT EXISTS bot_work_notes (
       work_id           TEXT PRIMARY KEY,
       origin_session_id TEXT NOT NULL,

@@ -36,7 +36,7 @@ export interface HandoffPacketV1 {
   sourceKind: "work_brief";
   actorBotId: string;
   brief: string;
-  /** Messages the owner sent to this Work and the Work has read, oldest first. */
+  /** Messages the owner sent to this Work and a run of it was given, oldest first. */
   ownerGuidance: string[];
   /** Earlier agent runs, oldest first. */
   attempts: HandoffAttempt[];
@@ -132,19 +132,23 @@ export function readHandoffPacket(
   const count = (query: string, ...params: SqlStorageValue[]) =>
     sql.exec<{ n: number }>(`SELECT COUNT(*) AS n ${query}`, ...params).one().n;
 
+  const currentRunId = work.current_run_id ?? "";
+  // A message sent during a run stays "waiting" until that run ends, even after
+  // the bot has read it, so messages given to the current run count too.
   const fromGuidance =
-    "FROM bot_work_messages WHERE work_id = ? AND author = 'owner' AND status = 'delivered'";
+    "FROM bot_work_messages WHERE work_id = ? AND author = 'owner' " +
+    "AND (status = 'delivered' OR (status = 'waiting' AND submitted_run_id = ?))";
   const guidance = sql
     .exec<{ text: string }>(
       `SELECT text ${fromGuidance} ORDER BY created_at DESC, id DESC LIMIT ${MAX_ROWS}`,
       input.workId,
+      currentRunId,
     )
     .toArray();
 
   // A job of the current run may still be going, so it is not an earlier attempt.
   const fromJobs =
     "FROM bot_work_jobs WHERE work_id = ? AND NOT (state = 'running' AND run_id = ?)";
-  const currentRunId = work.current_run_id ?? "";
   const jobs = sql
     .exec<JobRow>(
       `SELECT * ${fromJobs} ORDER BY started_at DESC, call_id DESC LIMIT ${MAX_ROWS}`,
@@ -175,7 +179,7 @@ export function readHandoffPacket(
       })
       .reverse(),
     omitted: {
-      guidance: count(fromGuidance, input.workId) - guidance.length,
+      guidance: count(fromGuidance, input.workId, currentRunId) - guidance.length,
       attempts: count(fromJobs, input.workId, currentRunId) - jobs.length,
     },
   };
@@ -303,4 +307,47 @@ export function buildHandoffText(packet: HandoffPacketV1): string {
   ]
     .filter(Boolean)
     .join("\n\n");
+}
+
+/** Background is only for an agent that follows another agent or unfinished work. */
+export const needsHandoff = (packet: HandoffPacketV1, agentId: string): boolean =>
+  packet.attempts.some((attempt) => attempt.agentId !== agentId || attempt.endState !== "done");
+
+/**
+ * The background for one agent call, or null when it needs none. The first
+ * answer for a call is stored and never changes, so a call that waited,
+ * restarted or was sent again always carries the same task.
+ */
+export function handoffForCall(
+  sql: SqlStorage,
+  input: {
+    callId: string;
+    botId: string;
+    workId: string;
+    agentId: string;
+    target: { machineId: string; cwd: string };
+    now: number;
+  },
+): string | null {
+  const stored = sql
+    .exec<{ background: string | null }>(
+      "SELECT background FROM bot_work_handoffs WHERE call_id = ?",
+      input.callId,
+    )
+    .toArray()[0];
+  if (stored) return stored.background;
+  const packet = readHandoffPacket(sql, input);
+  if (!packet) return null;
+  // The computer app refuses a task that has a NUL character in it.
+  const background = needsHandoff(packet, input.agentId)
+    ? buildHandoffText(packet).replaceAll("\0", "")
+    : null;
+  sql.exec(
+    "INSERT INTO bot_work_handoffs (call_id, work_id, background, created_at) VALUES (?, ?, ?, ?)",
+    input.callId,
+    input.workId,
+    background,
+    input.now,
+  );
+  return background;
 }

@@ -4,9 +4,11 @@ import { describe, expect, it } from "vitest";
 import type { BotDO } from "../src/bot-do";
 import {
   buildHandoffText,
+  handoffForCall,
   MAX_HANDOFF_CHARS,
   MAX_JOB_ANSWER_CHARS,
   MAX_JOB_TASK_CHARS,
+  needsHandoff,
   readHandoffPacket,
   shorten,
   storedJobAnswer,
@@ -407,6 +409,103 @@ describe("handoff journal", () => {
       expect(after).toEqual(before.map((row) => ({ ...row, task: null, final_answer: null })));
       const read = readHandoffPacket(sql, { botId: BOT, workId: "work_1", target })!;
       expect(buildHandoffText(read)).toContain("codex finished, in this folder.\n</earlier_attempt>");
+    });
+  });
+});
+
+describe("background for one agent call", () => {
+  const call = (callId: string, extra: { workId?: string; agentId?: string } = {}) => ({
+    callId,
+    botId: BOT,
+    workId: "work_1",
+    agentId: "codex",
+    target,
+    now: 1,
+    ...extra,
+  });
+  const stored = (sql: SqlStorage) =>
+    sql.exec("SELECT call_id, work_id, background FROM bot_work_handoffs ORDER BY call_id").toArray();
+
+  it("C1 is needed after another agent or an unfinished attempt, however old", () => {
+    const needs = (agentId: string, ...attempts: Array<Partial<HandoffAttempt>>) =>
+      needsHandoff(packet({ attempts: attempts.map(attempt) }), agentId);
+    expect(needs("codex")).toBe(false);
+    expect(needs("codex", { endState: "done" }, { endState: "done" })).toBe(false);
+    expect(needs("claude", { endState: "done" })).toBe(true);
+    for (const endState of ["failed", "limit_hit", "stopped", "unknown"] as const) {
+      expect(needs("codex", { endState }), endState).toBe(true);
+      expect(needs("codex", { endState }, { endState: "done" }), endState).toBe(true);
+    }
+  });
+
+  it("C2 never changes for one call, with or without background", async () => {
+    await inBot("stable", (_bot, sql) => {
+      addWork(sql, "work_1", "run_now");
+      expect(handoffForCall(sql, call("run_now:a"))).toBeNull();
+      addJob(sql, "work_1", "run_old", 10, "failed", { answer: "half" });
+      const text = handoffForCall(sql, call("run_now:b"));
+      expect(text).toContain("half");
+      addJob(sql, "work_1", "run_old", 20, "failed", { answer: "later" });
+      sql.exec("UPDATE bot_work SET brief = 'Changed'");
+      expect(handoffForCall(sql, call("run_now:a"))).toBeNull();
+      expect(handoffForCall(sql, call("run_now:b"))).toBe(text);
+      expect(handoffForCall(sql, call("run_now:c"))).toMatch(/Changed[\s\S]*later/);
+      expect(stored(sql).slice(0, 2)).toEqual([
+        { call_id: "run_now:a", work_id: "work_1", background: null },
+        { call_id: "run_now:b", work_id: "work_1", background: text },
+      ]);
+    });
+  });
+
+  it("C3 counts owner messages the current run was given, not ones still waiting", async () => {
+    await inBot("given", (_bot, sql) => {
+      addWork(sql, "work_1", "run_now");
+      addJob(sql, "work_1", "run_old", 10, "failed");
+      for (const [at, author, status, run] of [
+        [1, "owner", "waiting", "run_now"],
+        [2, "owner", "waiting", "run_old"],
+        [3, "owner", "waiting", null],
+        [4, "bot", "waiting", "run_now"],
+        [5, "owner", "withdrawn", "run_now"],
+      ] as const) {
+        addMessage(sql, "work_1", at, author, status);
+        sql.exec(
+          "UPDATE bot_work_messages SET submitted_run_id = ? WHERE id = ?",
+          run,
+          `msg_work_1_${at}`,
+        );
+      }
+      const read = readHandoffPacket(sql, { botId: BOT, workId: "work_1", target })!;
+      expect(read.ownerGuidance).toEqual(["owner waiting 1"]);
+      expect(read.omitted.guidance).toBe(0);
+    });
+  });
+
+  it("C4 has no NUL character, because the computer app refuses such a task", async () => {
+    await inBot("nul", (_bot, sql) => {
+      addWork(sql, "work_1", "run_now");
+      addJob(sql, "work_1", "run_old", 10, "failed");
+      sql.exec("UPDATE bot_work SET brief = ?", "one\0two");
+      const text = handoffForCall(sql, call("run_now:a"));
+      expect(text).toContain("onetwo");
+      expect(text).not.toContain("\0");
+    });
+  });
+
+  it("C5 stays with its own Work and is deleted with it", async () => {
+    const own = `${BOT}_delete`;
+    await inBot("delete", async (bot, sql) => {
+      addWork(sql, "work_1", "run_1");
+      addWork(sql, "work_2", "run_2");
+      addJob(sql, "work_1", "run_old", 10, "failed", { answer: "mine" });
+      sql.exec("UPDATE bot_runs SET status = 'done'");
+      sql.exec("UPDATE bot_work SET state = 'done'");
+      expect(handoffForCall(sql, call("run_1:a"))).toContain("mine");
+      expect(handoffForCall(sql, call("run_2:a", { workId: "work_2", agentId: "claude" }))).toBeNull();
+      expect(handoffForCall(sql, call("run_3:a", { workId: "gone" }))).toBeNull();
+      expect(stored(sql).map((row) => row.work_id)).toEqual(["work_1", "work_2"]);
+      expect(await bot.deleteWork(own, "work_1")).toBe(true);
+      expect(stored(sql).map((row) => row.work_id)).toEqual(["work_2"]);
     });
   });
 });

@@ -143,7 +143,7 @@ import {
   type ToolRun,
   type UnknownResultReport,
 } from "./bot/tools";
-import { storedJobAnswer, storedJobTask } from "./work/handoff";
+import { handoffForCall, storedJobAnswer, storedJobTask } from "./work/handoff";
 import { ensureWorkSchema } from "./work/schema";
 import {
   admitMainChatExternalCall,
@@ -850,6 +850,24 @@ export class BotDO extends DurableObject<Env> {
       clearFolderWaitsForRun: (runId: string) => this.#clearFolderWaitsForRun(runId),
       wakeFolderWaiters: (blockingCallId: string) => this.#wakeFolderWaiters(blockingCallId),
       getWorkTitle: (workId: string) => this.#workRow(workId)?.title ?? null,
+      getWorkHandoff: (input: {
+        runId: string;
+        callId: string;
+        agentId: WorkLocalAgent;
+        machineId: string;
+        cwd: string;
+      }) => {
+        const workId = this.#runRow(input.runId)?.work_id;
+        if (!workId) return null;
+        return handoffForCall(this.ctx.storage.sql, {
+          callId: input.callId,
+          botId: this.botId,
+          workId,
+          agentId: input.agentId,
+          target: { machineId: input.machineId, cwd: input.cwd },
+          now: this.#now(),
+        });
+      },
       onWorkAgentJobStart: (input: {
         runId: string;
         callId: string;
@@ -10600,7 +10618,7 @@ export class BotDO extends DurableObject<Env> {
       };
     }
     return {
-      fallbackNote: `[Work limit fallback: ${input.agentId} hit its usage limit on ${input.machineName}. Switched executor to ${fallback.executor}. Inspect the working folder first for any partial edits, then continue the remaining task using agent_${fallback.executor} on ${input.machineName} with the original brief, what already changed, and what remains. Mention the switch in your final summary.]`,
+      fallbackNote: `[Work limit fallback: ${input.agentId} hit its usage limit on ${input.machineName}. Switched executor to ${fallback.executor}. Inspect the working folder first for any partial edits, then continue the remaining task using agent_${fallback.executor} on ${input.machineName} and say what remains. The app gives it the brief, the owner's messages and the earlier answers. Mention the switch in your final summary.]`,
     };
   }
 
@@ -10817,6 +10835,7 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM bot_work_messages WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_jobs WHERE work_id = ?", workId);
+      this.ctx.storage.sql.exec("DELETE FROM bot_work_handoffs WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work WHERE id = ?", workId);
       this.ctx.storage.sql.exec(

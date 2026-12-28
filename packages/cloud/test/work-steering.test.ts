@@ -547,6 +547,7 @@ function makeTool(
 }
 
 const AGENT_CODEX = makeTool("agent_codex", "agent", false, "Delegate coding work to Codex.");
+const AGENT_CLAUDE = makeTool("agent_claude", "agent", false, "Delegate coding work to Claude.");
 const FS_READ = makeTool("fs_read", "fs", true, "Read a file.");
 
 async function pairAndConnectNode(
@@ -1974,6 +1975,203 @@ describe("ask_owner tool (Work threads only) and untrusted guidance provenance",
     expect(JSON.parse(ownerMsgRow!.own_words_json ?? "[]")).toContain(
       "Owner exact preference: always format dates as ISO-8601.",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Background for the next local agent
+// ---------------------------------------------------------------------------
+
+describe("Background for the next local agent on a Work", () => {
+  const answer = (text: string, succeeded = true) =>
+    `succeeded: ${succeeded}\nexit_code: ${succeeded ? 0 : 1}\n\n${text}`;
+  const agentCall = (agent: string, id: string, args: Record<string, unknown>) => ({
+    kind: "toolCall",
+    id,
+    name: `agent_${agent}`,
+    args,
+  });
+  const startWork = (id: string, brief: string, title = "Parser") => [
+    { kind: "toolCall", id, name: "start_work", args: { title, brief, when_done: "card" } },
+    { kind: "text", text: "Started." },
+  ];
+  const argsOf = (frame: CallFrame) => frame.mcp.params.arguments as { task: string; cwd?: string };
+  const limitHit = (frame: CallFrame, node: FakeNode, text: string) =>
+    node.client.send({
+      t: "result",
+      m: node.machineId,
+      id: frame.id,
+      status: "ok",
+      ms: 5,
+      mcp: {
+        jsonrpc: "2.0",
+        id: frame.id,
+        result: {
+          content: [{ type: "text", text: answer(text, false) }],
+          agentMeta: {
+            agentId: "codex",
+            ready: "yes",
+            status: "exhausted",
+            limitHit: true,
+            source: "run_error",
+            confidence: "high",
+          },
+        },
+      },
+    } as unknown as ResultFrame);
+
+  it("B1 gives Claude the brief, the owner's correction and Codex's answer after a limit", async () => {
+    const s = await setupBot("handoff-limit");
+    const { node } = await pairAndConnectNode("MacBook", [AGENT_CODEX, AGENT_CLAUDE], (frame, n) => {
+      if (frame.mcp.params.name === "agent_claude") n.ok(frame.id, answer("Finished it."));
+    });
+    await s.stub.scriptTurns([
+      ...startWork("call_sw_b1", "Split the parser into two files."),
+      agentCall("codex", "call_b1_codex", { task: "Do the split", cwd: "/repo" }),
+      agentCall("claude", "call_b1_claude", { task: "Please continue.", cwd: "/repo" }),
+      { kind: "text", text: "All done." },
+    ]);
+    await sendChat(s, "Split the parser using Codex");
+    await waitUntil(async () => node.calls().length === 1);
+    const work = (await s.stub.listWorks(s.botId))[0]!;
+    await s.stub.sendToWork(s.botId, work.id, "Keep the old function name.", "next_step", "owner");
+    limitHit(node.calls()[0]!, node, "Moved the lexer. The printer is left.");
+    await waitUntil(async () => (await s.stub.getWork(s.botId, work.id))?.state === "done");
+
+    const [codex, claude] = node.calls();
+    expect(argsOf(codex!)).toEqual({ task: "Do the split", cwd: "/repo" });
+    const { task, ...rest } = argsOf(claude!);
+    expect(rest).toEqual({ cwd: "/repo" });
+    expect(task).toContain("<work_brief>\nSplit the parser into two files.\n</work_brief>");
+    expect(task).toContain("<owner_message>\nKeep the old function name.\n</owner_message>");
+    expect(task).toContain("codex hit its usage limit, in this folder.");
+    expect(task).toContain("Moved the lexer. The printer is left.");
+    expect(task).toContain("run git status and git diff before you change anything");
+    expect(task).not.toContain("done elsewhere");
+    expect(task.endsWith("[End of background]\n\nPlease continue.")).toBe(true);
+
+    await runInDurableObject(s.rawStub as never, (_bot, state) => {
+      const sql = state.storage.sql;
+      // The journal keeps the bot's own words, so background never nests.
+      expect(
+        sql.exec("SELECT agent_id, task FROM bot_work_jobs ORDER BY started_at, call_id").toArray(),
+      ).toEqual([
+        { agent_id: "codex", task: "Do the split" },
+        { agent_id: "claude", task: "Please continue." },
+      ]);
+      const events = JSON.stringify(sql.exec("SELECT data_json FROM bot_events").toArray());
+      expect(events).not.toContain("[Background from the app");
+      const calls = JSON.stringify(sql.exec("SELECT * FROM bot_tool_calls").toArray());
+      expect(calls).not.toContain("[Background from the app");
+      expect(calls).toContain("Switched executor to claude.");
+      expect(calls).toContain("The app gives it the brief, the owner's messages");
+    });
+  });
+
+  it("B2 says so when the earlier work was on another computer", async () => {
+    const s = await setupBot("handoff-elsewhere");
+    const first = await pairAndConnectNode("MacA", [AGENT_CODEX, AGENT_CLAUDE], (frame, n) =>
+      n.ok(frame.id, answer("Tests broke.", false)),
+    );
+    const second = await pairAndConnectNode("MacB", [AGENT_CODEX, AGENT_CLAUDE], (frame, n) =>
+      n.ok(frame.id, answer("Finished it.")),
+    );
+    await s.stub.scriptTurns([
+      ...startWork("call_sw_b2", "Fix the tests."),
+      agentCall("codex", "call_b2_a", { machine: first.name, task: "Fix them", cwd: "/repo" }),
+      agentCall("codex", "call_b2_b", { machine: second.name, task: "Try here", cwd: "/repo" }),
+      { kind: "text", text: "All done." },
+    ]);
+    await sendChat(s, "Fix the tests using Codex");
+    await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
+    expect(first.node.calls()).toHaveLength(1);
+    expect(second.node.calls()).toHaveLength(1);
+    // The same agent gets background too, because its first try failed.
+    const { task } = argsOf(second.node.calls()[0]!);
+    expect(task).toContain("codex failed, on another computer.");
+    expect(task).toContain("Some earlier work was done elsewhere. Its files may not be here.");
+    expect(task.endsWith("\n\nTry here")).toBe(true);
+    expect(task).not.toContain(first.name);
+  });
+
+  it("B3 adds nothing for a first agent, the same agent after success, or a normal chat", async () => {
+    const s = await setupBot("handoff-none");
+    const { node } = await pairAndConnectNode("MacBook", [AGENT_CODEX], (frame, n) =>
+      n.ok(frame.id, answer("Finished it.")),
+    );
+    await s.stub.scriptTurns([
+      ...startWork("call_sw_b3", "Two steps."),
+      agentCall("codex", "call_b3_a", { task: "Step one", cwd: "/repo" }),
+      agentCall("codex", "call_b3_b", { task: "Step two", cwd: "/repo" }),
+      { kind: "text", text: "All done." },
+    ]);
+    await sendChat(s, "Do two steps using Codex");
+    await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
+    const chat = await setupBot("handoff-chat", { workEnabled: false });
+    await chat.stub.scriptTurns([
+      agentCall("codex", "call_b3_c", { task: "From chat", cwd: "/repo" }),
+      { kind: "text", text: "All done." },
+    ]);
+    await sendChat(chat, "Use Codex");
+    await waitUntil(async () => node.calls().length === 3);
+    expect(node.calls().map((frame) => argsOf(frame).task)).toEqual([
+      "Step one",
+      "Step two",
+      "From chat",
+    ]);
+  });
+
+  it("B4 sends the same text after a wait for the folder and a restart", async () => {
+    const s = await setupBot("handoff-wait");
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 4 });
+    let hold = false;
+    const { node } = await pairAndConnectNode("MacBook", [AGENT_CODEX, AGENT_CLAUDE], (frame, n) => {
+      if (!hold) n.ok(frame.id, answer("Tests broke.", false));
+    });
+    await s.stub.scriptTurns([
+      ...startWork("call_sw_b4", "Fix the tests.", "First"),
+      agentCall("codex", "call_b4_a", { task: "Fix them", cwd: "/repo" }),
+      { kind: "text", text: "Could not fix them." },
+    ]);
+    await sendChat(s, "Fix the tests using Codex");
+    await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
+    const work = (await s.stub.listWorks(s.botId))[0]!;
+
+    // Another Work now holds the folder.
+    hold = true;
+    await s.stub.scriptTurns([
+      ...startWork("call_sw_b4_2", "Update the docs.", "Second"),
+      agentCall("codex", "call_b4_b", { task: "Docs", cwd: "/repo" }),
+    ]);
+    await sendChat(s, "Update the docs using Codex");
+    await waitUntil(async () => node.calls().length === 2);
+    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 1);
+    await s.stub.scriptTurns([agentCall("claude", "call_b4_c", { task: "Again", cwd: "/repo" })]);
+    await s.stub.sendToWork(s.botId, work.id, "Try once more.", "next_step", "owner");
+    const rows = (table: string) =>
+      runInDurableObject(s.rawStub as never, (_bot, state) =>
+        state.storage.sql.exec<Record<string, string>>(`SELECT * FROM ${table}`).toArray(),
+      );
+    await waitUntil(async () => (await rows("bot_folder_waits")).length === 1);
+    const stored = (await rows("bot_work_handoffs")).find((row) => row.call_id!.endsWith("call_b4_c"));
+    expect(stored?.background).toContain("Tests broke.");
+    expect(stored?.background).toContain("Try once more.");
+    expect(stored?.background).not.toContain("Docs");
+
+    await runInDurableObject(s.rawStub as never, (_bot, state) => {
+      state.storage.sql.exec("UPDATE bot_work SET brief = 'Something else' WHERE id = ?", work.id);
+    });
+    await evictDurableObject(s.rawStub as never);
+    await s.stub.scriptTurns([
+      { kind: "text", text: "Finished." },
+      { kind: "text", text: "Finished." },
+    ]);
+    hold = false;
+    node.ok(node.calls()[1]!.id, answer("Docs updated."));
+    await waitUntil(async () => node.calls().length === 3);
+    expect(node.calls()[2]!.mcp.params.name).toBe("agent_claude");
+    expect(argsOf(node.calls()[2]!).task).toBe(`${stored!.background}\n\nAgain`);
+    await waitUntil(async () => (await s.stub.listWorks(s.botId)).every((w) => w.state === "done"));
   });
 });
 

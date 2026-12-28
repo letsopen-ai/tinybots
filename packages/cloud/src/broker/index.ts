@@ -2851,6 +2851,22 @@ export class MachineBroker {
       }
     }
 
+    // The final task is settled here, before any wait, approval or send below.
+    const localAgent = localAgentFromWireTool(spec.wireName);
+    const ownTask = typeof wireArgs.task === "string" ? wireArgs.task : "";
+    const cwd = typeof wireArgs.cwd === "string" ? wireArgs.cwd : "";
+    const background =
+      localAgent && ownTask.trim()
+        ? this.#deps.getWorkHandoff?.({
+            runId,
+            callId: toolKey,
+            agentId: localAgent,
+            machineId: target.id,
+            cwd,
+          })
+        : null;
+    const sentArgs = background ? { ...wireArgs, task: `${background}\n\n${ownTask}` } : wireArgs;
+
     const control = this.#controlFor(runId);
     const controller = new AbortController();
     if (control.aborted) controller.abort();
@@ -3000,16 +3016,15 @@ export class MachineBroker {
         toolName,
         folderKey: writeScope?.folderKey ?? null,
       });
-      const localAgent = localAgentFromWireTool(spec.wireName);
       if (localAgent) {
-        const cwdArg = typeof wireArgs.cwd === "string" ? wireArgs.cwd : "";
         this.#deps.onWorkAgentJobStart?.({
           runId,
           callId: toolKey,
           agentId: localAgent,
           machineId: target.id,
-          cwd: cwdArg,
-          task: typeof wireArgs.task === "string" ? wireArgs.task : "",
+          cwd,
+          // The bot's own task. With the background, history would hold history.
+          task: ownTask,
         });
       }
       const dispatched = await this.#hub.dispatchMachineCall({
@@ -3018,7 +3033,7 @@ export class MachineBroker {
         origin: run?.origin ?? "chat",
         callId: toolKey,
         tool: spec.wireName,
-        arguments: wireArgs,
+        arguments: sentArgs,
         deadlineMs,
         kind: spec.kind,
         runId,
