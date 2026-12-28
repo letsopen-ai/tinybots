@@ -1245,10 +1245,28 @@ async function main() {
     );
     await shot("03-memory-new-session");
 
-    // A bot changes its own soul without approval. The Deck lists the change,
-    // and undo puts back the exact earlier text.
-    const PROPOSED_SOUL_TEXT =
-      "You are Sunny, a concise travel planner. Always confirm details before booking.";
+    // A bot changes its own soul without approval, but not the text the owner
+    // wrote: that part is locked. The Deck lists the change, and undo puts back
+    // the exact earlier text.
+    const ownSoul = (await api("/api/bots")).data.bots[0]?.soul;
+    assert(ownSoul?.includes(SOUL_TEXT), "the bot should have the soul text that the owner saved");
+    modelServer.reset();
+    modelServer.queue([
+      {
+        kind: "toolCall",
+        name: "soul_propose",
+        args: { soul: "You are Sunny, a concise travel planner." },
+        id: "call_soul_propose_locked",
+      },
+      { kind: "text", text: "That part of my soul is locked." },
+    ]);
+    await sendMessage("Rewrite your soul.");
+    await waitReply("That part of my soul is locked.");
+    assert(
+      (await api("/api/bots")).data.bots[0]?.soul === ownSoul,
+      "a bot must not replace soul text that the owner wrote",
+    );
+    const PROPOSED_SOUL_TEXT = `${ownSoul}\n\n## Bookings\nConfirm the dates before you book.`;
     modelServer.reset();
     modelServer.queue([
       {
@@ -1257,16 +1275,16 @@ async function main() {
         args: { soul: PROPOSED_SOUL_TEXT },
         id: "call_soul_propose_1",
       },
-      { kind: "text", text: "My soul is shorter now." },
+      { kind: "text", text: "My soul has a section about bookings now." },
     ]);
-    await sendMessage("Give yourself a shorter soul.");
-    await waitReply("My soul is shorter now.");
+    await sendMessage("Add to your soul that you confirm dates.");
+    await waitReply("My soul has a section about bookings now.");
     const soulBot = (await api("/api/bots")).data.bots[0];
     assert(soulBot?.soul === PROPOSED_SOUL_TEXT, "a bot's own soul change should apply at once");
     const learned = (await api(`/api/bots/${soulBot.id}/learned`)).data.items;
     const soulChange = learned.find((item) => item.type === "soul");
     assert(
-      soulChange?.canUndo === true && soulChange.previousSoul === SOUL_TEXT,
+      soulChange?.canUndo === true && soulChange.previousSoul === ownSoul,
       "Learned should list the soul change with the earlier text",
     );
     const undone = await api(`/api/bots/${soulBot.id}/soul-changes/${soulChange.id}/undo`, {
@@ -1274,7 +1292,7 @@ async function main() {
     });
     assert(undone.status === 200, `soul undo returned ${undone.status}`);
     assert(
-      (await api("/api/bots")).data.bots[0]?.soul === SOUL_TEXT,
+      (await api("/api/bots")).data.bots[0]?.soul === ownSoul,
       "undo should put back the exact earlier soul",
     );
     // Artifacts through the real Worker, cookie, storage and static assets.
