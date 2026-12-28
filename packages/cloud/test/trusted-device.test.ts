@@ -632,8 +632,8 @@ describe("trusted device approval window", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(upgraded.appliedVersions).toEqual([29]);
-      expect(upgraded.version).toBe(32);
-      expect(getSchemaVersion(sql)).toBe(32);
+      expect(upgraded.version).toBe(33);
+      expect(getSchemaVersion(sql)).toBe(33);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),

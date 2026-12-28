@@ -40,7 +40,7 @@ import type {
   RoutineRecord,
   SessionRecord,
 } from "../hub/store";
-import { HubError, type HubStore } from "../hub/store";
+import { HubError, MEMORY_SUPPRESSED_MESSAGE, type HubStore } from "../hub/store";
 import { toApiMemory } from "../memory";
 import { toApiBot } from "../api-shapes";
 import { toApiRoutine } from "../routines/api";
@@ -400,7 +400,13 @@ interface HubErrorLike {
 
 function codeStatus(code: string): number {
   if (code.endsWith("_not_found")) return 404;
-  if (code === "memory_duplicate" || code === "soul_stale") return 409;
+  if (
+    code === "memory_duplicate" ||
+    code === "memory_suppressed" ||
+    code === "soul_stale"
+  ) {
+    return 409;
+  }
   return 400;
 }
 
@@ -447,6 +453,9 @@ export function hubErrorFrom(error: unknown): HubErrorLike | null {
   }
   if (/model connection .* does not exist/i.test(message)) {
     return { code: "model_connection_not_found", message, status: 404 };
+  }
+  if (message === MEMORY_SUPPRESSED_MESSAGE || /had this forgotten/i.test(message)) {
+    return { code: "memory_suppressed", message, status: 409 };
   }
   if (/memory .* does not exist/i.test(message)) {
     return { code: "memory_not_found", message, status: 404 };
