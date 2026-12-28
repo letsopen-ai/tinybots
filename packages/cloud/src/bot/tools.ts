@@ -172,6 +172,14 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   wakeFolderWaiters?(blockingCallId: string): Promise<void>;
   /** Human-readable title for a Work id, used in folder-busy messages. */
   getWorkTitle?(workId: string): string | null;
+  /** Background to put before this agent's task, or null. The same call always gets the same text. */
+  getWorkHandoff?(input: {
+    runId: string;
+    callId: string;
+    agentId: WorkLocalAgent;
+    machineId: string;
+    cwd: string;
+  }): string | null;
   /** Records a local-agent job handoff start in `bot_work_jobs` when inside a Work. */
   onWorkAgentJobStart?(input: {
     runId: string;
