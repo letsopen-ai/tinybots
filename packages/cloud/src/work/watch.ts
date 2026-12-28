@@ -18,6 +18,7 @@ interface WatchRow extends Record<string, SqlStorageValue> {
   since: number;
   revision: string;
   signaled_at: number | null;
+  dismissed_at: number | null;
 }
 
 /** Why Work `w` may be stuck right now, or NULL. */
@@ -85,15 +86,47 @@ export function markWorkStalled(
   );
 }
 
-export function workStall(
-  sql: SqlStorage,
-  workId: string,
-): { reason: WorkStallReason; since: number } | null {
-  const row = sql
+function stalledRow(sql: SqlStorage, workId: string): WatchRow | undefined {
+  return sql
     .exec<WatchRow>(
       "SELECT * FROM bot_work_watch WHERE work_id = ? AND signaled_at IS NOT NULL",
       workId,
     )
     .toArray()[0];
-  return row ? { reason: row.reason, since: row.since } : null;
+}
+
+/** What to tell the owner. Null once they dismissed it. */
+export function workStall(
+  sql: SqlStorage,
+  workId: string,
+): { reason: WorkStallReason; since: number } | null {
+  const row = stalledRow(sql, workId);
+  return row && row.dismissed_at === null ? { reason: row.reason, since: row.since } : null;
+}
+
+/** Hides one stalled notice. False when it ended, is a different one, or was hidden before. */
+export function dismissWorkStall(
+  sql: SqlStorage,
+  now: number,
+  workId: string,
+  since: number,
+): boolean {
+  return (
+    sql
+      .exec(
+        `UPDATE bot_work_watch SET dismissed_at = ?
+          WHERE work_id = ? AND since = ? AND signaled_at IS NOT NULL AND dismissed_at IS NULL
+          RETURNING work_id`,
+        now,
+        workId,
+        since,
+      )
+      .toArray().length > 0
+  );
+}
+
+/** True when a Work says it is running but its run has been gone for a while. Also after Dismiss. */
+export function workRunIsGone(sql: SqlStorage, now: number, workId: string): boolean {
+  refreshWorkWatch(sql, now, workId);
+  return stalledRow(sql, workId)?.reason === "no_run";
 }

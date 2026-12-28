@@ -4658,6 +4658,10 @@ export function createLiveStore(
       return deck.controlWork(botId, workId, action);
     },
 
+    dismissWorkStall(botId, workId, since) {
+      return deck.dismissWorkStall(botId, workId, since);
+    },
+
     deleteWork(botId, workId) {
       return deck.deleteWork(botId, workId);
     },

@@ -436,7 +436,8 @@ export function addBusyDemo(state: AppState, now: number): void {
  * Dev-only Work Phase 1 demo state for `?demo=1&work=1`:
  * - Sunny: workEnabled=true, expanded Inbox (approval + pending secret request),
  *   running + needs_you (Switched) + done Works, Outputs strip, origin-chat result cards.
- * - Pip: workEnabled=true, empty collapsed Inbox bar + full-width Work list.
+ * - Pip: workEnabled=true, empty collapsed Inbox bar + full-width Work list with
+ *   two stuck Works.
  */
 export function addWorkDemo(state: AppState, now: number): void {
   const sunny = state.bots.find((bot) => bot.id === "sunny");
@@ -691,6 +692,68 @@ export function addWorkDemo(state: AppState, now: number): void {
     pipDeck.inbox = [];
     state.inboxCounts = { ...state.inboxCounts, pip: 0 };
     pipDeck.works = [
+      {
+        id: "work_pip_stalled",
+        botId: "pip",
+        title: "Update the onboarding guide",
+        brief: "Rewrite the setup steps for the new installer.",
+        source: "chat",
+        originSessionId: "weekly-report",
+        originRunId: "run_work_pip_stalled",
+        originCallId: "call_work_pip_stalled",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_work_pip_stalled",
+        state: "running",
+        needs: null,
+        whenDone: "continue",
+        executor: "claude",
+        executorLocked: false,
+        stalled: { reason: "no_run", since: now - 25 * MINUTE },
+        targetMachineId: "office",
+        targetCwd: "/workspace/app",
+        currentRunId: null,
+        resultSummary: null,
+        resultMessageId: null,
+        toolRounds: 4,
+        chainDepth: 0,
+        reportedAt: null,
+        createdAt: now - 25 * MINUTE - 5 * MINUTE,
+        startedAt: now - 25 * MINUTE - 4 * MINUTE,
+        finishedAt: null,
+      },
+      {
+        id: "work_pip_question",
+        botId: "pip",
+        title: "Plan the launch checklist",
+        brief: "List what must be ready before launch day.",
+        source: "chat",
+        originSessionId: "weekly-report",
+        originRunId: "run_work_pip_question",
+        originCallId: "call_work_pip_question",
+        originMessageId: null,
+        routineId: null,
+        occurrenceKey: null,
+        threadSessionId: "wt_work_pip_question",
+        state: "needs_you",
+        needs: "question",
+        whenDone: "continue",
+        executor: "cloud_pi",
+        executorLocked: false,
+        stalled: { reason: "question", since: now - 30 * HOUR },
+        targetMachineId: "office",
+        targetCwd: "/workspace/app",
+        currentRunId: null,
+        resultSummary: null,
+        resultMessageId: null,
+        toolRounds: 4,
+        chainDepth: 0,
+        reportedAt: null,
+        createdAt: now - 30 * HOUR - 5 * MINUTE,
+        startedAt: now - 30 * HOUR - 4 * MINUTE,
+        finishedAt: null,
+      },
       {
         id: "work_pip_1",
         botId: "pip",

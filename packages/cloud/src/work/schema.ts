@@ -92,7 +92,8 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       reason      TEXT NOT NULL,
       since       INTEGER NOT NULL,
       revision    TEXT NOT NULL,
-      signaled_at INTEGER
+      signaled_at INTEGER,
+      dismissed_at INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS bot_work_notes (
@@ -121,6 +122,7 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     "ALTER TABLE bot_work_messages ADD COLUMN submitted_run_id TEXT",
     "ALTER TABLE bot_work_jobs ADD COLUMN task TEXT",
     "ALTER TABLE bot_work_jobs ADD COLUMN final_answer TEXT",
+    "ALTER TABLE bot_work_watch ADD COLUMN dismissed_at INTEGER",
   ]) {
     try {
       sql.exec(statement);

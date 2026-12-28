@@ -439,6 +439,26 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       }
     },
 
+    async dismissWorkStall(
+      botId: string,
+      workId: string,
+      since: number,
+    ): Promise<ApiWorkControlResult> {
+      if (!transport.dismissWorkStall) {
+        return { ok: false, error: "Update the server to dismiss this." };
+      }
+      try {
+        const result = await transport.dismissWorkStall(botId, workId, since);
+        if (result.work) {
+          setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
+        }
+        return result;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return { ok: false, error: "Signed out." };
+        return { ok: false, error: error instanceof Error ? error.message : "Could not dismiss." };
+      }
+    },
+
     async deleteWork(botId: string, workId: string): Promise<boolean> {
       if (!transport.deleteWork) return false;
       try {
