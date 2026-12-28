@@ -42,7 +42,6 @@ interface BotRoutineRpc extends RoutineEventRpc {
 export interface RoutineSchedulerDeps {
   store: HubStore;
   env: Env;
-  storage: DurableObjectStorage;
   now(): number;
   /** Best-effort push when a routine fails before or after starting. */
   notifyOutcome?: (input: {
@@ -79,14 +78,12 @@ function shortReason(value: unknown, fallback: string): string {
 export class RoutineScheduler {
   readonly #store: HubStore;
   readonly #env: Env;
-  readonly #storage: DurableObjectStorage;
   readonly #now: () => number;
   readonly #notifyOutcome: RoutineSchedulerDeps["notifyOutcome"];
 
   constructor(deps: RoutineSchedulerDeps) {
     this.#store = deps.store;
     this.#env = deps.env;
-    this.#storage = deps.storage;
     this.#now = deps.now;
     this.#notifyOutcome = deps.notifyOutcome;
   }
@@ -459,11 +456,6 @@ export class RoutineScheduler {
     }
   }
 
-  async alarm(): Promise<void> {
-    await this.tick(this.#now());
-    await this.rearm();
-  }
-
   /** Earliest routine alarm deadline, or null when no routine is scheduled. */
   nextAlarmAt(): number | null {
     let earliest: number | null = null;
@@ -494,13 +486,6 @@ export class RoutineScheduler {
       if (earliest === null || at < earliest) earliest = at;
     }
     return earliest;
-  }
-
-  async rearm(): Promise<void> {
-    const earliest = this.nextAlarmAt();
-    if (earliest !== null) {
-      await this.#storage.setAlarm(earliest);
-    }
   }
 
   async runNow(routineId: string): Promise<RunRoutineNowResult> {
