@@ -9,6 +9,7 @@ import type {
   ApiPasskeyStep,
   ApiSecretList,
   ApiSecretRequest,
+  ApiSoulReceipt,
   ApiBlocked,
   ApiConnection,
   ApiConnectionKind,
@@ -101,6 +102,8 @@ export interface Bot {
   soul: string;
   /** Server version of `soul`; absent from an older Worker and in the demo. */
   soulVersion?: number;
+  /** Titles of the sections only the owner may change. */
+  soulLocks?: string[];
   glyph: BotGlyph;
   theme: ThemeId;
   model: CloudConnectionId;
@@ -197,6 +200,8 @@ export interface Session {
   sample?: boolean;
   lastOpenedAt: number;
   memoryReceipts: MemoryReceipt[];
+  /** Changes the bot made to its own soul in this chat. */
+  soulReceipts?: ApiSoulReceipt[];
   taskReceipts: TaskReceipt[];
   approvals?: ApiApproval[];
   /** Trusted secret requests from the Hub. Cards are drawn only from these. */
@@ -327,7 +332,14 @@ export type AppSettingsPage =
 export type Screen =
   /** Header bot/session sheet: chat switching, not settings. */
   | { name: "bots" }
-  | { name: "bots"; view: BotsView; botId?: string; page?: BotSettingsPage }
+  | {
+      name: "bots";
+      view: BotsView;
+      botId?: string;
+      page?: BotSettingsPage;
+      /** Opens Identity at the soul's history. */
+      soulHistory?: true;
+    }
   /** `hub` marks the mobile Settings landing screen (scope switch + page list);
    * `scope` keeps the chosen tab while a page is open above it. */
   | { name: "appSettings"; page: AppSettingsPage; hub?: boolean; scope?: "bot" | "app" }
@@ -746,7 +758,9 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       name: "Sunny",
       role: "Travel helper",
       personality: "Warm, practical travel helper.",
-      soul: "You are Sunny, a warm travel helper.\nBe concise and practical, confirm details before booking, and never invent a reservation.",
+      soul: "## Purpose\nPlan trips, confirm details before booking, and never invent a reservation.\n\n## Voice\nWarm, concise and practical.",
+      soulVersion: 2,
+      soulLocks: ["Voice"],
       glyph: "sun",
       theme: "apricot",
       model: "gateway",
@@ -808,6 +822,16 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
           text: "You’re flying nonstop to Haneda. Check-in is open.",
           ticket: true,
           createdAt: minutesAgo(now, 1),
+        },
+      ],
+      soulReceipts: [
+        {
+          changeId: "demo-soul",
+          messageId: "tokyo-u1",
+          text: "Confirm details before booking.",
+          soulVersion: 2,
+          undone: false,
+          at: minutesAgo(now, 1),
         },
       ],
       memoryReceipts: [],

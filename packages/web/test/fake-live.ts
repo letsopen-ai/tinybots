@@ -59,6 +59,8 @@ import type {
   ApiSecretFulfilRequest,
   ApiSecretList,
   ApiSecretRequest,
+  ApiSoulHistory,
+  ApiSoulVersion,
   ApiSecretWarning,
   ApiSendMessageResult,
   ApiSendMode,
@@ -366,6 +368,8 @@ export class FakeLiveServer implements LiveTransport {
     handlers: LiveStreamHandlers;
     connected: boolean;
   }>();
+  /** Soul history by bot, newest first. */
+  soulVersions = new Map<string, ApiSoulVersion[]>();
   streamConnections = 0;
   connections: ApiConnection[] = [
     {
@@ -457,6 +461,7 @@ export class FakeLiveServer implements LiveTransport {
   };
 
   config = {
+    failSoulHistory: false,
     auth401: false,
     memories404: false,
     machines404: false,
@@ -598,6 +603,7 @@ export class FakeLiveServer implements LiveTransport {
       personality?: string;
       soul?: string;
       soulVersion?: number;
+      soulLocks?: string[];
       modelConnectionId?: string | null;
       modelId?: string | null;
       autoMemory?: boolean;
@@ -626,9 +632,9 @@ export class FakeLiveServer implements LiveTransport {
       if (patch.soulVersion !== undefined && patch.soulVersion !== version) {
         throw new LiveApiError(409, "soul_stale", "The soul changed since you opened it. Nothing was saved.");
       }
-      bot.soul = patch.soul;
-      bot.soulVersion = version + 1;
+      this.putSoul(bot, patch.soul, null);
     }
+    if (patch.soulLocks !== undefined) bot.soulLocks = patch.soulLocks;
     if (patch.modelConnectionId !== undefined) bot.modelConnectionId = patch.modelConnectionId;
     if (patch.modelId !== undefined) bot.modelId = patch.modelId;
     if (patch.autoMemory !== undefined) bot.autoMemory = patch.autoMemory;
@@ -646,6 +652,45 @@ export class FakeLiveServer implements LiveTransport {
     if (patch.runMoneyLimitUsd !== undefined) bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;
     if (patch.routineCaps !== undefined) bot.routineCaps = patch.routineCaps;
     bot.updatedAt = Date.now();
+    return { bot: this.withActiveRuns(bot) };
+  }
+
+  private putSoul(bot: ApiBot, soul: string, restoredFrom: number | null): void {
+    bot.soul = soul;
+    bot.soulVersion = (bot.soulVersion ?? 1) + 1;
+    this.soulVersions.set(bot.id, [
+      {
+        version: bot.soulVersion,
+        soul,
+        locks: bot.soulLocks ?? [],
+        author: "owner",
+        restoredFrom,
+        changeId: null,
+        at: Date.now(),
+      },
+      ...(this.soulVersions.get(bot.id) ?? []),
+    ]);
+  }
+
+  async listSoulVersions(botId: string, before = Infinity): Promise<ApiSoulHistory> {
+    this.record("listSoulVersions", botId, before);
+    this.requireAuth();
+    if (this.config.failSoulHistory) throw new LiveApiError(500, "failed", "failed");
+    const rows = (this.soulVersions.get(botId) ?? []).filter((row) => row.version < before);
+    const versions = structuredClone(rows.slice(0, 20));
+    return { versions, nextBefore: rows.length > 20 ? versions.at(-1)!.version : null };
+  }
+
+  async restoreSoul(botId: string, version: number, soulVersion: number): Promise<{ bot: ApiBot }> {
+    this.record("restoreSoul", botId, version, soulVersion);
+    this.requireAuth();
+    const bot = this.bots.find((candidate) => candidate.id === botId)!;
+    if (soulVersion !== bot.soulVersion) {
+      throw new LiveApiError(409, "soul_stale", "The soul changed since you opened it. Nothing was saved.");
+    }
+    const old = this.soulVersions.get(botId)!.find((row) => row.version === version)!;
+    bot.soulLocks = [...new Set([...old.locks, ...(bot.soulLocks ?? [])])];
+    this.putSoul(bot, old.soul, version);
     return { bot: this.withActiveRuns(bot) };
   }
 
@@ -738,6 +783,25 @@ export class FakeLiveServer implements LiveTransport {
         : null,
       lastSeq: (this.events.get(botId) ?? []).at(-1)?.seq ?? 0,
       memoryReceipts: receipts,
+      soulReceipts: (this.events.get(botId) ?? []).flatMap((event, _index, all) =>
+        event.type === "soul.changed" && event.action === "learned" && event.sessionId === sessionId
+          ? [
+              {
+                changeId: event.change.id,
+                ...(event.messageId ? { messageId: event.messageId } : {}),
+                text: event.change.text,
+                soulVersion: event.soulVersion,
+                undone: all.some(
+                  (other) =>
+                    other.type === "soul.changed" &&
+                    other.action === "undone" &&
+                    other.change.id === event.change.id,
+                ),
+                at: event.at,
+              },
+            ]
+          : [],
+      ),
       approvals: [...this.approvals.values()]
         .filter((approval) => approval.sessionId === sessionId && approval.botId === botId)
         .sort((a, b) => a.createdAt - b.createdAt),

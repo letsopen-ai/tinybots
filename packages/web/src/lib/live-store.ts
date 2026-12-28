@@ -21,6 +21,7 @@ import {
   putLearnedMemory,
   putRoutine,
   putSoul,
+  putSoulReceipt,
   resumeClock,
   serverNow,
   setDeckRead,
@@ -337,8 +338,16 @@ function mapApiBot(
     personality: bot.personality ?? "",
     // A list read before the last change must not bring the older soul back.
     ...((existing?.soulVersion ?? 0) > (bot.soulVersion ?? Infinity)
-      ? { soul: existing!.soul, soulVersion: existing!.soulVersion }
-      : { soul: bot.soul ?? "", soulVersion: bot.soulVersion }),
+      ? {
+          soul: existing!.soul,
+          soulVersion: existing!.soulVersion,
+          ...(existing!.soulLocks ? { soulLocks: existing!.soulLocks } : {}),
+        }
+      : {
+          soul: bot.soul ?? "",
+          soulVersion: bot.soulVersion,
+          ...(bot.soulLocks ? { soulLocks: bot.soulLocks } : {}),
+        }),
     glyph: existing?.glyph ?? (index % 2 === 0 ? "sun" : "cube"),
     theme,
     model: model ?? "gateway",
@@ -387,6 +396,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     ...(existing?.blockedResult ? { blockedResult: existing.blockedResult } : {}),
     lastOpenedAt: session.lastOpenedAt,
     memoryReceipts: existing?.memoryReceipts ?? [],
+    ...(existing?.soulReceipts ? { soulReceipts: existing.soulReceipts } : {}),
     taskReceipts: existing?.taskReceipts ?? [],
     approvals: existing?.approvals ?? [],
     ...(existing?.streamText !== undefined ? { streamText: existing.streamText } : {}),
@@ -1352,6 +1362,8 @@ export function createLiveStore(
       memoryReceiptFromHistory(receipt, index, session),
     );
     session.memoryReceipts = receipts;
+    // Merged: a change made after this history was read must not disappear.
+    for (const receipt of history.soulReceipts ?? []) putSoulReceipt(session, receipt);
     session.approvals = (history.approvals ?? []).slice();
     session.secretRequests = (history.secretRequests ?? []).slice();
     if (!newerLiveEvent) {
@@ -4633,6 +4645,33 @@ export function createLiveStore(
       return deck.undoSoulChange(botId, changeId);
     },
 
+    async loadSoulVersions(botId, before) {
+      try {
+        return await transport.listSoulVersions(botId, before);
+      } catch (error) {
+        handleAuthError(error);
+        return null;
+      }
+    },
+
+    async restoreSoul(botId, version) {
+      const current = state.bots.find((candidate) => candidate.id === botId)?.soulVersion;
+      if (current === undefined) return "Could not restore that version.";
+      try {
+        const { bot: updated } = await transport.restoreSoul(botId, version, current);
+        setState((draft) => {
+          const bot = draft.bots.find((candidate) => candidate.id === botId);
+          if (bot) putSoul(bot, updated.soul, updated.soulVersion, updated.soulLocks);
+        });
+        return null;
+      } catch (error) {
+        if (handleAuthError(error)) return "Signed out.";
+        // Most likely the soul changed meanwhile, so show the new one.
+        void refresh();
+        return error instanceof Error ? error.message : "Could not restore that version.";
+      }
+    },
+
     openWorkThread(botId, workId, options) {
       actions.openScreen({
         name: "workThread",
@@ -4764,14 +4803,19 @@ export function createLiveStore(
       if (screen.name === "usage") void loadUsage();
     },
 
-    openBots(view: BotsView = "overview", botId?: string, page?: BotSettingsPage) {
+    openBots(
+      view: BotsView = "overview",
+      botId?: string,
+      page?: BotSettingsPage,
+      options?: { soulHistory?: true },
+    ) {
       const targetId = view === "bot" ? (botId ?? state.activeBotId) : botId;
       if (view === "bot" && !state.bots.some((bot) => bot.id === targetId)) return;
       setState((draft) => {
         clearConnectedPairing(draft);
         draft.modalStack =
           view === "bot"
-            ? [{ name: "bots", view, botId: targetId, page: page ?? "identity" }]
+            ? [{ name: "bots", view, botId: targetId, page: page ?? "identity", ...options }]
             : [{ name: "bots", view, page }];
         draft.modalNotice = "";
       });
@@ -5102,8 +5146,7 @@ export function createLiveStore(
           const bot = draft.bots.find((candidate) => candidate.id === botId);
           if (!bot) return;
           bot.name = updated.name;
-          // A default soul names the bot, so it changes along.
-          putSoul(bot, updated.soul, updated.soulVersion);
+          putSoul(bot, updated.soul, updated.soulVersion, updated.soulLocks);
         });
         return true;
       });
@@ -5118,6 +5161,7 @@ export function createLiveStore(
         personality,
         soul,
         ...(base === undefined ? {} : { soulVersion: base }),
+        ...(input.soulLocks ? { soulLocks: input.soulLocks } : {}),
       }).then((updated) => {
         if (!updated) {
           // It may be refused because of a newer soul that this page has not seen.
@@ -5128,7 +5172,7 @@ export function createLiveStore(
           const bot = draft.bots.find((candidate) => candidate.id === botId);
           if (bot) {
             bot.personality = updated.personality;
-            putSoul(bot, updated.soul, updated.soulVersion);
+            putSoul(bot, updated.soul, updated.soulVersion, updated.soulLocks);
             bot.role = updated.personality || "Assistant";
           }
         });

@@ -23,6 +23,7 @@ import { BotActor } from "./BotActor";
 import { StateMascot } from "./BotBits";
 import { Icon } from "./Icon";
 import { ApprovalCard } from "./ApprovalCard";
+import { SoulNotice } from "./SoulNotice";
 import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
 import { WorkResultCard } from "./WorkResultCard";
@@ -411,11 +412,22 @@ export function Thread() {
       work,
     };
   });
+  // Built only from the app's own record of soul changes, never from a reply.
+  const soulEntries = (session.soulReceipts ?? []).map((receipt, index) => {
+    const origin = messageEntries.find((entry) => entry.message.id === receipt.messageId);
+    return {
+      kind: "soul" as const,
+      at: origin?.at ?? receipt.at,
+      tie: (origin?.tie ?? session.messages.length) + 0.25 + index * 0.001,
+      receipt,
+    };
+  });
   const orderedEntries = [
     ...messageEntries,
     ...approvalEntries,
     ...secretEntries,
     ...workEntries,
+    ...soulEntries,
   ].sort((a, b) => a.at - b.at || a.tie - b.tie);
 
   const sampleLabel = bot.delegateToCodex
@@ -476,6 +488,7 @@ export function Thread() {
     (session.approvals?.length ?? 0) === 0 &&
     (session.secretRequests?.length ?? 0) === 0 &&
     workEntries.length === 0 &&
+    soulEntries.length === 0 &&
     (session.queuedMessages?.length ?? 0) === 0 &&
     (session.liveImages?.length ?? 0) === 0 &&
     !session.streamText &&
@@ -557,6 +570,13 @@ export function Thread() {
             return (
               <div className="entry approvalEntry" key={entry.request.id}>
                 <SecretCard request={entry.request} />
+              </div>
+            );
+          }
+          if (entry.kind === "soul") {
+            return (
+              <div className="entry soulNoticeEntry" key={`soul-${entry.receipt.changeId}`}>
+                <SoulNotice bot={bot} receipt={entry.receipt} />
               </div>
             );
           }

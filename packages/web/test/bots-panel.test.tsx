@@ -263,7 +263,7 @@ describe("Milestone 1 PR 2 real bot pages", () => {
     const panel = openBots(store);
     await user.click(within(panel).getByRole("button", { name: "Sunny settings" }));
 
-    // Identity: name, plush theme, personality, soul, save and reset.
+    // Identity: name, plush theme, personality, soul, save, starting points and history.
     const page = within(panel).getByTestId("bot-page");
     expect(page.getAttribute("aria-label")).toBe("Sunny Identity");
     expect(within(page).getByLabelText("Bot name")).toBeTruthy();
@@ -271,7 +271,14 @@ describe("Milestone 1 PR 2 real bot pages", () => {
     expect(within(page).getByLabelText("Soul instructions")).toBeTruthy();
     expect(within(page).getByRole("radiogroup", { name: "Theme for Sunny" })).toBeTruthy();
     expect(within(page).getByRole("button", { name: "Save changes" })).toBeTruthy();
-    expect(within(page).getByRole("button", { name: "Use default soul" })).toBeTruthy();
+    const starts = within(page).getByRole("group", { name: "Start from" });
+    expect(within(starts).getAllByRole("button").map((button) => button.textContent)).toEqual([
+      "Balanced",
+      "Playful",
+      "Focused",
+      "Curious",
+    ]);
+    expect(within(page).getByRole("button", { name: "Soul history" })).toBeTruthy();
 
     // Model: connection-level model choice and the providers link.
     await user.click(within(panel).getByRole("button", { name: "Model" }));
