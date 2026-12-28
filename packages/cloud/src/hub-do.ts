@@ -68,6 +68,12 @@ import {
   type ScreenWaitStatus,
   type ScreenWakeupRecord,
 } from "./hub/screen-lease";
+import {
+  DueIntentStore,
+  type DueIntentClaim,
+  type DueIntentInput,
+  type DueIntentKind,
+} from "./hub/due-intents";
 import { initializeSchema, type InitializeSchemaResult } from "./hub/schema";
 import { RoutineScheduler } from "./routines/scheduler";
 import {
@@ -193,6 +199,8 @@ const MAX_PAIRING_FAILURES = 10;
 const PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const DEADLINE_GRACE_MS = 10_000;
 const ALARM_FAILURES_KEY = "hub_alarm_failures";
+/** Shorter than the lease, so a slow bot is retried by plan and not taken over. */
+const DUE_INTENT_TIMEOUT_MS = 20_000;
 const ALARM_RETRY_BASE_MS = 30_000;
 const ALARM_RETRY_MAX_MS = 60 * 60_000;
 const MACHINE_CALL_FALLBACK_DEADLINE_MS = 60_000;
@@ -363,6 +371,7 @@ export class HubDO extends DurableObject<Env> {
   private readonly updates: RemoteUpdateStore;
   private readonly releases: ReleaseFeed;
   private readonly screenLeases: ScreenLeaseStore;
+  private readonly dueIntents: DueIntentStore;
   private screenWakeupFlush: Promise<void> | null = null;
   private alarmRefresh: Promise<void> = Promise.resolve();
   private testNowOverride: number | null = null;
@@ -434,6 +443,7 @@ export class HubDO extends DurableObject<Env> {
       now: () => this.now(),
     });
     this.runTokens = new RunTokenService({ sql: ctx.storage.sql });
+    this.dueIntents = new DueIntentStore(ctx.storage.sql, transactionSync);
     this.screenLeases = new ScreenLeaseStore(ctx.storage.sql, {
       transactionSync,
       now: () => this.now(),
@@ -541,9 +551,67 @@ export class HubDO extends DurableObject<Env> {
         await this.drainDueScreenWakeups();
       }
     });
+    await step("due_intents", () => this.runDueIntents());
     const overdueAt = await this.recordAlarmOutcome(failed);
     await this.refreshAlarm(overdueAt);
     await step("screen_schedule", () => this.scheduleScreenWakeups());
+  }
+
+  /**
+   * A bot says what it wants to be woken for. The list replaces its earlier rows
+   * of the same kinds. An empty table never sets the alarm.
+   */
+  async syncDueIntents(input: {
+    botId: string;
+    kinds: DueIntentKind[];
+    intents: DueIntentInput[];
+  }): Promise<void> {
+    // A deleted bot may still send one last list.
+    if (!this.store.getBot(input.botId)) return;
+    this.dueIntents.replace(input.botId, input.kinds, input.intents, this.now());
+    await this.refreshAlarm();
+  }
+
+  private async runDueIntents(): Promise<void> {
+    await Promise.all(
+      this.dueIntents.claimDue(this.now()).map(async (claim) => {
+        try {
+          await this.runDueIntent(claim);
+          this.dueIntents.finish(claim);
+        } catch {
+          this.dueIntents.fail(claim, this.now());
+          console.error({ event: "due_intent_failed", kind: claim.kind, attempts: claim.attempts });
+        }
+      }),
+    );
+  }
+
+  /** One bot that hangs must not hold the alarm that all others share. */
+  private async runDueIntent(claim: DueIntentClaim): Promise<void> {
+    const bot = this.env.BOT.get(this.env.BOT.idFromName(claim.botId)) as unknown as {
+      runDueIntent(input: {
+        botId: string;
+        kind: DueIntentKind;
+        subjectId: string;
+        revision: string;
+      }): Promise<void>;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        bot.runDueIntent({
+          botId: claim.botId,
+          kind: claim.kind,
+          subjectId: claim.subjectId,
+          revision: claim.revision,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("due intent timed out")), DUE_INTENT_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async recordAlarmOutcome(failed: boolean): Promise<number | null> {
@@ -766,6 +834,7 @@ export class HubDO extends DurableObject<Env> {
       cleanupAt,
       updateAt,
       screenLeaseAt,
+      this.dueIntents.nextDueAt(),
     ].filter((value): value is number => value !== null);
     if (candidates.length === 0) {
       await this.ctx.storage.deleteAlarm();

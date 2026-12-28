@@ -6378,6 +6378,7 @@ export class HubStore {
       this.sql.exec("DELETE FROM bot_connectors WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?", botId);
       this.sql.exec("DELETE FROM memory_tool_calls WHERE bot_id = ?", botId);
+      this.sql.exec("DELETE FROM due_intents WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM memory_suppressions WHERE scope_key = ?", `bot:${botId}`);
       this.sql.exec(
         "DELETE FROM hub_settings WHERE key = ?",

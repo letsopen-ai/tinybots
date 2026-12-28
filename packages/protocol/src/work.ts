@@ -23,6 +23,10 @@ export type WorkState = (typeof WORK_STATES)[number];
 export const WORK_NEEDS = ["approval", "secret", "question"] as const;
 export type WorkNeeds = (typeof WORK_NEEDS)[number];
 
+/** Why a Work stopped moving: nobody answered its question, or its run is gone. */
+export const WORK_STALL_REASONS = ["question", "no_run"] as const;
+export type WorkStallReason = (typeof WORK_STALL_REASONS)[number];
+
 export const WORK_EXECUTORS = [
   "auto",
   "cloud_pi",
@@ -109,6 +113,8 @@ export interface ApiWorkV2 {
   executorLocked: boolean;
   /** Set when fallback switched away from a previous local agent (e.g. after a limit). */
   switchedFrom?: string | null;
+  /** Set when the Work has been stuck for too long. `since` is when that began. */
+  stalled?: { reason: WorkStallReason; since: number };
   targetMachineId: string | null;
   targetCwd: string | null;
   currentRunId: string | null;

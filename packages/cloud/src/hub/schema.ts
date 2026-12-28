@@ -1722,6 +1722,30 @@ export function initializeSchema(
     });
   }
 
+  // v34: things to ask a bot to do later. Generic, no text, one row per subject.
+  if (!applied.has(34)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS due_intents (
+          kind        TEXT NOT NULL,
+          bot_id      TEXT NOT NULL,
+          subject_id  TEXT NOT NULL,
+          revision    TEXT NOT NULL,
+          due_at      INTEGER NOT NULL,
+          attempts    INTEGER NOT NULL DEFAULT 0,
+          lease_token TEXT,
+          lease_until INTEGER,
+          parked_at   INTEGER,
+          created_at  INTEGER NOT NULL,
+          PRIMARY KEY (kind, bot_id, subject_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_due_intents_due
+          ON due_intents (due_at) WHERE parked_at IS NULL;
+      `);
+      recordMigration(34, "due_intents");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

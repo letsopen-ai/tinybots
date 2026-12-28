@@ -87,6 +87,14 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     CREATE INDEX IF NOT EXISTS idx_bot_work_handoffs_work
       ON bot_work_handoffs (work_id);
 
+    CREATE TABLE IF NOT EXISTS bot_work_watch (
+      work_id     TEXT PRIMARY KEY,
+      reason      TEXT NOT NULL,
+      since       INTEGER NOT NULL,
+      revision    TEXT NOT NULL,
+      signaled_at INTEGER
+    );
+
     CREATE TABLE IF NOT EXISTS bot_work_notes (
       work_id           TEXT PRIMARY KEY,
       origin_session_id TEXT NOT NULL,
@@ -120,4 +128,8 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       // Column already exists.
     }
   }
+  // After the ALTERs above: an older bot_runs table gets work_id only there.
+  sql.exec(
+    "CREATE INDEX IF NOT EXISTS idx_bot_runs_work ON bot_runs (work_id) WHERE work_id IS NOT NULL",
+  );
 }

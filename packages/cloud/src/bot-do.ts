@@ -146,6 +146,13 @@ import {
 import { handoffForCall, storedJobAnswer, storedJobTask } from "./work/handoff";
 import { ensureWorkSchema } from "./work/schema";
 import {
+  WORK_INTENT_KINDS,
+  markWorkStalled,
+  pendingWorkIntents,
+  refreshWorkWatch,
+  workStall,
+} from "./work/watch";
+import {
   admitMainChatExternalCall,
   createMainChatBudgetState,
   DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
@@ -774,6 +781,7 @@ export class BotDO extends DurableObject<Env> {
   readonly #workSessionIds = new Set<string>();
   #workDispatching = false;
   #workDispatchAgain = false;
+  #workIntentSyncing = false;
   /** Last Work v2 event JSON emitted per work_id, so identical snapshots are skipped. */
   readonly #lastWorkV2 = new Map<string, string>();
   /** Works currently being aborted for an immediate `when: "now"` restart. */
@@ -1286,6 +1294,7 @@ export class BotDO extends DurableObject<Env> {
         .then(() => this.#wakeAllPendingWorkOrigins())
         .catch(() => undefined),
     );
+    ctx.waitUntil(this.#gate.then(() => this.#checkWorkWatch()).catch(() => undefined));
   }
 
   // -------------------------------------------------------------------------
@@ -4166,6 +4175,8 @@ export class BotDO extends DurableObject<Env> {
 
   /** Emits `work.changed` keyed and deduplicated by `work_id`. */
   #insertWorkV2Event(workId: string): ApiEvent | null {
+    refreshWorkWatch(this.ctx.storage.sql, this.#now(), workId);
+    this.#syncWorkIntents();
     const row = this.#workRow(workId);
     if (!row) return null;
     const work = this.#enrichWorkV2(row);
@@ -10649,7 +10660,78 @@ export class BotDO extends DurableObject<Env> {
   #enrichWorkV2(row: WorkRow): ApiWorkV2 {
     const work = rowToApiWorkV2(this.botId, row);
     const switchedFrom = this.#switchedFromForWork(row.id, row.executor);
-    return switchedFrom ? { ...work, switchedFrom } : work;
+    const stalled = workStall(this.ctx.storage.sql, row.id);
+    return {
+      ...work,
+      ...(switchedFrom ? { switchedFrom } : {}),
+      ...(stalled ? { stalled } : {}),
+    };
+  }
+
+  /** After a start: watch every Work, and mark what became stalled meanwhile. */
+  #checkWorkWatch(): void {
+    const sql = this.ctx.storage.sql;
+    const now = this.#now();
+    refreshWorkWatch(sql, now, null);
+    for (const intent of pendingWorkIntents(sql)) {
+      if (intent.dueAt <= now) this.#markWorkStalled(intent.subjectId, intent.revision);
+    }
+    this.#syncWorkIntents();
+  }
+
+  #markWorkStalled(workId: string, revision: string): void {
+    if (markWorkStalled(this.ctx.storage.sql, this.#now(), workId, revision)) {
+      this.#emitWorkV2(workId);
+    }
+  }
+
+  /** The Hub calls this when a time this bot asked for has come. */
+  async runDueIntent(input: {
+    botId: string;
+    kind: string;
+    subjectId: string;
+    revision: string;
+  }): Promise<void> {
+    if (input.botId !== this.botId || !WORK_INTENT_KINDS.some((kind) => kind === input.kind)) {
+      throw new Error("due intent is not for this bot");
+    }
+    await this.#ensureReady();
+    this.#markWorkStalled(input.subjectId, input.revision);
+  }
+
+  /** Tells the Hub when to wake this bot, only when that changed. */
+  #syncWorkIntents(): void {
+    if (this.#workIntentSyncing) return;
+    this.#workIntentSyncing = true;
+    this.ctx.waitUntil(this.#pushWorkIntents().catch(() => undefined));
+  }
+
+  /** Repeats until the Hub has the current list. A later event or start tries again. */
+  async #pushWorkIntents(): Promise<void> {
+    try {
+      // The caller may still be in a transaction.
+      await Promise.resolve();
+      for (let failures = 0; failures < 6; ) {
+        const intents = pendingWorkIntents(this.ctx.storage.sql);
+        const json = JSON.stringify(intents);
+        if ((this.#getKv("work_intents_synced") ?? "[]") === json) return;
+        try {
+          await this.#hub().syncDueIntents({
+            botId: this.botId,
+            kinds: [...WORK_INTENT_KINDS],
+            intents,
+          });
+          this.#setKv("work_intents_synced", json);
+        } catch {
+          failures += 1;
+          const delay = Math.min(60_000, this.#hubRetryDelayMs() * 4 ** failures);
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    } finally {
+      // Cleared in the same step as the last check, so no change is missed.
+      this.#workIntentSyncing = false;
+    }
   }
 
   async listWorks(botId: string): Promise<ApiWorkV2[]> {
@@ -10836,6 +10918,7 @@ export class BotDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM bot_work_messages WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_jobs WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_handoffs WHERE work_id = ?", workId);
+      this.ctx.storage.sql.exec("DELETE FROM bot_work_watch WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work WHERE id = ?", workId);
       this.ctx.storage.sql.exec(
@@ -10844,6 +10927,7 @@ export class BotDO extends DurableObject<Env> {
       );
     });
     this.#lastWorkV2.delete(workId);
+    this.#syncWorkIntents();
     if (!isScheduled) {
       this.#workSessionIds.delete(threadSessionId);
       await this.#hub().deleteSession(threadSessionId).catch(() => undefined);
