@@ -196,8 +196,9 @@ export const MAX_MEMORY_TEXT_CHARS = 300;
 export const MAX_MEMORIES_PER_SCOPE = 200;
 export const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const MEMORY_SUPPRESSED_MESSAGE =
-  "The owner had this forgotten. They can add it again in this bot's memory settings.";
+  "The owner had this forgotten. If their latest chat message asks you to remember it again, call memory_save again with owner_request set to their exact words. Otherwise leave it forgotten.";
 const MEMORY_SUPPRESSION_KEY_SETTING = "__memory_suppression_key";
+const MEMORY_EPOCH_SETTING_PREFIX = "__memory_epoch:";
 export const MAX_NOTE_TEXT_CHARS = 2000;
 /** Signed-out sign-in challenges are cheap and never evict registration ones. */
 export const MAX_SIGNIN_WEBAUTHN_CHALLENGES = 1000;
@@ -1207,6 +1208,12 @@ function normalizeSessionKind(value: unknown): SessionKind {
   throw new HubError("invalid_setting", "session kind must be 'chat' or 'work'");
 }
 
+/** A stored kind this version does not know must never pass for a chat. */
+function storedSessionKind(value: string): SessionKind {
+  if ((SESSION_KINDS as readonly string[]).includes(value)) return value as SessionKind;
+  throw new Error("stored session kind is unknown");
+}
+
 function normalizeMaxTurns(value: number | null | undefined): number | null {
   if (value === undefined || value === null) return null;
   if (!Number.isInteger(value) || value < 1 || value > 1000) {
@@ -1260,7 +1267,7 @@ function rowToSession(row: SessionRow): SessionRecord {
     id: row.id,
     botId: row.bot_id,
     title: row.title,
-    kind: row.kind === "work" ? "work" : "chat",
+    kind: storedSessionKind(row.kind),
     lastOpenedAt: row.last_opened_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -4968,20 +4975,64 @@ export class HubStore {
     );
   }
 
-  private isMemorySuppressed(canonicalText: string, scopeKeys: readonly string[]): boolean {
+  /**
+   * Whether a bot may not save this text. An owner request in chat clears only
+   * suppressions older than the message that made it.
+   */
+  private isMemorySuppressed(
+    canonicalText: string,
+    scopeKeys: readonly string[],
+    ownerRequestedAt: number | null,
+  ): boolean {
     const key = this.memorySuppressionKey();
     for (const scopeKey of new Set(scopeKeys)) {
       const digest = this.memorySuppressionDigest(key, scopeKey, canonicalText);
       const rows = this.sql
-        .exec<{ present: number }>(
-          "SELECT 1 AS present FROM memory_suppressions WHERE scope_key = ? AND digest = ? LIMIT 1",
+        .exec<{ created_at: number }>(
+          "SELECT created_at FROM memory_suppressions WHERE scope_key = ? AND digest = ? LIMIT 1",
           scopeKey,
           digest,
         )
         .toArray();
-      if (rows.length > 0) return true;
+      const row = rows[0];
+      if (row && (ownerRequestedAt === null || row.created_at >= ownerRequestedAt)) return true;
     }
     return false;
+  }
+
+  /**
+   * A number that rises whenever an existing memory this bot can see changes or
+   * goes away. Adding a memory does not raise it.
+   */
+  getMemoryEpoch(botId: string): number {
+    return this.readMemoryEpoch("global") + this.readMemoryEpoch(`bot:${botId}`);
+  }
+
+  private readMemoryEpoch(scopeKey: string): number {
+    const row = this.sql
+      .exec<{ value_json: string }>(
+        "SELECT value_json FROM hub_settings WHERE key = ?",
+        MEMORY_EPOCH_SETTING_PREFIX + scopeKey,
+      )
+      .toArray()[0];
+    if (!row) return 0;
+    const value: unknown = JSON.parse(row.value_json);
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error("memory epoch is malformed");
+    }
+    return value;
+  }
+
+  private raiseMemoryEpoch(scopeKey: string): void {
+    this.sql.exec(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      MEMORY_EPOCH_SETTING_PREFIX + scopeKey,
+      JSON.stringify(this.readMemoryEpoch(scopeKey) + 1),
+      this.now(),
+    );
   }
 
   private liftMemorySuppression(scopeKey: string, canonicalText: string): void {
@@ -5031,6 +5082,7 @@ export class HubStore {
     author?: "bot" | "owner" | null;
     authorBotId?: string | null;
     createdAt?: number;
+    ownerRequestedAt?: number | null;
   }): MemoryRecord {
     if (!(MEMORY_SCOPES as readonly string[]).includes(input.scope)) {
       throw new HubError("memory_invalid_scope", "memory scope must be bot or global");
@@ -5064,11 +5116,12 @@ export class HubStore {
     this.assertNoActiveMemoryDuplicate(input.scope, botId, canonicalText);
     const scopeKey = memoryScopeKey(input.scope, botId);
     const isOwner = input.author === "owner";
+    const ownerRequestedAt = input.ownerRequestedAt ?? null;
     if (!isOwner) {
       const authorBotId = input.authorBotId ?? botId;
       const suppressedScopes = ["global"];
       if (authorBotId !== null) suppressedScopes.push(`bot:${authorBotId}`);
-      if (this.isMemorySuppressed(canonicalText, suppressedScopes)) {
+      if (this.isMemorySuppressed(canonicalText, suppressedScopes, ownerRequestedAt)) {
         throw new HubError("memory_suppressed", MEMORY_SUPPRESSED_MESSAGE);
       }
     }
@@ -5112,7 +5165,7 @@ export class HubStore {
       timestamp,
       timestamp,
     );
-    if (isOwner) {
+    if (isOwner || ownerRequestedAt !== null) {
       this.liftMemorySuppression(scopeKey, canonicalText);
     }
     return this.getMemory(id)!;
@@ -5214,10 +5267,9 @@ export class HubStore {
         memoryId,
       );
       if (current.deletedAt === null) {
-        this.liftMemorySuppression(
-          memoryScopeKey(current.scope, current.botId),
-          canonicalText,
-        );
+        const scopeKey = memoryScopeKey(current.scope, current.botId);
+        this.liftMemorySuppression(scopeKey, canonicalText);
+        this.raiseMemoryEpoch(scopeKey);
       }
       return this.getMemory(memoryId)!;
     });
@@ -5230,7 +5282,9 @@ export class HubStore {
       timestamp,
       memoryId,
     );
-    return this.getMemory(memoryId)!;
+    const deleted = this.getMemory(memoryId)!;
+    this.raiseMemoryEpoch(memoryScopeKey(deleted.scope, deleted.botId));
+    return deleted;
   }
 
   deleteMemory(memoryId: string, at?: number): MemoryRecord {
@@ -5268,10 +5322,9 @@ export class HubStore {
         this.now(),
         memoryId,
       );
-      this.liftMemorySuppression(
-        memoryScopeKey(current.scope, current.botId),
-        current.canonicalText,
-      );
+      const scopeKey = memoryScopeKey(current.scope, current.botId);
+      this.liftMemorySuppression(scopeKey, current.canonicalText);
+      this.raiseMemoryEpoch(scopeKey);
       return this.getMemory(memoryId)!;
     });
   }
@@ -5343,6 +5396,8 @@ export class HubStore {
     kind: MemoryKind;
     text: string;
     replaces?: string | null;
+    /** When the owner wrote the chat message that asks for this text again. */
+    ownerRequestedAt?: number | null;
   }): MemoryToolWriteResult {
     return this.tx(() => {
       const requestKey = JSON.stringify({
@@ -5384,6 +5439,7 @@ export class HubStore {
         sourceRunId: input.runId,
         author: "bot",
         authorBotId: input.botId,
+        ownerRequestedAt: input.ownerRequestedAt ?? null,
       });
       const outcomeText =
         action === "replaced"
@@ -6320,7 +6376,13 @@ export class HubStore {
       this.sql.exec("DELETE FROM machine_notes WHERE author_bot_id = ?", botId);
       this.sql.exec("DELETE FROM bot_connector_tools WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM bot_connectors WHERE bot_id = ?", botId);
+      this.sql.exec("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?", botId);
+      this.sql.exec("DELETE FROM memory_tool_calls WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM memory_suppressions WHERE scope_key = ?", `bot:${botId}`);
+      this.sql.exec(
+        "DELETE FROM hub_settings WHERE key = ?",
+        `${MEMORY_EPOCH_SETTING_PREFIX}bot:${botId}`,
+      );
       this.sql.exec("DELETE FROM bots WHERE id = ?", botId);
     });
     return true;
