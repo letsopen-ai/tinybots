@@ -24,6 +24,7 @@ export const SCHEMA_TABLES = [
   "sessions",
   "memories",
   "memory_tool_calls",
+  "memory_suppressions",
   "machines",
   "machine_calls",
   "pairing_codes",
@@ -1702,6 +1703,22 @@ export function initializeSchema(
         );
       `);
       recordMigration(32, "machine_agent_usage");
+    });
+  }
+
+  // v33: remember forgotten memory digests without keeping their plaintext.
+  if (!applied.has(33)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS memory_suppressions (
+          scope_key  TEXT NOT NULL,
+          digest     TEXT NOT NULL,
+          reason     TEXT NOT NULL CHECK (reason IN ('bot_forget', 'owner_delete')),
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (scope_key, digest)
+        );
+      `);
+      recordMigration(33, "memory_suppressions");
     });
   }
 

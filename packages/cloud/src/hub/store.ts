@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import {
   AGENT_USAGE_IDS,
   API_BOT_AVATARS,
@@ -111,6 +112,7 @@ export type HubErrorCode =
   | "memory_invalid_text"
   | "memory_invalid_bot_scope"
   | "memory_duplicate"
+  | "memory_suppressed"
   | "memory_secret"
   | "memory_limit"
   | "routine_not_found"
@@ -193,6 +195,9 @@ export const MACHINE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,15}$/;
 export const MAX_MEMORY_TEXT_CHARS = 300;
 export const MAX_MEMORIES_PER_SCOPE = 200;
 export const MEMORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+export const MEMORY_SUPPRESSED_MESSAGE =
+  "The owner had this forgotten. They can add it again in this bot's memory settings.";
+const MEMORY_SUPPRESSION_KEY_SETTING = "__memory_suppression_key";
 export const MAX_NOTE_TEXT_CHARS = 2000;
 /** Signed-out sign-in challenges are cheap and never evict registration ones. */
 export const MAX_SIGNIN_WEBAUTHN_CHALLENGES = 1000;
@@ -1179,6 +1184,12 @@ export function normalizeCanonicalMemory(text: string): string {
     .toLowerCase()
     .replace(/\s+/g, " ")
     .replace(/[\s.!?,;:]+$/u, "");
+}
+
+type MemorySuppressionReason = "bot_forget" | "owner_delete";
+
+function memoryScopeKey(scope: "bot" | "global", botId: string | null): string {
+  return scope === "global" ? "global" : `bot:${botId}`;
 }
 
 function normalizeComputerMode(value: unknown): ApiComputerMode {
@@ -4895,6 +4906,97 @@ export class HubStore {
     }
   }
 
+  private memorySuppressionKey(): Buffer {
+    const row = this.sql
+      .exec<{ value_json: string }>(
+        "SELECT value_json FROM hub_settings WHERE key = ?",
+        MEMORY_SUPPRESSION_KEY_SETTING,
+      )
+      .toArray()[0];
+    if (!row) {
+      const key = randomBytes(32);
+      this.sql.exec(
+        "INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+        MEMORY_SUPPRESSION_KEY_SETTING,
+        JSON.stringify(key.toString("hex")),
+        this.now(),
+      );
+      return key;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.value_json);
+    } catch {
+      throw new Error("memory suppression key is malformed");
+    }
+    if (typeof parsed !== "string" || !/^[0-9a-f]{64}$/.test(parsed)) {
+      throw new Error("memory suppression key is malformed");
+    }
+    return Buffer.from(parsed, "hex");
+  }
+
+  private memorySuppressionDigest(
+    key: Buffer,
+    scopeKey: string,
+    canonicalText: string,
+  ): string {
+    return createHmac("sha256", key)
+      .update(`${scopeKey}\0${canonicalText}`)
+      .digest("hex");
+  }
+
+  private addMemorySuppression(
+    scopeKey: string,
+    canonicalText: string,
+    reason: MemorySuppressionReason,
+  ): void {
+    const digest = this.memorySuppressionDigest(
+      this.memorySuppressionKey(),
+      scopeKey,
+      canonicalText,
+    );
+    this.sql.exec(
+      `INSERT INTO memory_suppressions (scope_key, digest, reason, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(scope_key, digest) DO UPDATE SET
+         reason = excluded.reason,
+         created_at = excluded.created_at`,
+      scopeKey,
+      digest,
+      reason,
+      this.now(),
+    );
+  }
+
+  private isMemorySuppressed(canonicalText: string, scopeKeys: readonly string[]): boolean {
+    const key = this.memorySuppressionKey();
+    for (const scopeKey of new Set(scopeKeys)) {
+      const digest = this.memorySuppressionDigest(key, scopeKey, canonicalText);
+      const rows = this.sql
+        .exec<{ present: number }>(
+          "SELECT 1 AS present FROM memory_suppressions WHERE scope_key = ? AND digest = ? LIMIT 1",
+          scopeKey,
+          digest,
+        )
+        .toArray();
+      if (rows.length > 0) return true;
+    }
+    return false;
+  }
+
+  private liftMemorySuppression(scopeKey: string, canonicalText: string): void {
+    const digest = this.memorySuppressionDigest(
+      this.memorySuppressionKey(),
+      scopeKey,
+      canonicalText,
+    );
+    this.sql.exec(
+      "DELETE FROM memory_suppressions WHERE scope_key = ? AND digest = ?",
+      scopeKey,
+      digest,
+    );
+  }
+
   createMemory(input: {
     id?: string;
     scope: MemoryScope;
@@ -4909,7 +5011,11 @@ export class HubStore {
     authorBotId?: string | null;
     createdAt?: number;
   }): MemoryRecord {
-    return this.tx(() => this.createMemoryInTx(input));
+    return this.tx(() => {
+      const memory = this.createMemoryInTx(input);
+      this.purgeDeletedMemories(this.now() - MEMORY_RETENTION_MS);
+      return memory;
+    });
   }
 
   private createMemoryInTx(input: {
@@ -4956,6 +5062,16 @@ export class HubStore {
     const timestamp = input.createdAt ?? this.now();
     const id = input.id ?? newId("mem_");
     this.assertNoActiveMemoryDuplicate(input.scope, botId, canonicalText);
+    const scopeKey = memoryScopeKey(input.scope, botId);
+    const isOwner = input.author === "owner";
+    if (!isOwner) {
+      const authorBotId = input.authorBotId ?? botId;
+      const suppressedScopes = ["global"];
+      if (authorBotId !== null) suppressedScopes.push(`bot:${authorBotId}`);
+      if (this.isMemorySuppressed(canonicalText, suppressedScopes)) {
+        throw new HubError("memory_suppressed", MEMORY_SUPPRESSED_MESSAGE);
+      }
+    }
     const countConditions = ["scope = ?", "deleted_at IS NULL"];
     const countParams: Array<string | null> = [input.scope];
     if (botId === null) {
@@ -4996,6 +5112,9 @@ export class HubStore {
       timestamp,
       timestamp,
     );
+    if (isOwner) {
+      this.liftMemorySuppression(scopeKey, canonicalText);
+    }
     return this.getMemory(id)!;
   }
 
@@ -5094,15 +5213,17 @@ export class HubStore {
         this.now(),
         memoryId,
       );
+      if (current.deletedAt === null) {
+        this.liftMemorySuppression(
+          memoryScopeKey(current.scope, current.botId),
+          canonicalText,
+        );
+      }
       return this.getMemory(memoryId)!;
     });
   }
 
-  deleteMemory(memoryId: string, at?: number): MemoryRecord {
-    if (!this.getMemory(memoryId)) {
-      throw new HubError("memory_not_found", `memory ${memoryId} does not exist`);
-    }
-    const timestamp = at ?? this.now();
+  private softDeleteMemory(memoryId: string, timestamp: number): MemoryRecord {
     this.sql.exec(
       "UPDATE memories SET deleted_at = ?, updated_at = ? WHERE id = ?",
       timestamp,
@@ -5110,6 +5231,24 @@ export class HubStore {
       memoryId,
     );
     return this.getMemory(memoryId)!;
+  }
+
+  deleteMemory(memoryId: string, at?: number): MemoryRecord {
+    return this.tx(() => {
+      const current = this.getMemory(memoryId);
+      if (!current) {
+        throw new HubError("memory_not_found", `memory ${memoryId} does not exist`);
+      }
+      const timestamp = at ?? this.now();
+      const deleted = this.softDeleteMemory(memoryId, timestamp);
+      this.addMemorySuppression(
+        memoryScopeKey(current.scope, current.botId),
+        current.canonicalText,
+        "owner_delete",
+      );
+      this.purgeDeletedMemories(timestamp - MEMORY_RETENTION_MS);
+      return deleted;
+    });
   }
 
   restoreMemory(memoryId: string): MemoryRecord {
@@ -5128,6 +5267,10 @@ export class HubStore {
         "UPDATE memories SET deleted_at = NULL, updated_at = ? WHERE id = ?",
         this.now(),
         memoryId,
+      );
+      this.liftMemorySuppression(
+        memoryScopeKey(current.scope, current.botId),
+        current.canonicalText,
       );
       return this.getMemory(memoryId)!;
     });
@@ -5229,7 +5372,7 @@ export class HubStore {
           throw new HubError("memory_not_found", `memory ${input.replaces} does not exist`);
         }
         replaced = candidate;
-        this.deleteMemory(candidate.id);
+        this.softDeleteMemory(candidate.id, this.now());
         action = "replaced";
       }
       const memory = this.createMemoryInTx({
@@ -5257,6 +5400,7 @@ export class HubStore {
         replacedId: replaced?.id ?? null,
         outcomeText,
       });
+      this.purgeDeletedMemories(this.now() - MEMORY_RETENTION_MS);
       return { action, memory, replaced, outcomeText };
     });
   }
@@ -5286,7 +5430,12 @@ export class HubStore {
       ) {
         throw new HubError("memory_not_found", `memory ${input.id} does not exist`);
       }
-      const deleted = this.deleteMemory(input.id);
+      const deleted = this.softDeleteMemory(input.id, this.now());
+      this.addMemorySuppression(
+        memoryScopeKey(memory.scope, memory.botId),
+        memory.canonicalText,
+        "bot_forget",
+      );
       const outcomeText = `Forgotten (id ${deleted.id}).`;
       this.insertMemoryToolCall({
         callId: input.callId,
@@ -5299,6 +5448,7 @@ export class HubStore {
         replacedId: null,
         outcomeText,
       });
+      this.purgeDeletedMemories(this.now() - MEMORY_RETENTION_MS);
       return { action: "forgotten", memory: deleted, replaced: null, outcomeText };
     });
   }
@@ -5319,6 +5469,7 @@ export class HubStore {
         olderThan,
       );
     }
+    this.sql.exec("DELETE FROM memory_tool_calls WHERE created_at < ?", olderThan);
     return count;
   }
 
@@ -6169,6 +6320,7 @@ export class HubStore {
       this.sql.exec("DELETE FROM machine_notes WHERE author_bot_id = ?", botId);
       this.sql.exec("DELETE FROM bot_connector_tools WHERE bot_id = ?", botId);
       this.sql.exec("DELETE FROM bot_connectors WHERE bot_id = ?", botId);
+      this.sql.exec("DELETE FROM memory_suppressions WHERE scope_key = ?", `bot:${botId}`);
       this.sql.exec("DELETE FROM bots WHERE id = ?", botId);
     });
     return true;

@@ -1063,6 +1063,8 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await next(() => submit({ a: "No", b: planted }, "submission-2"));
     const [saved] = await learned();
     expect(saved).toMatchObject({ type: "memory", text: planted });
+    // Rename before the owner delete so the shared planted text is not globally suppressed.
+    await s.hub.updateMemory(saved!.id, { text: `Retired memory ${saved!.id}` });
     await s.hub.deleteMemory(saved!.id);
   });
 
@@ -1091,7 +1093,11 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       expect((await s.hub.runRoutineNow(id)).started).toBe(true);
       await waitUntil(async () => (await runs()) === before + 1, 8_000);
       const { items } = await s.hub.listLearned({ botId: s.botId });
-      for (const item of items) await s.hub.deleteMemory(item.id);
+      for (const item of items) {
+        // Rename before the owner delete so the routine prompt text is not suppressed.
+        await s.hub.updateMemory(item.id, { text: `Retired memory ${item.id}` });
+        await s.hub.deleteMemory(item.id);
+      }
       return items.length;
     };
     const schedule = { kind: "once" as const, at: Date.now() + 3_600_000 };

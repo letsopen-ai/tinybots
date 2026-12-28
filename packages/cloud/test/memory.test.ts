@@ -236,6 +236,8 @@ describe("memory storage, Chinese search and limits", () => {
       kind: "preference",
       text: "I like tea",
     });
+    // Rename before the owner delete so the original text is not suppressed.
+    await stub.updateMemory(firstSave.memory.id, { text: "Retired tea note" });
     await stub.deleteMemory(firstSave.memory.id);
     const secondSave = await stub.applyMemorySave({
       callId: "memory_save:0",
