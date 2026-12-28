@@ -15,6 +15,7 @@ import {
   executorLabel,
   workDurationLabel,
   workNeedsInbox,
+  workStallText,
   workStateLabel,
 } from "./work-format";
 
@@ -91,7 +92,9 @@ export function WorkThreadDrawer({
 
   const terminal = isTerminalWorkState(work.state);
   const needsInbox = workNeedsInbox(work);
-  const duration = workDurationLabel(work, now);
+  const stall = work.stalled ? workStallText(work.stalled, now) : null;
+  const canResume = work.state === "paused" || work.stalled?.reason === "no_run";
+  const duration = stall ? null : workDurationLabel(work, now);
   const switchedFrom =
     work.switchedFrom ??
     workJobs.find((job) => job.state === "limit_hit" && job.agentId !== work.executor)?.agentId ??
@@ -162,9 +165,9 @@ export function WorkThreadDrawer({
     <div className="wkDrawer" data-work-id={work.id}>
       <div className="wkMetaBar">
         <div className="wkMetaPills">
-          <span className={cn("wkStateBadge", `is-${work.state}`)}>
-            {work.state === "running" ? <i className="workingDot" aria-hidden="true" /> : null}
-            {workStateLabel(work.state, work.needs)}
+          <span className={cn("wkStateBadge", `is-${stall ? "needs_you" : work.state}`)}>
+            {work.state === "running" && !stall ? <i className="workingDot" aria-hidden="true" /> : null}
+            {stall?.label ?? workStateLabel(work.state, work.needs)}
           </span>
           <span className="wkExecBadge">{executorLabel(work.executor)}</span>
           {switchedFrom ? (
@@ -188,10 +191,10 @@ export function WorkThreadDrawer({
                 type="button"
                 className="pill small"
                 disabled={offline || controlBusy !== null}
-                onClick={() => void runControl(work.state === "paused" ? "resume" : "pause")}
+                onClick={() => void runControl(canResume ? "resume" : "pause")}
               >
-                <Icon name={work.state === "paused" ? "play" : "pause"} size={14} />
-                {work.state === "paused" ? "Resume" : "Pause"}
+                <Icon name={canResume ? "play" : "pause"} size={14} />
+                {canResume ? "Resume" : "Pause"}
               </button>
               <button
                 type="button"

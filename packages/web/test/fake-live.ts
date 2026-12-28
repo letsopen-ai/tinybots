@@ -2603,12 +2603,26 @@ export class FakeLiveServer implements LiveTransport {
     this.requireAuth();
     const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
     if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    if (action !== "pause") delete work.stalled;
     if (action === "pause") work.state = "paused";
     else if (action === "resume") work.state = "running";
     else if (action === "stop") {
       work.state = "stopped";
       work.finishedAt = Date.now();
     }
+    return { ok: true, work: structuredClone(work) };
+  }
+
+  async dismissWorkStall(
+    botId: string,
+    workId: string,
+    since: number,
+  ): Promise<ApiWorkControlResult> {
+    this.record("dismissWorkStall", botId, workId, since);
+    this.requireAuth();
+    const work = this.works.find((candidate) => candidate.botId === botId && candidate.id === workId);
+    if (!work) throw new LiveApiError(404, "work_not_found", `work ${workId} does not exist`);
+    if (work.stalled?.since === since) delete work.stalled;
     return { ok: true, work: structuredClone(work) };
   }
 

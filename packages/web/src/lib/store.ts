@@ -398,6 +398,8 @@ export interface AppActions {
     workId: string,
     action: ApiWorkControlAction,
   ): Promise<ApiWorkControlResult>;
+  /** Hides the stalled notice that began at `since`. The Work itself does not change. */
+  dismissWorkStall(botId: string, workId: string, since: number): Promise<ApiWorkControlResult>;
   /** Deletes a Work and its thread. */
   deleteWork(botId: string, workId: string): Promise<boolean>;
   loadUsage(): void;
@@ -2325,8 +2327,17 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       const nextWork = {
         ...existing,
         state: nextState as typeof existing.state,
+        stalled: undefined,
         ...(nextState === "stopped" ? { finishedAt: now() } : {}),
       };
+      setState((draft) => putWorkV2(deckFor(draft, botId), nextWork));
+      return Promise.resolve({ ok: true, work: nextWork });
+    },
+
+    dismissWorkStall(botId, workId) {
+      const existing = state.decks?.[botId]?.works.find((candidate) => candidate.id === workId);
+      if (!existing) return Promise.resolve({ ok: false, error: "Work not found." });
+      const nextWork = { ...existing, stalled: undefined };
       setState((draft) => putWorkV2(deckFor(draft, botId), nextWork));
       return Promise.resolve({ ok: true, work: nextWork });
     },

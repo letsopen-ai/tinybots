@@ -13,11 +13,13 @@ import { finishedLabel } from "@/lib/when";
 import { cn } from "@/lib/utils";
 import { formatElapsed } from "../ActivityPanel";
 import { Icon } from "../Icon";
+import { StalledWorkActions } from "./StalledWorkActions";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
 import {
   executorLabel,
   workDurationLabel,
   workNeedsInbox,
+  workStallText,
   workStateLabel,
 } from "./work-format";
 
@@ -71,7 +73,8 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
   const [root, focusNext] = useFocusNext<HTMLElement>();
   const [busyId, setBusyId] = useState<string | null>(null);
   const { shown, button } = useMore(works.finished, FINISHED_V2_ROWS);
-  const runningCount = works.active.filter((item) => item.state === "running").length;
+  const isRunning = (item: ApiWorkV2): boolean => item.state === "running" && !item.stalled;
+  const runningCount = works.active.filter(isRunning).length;
 
   async function control(item: ApiWorkV2, action: "pause" | "resume" | "stop"): Promise<void> {
     if (busyId || offline) return;
@@ -88,6 +91,31 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
       );
       if (action === "stop") focusNext("heading");
     }
+  }
+
+  function stalledCard(item: ApiWorkV2) {
+    const { label, detail } = workStallText(item.stalled!, now);
+    return (
+      <article
+        className="wkStalled"
+        key={item.id}
+        data-work-id={item.id}
+        aria-label={`${label}: ${item.title}`}
+      >
+        <span className="wkRowTop">
+          <b>{item.title}</b>
+          <span className="wkStateBadge is-needs_you">{label}</span>
+        </span>
+        <small>{detail}</small>
+        <StalledWorkActions
+          work={item}
+          onDone={(text) => {
+            announce(text);
+            focusNext("heading");
+          }}
+        />
+      </article>
+    );
   }
 
   function activeRow(item: ApiWorkV2) {
@@ -186,7 +214,12 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
         isEmpty={works.active.length + works.finished.length === 0}
         empty={`No Work yet. Ask ${bot.name} for a task below.`}
       >
-        {works.active.length > 0 ? <div className="dkRows">{works.active.map(activeRow)}</div> : null}
+        {works.active.length > 0 ? (
+          <div className="dkRows">
+            {works.active.filter((item) => item.stalled).map(stalledCard)}
+            {works.active.filter((item) => !item.stalled).map(activeRow)}
+          </div>
+        ) : null}
         {shown.length > 0 ? (
           <div className="dkRows isPlain">
             {shown.map((item) => {

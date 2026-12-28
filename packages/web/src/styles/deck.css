@@ -629,6 +629,32 @@
 :root[data-scheme="dark"] .dkWorkRow.isNeedsYou {
   box-shadow: inset 3px 0 0 #ffd166;
 }
+.wkStalled {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 15px;
+  border-radius: 16px;
+  background: var(--dk-warn-bg);
+  color: var(--ink);
+}
+.wkStalled b {
+  font-size: 15px;
+  letter-spacing: -0.25px;
+}
+.wkStalled small {
+  color: var(--dk-warn-ink);
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.dk .wkStalled .wkStateBadge.is-needs_you {
+  background: var(--dk-warn-ink);
+  color: var(--dk-warn-bg);
+}
+.wkCardActions .pill.primary {
+  background: var(--ink);
+  color: var(--paper);
+}
 
 /* Outputs (conditional strip) */
 .dkOutputGrid {

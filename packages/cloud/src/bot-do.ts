@@ -146,10 +146,12 @@ import {
 import { handoffForCall, storedJobAnswer, storedJobTask } from "./work/handoff";
 import { ensureWorkSchema } from "./work/schema";
 import {
+  dismissWorkStall,
   WORK_INTENT_KINDS,
   markWorkStalled,
   pendingWorkIntents,
   refreshWorkWatch,
+  workRunIsGone,
   workStall,
 } from "./work/watch";
 import {
@@ -9912,6 +9914,22 @@ export class BotDO extends DurableObject<Env> {
     }
 
     if (action === "resume") {
+      if (row.state === "running" && workRunIsGone(this.ctx.storage.sql, this.#now(), workId)) {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work SET state = 'queued', current_run_id = NULL WHERE id = ?",
+            workId,
+          );
+          // The lost run never read these.
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work_messages SET submitted_run_id = NULL WHERE work_id = ? AND status = 'waiting'",
+            workId,
+          );
+        });
+        this.#emitWorkV2(workId);
+        this.#scheduleWorkDispatch();
+        return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
+      }
       if (row.state !== "paused") {
         return {
           ok: false,
@@ -10213,6 +10231,9 @@ export class BotDO extends DurableObject<Env> {
         executorLocked: fresh.executor_locked === 1,
         targetMachineName,
       });
+      if (fresh.started_at !== null) {
+        text += "\n\n[App note: This Work already started once and stopped before it finished. Check what is already done before you continue.]";
+      }
     }
 
     const result = await this.#sendMessage(
@@ -10862,6 +10883,20 @@ export class BotDO extends DurableObject<Env> {
     }
     await this.#ensureReady();
     return this.#controlWork(workId, action);
+  }
+
+  /** The owner's own API only: a bot must not hide its own stuck Work. */
+  async dismissWorkStall(
+    botId: string,
+    workId: string,
+    since: number,
+  ): Promise<ApiWorkV2 | null> {
+    if (botId !== this.botId) return null;
+    await this.#ensureReady();
+    if (dismissWorkStall(this.ctx.storage.sql, this.#now(), workId, since)) {
+      this.#emitWorkV2(workId);
+    }
+    return this.getWork(botId, workId);
   }
 
   /** DO RPC for PR 4 UI's Work thread guidance box (and direct owner replies). */

@@ -113,7 +113,7 @@ export interface ApiWorkV2 {
   executorLocked: boolean;
   /** Set when fallback switched away from a previous local agent (e.g. after a limit). */
   switchedFrom?: string | null;
-  /** Set when the Work has been stuck for too long. `since` is when that began. */
+  /** Set when the Work has been stuck for too long, until the owner dismisses it. `since` is when that began. */
   stalled?: { reason: WorkStallReason; since: number };
   targetMachineId: string | null;
   targetCwd: string | null;
@@ -173,6 +173,11 @@ export interface ApiWorkMessageRequest {
 
 export interface ApiWorkControlRequest {
   action: ApiWorkControlAction;
+}
+
+/** Hides one stalled notice. `since` names it, so a newer one stays. */
+export interface ApiWorkDismissRequest {
+  since: number;
 }
 
 export interface ApiWorkControlResult {

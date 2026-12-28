@@ -68,6 +68,7 @@ import type {
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
+  ApiWorkDismissRequest,
   ApiWorkDetailResponse,
   ApiWorkListResponse,
   ApiWorkMessageRequest,
@@ -466,6 +467,7 @@ export interface LiveTransport {
     workId: string,
     action: ApiWorkControlAction,
   ): Promise<ApiWorkControlResult>;
+  dismissWorkStall?(botId: string, workId: string, since: number): Promise<ApiWorkControlResult>;
   deleteWork?(botId: string, workId: string): Promise<{ deleted: boolean }>;
   getOutputs?(botId: string, limit?: number): Promise<ApiOutputsResponse>;
   getUsage(timeZone?: string): Promise<{ usage: ApiUsageSummary }>;
@@ -1347,6 +1349,13 @@ export class LiveClient implements LiveTransport {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/control`,
       { method: "POST", body: this.jsonBody({ action }) },
+    );
+  }
+
+  dismissWorkStall(botId: string, workId: string, since: number): Promise<ApiWorkControlResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/works/${encodeURIComponent(workId)}/dismiss`,
+      { method: "POST", body: this.jsonBody({ since } satisfies ApiWorkDismissRequest) },
     );
   }
 

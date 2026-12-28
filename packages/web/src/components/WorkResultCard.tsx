@@ -4,10 +4,12 @@ import { serverNow } from "@/lib/deck";
 import { cn } from "@/lib/utils";
 import { Icon } from "./Icon";
 import { useNow } from "./deck/parts";
+import { StalledWorkActions } from "./deck/StalledWorkActions";
 import {
   executorLabel,
   workDurationLabel,
   workNeedsInbox,
+  workStallText,
   workStateLabel,
 } from "./deck/work-format";
 
@@ -21,7 +23,10 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
   const now = serverNow(state, useNow(1000, work.state === "running"));
   const duration = workDurationLabel(work, now);
   const needsInbox = workNeedsInbox(work);
+  const stall = work.stalled ? workStallText(work.stalled, now) : null;
+  const look = stall ? "needs_you" : work.state;
   const summary =
+    stall?.detail ||
     work.resultSummary ||
     (work.state === "running"
       ? "Working in background…"
@@ -41,51 +46,55 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
 
   return (
     <article
-      className={cn("wkCard", `is-${work.state}`)}
+      className={cn("wkCard", `is-${look}`)}
       data-work-card={work.id}
       aria-label={`Work: ${work.title}`}
     >
       <div className="wkCardHead">
         <span className="wkCardTitle grow">
-          <span className={cn("wkStateBadge", `is-${work.state}`)}>
-            {work.state === "running" ? <i className="workingDot" aria-hidden="true" /> : null}
-            {workStateLabel(work.state, work.needs)}
+          <span className={cn("wkStateBadge", `is-${look}`)}>
+            {look === "running" ? <i className="workingDot" aria-hidden="true" /> : null}
+            {stall?.label ?? workStateLabel(work.state, work.needs)}
           </span>
           <b>{work.title}</b>
         </span>
         <span className="wkCardMeta">
           <span className="wkExecBadge">{executorLabel(work.executor)}</span>
           {work.switchedFrom ? <span className="wkSwitchNote">Switched</span> : null}
-          {duration ? <span className="dkNum">{duration}</span> : null}
+          {duration && !stall ? <span className="dkNum">{duration}</span> : null}
         </span>
       </div>
       <p className="wkCardSummary">{summary}</p>
-      <div className="wkCardActions">
-        <button
-          type="button"
-          className="pill small"
-          onClick={() => store.openWorkThread(work.botId, work.id)}
-        >
-          View Work
-        </button>
-        <button
-          type="button"
-          className="pill small"
-          onClick={() => store.openWorkThread(work.botId, work.id, { focusGuidance: true })}
-        >
-          Follow up
-        </button>
-        {needsInbox ? (
+      {stall ? (
+        <StalledWorkActions work={work} />
+      ) : (
+        <div className="wkCardActions">
           <button
             type="button"
-            className="dkText wkInboxLink"
-            onClick={() => store.openDeck(work.botId)}
+            className="pill small"
+            onClick={() => store.openWorkThread(work.botId, work.id)}
           >
-            Handle in Inbox
-            <Icon name="right" size={14} />
+            View Work
           </button>
-        ) : null}
-      </div>
+          <button
+            type="button"
+            className="pill small"
+            onClick={() => store.openWorkThread(work.botId, work.id, { focusGuidance: true })}
+          >
+            Follow up
+          </button>
+          {needsInbox ? (
+            <button
+              type="button"
+              className="dkText wkInboxLink"
+              onClick={() => store.openDeck(work.botId)}
+            >
+              Handle in Inbox
+              <Icon name="right" size={14} />
+            </button>
+          ) : null}
+        </div>
+      )}
     </article>
   );
 }

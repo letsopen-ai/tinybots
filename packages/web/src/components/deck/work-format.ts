@@ -1,4 +1,5 @@
 import type { ApiWorkV2, WorkExecutor, WorkNeeds, WorkState } from "@tinybots/protocol";
+import { agoLabel } from "@/lib/when";
 import { formatElapsed } from "../ActivityPanel";
 
 export function workStateLabel(state: WorkState, needs: WorkNeeds | null): string {
@@ -21,6 +22,17 @@ export function workStateLabel(state: WorkState, needs: WorkNeeds | null): strin
     case "stopped":
       return "Stopped";
   }
+}
+
+/** Badge and one line for a Work that is stuck. */
+export function workStallText(
+  stalled: NonNullable<ApiWorkV2["stalled"]>,
+  now: number,
+): { label: string; detail: string } {
+  const when = agoLabel(stalled.since, now);
+  return stalled.reason === "question"
+    ? { label: "Needs answer", detail: `Waiting for your answer · ${when}` }
+    : { label: "Stalled", detail: `Stopped before it finished · ${when}` };
 }
 
 export function workNeedsInbox(work: Pick<ApiWorkV2, "state" | "needs">): boolean {

@@ -195,6 +195,7 @@ interface BotRpc {
     author?: WorkMessageAuthor,
     options?: { messageId?: string; ownerMessageId?: string | null },
   ): Promise<ApiSendToWorkResult>;
+  dismissWorkStall(botId: string, workId: string, since: number): Promise<ApiWorkV2 | null>;
   deleteWork(botId: string, workId: string): Promise<boolean>;
   listOutputs(botId: string, limit?: number): Promise<ApiOutputItem[]>;
   fetch(request: Request): Promise<Response>;
@@ -1063,7 +1064,7 @@ export async function handleApi(
       return json({ items });
     }
 
-    // /api/bots/:botId/works[/:workId[/(messages|control)]]
+    // /api/bots/:botId/works[/:workId[/(messages|control|dismiss)]]
     if (parts[1] === "bots" && parts[3] === "works") {
       const botId = parts[2]!;
       await getBotOrThrow(hub, botId);
@@ -1170,6 +1171,21 @@ export async function handleApi(
           );
         }
         return json(result);
+      }
+
+      if (parts.length === 6 && parts[5] === "dismiss") {
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const { since } = await readJson<Record<string, unknown>>(request);
+        if (typeof since !== "number" || !Number.isSafeInteger(since)) {
+          return json(errorBody("invalid_request", "since must be a time in milliseconds"), 400);
+        }
+        const work = await stub.dismissWorkStall(botId, workId, since);
+        if (!work) {
+          return json(errorBody("work_not_found", `work ${workId} does not exist`), 404);
+        }
+        return json({ ok: true, work });
       }
 
       return json(errorBody("not_found", "not found"), 404);
