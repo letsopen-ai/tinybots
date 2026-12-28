@@ -253,7 +253,7 @@ describe("Work wake delivery", () => {
     });
     await s.stub.ensureSession(s.botId, other.id, other.title);
     await withBot(s.botId, (bot) => {
-      bot.setHubRetryDelayForTests(10);
+      bot.setHubRetryDelayForTests(1);
       bot.failWorkWakeLookupForTests(100);
     });
     await s.stub.scriptTurns([
@@ -274,13 +274,12 @@ describe("Work wake delivery", () => {
     if (!sent.accepted || sent.queued) return;
 
     await waitUntil(async () => (await workNotes(s.botId)).length === 1);
-    await sleep(1000);
-
-    const before = await readKv(s.botId, "test_work_wake_lookup_fail");
-    expect(Number(before ?? "0")).toBeLessThan(100);
-    const beforeStop = await readKv(s.botId, "test_work_wake_lookup_fail");
-    await sleep(200);
-    expect(await readKv(s.botId, "test_work_wake_lookup_fail")).toBe(beforeStop);
+    // At most two settled runs plus six retries may look up the Hub.
+    const lookups = async () =>
+      100 - Number((await readKv(s.botId, "test_work_wake_lookup_fail")) ?? "0");
+    await waitUntil(async () => (await lookups()) >= 7);
+    await sleep(500);
+    expect(await lookups()).toBeLessThanOrEqual(8);
 
     const pending = await workNotes(s.botId);
     expect(pending[0]!.needs_wake).toBe(1);
@@ -698,6 +697,8 @@ describe("Work wake delivery", () => {
 
     const queued = await sendChat(s, "Queued owner message", s.sessionId, "queue");
     expect(queued.accepted).toBe(true);
+    if (!queued.accepted) return;
+    expect(queued.queued).toBe(true);
     if (!queued.accepted || !queued.queued) return;
 
     const wTool = (await parkedTools(s.botId)).find((tool) => tool.call_id === "t9_w_hold")!;
