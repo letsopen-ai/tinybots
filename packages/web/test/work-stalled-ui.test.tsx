@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import type { ApiWorkV2 } from "@tinybots/protocol";
 import App from "../src/App";
+import { deckStatus } from "../src/components/deck/Deck";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 
@@ -102,6 +103,14 @@ const calls = (server: FakeLiveServer, method: string) =>
   server.calls.filter((call) => call.method === method).map((call) => call.args);
 
 describe("stalled Work", () => {
+  it("U0 does not say at the top that the bot is working on a stalled Work", async () => {
+    const { store } = await open([lost()], "deck");
+    await screen.findByRole("article", { name: "Stalled: Update guide" });
+    const status = () => deckStatus(store.getState(), store.getState().bots[0]!);
+    expect(status()).toEqual({ text: "One thing needs you", working: false, mode: "waiting" });
+    expect(screen.getByText("One thing needs you")).toBeTruthy();
+  });
+
   it("U1 shows one card per stalled Work, first in the Work section", async () => {
     await open([makeWork("Other", {}), lost(), question()], "deck");
     const card = await screen.findByRole("article", { name: "Stalled: Update guide" });

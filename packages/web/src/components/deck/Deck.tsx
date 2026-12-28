@@ -51,8 +51,8 @@ export function deckStatus(
 
   if (bot.workEnabled) {
     const { active, finished, loaded } = selectWorksV2(state, bot.id);
-    const running = active.filter((item) => item.state === "running");
-    const needsYou = active.filter((item) => item.state === "needs_you");
+    const running = active.filter((item) => item.state === "running" && !item.stalled);
+    const needsYou = active.filter((item) => item.state === "needs_you" || item.stalled);
     const paused = active.filter((item) => item.state === "paused");
     const queued = active.filter((item) => item.state === "queued");
     const waitingCount = Math.max(count, needsYou.length);
