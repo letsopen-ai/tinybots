@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import {
   createExecutionContext,
   env,
@@ -837,4 +838,99 @@ describe("forgotten facts stay forgotten", () => {
     );
     expect(await suppressionRows(stub, `bot:${botA}`)).toEqual(before);
   });
+
+  it("T18 lifts a suppression when the owner edits an active memory to that text", async () => {
+    const stub = hubStub("suppress-t18");
+    const botId = "bot_sup_t18";
+    await stub.createBot({ id: botId, name: "Suppression T18" });
+    const text = "The owner cycles on Sundays.";
+    const saved = await stub.applyMemorySave(saveInput(botId, text, { callId: "t18_save" }));
+    await stub.applyMemoryForget(forgetInput(botId, saved.memory.id, { callId: "t18_forget" }));
+    const other = await stub.applyMemorySave(
+      saveInput(botId, "The owner cycles on Mondays.", { callId: "t18_other", runId: "run_other" }),
+    );
+    expect(await suppressionRows(stub)).toHaveLength(1);
+
+    await stub.updateMemory(other.memory.id, { text });
+    expect(await suppressionRows(stub)).toEqual([]);
+  });
+
+  it("T19 lifts nothing when a deleted memory is edited", async () => {
+    const stub = hubStub("suppress-t19");
+    const botId = "bot_sup_t19";
+    await stub.createBot({ id: botId, name: "Suppression T19" });
+    const text = "The owner paints fences.";
+    const saved = await stub.applyMemorySave(saveInput(botId, text, { callId: "t19_save" }));
+    await stub.applyMemoryForget(forgetInput(botId, saved.memory.id, { callId: "t19_forget" }));
+    const before = await suppressionRows(stub);
+    expect(before).toHaveLength(1);
+
+    await stub.updateMemory(saved.memory.id, { text });
+    expect(await suppressionRows(stub)).toEqual(before);
+  });
+
+  it("T20 derives the digest from the stored key, the scope and the canonical text", async () => {
+    const stub = hubStub("suppress-t20");
+    const botId = "bot_sup_t20";
+    await stub.createBot({ id: botId, name: "Suppression T20" });
+    const text = "The owner collects stamps.";
+    const saved = await stub.applyMemorySave(saveInput(botId, text, { callId: "t20_save" }));
+    await stub.applyMemoryForget(forgetInput(botId, saved.memory.id, { callId: "t20_forget" }));
+
+    const key = JSON.parse((await storedSuppressionKey(stub))!) as string;
+    const expected = createHmac("sha256", Buffer.from(key, "hex"))
+      .update(`bot:${botId}\0${normalizeCanonicalMemory(text)}`)
+      .digest("hex");
+    expect((await suppressionRows(stub)).map((row) => row.digest)).toEqual([expected]);
+  });
+
+  for (const path of ["owner create", "owner delete", "bot forget"] as const) {
+    it(`T21 purges expired rows and receipts on ${path}`, async () => {
+      const name = path.replace(" ", "_");
+      const stub = hubStub(`suppress-t21-${name}`);
+      const botId = `bot_sup_t21_${name}`;
+      await stub.createBot({ id: botId, name: "Suppression T21" });
+      const target = await stub.applyMemorySave(
+        saveInput(botId, "The owner keeps bees.", { callId: "t21_target" }),
+      );
+      const old = Date.now() - (MEMORY_RETENTION_MS + 24 * 60 * 60 * 1000);
+      await runInDurableObject(stub, (_instance, state) => {
+        state.storage.sql.exec(
+          `INSERT INTO memories
+             (id, scope, bot_id, kind, text, canonical_text, created_at, updated_at, deleted_at)
+           VALUES ('mem_expired', 'bot', ?, 'fact', 'Expired note.', 'expired note', ?, ?, ?)`,
+          botId,
+          old,
+          old,
+          old,
+        );
+        state.storage.sql.exec(
+          `INSERT INTO memory_tool_calls
+             (call_id, run_id, bot_id, session_id, request_key, action, memory_id, outcome_text, created_at)
+           VALUES ('call_expired', 'run_expired', ?, 'sess', 'Expired note.', 'saved', 'mem_expired', 'ok', ?)`,
+          botId,
+          old,
+        );
+      });
+
+      if (path === "owner create") {
+        await stub.createMemory({ scope: "bot", botId, kind: "fact", text: "A new note.", author: "owner" });
+      } else if (path === "owner delete") {
+        await stub.deleteMemory(target.memory.id);
+      } else {
+        await stub.applyMemoryForget(
+          forgetInput(botId, target.memory.id, { callId: "t21_forget" }),
+        );
+      }
+
+      expect(await stub.getMemory("mem_expired")).toBeNull();
+      expect(
+        await scalar(
+          stub,
+          "SELECT COUNT(*) AS value FROM memory_tool_calls WHERE call_id = ?",
+          "call_expired",
+        ),
+      ).toBe(0);
+    });
+  }
 });
