@@ -71,7 +71,9 @@ export function ensureWorkSchema(sql: SqlStorage): void {
       state       TEXT NOT NULL,
       used_tokens INTEGER,
       started_at  INTEGER NOT NULL,
-      ended_at    INTEGER
+      ended_at    INTEGER,
+      task        TEXT,
+      final_answer TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_bot_work_jobs_work
       ON bot_work_jobs (work_id, started_at ASC);
@@ -100,6 +102,8 @@ export function ensureWorkSchema(sql: SqlStorage): void {
     "ALTER TABLE bot_work ADD COLUMN routine_timezone TEXT",
     "ALTER TABLE bot_work ADD COLUMN routine_prompt_author TEXT",
     "ALTER TABLE bot_work_messages ADD COLUMN submitted_run_id TEXT",
+    "ALTER TABLE bot_work_jobs ADD COLUMN task TEXT",
+    "ALTER TABLE bot_work_jobs ADD COLUMN final_answer TEXT",
   ]) {
     try {
       sql.exec(statement);

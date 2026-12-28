@@ -179,6 +179,7 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
     agentId: WorkLocalAgent;
     machineId: string;
     cwd: string;
+    task: string;
   }): void;
   /**
    * Finalizes a local-agent job in `bot_work_jobs` and handles automatic limit

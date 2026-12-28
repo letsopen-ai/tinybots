@@ -3009,6 +3009,7 @@ export class MachineBroker {
           agentId: localAgent,
           machineId: target.id,
           cwd: cwdArg,
+          task: typeof wireArgs.task === "string" ? wireArgs.task : "",
         });
       }
       const dispatched = await this.#hub.dispatchMachineCall({
@@ -3027,6 +3028,21 @@ export class MachineBroker {
       if (!dispatched.ok) {
         this.#deps.clearAsyncJob(toolKey);
         const formatted = await this.#formatResult(prepared, target, dispatched, deadlineMs, false);
+        if (localAgent) {
+          // The job was recorded before it was sent, so close it here too.
+          await this.#deps
+            .onWorkAgentJobComplete?.({
+              runId,
+              callId: toolKey,
+              agentId: localAgent,
+              machineId: target.id,
+              machineName: target.name,
+              result: dispatched,
+              formattedText: "",
+              isError: true,
+            })
+            .catch(() => null);
+        }
         const lost = lostResultReason(dispatched);
         if (lost) this.#recordUnknown(runId, api.callId, spec, target, lost);
         const skippedOffline =
