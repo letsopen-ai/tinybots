@@ -194,6 +194,7 @@ import {
 } from "./deck/action";
 import { clampPageSize, pageOf, type DeckCursor } from "./deck/cursor";
 import { addedLines, isCopiedText } from "./deck/provenance";
+import { canWriteLearning, isUntrustedText, ownerWords, type SourceKind } from "./bot/provenance";
 import { resultLine, type TranscriptCall, unknownNote } from "./deck/result";
 import { soulHash } from "./deck/soul";
 import type { SoulChange, UnknownResultInput } from "./deck/store";
@@ -358,6 +359,7 @@ interface RunRow extends Record<string, SqlStorageValue> {
   model_id: string;
   timezone: string;
   origin: string;
+  source_kind: string | null;
   routine_id: string | null;
   routine_occurrence_key: string | null;
   routine_scheduled_for: number | null;
@@ -577,6 +579,12 @@ const CLOSE_CLOCK = `active_ms = CASE WHEN clock_started_at IS NULL THEN active_
 
 const COPIED_TEXT_REFUSAL =
   "Not saved: that text was copied from a tool result (a web page, file or message), and I only learn from what the owner tells me. If the owner wants this, they can write it in chat.";
+const AUTOMATIC_MEMORY_REFUSAL =
+  "Memory was not changed: the owner did not start this turn. They can ask for it in chat.";
+const GLOBAL_MEMORY_REFUSAL =
+  "Memory was not changed: a scheduled run cannot change memories shared by all bots. The owner can ask for it in chat.";
+const AUTOMATIC_SOUL_REFUSAL =
+  "My soul was not changed: the owner did not start this turn. They can ask for it in chat.";
 
 function routineOfflineReason(names: readonly string[]): string {
   if (names.length === 1) return `${names[0]} was offline`;
@@ -1284,6 +1292,7 @@ export class BotDO extends DurableObject<Env> {
         via TEXT,
         interaction_json TEXT,
         own_words_json TEXT,
+        source_kind TEXT,
         run_id TEXT,
         created_at INTEGER NOT NULL
       );
@@ -1499,6 +1508,8 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_messages ADD COLUMN via TEXT",
       "ALTER TABLE bot_messages ADD COLUMN interaction_json TEXT",
       "ALTER TABLE bot_messages ADD COLUMN own_words_json TEXT",
+      "ALTER TABLE bot_messages ADD COLUMN source_kind TEXT",
+      "ALTER TABLE bot_runs ADD COLUMN source_kind TEXT",
       "ALTER TABLE bot_unknown_notes ADD COLUMN blocked_at INTEGER",
       "ALTER TABLE bot_runs ADD COLUMN connection_id TEXT NOT NULL DEFAULT ''",
       "ALTER TABLE bot_runs ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'",
@@ -2191,12 +2202,14 @@ export class BotDO extends DurableObject<Env> {
     formRef?: ApiFormRef;
     /** The owner's own words in `text`, when that is not simply all of it. */
     ownWords?: readonly string[];
+    /** Where the message came from; omitted for assistant messages. */
+    source?: SourceKind;
     runId?: string;
   }): ApiMessage {
     const id = input.id ?? `msg_${crypto.randomUUID()}`;
     const createdAt = this.#now();
     this.ctx.storage.sql.exec(
-      "INSERT INTO bot_messages (id, session_id, role, text, blocks_json, via, interaction_json, own_words_json, outcome_json, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+      "INSERT INTO bot_messages (id, session_id, role, text, blocks_json, via, interaction_json, own_words_json, source_kind, outcome_json, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
       id,
       input.sessionId,
       input.role,
@@ -2205,6 +2218,7 @@ export class BotDO extends DurableObject<Env> {
       input.via ?? null,
       input.formRef ? JSON.stringify(input.formRef) : null,
       input.ownWords ? JSON.stringify(input.ownWords) : null,
+      input.source ?? null,
       input.runId ?? null,
       createdAt,
     );
@@ -4456,7 +4470,7 @@ export class BotDO extends DurableObject<Env> {
             text: retry.note,
             timeZone: run.timezone,
           },
-          { origin: "chat", continuation: true, tryAgain: true },
+          { origin: "chat", source: "maintenance", continuation: true, tryAgain: true },
         );
         // One chat that can not start must not hold up the others.
       }).catch(() => undefined);
@@ -4624,6 +4638,40 @@ export class BotDO extends DurableObject<Env> {
     return this.#emitMemoryChanged(input);
   }
 
+  async #memoryWriteRefusal(
+    runId: string,
+    scope: MemoryScope | null,
+    target?: string,
+  ): Promise<string | null> {
+    const run = this.#runRow(runId);
+    let ownerWrotePrompt = false;
+    if (run?.source_kind === "routine") {
+      const message = this.ctx.storage.sql
+        .exec<{ own_words_json: string | null }>(
+          "SELECT own_words_json FROM bot_messages WHERE run_id = ? AND role = 'user' ORDER BY created_at ASC LIMIT 1",
+          runId,
+        )
+        .toArray()[0];
+      ownerWrotePrompt = message ? message.own_words_json !== null : false;
+    }
+    if (!canWriteLearning(run?.source_kind, "bot_memory", ownerWrotePrompt)) {
+      return AUTOMATIC_MEMORY_REFUSAL;
+    }
+    if (canWriteLearning(run?.source_kind, "global_memory", ownerWrotePrompt)) {
+      return null;
+    }
+    if (scope === "global") return GLOBAL_MEMORY_REFUSAL;
+    if (target) {
+      try {
+        const memory = await this.#hub().getMemory(target);
+        if (memory?.scope === "global") return GLOBAL_MEMORY_REFUSAL;
+      } catch {
+        return "Memory could not be checked. Try again later.";
+      }
+    }
+    return null;
+  }
+
   async #findDuplicateMemory(
     scope: MemoryScope,
     botId: string | null,
@@ -4651,6 +4699,8 @@ export class BotDO extends DurableObject<Env> {
     if (!bot || !bot.autoMemory) {
       return { ok: false, text: "Automatic memory is off for this bot." };
     }
+    const refusal = await this.#memoryWriteRefusal(input.runId, input.scope, input.replaces);
+    if (refusal) return { ok: false, text: refusal };
     const text = input.text.trim();
     if (text.length === 0) {
       return { ok: false, text: "Memory text must not be empty." };
@@ -4712,6 +4762,8 @@ export class BotDO extends DurableObject<Env> {
     if (!bot || !bot.autoMemory) {
       return { ok: false, text: "Automatic memory is off for this bot." };
     }
+    const refusal = await this.#memoryWriteRefusal(input.runId, null, input.id);
+    if (refusal) return { ok: false, text: refusal };
     let result;
     try {
       result = await hub.applyMemoryForget({
@@ -4761,29 +4813,21 @@ export class BotDO extends DurableObject<Env> {
     const written = this.ctx.storage.sql
       .exec<{
         text: string;
+        source: string | null;
         via: string | null;
         own: string | null;
         origin: string | null;
-        work_id: string | null;
+        workId: string | null;
       }>(
-        `SELECT m.text, m.via, m.own_words_json AS own, r.origin, r.work_id
+        `SELECT m.text, m.source_kind AS source, m.via, m.own_words_json AS own, r.origin, r.work_id AS workId
          FROM bot_messages m LEFT JOIN bot_runs r ON r.id = m.run_id
          WHERE m.session_id = ? AND m.role = 'user'`,
         sessionId,
       )
       .toArray();
     for (const row of written) {
-      // The words of a tapped button and the labels of a form are the bot's.
-      if (row.own !== null) owner.push(...(JSON.parse(row.own) as string[]));
-      else if (row.via === null && row.origin !== "routine" && row.work_id === null) {
-        owner.push(row.text);
-      }
-      if ((row.origin === "routine" || row.work_id !== null) && row.own === null) {
-        untrusted.push(row.text);
-      } else if (row.work_id !== null) {
-        // Work briefs are untrusted even when the owner's own message is attached.
-        untrusted.push(row.text);
-      }
+      owner.push(...ownerWords(row));
+      if (isUntrustedText(row)) untrusted.push(row.text);
     }
     // Delivered Work result notes in this chat are also untrusted data.
     const workNotes = this.ctx.storage.sql
@@ -4831,6 +4875,9 @@ export class BotDO extends DurableObject<Env> {
         ok: false,
         text: "A scheduled run cannot change my soul: the owner is not here to ask for it.",
       };
+    }
+    if (!canWriteLearning(run.source_kind, "soul")) {
+      return { ok: false, text: AUTOMATIC_SOUL_REFUSAL };
     }
     const text = input.text.trim();
     if (text.length === 0 || [...text].length > MAX_BOT_SOUL_CHARS) {
@@ -5048,7 +5095,7 @@ export class BotDO extends DurableObject<Env> {
           text: saved.note,
           timeZone: asked.timezone,
         },
-        { origin: "chat", continuation: true },
+        { origin: "chat", source: "maintenance", continuation: true },
       );
     });
   }
@@ -6605,7 +6652,7 @@ export class BotDO extends DurableObject<Env> {
           clientId: next.id,
           timeZone: next.timezone,
         },
-        { origin: "chat", queuedId: next.id },
+        { origin: "chat", source: "owner_chat", queuedId: next.id },
       );
     });
   }
@@ -6620,7 +6667,7 @@ export class BotDO extends DurableObject<Env> {
     mode?: ApiSendMode;
   }): Promise<any> {
     return this.#withSessionLock(input.sessionId, () =>
-      this.#sendMessage(input, { origin: "chat" }),
+      this.#sendMessage(input, { origin: "chat", source: "owner_chat" }),
     );
   }
 
@@ -6712,7 +6759,7 @@ export class BotDO extends DurableObject<Env> {
           timeZone: row.timezone,
           mode: "interrupt",
         },
-        { origin: "chat", queuedId: row.id },
+        { origin: "chat", source: "owner_chat", queuedId: row.id },
       );
     });
   }
@@ -6786,6 +6833,7 @@ export class BotDO extends DurableObject<Env> {
       },
       {
         origin: "routine",
+        source: "routine",
         routine: {
           id: input.routineId,
           name: input.routineName,
@@ -7054,6 +7102,7 @@ export class BotDO extends DurableObject<Env> {
     },
     meta: {
       origin: Origin;
+      source: SourceKind;
       routine?: {
         id: string;
         name: string;
@@ -7081,7 +7130,7 @@ export class BotDO extends DurableObject<Env> {
       workNoteIds?: readonly string[];
       /** Waiting bot_work_messages ids included in this Work run prompt (marked delivered after submit). */
       workMessageIds?: readonly string[];
-    } = { origin: "chat" },
+    },
   ): Promise<any> {
     await this.#ensureReady();
     const text = input.text.trim();
@@ -7307,6 +7356,7 @@ export class BotDO extends DurableObject<Env> {
             ...(meta.routine?.promptAuthor === "owner" ? { ownWords: [text] } : {}),
             // A Work brief is untrusted; only an attached exact owner message counts as owner words.
             ...(meta.workId ? { ownWords: meta.workOwnerWords ?? [] } : {}),
+            source: meta.source,
             runId,
           });
       if (meta.queuedId) {
@@ -7329,10 +7379,10 @@ export class BotDO extends DurableObject<Env> {
           `INSERT INTO bot_runs
              (id, bot_id, session_id, session_title, operation_id, status, paused,
               started_at, updated_at, usage_before_json, usage_per_conversation,
-              connection_id, connection_kind, model_id, timezone, origin, routine_id,
+              connection_id, connection_kind, model_id, timezone, origin, source_kind, routine_id,
               routine_occurrence_key, routine_scheduled_for, active_ms, clock_started_at,
               soul_hash, work_id, chain_depth)
-           VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
           runId,
           input.botId,
           input.sessionId,
@@ -7346,6 +7396,7 @@ export class BotDO extends DurableObject<Env> {
           checked.modelId,
           timeZone,
           meta.origin,
+          meta.source,
           meta.routine?.id ?? null,
           meta.routine?.occurrenceKey ?? null,
           meta.routine?.scheduledFor ?? null,
@@ -8492,7 +8543,7 @@ export class BotDO extends DurableObject<Env> {
           sessionTitle: input.session.title,
           text: click.message,
         },
-        { origin: "chat", button: { label: click.label } },
+        { origin: "chat", source: "owner_button", button: { label: click.label } },
       ),
     );
   }
@@ -8548,6 +8599,7 @@ export class BotDO extends DurableObject<Env> {
         },
         {
           origin: "chat",
+          source: "owner_form_value",
           form: {
             title: form.title,
             ownWords: form.ownWords,
@@ -10037,28 +10089,25 @@ export class BotDO extends DurableObject<Env> {
     } else {
       const ownerMessage = fresh.origin_message_id
         ? this.ctx.storage.sql
-            .exec<{ text: string; via: string | null; own_words_json: string | null }>(
-              "SELECT text, via, own_words_json FROM bot_messages WHERE id = ? LIMIT 1",
+            .exec<{
+              text: string;
+              source: string | null;
+              via: string | null;
+              own: string | null;
+              origin: string | null;
+              workId: string | null;
+            }>(
+              `SELECT m.text, m.source_kind AS source, m.via, m.own_words_json AS own,
+                      r.origin, r.work_id AS workId
+               FROM bot_messages m LEFT JOIN bot_runs r ON r.id = m.run_id
+               WHERE m.id = ? LIMIT 1`,
               fresh.origin_message_id,
             )
             .toArray()[0]
         : undefined;
-      let ownerExactText: string | null = null;
-      if (ownerMessage) {
-        if (ownerMessage.own_words_json !== null) {
-          try {
-            const parsed = JSON.parse(ownerMessage.own_words_json) as string[];
-            const initialOwnerWords = parsed.filter((entry) => typeof entry === "string");
-            workOwnerWords.push(...initialOwnerWords);
-            ownerExactText = initialOwnerWords.join("\n").trim() || null;
-          } catch {
-            // Ignore malformed own_words_json.
-          }
-        } else if (ownerMessage.via === null) {
-          ownerExactText = ownerMessage.text;
-          workOwnerWords.push(ownerMessage.text);
-        }
-      }
+      const initialOwnerWords = ownerMessage ? ownerWords(ownerMessage) : [];
+      workOwnerWords.push(...initialOwnerWords);
+      const ownerExactText = initialOwnerWords.join("\n").trim() || null;
       const targetMachineName = fresh.target_machine_id
         ? ((await this.#hub().getMachineInfo(fresh.target_machine_id).catch(() => null))?.name ??
           null)
@@ -10084,6 +10133,7 @@ export class BotDO extends DurableObject<Env> {
       },
       {
         origin: fresh.source === "schedule" ? "routine" : "chat",
+        source: "work_brief",
         workId: fresh.id,
         ...(fresh.source === "schedule" && fresh.routine_id && fresh.occurrence_key
           ? {
@@ -10264,6 +10314,7 @@ export class BotDO extends DurableObject<Env> {
         },
         {
           origin: "chat",
+          source: "work_note",
           continuation: true,
           chainDepth: nextChainDepth,
           workNoteIds: notes.map((note) => note.work_id),

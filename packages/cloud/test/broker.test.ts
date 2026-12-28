@@ -1085,7 +1085,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         {
           kind: "toolCall",
           name: "memory_save",
-          args: { text: wish, kind: "fact", scope: "global" },
+          args: { text: wish, kind: "fact", scope: "bot" },
           id: `save_${id}`,
         },
         { kind: "text", text: "ok" },
