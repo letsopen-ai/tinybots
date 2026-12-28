@@ -192,6 +192,9 @@ const PAIRING_ATTEMPTS_KEY = "__pairing_attempts";
 const MAX_PAIRING_FAILURES = 10;
 const PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const DEADLINE_GRACE_MS = 10_000;
+const ALARM_FAILURES_KEY = "hub_alarm_failures";
+const ALARM_RETRY_BASE_MS = 30_000;
+const ALARM_RETRY_MAX_MS = 60 * 60_000;
 const MACHINE_CALL_FALLBACK_DEADLINE_MS = 60_000;
 const MAX_MACHINE_RESULT_BYTES = 64 * 1024;
 const MACHINE_CALL_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -418,7 +421,6 @@ export class HubDO extends DurableObject<Env> {
     this.routines = new RoutineScheduler({
       store: this.store,
       env,
-      storage: ctx.storage,
       now: () => this.now(),
       notifyOutcome: (input) => {
         this.push.scheduleRunOutcome(input);
@@ -511,20 +513,50 @@ export class HubDO extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
-    this.restorePendingCalls();
-    await this.routines.alarm();
-    await this.chatGptDevice.alarm();
-    this.expireUnauthenticatedNodeSockets();
-    this.expireStaleNodeSockets();
-    this.expireMachineUpdates();
-    this.processScreenLeaseExpiries();
-    this.pruneMachineCalls();
-    if (this.screenWakeupFlush) await this.screenWakeupFlush.catch(() => undefined);
-    for (let batch = 0; batch < 100 && this.screenLeases.listDueWakeups(1).length > 0; batch += 1) {
-      await this.drainDueScreenWakeups();
+    let failed = false;
+    const step = async (name: string, work: () => unknown): Promise<void> => {
+      try {
+        await work();
+      } catch {
+        failed = true;
+        console.error({ event: "hub_alarm_step_failed", step: name });
+      }
+    };
+
+    await step("restore_calls", () => this.restorePendingCalls());
+    await step("routines", () => this.routines.tick());
+    await step("chatgpt_device", () => this.chatGptDevice.alarm());
+    await step("handshakes", () => this.expireUnauthenticatedNodeSockets());
+    await step("presence", () => this.expireStaleNodeSockets());
+    await step("machine_updates", () => this.expireMachineUpdates());
+    await step("screen_leases", () => this.processScreenLeaseExpiries());
+    await step("machine_calls", () => this.pruneMachineCalls());
+    await step("screen_wakeups", async () => {
+      if (this.screenWakeupFlush) await this.screenWakeupFlush.catch(() => undefined);
+      for (
+        let batch = 0;
+        batch < 100 && this.screenLeases.listDueWakeups(1).length > 0;
+        batch += 1
+      ) {
+        await this.drainDueScreenWakeups();
+      }
+    });
+    const overdueAt = await this.recordAlarmOutcome(failed);
+    await this.refreshAlarm(overdueAt);
+    await step("screen_schedule", () => this.scheduleScreenWakeups());
+  }
+
+  private async recordAlarmOutcome(failed: boolean): Promise<number | null> {
+    const previous = (await this.ctx.storage.get<number>(ALARM_FAILURES_KEY)) ?? 0;
+    if (!failed) {
+      if (previous > 0) await this.ctx.storage.delete(ALARM_FAILURES_KEY);
+      return null;
     }
-    await this.refreshAlarm();
-    this.scheduleScreenWakeups();
+    const failures = Math.min(previous + 1, 20);
+    await this.ctx.storage.put(ALARM_FAILURES_KEY, failures);
+    return (
+      this.now() + Math.min(ALARM_RETRY_MAX_MS, ALARM_RETRY_BASE_MS * 2 ** (failures - 1))
+    );
   }
 
   setMachineDeadlineGraceForTests(ms: number | null): void {
@@ -716,7 +748,7 @@ export class HubDO extends DurableObject<Env> {
     return candidates.length > 0 ? Math.min(...candidates) : null;
   }
 
-  private async recomputeAlarm(): Promise<void> {
+  private async recomputeAlarm(overdueAt: number | null = null): Promise<void> {
     const routineAt = this.routines.nextAlarmAt();
     const chatGptAt = this.chatGptDevice.nextAlarmAt();
     const handshakeAt = this.nextUnauthenticatedDeadline();
@@ -739,7 +771,12 @@ export class HubDO extends DurableObject<Env> {
       await this.ctx.storage.deleteAlarm();
       return;
     }
-    await this.ctx.storage.setAlarm(Math.min(...candidates));
+    const now = this.now();
+    const adjusted =
+      overdueAt === null
+        ? candidates
+        : candidates.map((value) => (value <= now ? overdueAt : value));
+    await this.ctx.storage.setAlarm(Math.min(...adjusted));
   }
 
   /**
@@ -747,10 +784,10 @@ export class HubDO extends DurableObject<Env> {
    * newer deadline with an older read (or a stale delete). Each call runs
    * after the previous one settles and re-reads current state.
    */
-  private refreshAlarm(): Promise<void> {
+  private refreshAlarm(overdueAt: number | null = null): Promise<void> {
     const run = this.alarmRefresh
       .catch(() => undefined)
-      .then(() => this.recomputeAlarm());
+      .then(() => this.recomputeAlarm(overdueAt));
     this.alarmRefresh = run;
     return run;
   }

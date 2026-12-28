@@ -1249,7 +1249,6 @@ describe("routines in workerd with the fake model and controlled time", () => {
       const scheduler = new RoutineScheduler({
         store,
         env: fakeEnv,
-        storage: state.storage,
         now: () => now,
       });
       await scheduler.tick(now);
