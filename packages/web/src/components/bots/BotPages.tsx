@@ -3,7 +3,7 @@ import {
   DEFAULT_BOT_PERSONALITY,
   MAX_BOT_PERSONALITY_CHARS,
   MAX_BOT_SOUL_CHARS,
-  defaultBotSoul,
+  DEFAULT_BOT_SOUL,
 } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
@@ -140,7 +140,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
     const saved = await Promise.resolve(
       store.saveSoul(bot.id, {
         personality: DEFAULT_BOT_PERSONALITY,
-        soul: defaultBotSoul(bot.name),
+        soul: DEFAULT_BOT_SOUL,
         soulVersion: bot.soulVersion,
       }),
     );
@@ -209,7 +209,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
         <textarea
           aria-label="Soul instructions"
           rows={4}
-          placeholder={defaultBotSoul(bot.name)}
+          placeholder={DEFAULT_BOT_SOUL}
           value={soul}
           onChange={(event) =>
             setSoul(clampCodePoints(event.target.value, MAX_BOT_SOUL_CHARS))

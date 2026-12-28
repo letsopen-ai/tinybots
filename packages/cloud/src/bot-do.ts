@@ -391,6 +391,7 @@ interface RunRow extends Record<string, SqlStorageValue> {
   result_text: string | null;
   /** The soul version this run works from; a change drafted on another is refused. */
   soul_hash: string | null;
+  soul_version: number | null;
   /** Set when this run executes inside a first-class Work thread. */
   work_id: string | null;
   /** Continuation wake chain depth (0 for owner messages; capped at MAX_WORK_CHAIN_DEPTH). */
@@ -1374,7 +1375,8 @@ export class BotDO extends DurableObject<Env> {
         clock_started_at INTEGER,
         finished_at INTEGER,
         result_text TEXT,
-        soul_hash TEXT
+        soul_hash TEXT,
+        soul_version INTEGER
       );
       CREATE TABLE IF NOT EXISTS bot_routine_occurrences (
         occurrence_key TEXT PRIMARY KEY,
@@ -1568,6 +1570,7 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_runs ADD COLUMN finished_at INTEGER",
       "ALTER TABLE bot_runs ADD COLUMN result_text TEXT",
       "ALTER TABLE bot_runs ADD COLUMN soul_hash TEXT",
+      "ALTER TABLE bot_runs ADD COLUMN soul_version INTEGER",
       "ALTER TABLE bot_async_jobs ADD COLUMN folder_key TEXT",
     ]) {
       try {
@@ -4970,25 +4973,27 @@ export class BotDO extends DurableObject<Env> {
       callId: input.callId,
       soul: text,
       baseHash: run.soul_hash ?? "",
+      baseVersion: run.soul_version ?? 0,
     });
     if (!result.ok) {
       if (result.code !== "soul_stale") return { ok: false, text: result.message };
       // The model now sees the current text, so its next draft starts from it.
-      this.#setRunSoul(run.id, bot.soul);
+      this.#setRunSoul(run.id, bot.soul, bot.soulVersion);
       return {
         ok: false,
         text: `${result.message} Make the change again from the current soul:\n${bot.soul}`,
       };
     }
-    this.#setRunSoul(run.id, result.value.change.soul);
+    this.#setRunSoul(run.id, result.value.change.soul, result.value.soulVersion);
     this.#emitSoulChanged("learned", result.value);
     return { ok: true, text: "My soul is updated. The owner can see this change and undo it." };
   }
 
-  #setRunSoul(runId: string, soul: string): void {
+  #setRunSoul(runId: string, soul: string, version: number): void {
     this.ctx.storage.sql.exec(
-      "UPDATE bot_runs SET soul_hash = ? WHERE id = ?",
+      "UPDATE bot_runs SET soul_hash = ?, soul_version = ? WHERE id = ?",
       soulHash(soul),
+      version,
       runId,
     );
   }
@@ -7468,6 +7473,7 @@ export class BotDO extends DurableObject<Env> {
       const usageBefore = await this.#sumUsage(piSession.id);
       const startedAt = this.#now();
       const chainDepth = meta.chainDepth ?? 0;
+      const promptSoulHash = this.#readPrefix(input.sessionId)?.soulHash ?? null;
       this.ctx.storage.transactionSync(() => {
         this.ctx.storage.sql.exec(
           `INSERT INTO bot_runs
@@ -7475,8 +7481,8 @@ export class BotDO extends DurableObject<Env> {
               started_at, updated_at, usage_before_json, usage_per_conversation,
               connection_id, connection_kind, model_id, timezone, origin, source_kind, routine_id,
               routine_occurrence_key, routine_scheduled_for, active_ms, clock_started_at,
-              soul_hash, work_id, chain_depth)
-           VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+              soul_hash, soul_version, work_id, chain_depth)
+           VALUES (?, ?, ?, ?, ?, 'running', 0, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
           runId,
           input.botId,
           input.sessionId,
@@ -7495,7 +7501,9 @@ export class BotDO extends DurableObject<Env> {
           meta.routine?.occurrenceKey ?? null,
           meta.routine?.scheduledFor ?? null,
           startedAt,
-          this.#readPrefix(input.sessionId)?.soulHash ?? null,
+          promptSoulHash,
+          // Only when the prompt shows this very text; otherwise a draft is stale.
+          promptSoulHash === soulHash(bot.soul) ? bot.soulVersion : null,
           meta.workId ?? null,
           chainDepth,
         );
