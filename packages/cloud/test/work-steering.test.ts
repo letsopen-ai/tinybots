@@ -22,6 +22,7 @@ import {
 } from "@tinybots/protocol";
 import type { BotDO } from "../src/bot-do";
 import type { Env } from "../src/env";
+import { HubDO } from "../src/hub-do";
 import { handleApi } from "../src/api/index";
 import { handleMachineApi, handleMachinePublic } from "../src/machines";
 import { setConnectorFetchForTests } from "../src/connectors/client";
@@ -1367,6 +1368,72 @@ describe("send_to_work modes, paused invariant, approval/secret states, and wait
     expect((await s.stub.getWork(s.botId, work.id))?.resultSummary).toContain(
       "Restarted cleanly after cancelling Codex.",
     );
+  });
+
+  it("keeps what a local agent was asked and answered with its Work job", async () => {
+    const s = await setupBot("journal");
+    await pairAndConnectNode("MacBook", [AGENT_CODEX], (frame, node) => {
+      node.ok(frame.id, "succeeded: true\nexit_code: 0\n\nRenamed the login helper.");
+    });
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        id: "call_sw_j",
+        name: "start_work",
+        args: { title: "Rename", brief: "Rename the helper", when_done: "card" },
+      },
+      { kind: "text", text: "Started." },
+      { kind: "toolCall", id: "call_codex_j", name: "agent_codex", args: { task: "Rename it" } },
+      { kind: "text", text: "Finished." },
+    ]);
+    await sendChat(s, "Rename the login helper using Codex");
+    await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
+    await runInDurableObject(s.rawStub as never, (_bot, state) => {
+      expect(
+        state.storage.sql.exec("SELECT state, task, final_answer FROM bot_work_jobs").toArray(),
+      ).toEqual([{ state: "done", task: "Rename it", final_answer: "Renamed the login helper." }]);
+    });
+  });
+
+  it.each([
+    { code: "machine_offline", state: "failed" },
+    { code: "unknown", state: "unknown" },
+  ] as const)("closes a Work job that could not be sent ($code)", async ({ code, state }) => {
+    const s = await setupBot(`unsent-${state}`);
+    await pairAndConnectNode("MacBook", [AGENT_CODEX]);
+    const original = HubDO.prototype.dispatchMachineCall;
+    HubDO.prototype.dispatchMachineCall = async function (input) {
+      return {
+        ok: false,
+        code,
+        error: "not sent",
+        machineId: input.machineId,
+        callId: input.callId,
+      } as never;
+    };
+    try {
+      await s.stub.scriptTurns([
+        {
+          kind: "toolCall",
+          id: "call_sw_u",
+          name: "start_work",
+          args: { title: "Rename", brief: "Rename the helper", when_done: "card" },
+        },
+        { kind: "text", text: "Started." },
+        { kind: "toolCall", id: "call_codex_u", name: "agent_codex", args: { task: "Rename it" } },
+        { kind: "text", text: "Could not reach it." },
+      ]);
+      await sendChat(s, "Rename the login helper using Codex");
+      await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
+    } finally {
+      HubDO.prototype.dispatchMachineCall = original;
+    }
+    await runInDurableObject(s.rawStub as never, (_bot, durable) => {
+      const [job] = durable.storage.sql
+        .exec("SELECT state, final_answer, ended_at FROM bot_work_jobs")
+        .toArray();
+      expect(job).toEqual({ state, final_answer: null, ended_at: expect.any(Number) });
+    });
   });
 
   it("handles waiting on approval (never auto-approves on next_step; cancels approval and restarts on now) and waiting on secret", async () => {

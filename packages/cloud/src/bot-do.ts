@@ -143,6 +143,7 @@ import {
   type ToolRun,
   type UnknownResultReport,
 } from "./bot/tools";
+import { storedJobAnswer, storedJobTask } from "./work/handoff";
 import { ensureWorkSchema } from "./work/schema";
 import {
   admitMainChatExternalCall,
@@ -855,6 +856,7 @@ export class BotDO extends DurableObject<Env> {
         agentId: WorkLocalAgent;
         machineId: string;
         cwd: string;
+        task: string;
       }) => this.#onWorkAgentJobStart(input),
       onWorkAgentJobComplete: (input: {
         runId: string;
@@ -10404,14 +10406,15 @@ export class BotDO extends DurableObject<Env> {
     agentId: WorkLocalAgent;
     machineId: string;
     cwd: string;
+    task?: string;
   }): void {
     const run = this.#runRow(input.runId);
     if (!run?.work_id) return;
     const now = this.#now();
     this.ctx.storage.sql.exec(
       `INSERT OR REPLACE INTO bot_work_jobs
-         (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, NULL)`,
+         (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at, task)
+       VALUES (?, ?, ?, ?, ?, ?, 'running', NULL, ?, NULL, ?)`,
       input.callId,
       run.work_id,
       input.runId,
@@ -10419,6 +10422,7 @@ export class BotDO extends DurableObject<Env> {
       input.machineId,
       input.cwd,
       now,
+      storedJobTask(input.task ?? ""),
     );
   }
 
@@ -10464,20 +10468,22 @@ export class BotDO extends DurableObject<Env> {
     }
 
     const usedTokens = meta?.usedTokens ?? null;
+    const finalAnswer = storedJobAnswer(input.result);
     const updated = this.ctx.storage.sql.exec(
       `UPDATE bot_work_jobs
-          SET state = ?, used_tokens = COALESCE(?, used_tokens), ended_at = ?
+          SET state = ?, used_tokens = COALESCE(?, used_tokens), ended_at = ?, final_answer = ?
         WHERE call_id = ?`,
       state,
       usedTokens,
       now,
+      finalAnswer,
       input.callId,
     );
     if (updated.rowsWritten === 0) {
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO bot_work_jobs
-           (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)`,
+           (call_id, work_id, run_id, agent_id, machine_id, cwd, state, used_tokens, started_at, ended_at, final_answer)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)`,
         input.callId,
         work.id,
         input.runId,
@@ -10487,6 +10493,7 @@ export class BotDO extends DurableObject<Env> {
         usedTokens,
         now,
         now,
+        finalAnswer,
       );
     }
 
@@ -10603,6 +10610,7 @@ export class BotDO extends DurableObject<Env> {
     agentId: WorkLocalAgent;
     machineId: string;
     cwd: string;
+    task?: string;
   }): void {
     this.#onWorkAgentJobStart(input);
   }
