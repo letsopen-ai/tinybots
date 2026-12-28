@@ -56,6 +56,8 @@ export const SCHEMA_TABLES = [
   "unknown_results",
   "soul_changes",
   "soul_versions",
+  "memory_batches",
+  "memory_batch_ops",
   "screen_lease_fences",
   "screen_leases",
   "screen_lease_queue",
@@ -1815,6 +1817,39 @@ export function initializeSchema(
         );
       }
       recordMigration(35, "soul_versions");
+    });
+  }
+
+  // v36: what a bot changed in its own memory while the owner was away. Rows
+  // point at memories and message ranges, and never copy their text.
+  if (!applied.has(36)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS memory_batches (
+          id            TEXT PRIMARY KEY,
+          bot_id        TEXT NOT NULL,
+          from_message  TEXT NOT NULL,
+          through_at    INTEGER NOT NULL,
+          through_id    TEXT NOT NULL,
+          message_count INTEGER NOT NULL,
+          model_id      TEXT NOT NULL,
+          created_at    INTEGER NOT NULL,
+          undone_at     INTEGER,
+          undo_kept     INTEGER,
+          UNIQUE (bot_id, from_message)
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_batches_bot
+          ON memory_batches (bot_id, created_at);
+        CREATE TABLE IF NOT EXISTS memory_batch_ops (
+          batch_id      TEXT NOT NULL,
+          seq           INTEGER NOT NULL,
+          memory_id     TEXT,
+          previous_id   TEXT,
+          evidence_json TEXT NOT NULL,
+          PRIMARY KEY (batch_id, seq)
+        );
+      `);
+      recordMigration(36, "memory_batches");
     });
   }
 

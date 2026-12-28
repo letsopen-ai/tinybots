@@ -211,7 +211,27 @@ import { canWriteLearning, isUntrustedText, ownerWords, type SourceKind } from "
 import { resultLine, type TranscriptCall, unknownNote } from "./deck/result";
 import { soulHash } from "./deck/soul";
 import type { SoulChange, UnknownResultInput } from "./deck/store";
+import type { DueIntentInput } from "./hub/due-intents";
 import { memoryReceiptFromEvent, toApiMemory } from "./memory";
+import {
+  DREAM_INDEX_SQL,
+  DREAM_INTENT_KIND,
+  DREAM_MAX_OUTPUT_TOKENS,
+  DREAM_MODEL_TIMEOUT_MS,
+  DREAM_MORE_REST_MS,
+  DREAM_REST_MS,
+  DREAM_SYSTEM_PROMPT,
+  dreamPrompt,
+  firstDreamState,
+  gatherDream,
+  lastEligible,
+  memoriesForDream,
+  pendingDream,
+  readDreamDraft,
+  type DreamCursor,
+  type DreamMessage,
+  type DreamState,
+} from "./memory/dream";
 import { MAX_BOT_SOUL_CHARS } from "./bot/soul";
 import {
   MachineBroker,
@@ -786,6 +806,8 @@ export class BotDO extends DurableObject<Env> {
   #workDispatching = false;
   #workDispatchAgain = false;
   #workIntentSyncing = false;
+  #dreamSyncing = false;
+  #dreaming = false;
   /** Last Work v2 event JSON emitted per work_id, so identical snapshots are skipped. */
   readonly #lastWorkV2 = new Map<string, string>();
   /** Works currently being aborted for an immediate `when: "now"` restart. */
@@ -1299,6 +1321,7 @@ export class BotDO extends DurableObject<Env> {
         .catch(() => undefined),
     );
     ctx.waitUntil(this.#gate.then(() => this.#checkWorkWatch()).catch(() => undefined));
+    ctx.waitUntil(this.#gate.then(() => this.#syncDream()).catch(() => undefined));
   }
 
   // -------------------------------------------------------------------------
@@ -1582,6 +1605,10 @@ export class BotDO extends DurableObject<Env> {
     }
     this.#migrateParkedTools();
     this.#migrateRunClocks();
+    this.ctx.storage.sql.exec(DREAM_INDEX_SQL);
+    if (!this.#getKv("dream_state")) {
+      this.#setKv("dream_state", JSON.stringify(firstDreamState(this.ctx.storage.sql)));
+    }
   }
 
   /**
@@ -2262,6 +2289,7 @@ export class BotDO extends DurableObject<Env> {
       input.runId ?? null,
       createdAt,
     );
+    if (input.source === "owner_chat" || input.source === "owner_form_value") this.#syncDream();
     return {
       id,
       sessionId: input.sessionId,
@@ -10764,6 +10792,11 @@ export class BotDO extends DurableObject<Env> {
     subjectId: string;
     revision: string;
   }): Promise<void> {
+    if (input.botId === this.botId && input.kind === DREAM_INTENT_KIND) {
+      await this.#ensureReady();
+      await this.#startDream(input.revision);
+      return;
+    }
     if (input.botId !== this.botId || !WORK_INTENT_KINDS.some((kind) => kind === input.kind)) {
       throw new Error("due intent is not for this bot");
     }
@@ -10803,6 +10836,220 @@ export class BotDO extends DurableObject<Env> {
     } finally {
       // Cleared in the same step as the last check, so no change is missed.
       this.#workIntentSyncing = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Dream: tidy this bot's own memory while the owner is quiet
+  // -------------------------------------------------------------------------
+
+  #dreamState(): DreamState {
+    return JSON.parse(this.#getKv("dream_state")!) as DreamState;
+  }
+
+  #saveDreamState(patch: Partial<DreamState>): void {
+    this.#setKv("dream_state", JSON.stringify({ ...this.#dreamState(), ...patch }));
+  }
+
+  /** What the owner writes while automatic memory is off is never read later. */
+  #skipToNow(): void {
+    this.#saveDreamState({ cursor: lastEligible(this.ctx.storage.sql, this.#dreamState().cursor) });
+  }
+
+  /** Asks the Hub for a wake-up when there is something to read, and for none otherwise. */
+  #syncDream(): void {
+    if (this.#dreamSyncing) return;
+    this.#dreamSyncing = true;
+    this.ctx.waitUntil(this.#pushDream().catch(() => undefined));
+  }
+
+  async #pushDream(): Promise<void> {
+    try {
+      // The caller may still be in a transaction.
+      await Promise.resolve();
+      for (let failures = 0; failures < 6; ) {
+        if (this.#dreamIntentJson() === (this.#getKv("dream_intent_synced") ?? "[]")) return;
+        try {
+          await this.#sendDreamIntent();
+        } catch {
+          failures += 1;
+          const delay = Math.min(60_000, this.#hubRetryDelayMs() * 4 ** failures);
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    } finally {
+      this.#dreamSyncing = false;
+    }
+  }
+
+  #dreamIntentJson(): string {
+    const intent = pendingDream(this.ctx.storage.sql, this.botId, this.#dreamState());
+    return JSON.stringify(intent ? [intent] : []);
+  }
+
+  async #sendDreamIntent(): Promise<void> {
+    const hub = this.#hub();
+    if (!(await hub.getBot(this.botId))?.autoMemory) this.#skipToNow();
+    const json = this.#dreamIntentJson();
+    await hub.syncDueIntents({
+      botId: this.botId,
+      kinds: [DREAM_INTENT_KIND],
+      intents: JSON.parse(json) as DueIntentInput[],
+    });
+    this.#setKv("dream_intent_synced", json);
+  }
+
+  /** The Hub calls this when the owner turns automatic memory on or off. */
+  async autoMemoryChanged(botId: string): Promise<void> {
+    if (botId !== this.botId) return;
+    await this.#ensureReady();
+    // Off or on again, everything written before this moment stays unread.
+    this.#skipToNow();
+    this.#deleteKv("dream_intent_synced");
+    await this.#sendDreamIntent();
+  }
+
+  /**
+   * Counts the try and plans the next one before it starts, so a restart in the
+   * middle only delays it. The Hub's alarm does not wait for the model.
+   */
+  async #startDream(revision: string): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const state = this.#dreamState();
+    if (this.#dreaming || pendingDream(sql, this.botId, state)?.revision !== revision) {
+      // The Hub drops the row it just ran, so send the current one again.
+      this.#deleteKv("dream_intent_synced");
+      await this.#sendDreamIntent();
+      return;
+    }
+    const last = lastEligible(sql, state.cursor);
+    this.#saveDreamState({
+      tries: state.triedLast === last.id ? state.tries + 1 : 1,
+      triedLast: last.id,
+      triedAt: this.#now(),
+    });
+    await this.#sendDreamIntent();
+    this.#dreaming = true;
+    this.ctx.waitUntil(
+      this.#dream()
+        .then((result) => console.log({ event: "dream_finished", ...result }))
+        .catch(() => console.error({ event: "dream_failed" }))
+        .finally(() => {
+          this.#dreaming = false;
+          this.#syncDream();
+        }),
+    );
+  }
+
+  /** Orient, gather, consolidate, prune, then commit. A throw is tried again later. */
+  async #dream(): Promise<{ read: number; changed: number }> {
+    const hub = this.#hub();
+    const { cursor } = this.#dreamState();
+    const finish = (through: DreamCursor, more: boolean, read: number, changed: number) => {
+      this.#saveDreamState({
+        cursor: through,
+        notBefore: this.#now() + (more ? DREAM_MORE_REST_MS : DREAM_REST_MS),
+        tries: 0,
+        triedLast: "",
+      });
+      return { read, changed };
+    };
+
+    const earlier = await hub.findDreamBatch(this.botId, cursor.id);
+    if (earlier) return finish(earlier.through, false, 0, earlier.changes.length);
+    const base = await hub.readDreamBase(this.botId);
+    if (!base) {
+      this.#skipToNow();
+      return { read: 0, changed: 0 };
+    }
+    const input = gatherDream(this.ctx.storage.sql, cursor, base.forgottenAt);
+    if (!input) return { read: 0, changed: 0 };
+    const { messages, through, more } = input;
+    if (messages.length === 0) return finish(through, false, 0, 0);
+
+    const memories = memoriesForDream(base.memories);
+    const answer = await this.#askDreamModel(messages, memories);
+    const ops = readDreamDraft(answer.text, messages, memories) ?? [];
+    let changed = 0;
+    if (ops.length > 0) {
+      const result = await hub.commitDream({
+        botId: this.botId,
+        version: base.version,
+        fromMessage: cursor.id,
+        through,
+        messageCount: messages.length,
+        modelId: answer.modelId,
+        ops,
+      });
+      if (result.status === "stale") throw new Error("memory changed meanwhile");
+      if (result.status === "committed") changed = result.batch.changes.length;
+    }
+    return finish(through, more, messages.length, changed);
+  }
+
+  /** One call without tools, on the connection and model the owner chose for this bot. */
+  async #askDreamModel(
+    messages: readonly DreamMessage[],
+    memories: readonly MemoryRecord[],
+  ): Promise<{ text: string; modelId: string }> {
+    const hub = this.#hub();
+    const bot = await hub.getBot(this.botId);
+    if (!bot?.autoMemory) throw new Error("automatic memory is off");
+    const runId = `dream_${crypto.randomUUID()}`;
+    const admission = await hub.admitDailyUsage({ runId, botId: this.botId, now: this.#now() });
+    if (admission.hardStop && !admission.allowed) throw new Error("daily limit reached");
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), DREAM_MODEL_TIMEOUT_MS);
+    try {
+      const checked = await this.#checkAndConfigure(bot, { skipProbe: true });
+      if (!checked.ok) throw new Error("model is not ready");
+      const model = this.#models.getModel(checked.modelRef.provider, checked.modelRef.id);
+      if (!model) throw new Error("model is not ready");
+      const reply = await this.#models.completeSimple(
+        model,
+        {
+          systemPrompt: DREAM_SYSTEM_PROMPT,
+          messages: [
+            { role: "user", content: dreamPrompt(messages, memories), timestamp: this.#now() },
+          ],
+        },
+        {
+          maxTokens: Math.min(DREAM_MAX_OUTPUT_TOKENS, model.maxTokens || DREAM_MAX_OUTPUT_TOKENS),
+          signal: abort.signal,
+          cacheRetention: "none",
+          sessionId: runId,
+        },
+      );
+      const { usage } = reply;
+      const zeroCatalogCost =
+        checked.connectionKind === "custom_openai" || checked.connectionKind === "chatgpt_legacy";
+      const reported =
+        (zeroCatalogCost || usage.cost.totalFromProvider) && usage.cost.total > 0
+          ? usage.cost.total
+          : null;
+      const now = this.#now();
+      await hub.recordUsage({
+        dayUtc: new Date(now).toISOString().slice(0, 10),
+        botId: this.botId,
+        runId,
+        connectionKind: checked.connectionKind,
+        modelId: checked.modelId,
+        inputTokens: usage.input,
+        outputTokens: usage.output,
+        cachedTokens: usage.cacheRead,
+        reportedCostUsd: reported,
+        estimatedCostUsd: reported ?? 0,
+        origin: "chat",
+        createdAt: now,
+      });
+      if (reply.stopReason === "error" || reply.stopReason === "aborted") {
+        throw new Error("model call failed");
+      }
+      const text = reply.content.flatMap((block) => (block.type === "text" ? [block.text] : []));
+      return { text: text.join(""), modelId: checked.modelId };
+    } finally {
+      clearTimeout(timer);
+      await hub.releaseUsageReservation(runId).catch(() => undefined);
     }
   }
 

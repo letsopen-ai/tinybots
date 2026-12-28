@@ -10,6 +10,7 @@ import {
   type ApiHistory,
   type ApiMemory,
   type ApiMemoryAction,
+  type ApiMemoryBatchUndo,
   type ApiMemoryKind,
   type ApiMemoryReceipt,
   type ApiMemoryScope,
@@ -41,7 +42,7 @@ import type {
   SessionRecord,
 } from "../hub/store";
 import { HubError, MEMORY_SUPPRESSED_MESSAGE, type HubStore } from "../hub/store";
-import { toApiMemory } from "../memory";
+import { toApiMemory, toApiMemoryBatch } from "../memory";
 import { toApiBot } from "../api-shapes";
 import { toApiRoutine } from "../routines/api";
 import { THEME_COLORS } from "../hub/capabilities";
@@ -1234,6 +1235,26 @@ export async function handleApi(
         return json({ memory: toApiMemory(created) }, 201);
       }
       return json(errorBody("method_not_allowed", "method not allowed"), 405);
+    }
+
+    // /api/bots/:botId/memory-batches[/:batchId/undo]
+    if (parts[1] === "bots" && parts[3] === "memory-batches") {
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      if (parts.length === 4) {
+        if (method !== "GET") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const batches = await hub.listMemoryBatches(botId);
+        return json({ batches: batches.map(toApiMemoryBatch) });
+      }
+      if (parts.length === 6 && parts[5] === "undo") {
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        const { batch, kept } = await hub.undoMemoryBatch(botId, parts[4]!);
+        return json({ batch: toApiMemoryBatch(batch), kept } satisfies ApiMemoryBatchUndo);
+      }
     }
 
     // /api/bots/:botId/images/:imageId (authenticated, same-origin only)
