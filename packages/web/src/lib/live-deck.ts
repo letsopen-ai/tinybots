@@ -22,7 +22,9 @@ import {
   markForgotten,
   putLearned,
   putLearnedMemory,
+  markSoulUndone,
   putSoul,
+  putSoulReceipt,
   putWork,
   putWorkV2,
   removeWorkV2,
@@ -291,6 +293,20 @@ export function createLiveDeck(deps: LiveDeckDeps) {
             const bot = draft.bots.find((candidate) => candidate.id === botId);
             // After a reconnect an event from before the owner's last edit is replayed.
             if (bot) putSoul(bot, event.soul, event.soulVersion);
+            if (event.action === "undone") markSoulUndone(draft, event.change.id);
+            else {
+              const session = draft.sessions.find((candidate) => candidate.id === event.sessionId);
+              if (session) {
+                putSoulReceipt(session, {
+                  changeId: event.change.id,
+                  ...(event.messageId ? { messageId: event.messageId } : {}),
+                  text: event.change.text,
+                  soulVersion: event.soulVersion,
+                  undone: false,
+                  at: event.at,
+                });
+              }
+            }
             const deck = draft.decks?.[botId];
             if (deck) putLearned(deck, event.change);
             return;
@@ -357,6 +373,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
         setState((draft) => {
           const bot = draft.bots.find((candidate) => candidate.id === botId);
           if (bot) putSoul(bot, soul, soulVersion);
+          markSoulUndone(draft, changeId);
           putLearned(deckFor(draft, botId), change);
         });
         return null;

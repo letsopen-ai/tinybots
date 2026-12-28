@@ -27,6 +27,7 @@ import type {
   ApiMemory,
   ApiMemoryAction,
   ApiMemoryReceipt,
+  ApiSoulReceipt,
   ApiImage,
   ApiMessage,
   ApiMessageOutcome,
@@ -5009,7 +5010,48 @@ export class BotDO extends DurableObject<Env> {
     if (sent.length > 0) return;
     const sessionId = change.sessionId ?? "";
     const soul = action === "learned" ? change.soul : change.previousSoul;
-    this.#appendEvent("soul.changed", { action, sessionId, runId, change, soul, soulVersion }, key);
+    const messageId = action === "learned" ? this.#userMessageIdForRun(runId) : undefined;
+    this.#appendEvent(
+      "soul.changed",
+      { action, sessionId, runId, ...(messageId ? { messageId } : {}), change, soul, soulVersion },
+      key,
+    );
+  }
+
+  /** The soul changes of one chat, from the same events that open pages get. */
+  #soulReceiptsForSession(sessionId: string): ApiSoulReceipt[] {
+    return this.ctx.storage.sql
+      .exec<{
+        change_id: string;
+        message_id: string | null;
+        text: string;
+        soul_version: number;
+        undone: number;
+        created_at: number;
+      }>(
+        `SELECT json_extract(e.data_json, '$.change.id') AS change_id,
+                json_extract(e.data_json, '$.messageId') AS message_id,
+                json_extract(e.data_json, '$.change.text') AS text,
+                json_extract(e.data_json, '$.soulVersion') AS soul_version,
+                EXISTS (SELECT 1 FROM bot_events u WHERE u.event_type = 'soul.changed'
+                          AND u.call_id = 'undone:' || json_extract(e.data_json, '$.change.id')) AS undone,
+                e.created_at
+         FROM bot_events e
+         WHERE e.event_type = 'soul.changed'
+           AND json_extract(e.data_json, '$.action') = 'learned'
+           AND json_extract(e.data_json, '$.sessionId') = ?
+         ORDER BY e.seq ASC`,
+        sessionId,
+      )
+      .toArray()
+      .map((row) => ({
+        changeId: row.change_id,
+        ...(row.message_id ? { messageId: row.message_id } : {}),
+        text: row.text,
+        soulVersion: row.soul_version,
+        undone: row.undone === 1,
+        at: row.created_at,
+      }));
   }
 
   /** Called by the Worker after the owner undid a soul change. Safe to repeat. */
@@ -8590,6 +8632,7 @@ export class BotDO extends DurableObject<Env> {
       activeRun,
       lastSeq: this.#lastSeq(),
       memoryReceipts: this.#memoryReceiptsForSession(session.id),
+      soulReceipts: this.#soulReceiptsForSession(session.id),
       approvals: approvals.map(toApiApproval),
       secretRequests,
       queuedMessages: this.#listQueuedMessages(session.id),

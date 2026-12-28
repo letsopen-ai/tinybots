@@ -16,7 +16,9 @@ export function soulChangeText(previous: string, next: string): string {
       .filter((line) => line.length > 0);
   const before = lines(previous);
   const after = lines(next);
-  const added = after.find((line) => !before.includes(line));
+  const isNew = (line: string) => !before.includes(line);
+  // A new section says more by its first line than by its heading.
+  const added = lines(next.replace(/^## .*$/gm, "")).find(isNew) ?? after.find(isNew);
   const dropped = before.find((line) => !after.includes(line));
   const text = added ?? (dropped ? `No longer: ${dropped}` : "Tidied up my soul.");
   const chars = [...text];

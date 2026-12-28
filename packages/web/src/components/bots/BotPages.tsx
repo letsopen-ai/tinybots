@@ -1,10 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  DEFAULT_BOT_PERSONALITY,
-  MAX_BOT_PERSONALITY_CHARS,
-  MAX_BOT_SOUL_CHARS,
-  DEFAULT_BOT_SOUL,
-} from "@tinybots/protocol";
+import { MAX_BOT_PERSONALITY_CHARS } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { usePasskeyPromptOpen } from "@/lib/passkey-prompt";
@@ -23,6 +18,7 @@ import {
   type MemoryItem,
   type ModelConnection,
 } from "@/lib/api";
+import { soulDraft, soulDraftLocks, soulDraftProblem, soulDraftText } from "@/lib/soul-draft";
 import { avatarForTheme, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { ChromeIcon, type ChromeIconName } from "../Art";
@@ -31,6 +27,8 @@ import { MachineStatus } from "../BotBits";
 import { Icon } from "../Icon";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
+import { SoulEditor } from "./SoulEditor";
+import { SoulHistory } from "./SoulHistory";
 import { MemoryRow, isGlobalMemory } from "./SharedMemoryScreen";
 
 export const BOT_SETTINGS_PAGES: ReadonlyArray<{
@@ -80,10 +78,13 @@ function currentModel(connection: ModelConnection): string {
 }
 
 function IdentityPage({ bot }: { bot: Bot }) {
+  const state = useAppState();
   const store = useAppStore();
+  const screen = state.modalStack.at(-1);
+  const startAtHistory = screen?.name === "bots" && "soulHistory" in screen;
   const [name, setName] = useState(bot.name);
   const [personality, setPersonality] = useState(bot.personality);
-  const [soul, setSoul] = useState(bot.soul);
+  const [sections, setSections] = useState(() => soulDraft(bot.soul, bot.soulLocks ?? []));
   /** The soul this draft started from. */
   const [base, setBase] = useState({ botId: bot.id, soul: bot.soul, version: bot.soulVersion });
   const [message, setMessage] = useState("");
@@ -95,6 +96,8 @@ function IdentityPage({ bot }: { bot: Bot }) {
     setMessage("");
   }, [bot.id, bot.name, bot.personality]);
 
+  const soul = soulDraftText(sections);
+  const problem = soulDraftProblem(sections);
   const stale =
     base.botId === bot.id &&
     base.soul !== bot.soul &&
@@ -102,26 +105,31 @@ function IdentityPage({ bot }: { bot: Bot }) {
     soul.trim() !== bot.soul;
 
   function loadSoul(): void {
-    setSoul(bot.soul);
+    setSections(soulDraft(bot.soul, bot.soulLocks ?? []));
     setBase({ botId: bot.id, soul: bot.soul, version: bot.soulVersion });
   }
 
   // A newer soul replaces the text here, unless the owner is in the middle of an edit.
+  const locks = JSON.stringify(bot.soulLocks ?? []);
   useEffect(() => {
     if (!stale) loadSoul();
-  }, [bot.id, bot.soul, bot.soulVersion]);
+  }, [bot.id, bot.soul, bot.soulVersion, locks]);
 
   async function save(): Promise<void> {
-    if (!soul.trim()) {
-      setMessage("Write a soul first.");
+    if (problem || !soul.trim()) {
+      setMessage(problem ?? "Write a soul first.");
       return;
     }
     if (stale) return;
     setBusy(true);
     const nextName = name.trim();
-    // The soul goes first: renaming can change a default soul, and so its version.
     const saved = await Promise.resolve(
-      store.saveSoul(bot.id, { personality, soul, soulVersion: base.version }),
+      store.saveSoul(bot.id, {
+        personality,
+        soul,
+        soulVersion: base.version,
+        soulLocks: soulDraftLocks(sections),
+      }),
     );
     if (saved && nextName && nextName !== bot.name) {
       const renamed = await Promise.resolve(store.renameBot(bot.id, nextName));
@@ -135,26 +143,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
     setMessage(saved ? "Identity saved." : "Could not save the soul. Check the length limits.");
   }
 
-  async function resetSoul(): Promise<void> {
-    setBusy(true);
-    const saved = await Promise.resolve(
-      store.saveSoul(bot.id, {
-        personality: DEFAULT_BOT_PERSONALITY,
-        soul: DEFAULT_BOT_SOUL,
-        soulVersion: bot.soulVersion,
-      }),
-    );
-    setBusy(false);
-    if (!saved) {
-      setMessage("Could not restore the default soul.");
-      return;
-    }
-    setPersonality(DEFAULT_BOT_PERSONALITY);
-    setMessage("Default soul restored.");
-  }
-
   const personalityCount = [...personality].length;
-  const soulCount = [...soul].length;
 
   return (
     <div className="botPage">
@@ -204,21 +193,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
         ariaLabel={`Theme for ${bot.name}`}
       />
 
-      <label className="botPageField">
-        <span>Soul instructions</span>
-        <textarea
-          aria-label="Soul instructions"
-          rows={4}
-          placeholder={DEFAULT_BOT_SOUL}
-          value={soul}
-          onChange={(event) =>
-            setSoul(clampCodePoints(event.target.value, MAX_BOT_SOUL_CHARS))
-          }
-        />
-        <small className="botPageCount">
-          {soulCount} / {MAX_BOT_SOUL_CHARS}
-        </small>
-      </label>
+      <SoulEditor key={bot.id} sections={sections} onChange={setSections} />
 
       {stale ? (
         <div className="botPageStatus" role="status">
@@ -242,10 +217,9 @@ function IdentityPage({ bot }: { bot: Bot }) {
         >
           Save changes
         </Button>
-        <Button className="pill" onPress={() => void resetSoul()} isDisabled={busy}>
-          Use default soul
-        </Button>
       </div>
+
+      <SoulHistory bot={bot} startOpen={startAtHistory} />
     </div>
   );
 }

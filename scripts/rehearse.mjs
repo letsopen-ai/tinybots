@@ -1148,7 +1148,7 @@ async function main() {
       label: "identity settings",
     });
     await page.fillByAria("Bot personality", PERSONALITY_TEXT);
-    await page.fillByAria("Soul instructions", SOUL_TEXT);
+    await page.fillByAria("Purpose text", SOUL_TEXT);
     await page.waitFor("document.body.innerText.includes('/ 4000')", {
       label: "soul character limit",
     });

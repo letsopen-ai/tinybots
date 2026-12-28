@@ -249,6 +249,20 @@ export interface ApiQueuedMessage {
 
 export type ApiSendMode = "queue" | "interrupt";
 
+/** One soul change made in a chat. The texts themselves are in the soul's history. */
+export interface ApiSoulReceipt {
+  /** The `ApiLearnedSoul` id, for Undo. */
+  changeId: string;
+  /** The owner's message that led to it. */
+  messageId?: string;
+  /** Short description of the change. */
+  text: string;
+  /** The soul version this change made; Undo is possible while it is the current one. */
+  soulVersion: number;
+  undone: boolean;
+  at: number;
+}
+
 export interface ApiHistory {
   session: ApiSession;
   messages: ApiMessage[];
@@ -257,6 +271,8 @@ export interface ApiHistory {
   lastSeq: number;
   /** Trusted memory change receipts for this session, surviving reloads. */
   memoryReceipts: ApiMemoryReceipt[];
+  /** Changes the bot made to its own soul in this chat, oldest first. */
+  soulReceipts?: ApiSoulReceipt[];
   /** Trusted connector approvals for this session, surviving reloads. */
   approvals?: ApiApproval[];
   /** Trusted secret requests for this session, surviving reloads. */
@@ -637,6 +653,8 @@ export type ApiEvent =
       action: "learned" | "undone";
       sessionId: string;
       runId: string;
+      /** The owner's message that led to a "learned" change. */
+      messageId?: string;
       change: ApiLearnedSoul;
       /** The bot's soul after this event. */
       soul: string;

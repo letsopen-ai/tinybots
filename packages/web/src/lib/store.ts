@@ -11,6 +11,8 @@ import {
   type ApiSecretWarning,
   type ApiSendMode,
   type ApiSendToWorkResult,
+  type ApiSoulHistory,
+  type ApiSoulVersion,
   type ApiUnknownDecision,
   type ApiUpdateRoutineRequest,
   type ApiUsageSettingsPatch,
@@ -28,6 +30,7 @@ import {
   type DeckList,
   deckFor,
   markForgotten,
+  markSoulUndone,
   pauseClock,
   putLearned,
   putRoutine,
@@ -172,7 +175,12 @@ export interface AppActions {
   editMemory(memoryId: string, text: string): boolean | Promise<boolean>;
   openScreen(screen: Screen, options?: { replace?: boolean }): void;
   openRoot(screen: Screen): void;
-  openBots(view?: BotsView, botId?: string, page?: BotSettingsPage): void;
+  openBots(
+    view?: BotsView,
+    botId?: string,
+    page?: BotSettingsPage,
+    options?: { soulHistory?: true },
+  ): void;
   expandBotsBot(botId: string, page?: BotSettingsPage): void;
   openAppSettings(page?: AppSettingsPage): void;
   replaceScreen(screen: Screen): void;
@@ -205,7 +213,7 @@ export interface AppActions {
   /** `soulVersion` is the version the text was written from; an older one is refused. */
   saveSoul(
     botId: string,
-    input: { personality: string; soul: string; soulVersion?: number },
+    input: { personality: string; soul: string; soulVersion?: number; soulLocks?: string[] },
   ): boolean | Promise<boolean>;
   createSession(botId: string, title?: string): void;
   renameSession(sessionId: string, title: string): string | null | Promise<string | null>;
@@ -381,6 +389,10 @@ export interface AppActions {
   inboxCallDetails(botId: string, itemId: string): Promise<InboxCallDetails>;
   /** Puts back the exact soul from before a learned change. */
   undoSoulChange(botId: string, changeId: string): Promise<string | null>;
+  /** One page of the soul's history, newest first. Null when it could not be read. */
+  loadSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory | null>;
+  /** Puts an older soul back as a new version. Resolves to an error text or null. */
+  restoreSoul(botId: string, version: number): Promise<string | null>;
   /** Opens a Work thread drawer/view (from Deck or an origin-chat result card). */
   openWorkThread(botId: string, workId: string, options?: { focusGuidance?: boolean }): void;
   /** Lazy-loads a Work's details, messages, jobs, and thread history. */
@@ -703,6 +715,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
   addDemoApproval(state);
   if (fourBots) addBusyDemo(state, now());
   if (workDemo) addWorkDemo(state, now());
+  const demoSouls = new Map<string, ApiSoulVersion[]>();
   const listeners = new Set<() => void>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** What the demo script does next for each run. Only its action is shown. */
@@ -717,6 +730,56 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     updater(draft);
     state = draft;
     emitChange();
+  }
+
+  /** The demo keeps its soul history in memory, newest first. */
+  function demoSoulHistory(bot: Bot): ApiSoulVersion[] {
+    let versions = demoSouls.get(bot.id);
+    if (!versions) {
+      const version = (soul: string, number: number, rest: Partial<ApiSoulVersion>) => ({
+        version: number,
+        soul,
+        locks: bot.soulLocks ?? [],
+        author: null,
+        restoredFrom: null,
+        changeId: null,
+        at: now() - 72 * 3_600_000,
+        ...rest,
+      });
+      const change = state.decks?.[bot.id]?.learned.find((item) => item.type === "soul");
+      const current = bot.soulVersion ?? 1;
+      versions =
+        change?.type === "soul" && change.soul === bot.soul && current > 1
+          ? [
+              version(bot.soul, current, { author: "bot", changeId: change.id, at: change.at }),
+              version(change.previousSoul, current - 1, {}),
+            ]
+          : [version(bot.soul, current, {})];
+      demoSouls.set(bot.id, versions);
+    }
+    return versions;
+  }
+
+  function putDemoSoul(
+    bot: Bot,
+    soul: string,
+    by: Pick<ApiSoulVersion, "author"> & Partial<ApiSoulVersion>,
+    locks = bot.soulLocks ?? [],
+  ): void {
+    const versions = demoSoulHistory(bot);
+    bot.soulLocks = locks;
+    if (soul === bot.soul) return;
+    bot.soul = soul;
+    bot.soulVersion = versions[0]!.version + 1;
+    versions.unshift({
+      restoredFrom: null,
+      changeId: null,
+      ...by,
+      version: bot.soulVersion,
+      soul,
+      locks,
+      at: now(),
+    });
   }
 
   function syncDemoBotRun(draft: AppState, botId: string): void {
@@ -1377,13 +1440,13 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       });
     },
 
-    openBots(view = "overview", botId, page) {
+    openBots(view = "overview", botId, page, options) {
       const targetId = view === "bot" ? (botId ?? state.activeBotId) : botId;
       if (view === "bot" && !state.bots.some((bot) => bot.id === targetId)) return;
       setState((draft) => {
         draft.modalStack =
           view === "bot"
-            ? [{ name: "bots", view, botId: targetId, page: page ?? "identity" }]
+            ? [{ name: "bots", view, botId: targetId, page: page ?? "identity", ...options }]
             : [{ name: "bots", view, page }];
         draft.modalNotice = "";
       });
@@ -1753,7 +1816,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         if (!bot) return;
         bot.personality = personality;
         bot.role = personality || "Assistant";
-        bot.soul = soul;
+        putDemoSoul(bot, soul, { author: "owner" }, input.soulLocks);
         saved = true;
       });
       return saved;
@@ -2250,8 +2313,23 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
         const change = deckFor(draft, botId).learned.find((item) => item.id === changeId);
         if (!bot || change?.type !== "soul" || change.soul !== bot.soul) return;
-        bot.soul = change.previousSoul;
+        putDemoSoul(bot, change.previousSoul, { author: "owner" });
         change.undoneAt = now();
+        markSoulUndone(draft, changeId);
+      });
+      return Promise.resolve(null);
+    },
+
+    loadSoulVersions(botId) {
+      const bot = state.bots.find((candidate) => candidate.id === botId);
+      return Promise.resolve(bot ? { versions: [...demoSoulHistory(bot)], nextBefore: null } : null);
+    },
+
+    restoreSoul(botId, version) {
+      setState((draft) => {
+        const bot = draft.bots.find((candidate) => candidate.id === botId);
+        const old = bot && demoSoulHistory(bot).find((item) => item.version === version);
+        if (bot && old) putDemoSoul(bot, old.soul, { author: "owner", restoredFrom: version }, old.locks);
       });
       return Promise.resolve(null);
     },

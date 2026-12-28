@@ -62,6 +62,7 @@ import type {
   ApiInboxPage,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiSoulHistory,
   ApiOutputsResponse,
   ApiResolveUnknownResult,
   ApiSendToWorkResult,
@@ -214,6 +215,7 @@ export interface LiveTransport {
       soul?: string;
       /** The version this soul was written from. */
       soulVersion?: number;
+      soulLocks?: string[];
       modelConnectionId?: string | null;
       modelId?: string | null;
       autoMemory?: boolean;
@@ -455,6 +457,8 @@ export interface LiveTransport {
     botId: string,
     changeId: string,
   ): Promise<{ change: ApiLearnedSoul; soul: string; soulVersion: number }>;
+  listSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory>;
+  restoreSoul(botId: string, version: number, soulVersion: number): Promise<{ bot: ApiBot }>;
   listWorks?(botId: string): Promise<ApiWorkListResponse>;
   getWorkDetail?(botId: string, workId: string): Promise<ApiWorkDetailResponse>;
   sendWorkMessage?(
@@ -591,6 +595,7 @@ export class LiveClient implements LiveTransport {
       soul?: string;
       /** The version this soul was written from. */
       soulVersion?: number;
+      soulLocks?: string[];
       modelConnectionId?: string | null;
       modelId?: string | null;
       autoMemory?: boolean;
@@ -1317,6 +1322,18 @@ export class LiveClient implements LiveTransport {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/soul-changes/${encodeURIComponent(changeId)}/undo`,
       { method: "POST" },
+    );
+  }
+
+  listSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory> {
+    const query = before === undefined ? "" : `?before=${before}`;
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/soul-versions${query}`);
+  }
+
+  restoreSoul(botId: string, version: number, soulVersion: number): Promise<{ bot: ApiBot }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/soul-versions/${version}/restore`,
+      { method: "POST", body: this.jsonBody({ soulVersion }) },
     );
   }
 
