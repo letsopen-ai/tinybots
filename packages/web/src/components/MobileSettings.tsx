@@ -119,6 +119,20 @@ export function MobileBotsPanel({
           </div>
         );
       })}
+      {state.mode === "live" ? (
+        <button
+          type="button"
+          className="mSharedRow mNewBotRow"
+          onClick={() => store.openScreen({ name: "createBot" })}
+        >
+          <ChromeIcon name="plus" size={36} />
+          <span className="grow">
+            <b>New bot</b>
+            <small>Create another bot</small>
+          </span>
+          <Icon name="right" size={17} />
+        </button>
+      ) : null}
     </div>
   );
 }
