@@ -15,7 +15,7 @@ export interface SoulDraftSection {
 let lastKey = 0;
 
 export function newSection(): SoulDraftSection {
-  return { key: (lastKey += 1), opening: false, title: "", body: "", raw: null, locked: true };
+  return { key: (lastKey += 1), opening: false, title: "", body: "", raw: null, locked: false };
 }
 
 export function soulDraft(soul: string, locks: readonly string[]): SoulDraftSection[] {
@@ -57,7 +57,7 @@ export function soulDraftLocks(sections: readonly SoulDraftSection[]): string[] 
   ];
 }
 
-/** An owner's change to the text locks the section; they can unlock it again. */
+/** Changes the text and keeps the lock as it is. Only the lock button changes that. */
 export function editSection(
   sections: readonly SoulDraftSection[],
   key: number,
@@ -65,7 +65,7 @@ export function editSection(
 ): SoulDraftSection[] {
   const edit = (text: { title?: string; body?: string }) =>
     sections.map((section) =>
-      section.key === key ? { ...section, ...text, raw: null, locked: true } : section,
+      section.key === key ? { ...section, ...text, raw: null } : section,
     );
   const next = edit(change);
   const over = [...soulDraftText(next)].length - MAX_BOT_SOUL_CHARS;

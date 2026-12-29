@@ -568,6 +568,7 @@ export class DeckStore {
         row.soul === currentSoul &&
         this.#latestAppliedSoulChange(row.bot_id) === row.id,
       ...(row.evidence_json === null ? {} : { evidence: messageEvidence(row.evidence_json) }),
+      ...(triesToChangePolicy(addedLines(row.previous_soul, row.soul)) ? { policy: true as const } : {}),
     };
   }
 
@@ -764,7 +765,8 @@ export class DeckStore {
         };
       }
       const added = addedLines(bot.soul, merged.soul);
-      if (triesToChangePolicy(added)) {
+      // The owner may ask for such a line in chat. Nobody asked a Dream for it.
+      if (input.evidence && triesToChangePolicy(added)) {
         return {
           ok: false as const,
           code: "soul_policy",

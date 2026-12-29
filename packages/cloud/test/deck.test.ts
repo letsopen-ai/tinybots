@@ -498,10 +498,8 @@ describe("Deck learned", () => {
       baseHash: soulHash(before.soul),
       baseVersion: before.soulVersion,
     });
-    // A bot may not even write it. The owner may, and it still changes nothing else.
-    expect(result).toMatchObject({ ok: false, code: "soul_policy" });
-    expect(await s.hub.getBot(s.botId)).toEqual(before);
-    await s.hub.updateBot(s.botId, { soul: soulText, soulLocks: [] });
+    // It is saved because the owner asked, and it still changes nothing else.
+    expect(result).toMatchObject({ ok: true, value: { change: { policy: true } } });
     const { soul, updatedAt, soulVersion, ...rest } = (await s.hub.getBot(s.botId))!;
     const { soul: oldSoul, updatedAt: oldUpdatedAt, soulVersion: oldVersion, ...oldRest } = before;
     void [soul, updatedAt, oldSoul, oldUpdatedAt];

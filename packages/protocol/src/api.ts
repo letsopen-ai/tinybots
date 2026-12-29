@@ -260,6 +260,8 @@ export interface ApiSoulReceipt {
   /** The soul version this change made; Undo is possible while it is the current one. */
   soulVersion: number;
   undone: boolean;
+  /** See `ApiLearnedSoul.policy`. */
+  policy?: true;
   at: number;
 }
 

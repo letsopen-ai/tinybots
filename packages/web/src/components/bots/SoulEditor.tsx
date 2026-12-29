@@ -144,7 +144,15 @@ export function SoulEditor({
           <Icon name="plus" size={15} />
           Add section
         </Button>
-        <small>Only you can change locked sections.</small>
+        {sections.some((section) => section.locked) ? (
+          <Button
+            className="pill"
+            onPress={() => onChange(sections.map((section) => ({ ...section, locked: false })))}
+          >
+            Unlock all
+          </Button>
+        ) : null}
+        <small>Only you can change locked sections. Your bot may change the others.</small>
         <small className="botPageCount">
           {[...text].length} / {MAX_BOT_SOUL_CHARS}
         </small>

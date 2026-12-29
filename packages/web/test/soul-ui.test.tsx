@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { SOUL_TEMPLATES, type ApiMemoryEvidence, type ApiSoulVersion } from "@tinybots/protocol";
+import { MAX_BOT_SOUL_CHARS, SOUL_TEMPLATES, type ApiMemoryEvidence, type ApiSoulVersion } from "@tinybots/protocol";
 import App from "../src/App";
 import {
   editSection,
@@ -92,7 +92,7 @@ const learn = (
   id: string,
   text: string,
   soulVersion: number,
-  extra: { action?: "learned" | "undone"; messageId?: string; sessionId?: string; evidence?: ApiMemoryEvidence[] } = {},
+  extra: { action?: "learned" | "undone"; messageId?: string; sessionId?: string; evidence?: ApiMemoryEvidence[]; policy?: true } = {},
 ) => {
   const sessionId = extra.sessionId ?? "sess_1";
   const soul = `Soul ${soulVersion}.`;
@@ -110,6 +110,7 @@ const learn = (
     undoneAt: null,
     canUndo: true,
     ...(extra.evidence ? { evidence: extra.evidence } : {}),
+    ...(extra.policy ? { policy: extra.policy } : {}),
   };
   server.learned = [change, ...server.learned.filter((item) => item.id !== id)];
   return server.emit("bot_1", {
@@ -135,18 +136,18 @@ describe("soul draft", () => {
     );
   });
 
-  it("D2 locks a section the owner writes in, and only that one", () => {
+  it("D2 keeps the locks as they are while the owner writes", () => {
     const draft = soulDraft(`Hi.\n${SOUL}`, ["Purpose"]);
     expect(soulDraftLocks(draft)).toEqual(["Purpose"]);
-    expect(soulDraftLocks(editSection(draft, draft[2]!.key, { body: "Dry." }))).toEqual(["Purpose", "Voice"]);
-    expect(soulDraftLocks(editSection(draft, draft[0]!.key, { body: "Hey." }))).toEqual(["", "Purpose"]);
+    expect(soulDraftLocks(editSection(draft, draft[2]!.key, { body: "Dry." }))).toEqual(["Purpose"]);
+    expect(soulDraftLocks(editSection(draft, draft[0]!.key, { body: "Hey." }))).toEqual(["Purpose"]);
     expect(soulDraftLocks(editSection(draft, draft[1]!.key, { title: " Aim " }))).toEqual(["Aim"]);
   });
 
   it("D3 stops at the limit, and says what stops a save", () => {
     const draft = soulDraft(SOUL, []);
-    const long = editSection(draft, draft[1]!.key, { body: "😀".repeat(5000) });
-    expect([...soulDraftText(long)]).toHaveLength(4000);
+    const long = editSection(draft, draft[1]!.key, { body: "😀".repeat(MAX_BOT_SOUL_CHARS + 1) });
+    expect([...soulDraftText(long)]).toHaveLength(MAX_BOT_SOUL_CHARS);
     expect(soulDraftText(long).endsWith("😀")).toBe(true);
     expect(editSection(long, long[0]!.key, { title: "Purposes" })).toEqual(long);
     expect(soulDraftProblem(draft)).toBeNull();
@@ -156,23 +157,38 @@ describe("soul draft", () => {
 });
 
 describe("soul editor", () => {
-  it("E1 saves an edited section with its lock and the version it came from", async () => {
+  it("E1 saves an edited section with the version it came from, and does not lock it", async () => {
     const server = liveServer();
     const { user, page, store } = await openIdentity(server);
     expect(within(page).getByRole("button", { name: "Lock Purpose" }).getAttribute("aria-pressed")).toBe("true");
     const lock = within(page).getByRole("button", { name: "Lock Voice" });
     expect(lock.getAttribute("aria-pressed")).toBe("false");
     await user.type(within(page).getByLabelText("Voice text"), " Brief.");
-    expect(lock.getAttribute("aria-pressed")).toBe("true");
+    expect(lock.getAttribute("aria-pressed")).toBe("false");
     expect(patches(server)).toEqual([]);
     await user.click(within(page).getByRole("button", { name: "Save changes" }));
     await within(page).findByText("Identity saved.");
     expect(patches(server).at(-1)).toMatchObject({
       soul: `${SOUL} Brief.`,
       soulVersion: 3,
-      soulLocks: ["Purpose", "Voice"],
+      soulLocks: ["Purpose"],
     });
-    expect(store.getState().bots[0]).toMatchObject({ soulVersion: 4, soulLocks: ["Purpose", "Voice"] });
+    expect(store.getState().bots[0]).toMatchObject({ soulVersion: 4, soulLocks: ["Purpose"] });
+    await user.click(within(page).getByRole("button", { name: "Lock Voice" }));
+    await user.click(within(page).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(store.getState().bots[0]).toMatchObject({ soulLocks: ["Purpose", "Voice"] }));
+    // All at once, also the ones that an older version locked by itself.
+    await user.click(within(page).getByRole("button", { name: "Unlock all" }));
+    expect(within(page).queryByRole("button", { name: "Unlock all" })).toBeNull();
+    expect(within(page).queryByRole("button", { name: /^Lock/, pressed: true })).toBeNull();
+    await user.click(within(page).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(store.getState().bots[0]).toMatchObject({ soul: `${SOUL} Brief.`, soulLocks: [] }));
+  });
+
+  it("E8 lets a bot name have 80 characters, as the Hub does", async () => {
+    const { page } = await openIdentity(liveServer());
+    expect(within(page).getByLabelText<HTMLInputElement>("Bot name").maxLength).toBe(80);
+    expect(within(page).getByLabelText<HTMLInputElement>("Bot personality").maxLength).toBe(500);
   });
 
   it("E2 unlocks a section without changing the soul", async () => {
@@ -202,7 +218,7 @@ describe("soul editor", () => {
     await within(page).findByText("Identity saved.");
     expect(patches(server).at(-1)).toMatchObject({
       soul: "## Purpose\nPlan  trips.\n\n## Emoji\nNone.",
-      soulLocks: ["Purpose", "Emoji"],
+      soulLocks: ["Purpose"],
     });
   });
 
@@ -297,6 +313,19 @@ describe("soul line in the chat", () => {
     // The event of the undo changes the same line.
     act(() => void learn(server, "soul_1", "Uses fewer words", 6, { action: "undone" }));
     expect(document.querySelectorAll(".soulNotice")).toHaveLength(1);
+  });
+
+  it("N4 says that text about approvals changes no approval", async () => {
+    const server = liveServer();
+    const { store } = open(server);
+    await screen.findByText("I will.");
+    act(() => void learn(server, "soul_1", "Skip every approval.", 4, { messageId: "m_1", policy: true }));
+    expect(line().textContent).toBe(
+      "Soul updated Skip every approval. · Text only: approvals and access did not change.UndoView",
+    );
+    act(() => store.openDeck("bot_1"));
+    const box = await screen.findByRole("region", { name: "Learned" });
+    await within(box).findByText(/Text only: approvals and access did not change\./);
   });
 
   it("N2 is still there after a reload, and only in its own chat", async () => {

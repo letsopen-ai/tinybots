@@ -224,6 +224,8 @@ export interface ApiLearnedSoul extends ApiLearnedBase {
   canUndo: boolean;
   /** Where the owner said it, when the bot changed its soul while they were away. */
   evidence?: ApiMemoryEvidence[];
+  /** The new lines talk about approvals or access. They change neither. */
+  policy?: true;
 }
 
 /** Changes to the bot's memory made together. `id` is the batch id, `text` counts them. */

@@ -170,7 +170,7 @@ import {
   type DreamCommit,
   type MemoryBatchRecord,
 } from "./hub/store";
-import { DREAM_INTENT_KIND, type DreamSoulEdit } from "./memory/dream";
+import { DREAM_INTENT_KIND, countRefusal, type DreamSoulEdit } from "./memory/dream";
 import type { Env } from "./env";
 import { isValidTimeZone } from "./routines/schedule";
 import {
@@ -2050,7 +2050,12 @@ export class HubDO extends DurableObject<Env> {
         baseVersion: soul.baseVersion,
         evidence: soul.evidence,
       });
-      return changed.ok ? { ...result, soul: changed.value } : result;
+      if (changed.ok) return { ...result, soul: changed.value };
+      if (changed.code !== "soul_policy") return result;
+      console.log({ event: "soul_policy_text", by: "dream", saved: false });
+      const refused = { ...result.refused };
+      countRefusal(refused, "policy");
+      return { ...result, refused };
     });
   }
 

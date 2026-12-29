@@ -4,6 +4,7 @@ import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { Button } from "@/components/ui/button";
 import {
   APPROVAL_WINDOW_SESSION,
+  MAX_BOT_NAME_CHARS,
   type ApiChatGptDeviceLogin,
   type ApiCodexModelCatalog,
   type ApprovalWindowChoice,
@@ -214,7 +215,7 @@ function CreateBotForm({ onDone }: { onDone?: () => void }) {
         <input
           aria-label="Bot name"
           value={name}
-          maxLength={60}
+          maxLength={MAX_BOT_NAME_CHARS}
           placeholder="e.g. Sunny"
           onChange={(event) => setName(event.target.value)}
         />

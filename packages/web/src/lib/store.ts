@@ -11,6 +11,8 @@ import {
   type ApiSecretWarning,
   type ApiSendMode,
   type ApiSendToWorkResult,
+  MAX_BOT_PERSONALITY_CHARS,
+  MAX_BOT_SOUL_CHARS,
   MAX_MACHINE_NOTE_CHARS,
   MAX_MEMORY_CHARS,
   type ApiDreamStatus,
@@ -1842,7 +1844,13 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     saveSoul(botId, input) {
       const soul = input.soul.trim();
       const personality = input.personality.trim();
-      if (!soul || [...soul].length > 4000 || [...personality].length > 200) return false;
+      if (
+        !soul ||
+        [...soul].length > MAX_BOT_SOUL_CHARS ||
+        [...personality].length > MAX_BOT_PERSONALITY_CHARS
+      ) {
+        return false;
+      }
       let saved = false;
       setState((draft) => {
         const bot = draft.bots.find((candidate) => candidate.id === botId);

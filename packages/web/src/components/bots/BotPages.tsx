@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { MAX_BOT_PERSONALITY_CHARS, MAX_MEMORY_CHARS } from "@tinybots/protocol";
+import { MAX_BOT_NAME_CHARS, MAX_BOT_PERSONALITY_CHARS, MAX_MEMORY_CHARS } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { usePasskeyPromptOpen } from "@/lib/passkey-prompt";
@@ -170,7 +170,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
         <span>Bot name</span>
         <input
           aria-label="Bot name"
-          maxLength={60}
+          maxLength={MAX_BOT_NAME_CHARS}
           value={name}
           onChange={(event) => setName(event.target.value)}
         />

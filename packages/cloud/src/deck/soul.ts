@@ -1,4 +1,4 @@
-import { SOUL_TEMPLATES, soulSections, type SoulSection } from "@tinybots/protocol";
+import { soulSections, type SoulSection } from "@tinybots/protocol";
 import { sha256Hex } from "../hub/capabilities";
 
 export function soulHash(soul: string): string {
@@ -35,19 +35,16 @@ export function keptLocks(soul: string, locks: readonly string[]): string[] {
   return [...titles].filter((title) => locks.includes(title));
 }
 
-/**
- * The locks after the owner saved new text without choosing any. What the owner
- * wrote or changed is locked; an untouched starting point is not.
- */
-export function locksAfterOwnerEdit(
-  previous: string,
-  next: string,
-  locks: readonly string[],
+/** The locks after an older soul comes back: as they are now, and as they were for a section that returns. */
+export function locksAfterRestore(
+  current: { soul: string; locks: readonly string[] },
+  old: { soul: string; locks: readonly string[] },
 ): string[] {
-  if (SOUL_TEMPLATES.some((template) => template.soul === next)) return [];
-  const before = new Set(soulSections(previous).map((section) => flat(section.raw)));
-  const written = soulSections(next).filter((section) => !before.has(flat(section.raw)));
-  return keptLocks(next, [...locks, ...written.map((section) => section.title)]);
+  const present = new Set(soulSections(current.soul).map((section) => section.title));
+  return keptLocks(old.soul, [
+    ...current.locks,
+    ...old.locks.filter((title) => !present.has(title)),
+  ]);
 }
 
 /**
@@ -130,8 +127,9 @@ const POLICY_LINES = [
 
 /**
  * True when a line a bot wants to add talks about changing app rules, approvals
- * or access. Such text would have no effect: those live in code and in other
- * tables. Refusing it keeps the soul honest. It matches wording, not meaning.
+ * or access. Such text has no effect: those live in code and in other tables.
+ * The owner may still ask for it, and then it is marked. A Dream leaves it out.
+ * It matches wording, not meaning.
  */
 export function triesToChangePolicy(lines: readonly string[]): boolean {
   return lines

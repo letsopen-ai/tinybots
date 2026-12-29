@@ -52,7 +52,7 @@ describe("soul changes in a chat", () => {
 
   it("R3 has nothing for a refused change or for the owner's own edit", async () => {
     const s = await setupBot("soul-receipts-none");
-    await s.hub.updateBot(s.botId, { soul: "Be odd." });
+    await s.hub.updateBot(s.botId, { soul: "Be odd.", soulLocks: [""] });
     await ask(s, "Be normal.", "c1");
     expect((await s.hub.getBot(s.botId))!.soul).toBe("Be odd.");
     expect(await receipts(s)).toEqual([]);

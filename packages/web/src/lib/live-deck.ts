@@ -333,6 +333,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
                   text: event.change.text,
                   soulVersion: event.soulVersion,
                   undone: false,
+                  ...(event.change.policy ? { policy: true as const } : {}),
                   at: event.at,
                 });
               }
