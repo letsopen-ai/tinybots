@@ -1,9 +1,10 @@
-import type {
-  ApiConnector,
-  ApiConnectorBotSetting,
-  ApiConnectorTool,
-  ConnectorAuthKind,
-  ConnectorToolPolicy,
+import {
+  MAX_CONNECTOR_TOOLS,
+  type ApiConnector,
+  type ApiConnectorBotSetting,
+  type ApiConnectorTool,
+  type ConnectorAuthKind,
+  type ConnectorToolPolicy,
 } from "@tinybots/protocol";
 import type { Env } from "../env";
 import {
@@ -19,12 +20,13 @@ import {
   validateRemoteUrl,
 } from "./address";
 import {
+  CONNECTOR_CALL_MS,
   ConnectorClientError,
   StreamableHttpMcpClient,
   type ConnectorAuth,
 } from "./client";
 import { connectorHostOnly } from "./address";
-import { sanitizeConnectorTools, type ConnectorToolsForBot } from "./model";
+import { readConnectorTools, type ConnectorToolsForBot } from "./model";
 import { approvalArgumentsMatch } from "./approval";
 import { newConnectorId, type ConnectorRecord, type ConnectorStore } from "./store";
 import {
@@ -571,6 +573,7 @@ export class ConnectorService {
       }
       return { botId, enabled: setting?.enabled ?? false, tools: policies };
     });
+    const toolNotes = this.store.getConnectorToolNotes(record.id);
     const oauthConfig = record.oauth ? parseOAuthConfig(record.oauthJson) : null;
     const host = connectorHostOnly(record.url);
     let signInHost = host;
@@ -601,6 +604,7 @@ export class ConnectorService {
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       tools: apiTools,
+      ...(toolNotes ? { toolNotes } : {}),
       bots,
       ...(record.oauth
         ? {
@@ -1056,12 +1060,10 @@ export class ConnectorService {
         auth,
         deadlineMs: 60_000,
       });
-      const listed = await client.listTools({ maxTools: 100 });
+      const listed = await client.listTools();
       if (!this.#unchanged(current)) return this.getConnector(id);
-      this.store.replaceConnectorTools(id, sanitizeConnectorTools(this.#redactTools(listed, auth)), {
-        status: "ready",
-        lastError: null,
-      });
+      const { tools, notes } = readConnectorTools(this.#redactTools(listed, auth));
+      this.store.replaceConnectorTools(id, tools, { status: "ready", lastError: null, notes });
       this.#clearNeedsMoreAccess(id);
     } catch (error) {
       if (error instanceof SignInRequiredError) {
@@ -1079,12 +1081,10 @@ export class ConnectorService {
             auth: fresh.auth,
             deadlineMs: 60_000,
           });
-          const listed = await retry.listTools({ maxTools: 100 });
+          const listed = await retry.listTools();
           if (!this.#unchanged(current)) return this.getConnector(id);
-          this.store.replaceConnectorTools(id, sanitizeConnectorTools(this.#redactTools(listed, fresh.auth)), {
-            status: "ready",
-            lastError: null,
-          });
+          const { tools, notes } = readConnectorTools(this.#redactTools(listed, fresh.auth));
+          this.store.replaceConnectorTools(id, tools, { status: "ready", lastError: null, notes });
           this.#clearNeedsMoreAccess(id);
         } catch (retryError) {
           if (retryError instanceof ConnectorClientError && retryError.status === 401) {
@@ -1454,12 +1454,54 @@ export class ConnectorService {
     return this.getConnector(id);
   }
 
+  /** The tools the owner saw as read-only. Refuses when one of them no longer is. */
+  readToolNames(connectorId: string, raw: unknown): string[] {
+    if (raw === undefined || raw === null) return [];
+    const names = Array.isArray(raw) ? [...new Set<unknown>(raw)] : null;
+    if (!names || names.length > MAX_CONNECTOR_TOOLS) {
+      throw new HubError("connector_invalid", "readTools must be a list of tool names");
+    }
+    const readable = new Set(
+      this.store
+        .getConnectorTools(connectorId)
+        .filter((tool) => tool.readonly)
+        .map((tool) => tool.name),
+    );
+    if (!names.every((name): name is string => typeof name === "string" && readable.has(name))) {
+      throw new HubError(
+        "connector_tools_changed",
+        "The tools of this connector changed. Look at the list again, then allow them.",
+      );
+    }
+    return names.sort();
+  }
+
+  /** Allows every listed read-only tool for one bot, under one approval. */
+  allowReadTools(
+    connectorId: string,
+    botId: string,
+    readTools: readonly string[],
+    proof: VerifiedAccessProof | null,
+    expectedChangeDigest: string,
+  ): ApiConnector {
+    this.approvals.transactionSync(() => {
+      if (!this.store.botExists(botId)) {
+        throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+      }
+      const names = this.readToolNames(connectorId, readTools);
+      this.approvals.claimAccessProof(proof, expectedChangeDigest);
+      this.store.allowReadTools(connectorId, botId, names, { onlyUnset: false });
+    });
+    return this.getConnector(connectorId);
+  }
+
   setBotEnabled(
     connectorId: string,
     botId: string,
     enabled: boolean,
     proof: VerifiedAccessProof | null,
     expectedChangeDigest: string | null,
+    readTools: readonly string[] = [],
   ): ApiConnector {
     this.approvals.transactionSync(() => {
       if (!this.store.getConnector(connectorId)) {
@@ -1470,7 +1512,9 @@ export class ConnectorService {
       }
       const wasEnabled = this.store.isBotConnectorEnabled(connectorId, botId);
       if (enabled && !wasEnabled) {
+        const names = this.readToolNames(connectorId, readTools);
         this.approvals.claimAccessProof(proof, expectedChangeDigest ?? "");
+        this.store.allowReadTools(connectorId, botId, names, { onlyUnset: true });
       }
       this.store.setBotConnectorEnabled(connectorId, botId, enabled);
     });
@@ -1599,7 +1643,7 @@ export class ConnectorService {
       const client = new StreamableHttpMcpClient({
         url: record.url,
         auth: nextAuth,
-        deadlineMs: input.deadlineMs ?? 60_000,
+        deadlineMs: input.deadlineMs ?? CONNECTOR_CALL_MS,
       });
       return client.callTool(input.toolName, input.arguments, {
         signal: controller.signal,

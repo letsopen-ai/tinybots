@@ -38,6 +38,7 @@ import {
   normalizeConnectionLabel,
   parseConnectionConfig,
   probeModelKey,
+  windowOf,
 } from "../models/connections";
 import { secretOrigin } from "../models/crypto";
 import type { SecretRequestRecord, SecretStore, StoredSecretTarget } from "./store";
@@ -46,7 +47,7 @@ export const SECRET_REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SECRET_REQUEST_TTL_MS = 7 * SECRET_REQUEST_TTL_MS;
 const MIN_SECRET_REQUEST_TTL_MS = 5 * 60 * 1000;
 /** A bot replacing its own request over and over is spam, not progress. */
-const MAX_REQUESTS_PER_WINDOW = 5;
+const MAX_REQUESTS_PER_WINDOW = 20;
 const REQUEST_WINDOW_MS = 10 * 60 * 1000;
 const MAX_SECRET_CHARS = 4096;
 const CONNECTION_TEST_MS = 15_000;
@@ -73,12 +74,7 @@ export interface SecretRequestInput {
 }
 
 export type CreateSecretRequestResult =
-  | {
-      ok: true;
-      request: ApiSecretRequest;
-      /** An older pending request in the same chat that this one replaced. */
-      superseded: ApiSecretRequest | null;
-    }
+  | { ok: true; request: ApiSecretRequest }
   | { ok: false; error: string };
 
 export type SecretWriteResult =
@@ -176,7 +172,7 @@ export class SecretService {
   createRequest(input: SecretRequestInput): CreateSecretRequestResult {
     const { requests, now } = this.deps;
     const repeated = requests.findByCall(input.runId, input.callId);
-    if (repeated) return { ok: true, request: this.toApi(repeated), superseded: null };
+    if (repeated) return { ok: true, request: this.toApi(repeated) };
     try {
       const purpose = plainText(input.purpose, 300);
       if (!purpose) throw new RequestError("purpose is required: say what the secret is for.");
@@ -189,21 +185,18 @@ export class SecretService {
           "Too many secret requests in this chat. Tell the owner what you need and stop asking for now.",
         );
       }
-      const pending = requests
+      // Asking for the same thing again is the same request. Another one gets its
+      // own card, and the open ones stay.
+      const same = requests
         .list({ sessionId: input.sessionId, pending: true })
-        .find(() => true);
-      if (
-        pending &&
-        pending.target.url === target.url &&
-        pending.target.consumerId === target.consumerId
-      ) {
-        return { ok: true, request: this.toApi(pending), superseded: null };
-      }
-      if (pending && this.#saving.has(pending.id)) {
-        throw new RequestError("The owner is saving another secret right now. Try again later.");
-      }
+        .find(
+          (open) =>
+            open.target.url === target.url &&
+            open.target.consumerId === target.consumerId &&
+            open.target.kind === target.kind,
+        );
+      if (same) return { ok: true, request: this.toApi(same) };
       return this.deps.transactionSync(() => {
-        if (pending) requests.resolve(pending.id, "cancelled");
         const record = requests.insert({
           botId: input.botId,
           sessionId: input.sessionId,
@@ -218,7 +211,6 @@ export class SecretService {
         return {
           ok: true as const,
           request: this.toApi(record),
-          superseded: pending ? this.toApi(requests.get(pending.id)!) : null,
         };
       });
     } catch (error) {
@@ -1166,7 +1158,12 @@ export class SecretService {
       label: current.label,
       configJson: JSON.stringify(
         custom
-          ? { baseUrl: target.url, modelId: nextModel, keySource: "hub" }
+          ? {
+              ...(sameOrigin ? windowOf(config) : {}),
+              baseUrl: target.url,
+              modelId: nextModel,
+              keySource: "hub",
+            }
           : { ...config, modelId: nextModel },
       ),
       encryptedSecret,

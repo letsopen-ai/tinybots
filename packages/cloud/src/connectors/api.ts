@@ -134,7 +134,23 @@ async function handleSetBotEnabled(ctx: ConnectorRouteContext): Promise<Response
     deviceId: ctx.auth.deviceId,
     proof: body.proof,
     site: resolveWebAuthnConfig(ctx.request, ctx.env),
-  });
+  }, body.readTools);
+  return outcomeResponse(updated as HubOutcome<ApiConnector>);
+}
+
+async function handleAllowReadTools(ctx: ConnectorRouteContext): Promise<Response> {
+  if (!ctx.auth) return json(errorBody("unauthorized", "unauthorized"), 401);
+  const body = await readBody(ctx.request);
+  const updated = await ctx.hub.allowConnectorReadTools(
+    ctx.parts[2]!,
+    ctx.parts[4]!,
+    body.readTools,
+    {
+      deviceId: ctx.auth.deviceId,
+      proof: body.proof,
+      site: resolveWebAuthnConfig(ctx.request, ctx.env),
+    },
+  );
   return outcomeResponse(updated as HubOutcome<ApiConnector>);
 }
 
@@ -233,6 +249,13 @@ export const CONNECTOR_MUTATING_ROUTES: readonly ConnectorMutatingRoute[] = [
   },
   {
     method: "PUT",
+    path: "/api/connectors/:id/bots/:botId/read-tools",
+    access: "widening",
+    match: (p) => p.length === 6 && p[3] === "bots" && p[5] === "read-tools",
+    handle: handleAllowReadTools,
+  },
+  {
+    method: "PUT",
     path: "/api/connectors/:id/bots/:botId/tools/:toolName",
     access: "widening-if-allow",
     match: (p) => p.length === 7 && p[3] === "bots" && p[5] === "tools",
@@ -268,6 +291,7 @@ function statusForCode(code: string): number {
     code === "approval_changed" ||
     code === "approval_pending" ||
     code === "connector_changed" ||
+    code === "connector_tools_changed" ||
     code === "connector_sign_in_changed" ||
     code === "run_ended" ||
     code === "no_passkey"

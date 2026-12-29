@@ -31,6 +31,7 @@ import { Icon } from "./Icon";
 import { CopyButton } from "./CopyButton";
 import { CodexModelPicker } from "./CodexModelPicker";
 import { codeForClipboard, formatCountdown } from "@/lib/clipboard";
+import { ModelWindowForm } from "./ModelWindowForm";
 import { ProviderKeyBody } from "./ProviderConnectionForm";
 import { GatewayCatalogFields } from "./GatewayConnectionForm";
 
@@ -1783,6 +1784,9 @@ export function LiveCloudScreen({ connectionId }: { connectionId: CloudConnectio
       ) : null}
       {connectionId === "openrouter" ? (
         <ProviderKeyBody connection={connection} providerKind="openrouter" />
+      ) : null}
+      {connection.apiStatus !== undefined && connection.apiStatus !== "not_configured" ? (
+        <ModelWindowForm key={connectionId} connection={connection} />
       ) : null}
 
       {!selected && usable ? (

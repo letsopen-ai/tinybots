@@ -6,6 +6,7 @@ import { usePasskeyPromptOpen } from "@/lib/passkey-prompt";
 import { ChromeIcon } from "./Art";
 import { MascotMoment } from "./BotBits";
 import { Icon } from "./Icon";
+import { askingReadTools, ReadTools, ToolNotes } from "./ReadTools";
 
 const AUTH_OPTIONS: ReadonlyArray<{ kind: ConnectorAuthKind; label: string }> = [
   { kind: "none", label: "No auth" },
@@ -489,7 +490,12 @@ export function ConnectorDetailScreen({ connectorId }: { connectorId: string }) 
     if (pendingKeys.has(key)) return;
     setPendingKeys((prev) => new Set(prev).add(key));
     try {
-      await store.setConnectorBotEnabled(current.id, botId, enabled);
+      await store.setConnectorBotEnabled(
+        current.id,
+        botId,
+        enabled,
+        enabled ? askingReadTools(current, botId) : undefined,
+      );
     } finally {
       setPendingKeys((prev) => {
         const next = new Set(prev);
@@ -675,10 +681,13 @@ export function ConnectorDetailScreen({ connectorId }: { connectorId: string }) 
         </div>
       )}
 
+      <ToolNotes connector={current} />
+
       <h3>Bots and tools</h3>
       <p>
         Each bot has its own switch. Ask tools wait for your approval; Allow tools run directly.
-        Read-only tools also start at Ask.
+        Read-only tools start at Allow when you turn a connector on here. The connector itself
+        says which tools only read.
       </p>
       {state.bots.length === 0 ? <p>Create a bot before enabling connectors.</p> : null}
       {state.bots.map((bot) => {
@@ -713,6 +722,7 @@ export function ConnectorDetailScreen({ connectorId }: { connectorId: string }) 
                 <span>{enabled ? "On" : "Off"}</span>
               </button>
             </div>
+            {showTools ? <ReadTools connector={current} bot={bot} /> : null}
             {enabled && showTools ? (
               current.tools.map((tool) => {
                 const policy = setting?.tools[tool.name] ?? "ask";

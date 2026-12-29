@@ -152,8 +152,8 @@ export const CONNECTOR_DISPATCH_TOOL_NAMES: readonly string[] = [
  * (`alwaysLoad`) tools stay eager either way; `off` tools are never in the
  * catalog.
  */
-export const CONNECTOR_DEFER_TOKEN_THRESHOLD = 5_000;
-export const CONNECTOR_DEFER_TOOL_THRESHOLD = 10;
+export const CONNECTOR_DEFER_TOKEN_THRESHOLD = 10_000;
+export const CONNECTOR_DEFER_TOOL_THRESHOLD = 30;
 
 export interface CatalogToolDefinition {
   name: string;

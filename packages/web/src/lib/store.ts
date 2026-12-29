@@ -20,6 +20,8 @@ import {
   type ApiSoulHistory,
   type ApiSoulVersion,
   type ApiUnknownDecision,
+  modelWindowProblem,
+  type ApiModelWindowRequest,
   type ApiUpdateRoutineRequest,
   type ApiUsageSettingsPatch,
   type ApiWorkControlAction,
@@ -311,6 +313,8 @@ export interface AppActions {
   loadGatewayGateways(): Promise<ApiGatewayList>;
   loadGatewayModels(): Promise<ApiGatewayModelCatalog>;
   saveCustomConnection(baseUrl: string, modelId: string): Promise<string> | string;
+  /** The owner's own context and reply size for a connection. Resolves to what went wrong, or null. */
+  saveModelWindow(id: CloudConnectionId, input: ApiModelWindowRequest): Promise<string | null>;
   saveProviderConnection(
     id: "opencode" | "openrouter",
     input: { apiKey?: string; modelId?: string },
@@ -346,7 +350,18 @@ export interface AppActions {
     connectorId: string,
   ): Promise<{ failure: string | null; cancelled?: boolean } | string | null>;
   signOutConnector(connectorId: string): Promise<string | null>;
-  setConnectorBotEnabled(connectorId: string, botId: string, enabled: boolean): Promise<void>;
+  /** `readTools`: the read-only tools the owner saw listed; they start as Allow. */
+  setConnectorBotEnabled(
+    connectorId: string,
+    botId: string,
+    enabled: boolean,
+    readTools?: readonly string[],
+  ): Promise<void>;
+  allowConnectorReadTools(
+    connectorId: string,
+    botId: string,
+    readTools: readonly string[],
+  ): Promise<void>;
   setConnectorToolPolicy(
     connectorId: string,
     botId: string,
@@ -2097,6 +2112,27 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       return "";
     },
 
+    saveModelWindow(id, input) {
+      const problem = modelWindowProblem(input);
+      if (problem) return Promise.resolve(problem);
+      setState((draft) => {
+        const connection = draft.cloud[id];
+        const { contextWindow: _context, maxTokens: _reply, ...config } = connection.config ?? {};
+        draft.cloud = {
+          ...draft.cloud,
+          [id]: {
+            ...connection,
+            config: {
+              ...config,
+              ...(input.contextWindow === null ? {} : { contextWindow: input.contextWindow }),
+              ...(input.maxTokens === null ? {} : { maxTokens: input.maxTokens }),
+            },
+          },
+        };
+      });
+      return Promise.resolve(null);
+    },
+
     saveProviderConnection(id, input) {
       const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
       const modelId = typeof input.modelId === "string" ? input.modelId.trim() : "";
@@ -2175,6 +2211,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     signOutConnector() {
       return Promise.resolve("Connectors are available in the live app.");
+    },
+
+    allowConnectorReadTools() {
+      return Promise.resolve();
     },
 
     setConnectorBotEnabled() {

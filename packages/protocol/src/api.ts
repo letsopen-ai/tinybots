@@ -322,11 +322,49 @@ export interface ApiConnection {
     baseUrl?: string;
     accountId?: string;
     expiresAt?: number;
+    /** Set by the owner; used instead of what tinybots knows about the model. */
+    contextWindow?: number;
+    /** Longest reply in tokens, set by the owner. */
+    maxTokens?: number;
     /** The custom endpoint's key is stored in the Hub, not in CUSTOM_API_KEY. */
     keySource?: "hub";
   };
   hasSecret: boolean;
   updatedAt: number;
+}
+
+/** Bounds for a connection's own context and reply size, in tokens. */
+export const MODEL_WINDOW_LIMITS = {
+  contextWindow: { min: 8_000, max: 10_000_000 },
+  maxTokens: { min: 256, max: 1_000_000 },
+} as const;
+
+/** `PUT /api/model/connections/:id/window`. Null goes back to the known size. */
+export interface ApiModelWindowRequest {
+  contextWindow: number | null;
+  maxTokens: number | null;
+}
+
+/** Null when the sizes can be saved, else what to change. */
+export function modelWindowProblem(input: ApiModelWindowRequest): string | null {
+  for (const [key, label] of [
+    ["contextWindow", "Context"],
+    ["maxTokens", "Longest reply"],
+  ] as const) {
+    const value = input[key];
+    const { min, max } = MODEL_WINDOW_LIMITS[key];
+    if (value !== null && (!Number.isInteger(value) || value < min || value > max)) {
+      return `${label} must be a whole number from ${min.toLocaleString("en-US")} to ${max.toLocaleString("en-US")} tokens.`;
+    }
+  }
+  if (
+    input.contextWindow !== null &&
+    input.maxTokens !== null &&
+    input.maxTokens >= input.contextWindow
+  ) {
+    return "The longest reply must be smaller than the context.";
+  }
+  return null;
 }
 
 /**

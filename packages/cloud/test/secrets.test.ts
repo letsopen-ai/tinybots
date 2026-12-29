@@ -446,21 +446,21 @@ describe("request_secret", () => {
     expect((await s.events()).some((event) => event.type === "secret.requested")).toBe(false);
   });
 
-  it("keeps one pending request per chat and limits how often a bot can ask", async () => {
+  it("keeps every open request, repeats the same one, and limits how often a bot can ask", async () => {
     const s = await setup();
     const first = await s.ask(connectorTarget());
     const again = await s.ask(connectorTarget());
     expect(again.id).toBe(first.id);
     const second = await s.ask(connectorTarget("Other", "https://other.example.test/mcp"));
-    const { secretRequests } = await s.history();
-    expect(secretRequests!.map((request) => request.status)).toEqual(["cancelled", "pending"]);
-    const resolved = (await s.events()).filter((event) => event.type === "secret.resolved");
-    expect(resolved).toHaveLength(1);
-    expect(resolved[0]).toMatchObject({ resolution: { requestId: first.id, status: "cancelled" } });
     expect(second.id).not.toBe(first.id);
-    for (let index = 0; index < 4; index += 1) {
+    const { secretRequests } = await s.history();
+    expect(secretRequests!.map((request) => request.status)).toEqual(["pending", "pending"]);
+    expect((await s.events()).some((event) => event.type === "secret.resolved")).toBe(false);
+    for (let index = 0; index < 18; index += 1) {
       await s.ask(connectorTarget("More", `https://m${index}.example.test/mcp`));
     }
+    expect(s.toolResult()).not.toMatch(/Too many secret requests/);
+    await s.ask(connectorTarget("Last", "https://last.example.test/mcp"));
     expect(s.toolResult()).toMatch(/Too many secret requests/);
   });
 

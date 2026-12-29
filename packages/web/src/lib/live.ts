@@ -16,6 +16,7 @@ import {
 } from "@tinybots/protocol";
 import type {
   ApiAccessChangeProof,
+  ApiModelWindowRequest,
   ApiApproval,
   ApiApprovalDelegation,
   ApiApprovalDevice,
@@ -283,6 +284,10 @@ export interface LiveTransport {
   getChatGptModels(): Promise<ApiCodexModelCatalog>;
   updateChatGptModel(modelId: string): Promise<{ connection: ApiConnection }>;
   putConnection(id: string, body: Record<string, unknown>): Promise<{ connection: ApiConnection }>;
+  saveModelWindow(
+    id: string,
+    input: ApiModelWindowRequest,
+  ): Promise<{ connection: ApiConnection }>;
   refreshConnection(id: string): Promise<{ connection: ApiConnection }>;
   deleteConnection(id: string): Promise<{ connection: ApiConnection }>;
   getConnectionModels(id: string): Promise<ApiProviderModelCatalog>;
@@ -389,6 +394,13 @@ export interface LiveTransport {
     connectorId: string,
     botId: string,
     enabled: boolean,
+    proof?: ApiAccessChangeProof,
+    readTools?: readonly string[],
+  ): Promise<{ connector: ApiConnector }>;
+  allowConnectorReadTools(
+    connectorId: string,
+    botId: string,
+    readTools: readonly string[],
     proof?: ApiAccessChangeProof,
   ): Promise<{ connector: ApiConnector }>;
   setConnectorToolPolicy(
@@ -801,6 +813,16 @@ export class LiveClient implements LiveTransport {
     });
   }
 
+  saveModelWindow(
+    id: string,
+    input: ApiModelWindowRequest,
+  ): Promise<{ connection: ApiConnection }> {
+    return this.request(`/api/model/connections/${encodeURIComponent(id)}/window`, {
+      method: "PUT",
+      body: this.jsonBody(input),
+    });
+  }
+
   refreshConnection(id: string): Promise<{ connection: ApiConnection }> {
     return this.request(
       `/api/model/connections/${encodeURIComponent(id)}/refresh`,
@@ -1152,10 +1174,30 @@ export class LiveClient implements LiveTransport {
     botId: string,
     enabled: boolean,
     proof?: ApiAccessChangeProof,
+    readTools?: readonly string[],
   ): Promise<{ connector: ApiConnector }> {
     return this.request(
       `/api/connectors/${encodeURIComponent(connectorId)}/bots/${encodeURIComponent(botId)}`,
-      { method: "PUT", body: this.jsonBody({ enabled, ...(proof ? { proof } : {}) }) },
+      {
+        method: "PUT",
+        body: this.jsonBody({
+          enabled,
+          ...(readTools?.length ? { readTools } : {}),
+          ...(proof ? { proof } : {}),
+        }),
+      },
+    );
+  }
+
+  allowConnectorReadTools(
+    connectorId: string,
+    botId: string,
+    readTools: readonly string[],
+    proof?: ApiAccessChangeProof,
+  ): Promise<{ connector: ApiConnector }> {
+    return this.request(
+      `/api/connectors/${encodeURIComponent(connectorId)}/bots/${encodeURIComponent(botId)}/read-tools`,
+      { method: "PUT", body: this.jsonBody({ readTools, ...(proof ? { proof } : {}) }) },
     );
   }
 

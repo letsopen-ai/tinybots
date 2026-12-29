@@ -6,14 +6,24 @@ import http from "node:http";
 
 const TOOLS = [
   {
-    name: "echo_note",
-    description: "Return a note with a prefix.",
+    name: "read_note",
+    description: "Read a note.",
     inputSchema: {
       type: "object",
       properties: { text: { type: "string" } },
       additionalProperties: false,
     },
     annotations: { readOnlyHint: true },
+  },
+  {
+    name: "echo_note",
+    description: "Save a note and return it with a prefix.",
+    inputSchema: {
+      type: "object",
+      properties: { text: { type: "string" } },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
   },
   {
     name: "deny_me",

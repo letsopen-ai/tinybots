@@ -4,6 +4,7 @@ import {
   API_RECOMMENDED_MODELS,
   MEMORY_RANDOM_TEXT_MESSAGE,
   WORK_LOCAL_AGENTS,
+  modelWindowProblem,
   type ApiBlocked,
   type ApiBotAvatar,
   type ApiConnectionKind,
@@ -17,6 +18,7 @@ import {
   type ApiMemoryKind,
   type ApiMemoryReceipt,
   type ApiMemoryScope,
+  type ApiModelWindowRequest,
   type ApiOutputItem,
   type ApiQueuedMessage,
   type ApiRun,
@@ -68,6 +70,7 @@ import {
   parseConnectionConfig,
   persistRefreshedChatGptSecret,
   refreshChatGptSecret,
+  windowOf,
   type ChatGptSecret,
 } from "../models/connections";
 import { CodexCatalogError, getCodexModelCatalog, updateChatGptModel } from "../models/codex-models";
@@ -754,6 +757,7 @@ async function updateConnection(
     kind,
     label: normalizeConnectionLabel("chatgpt_legacy", existing?.label),
     configJson: JSON.stringify({
+      ...windowOf(config),
       modelId: modelId ?? CHATGPT_DEFAULT_MODEL,
       accountId,
       expiresAt,
@@ -1687,6 +1691,28 @@ export async function handleApi(
           return json({ connection: describeConnection(record) });
         }
         return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      // The owner's own context and reply size. Applies from the next message on.
+      if (parts.length === 5 && parts[4] === "window") {
+        if (method !== "PUT") return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        const body = await readJson<Record<string, unknown>>(request);
+        const wanted = {
+          contextWindow: body.contextWindow ?? null,
+          maxTokens: body.maxTokens ?? null,
+        } as ApiModelWindowRequest;
+        const problem = modelWindowProblem(wanted);
+        if (problem) return json(errorBody("invalid_setting", problem), 400);
+        const record = await hub.updateModelConnectionConfig({
+          id,
+          kind,
+          configPatch: {
+            contextWindow: wanted.contextWindow ?? undefined,
+            maxTokens: wanted.maxTokens ?? undefined,
+          },
+        });
+        return record
+          ? json({ connection: describeConnection(record) })
+          : json(errorBody("model_connection_not_found", `unknown connection ${id}`), 404);
       }
       if (parts.length === 5 && parts[4] === "refresh" && kind === "chatgpt_legacy") {
         if (method !== "POST") return json(errorBody("method_not_allowed", "method not allowed"), 405);

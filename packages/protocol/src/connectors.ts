@@ -18,6 +18,17 @@ export type ConnectorStatus = (typeof CONNECTOR_STATUSES)[number];
 export const CONNECTOR_TOOL_POLICIES = ["off", "ask", "allow"] as const;
 export type ConnectorToolPolicy = (typeof CONNECTOR_TOOL_POLICIES)[number];
 
+/** Most tools one connector can offer. The rest is left out and counted. */
+export const MAX_CONNECTOR_TOOLS = 500;
+
+/** What tinybots could not take over from the connector's own tool list. */
+export interface ApiConnectorToolNotes {
+  /** Tools over the limit, with a name that can not be used, or listed twice. */
+  leftOut: number;
+  /** Tools that are listed without their inputs, because the description of them is too big. */
+  withoutInputs: number;
+}
+
 export interface ApiConnectorTool {
   name: string;
   description: string;
@@ -62,6 +73,8 @@ export interface ApiConnector {
   createdAt: number;
   updatedAt: number;
   tools: ApiConnectorTool[];
+  /** Present only when something was left out. */
+  toolNotes?: ApiConnectorToolNotes;
   /** Per-bot switches and tool policies for every bot in the account. */
   bots: ApiConnectorBotSetting[];
   /** Present only for connectors that use browser sign-in. */

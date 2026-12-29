@@ -1812,6 +1812,22 @@ async function main() {
     await page.goto(`${webUrl}/`);
     await page.waitFor("!!document.getElementById('composer')", { label: "connector chat" });
     mcpServer.reset();
+    // Turning the connector on also allowed its read-only tool, so no card waits.
+    modelServer.queue([
+      { kind: "toolCall", name: "read_note", args: { text: "read hello" }, id: "call_connector_0" },
+      { kind: "text", text: "I read the note." },
+    ]);
+    await sendMessage("Read my note with the connector.");
+    await waitReply("I read the note.");
+    assert(
+      !(await page.evaluate("document.body.innerText.includes('Approval needed')")),
+      "a read-only connector tool should not ask",
+    );
+    assert(
+      mcpServer.calls().length === 1 && mcpServer.calls()[0].name === "read_note",
+      "the read-only tool should have run once",
+    );
+    mcpServer.reset();
     modelServer.queue([
       { kind: "toolCall", name: "echo_note", args: { text: "approved hello" }, id: "call_connector_1" },
       { kind: "text", text: "The connector replied." },
@@ -2072,7 +2088,7 @@ async function main() {
     record(
       "8",
       "pass",
-      "fake local MCP connector tested, enabled with Ask; approve once ran in the chat and from the Deck with a passkey, deny did not",
+      "fake local MCP connector tested; its read-only tool ran without asking and the others asked; approve once ran in the chat and from the Deck with a passkey, deny did not",
     );
 
     // ---- Step 9: export and open the zip ----

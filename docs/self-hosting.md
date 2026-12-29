@@ -641,8 +641,8 @@ Remote HTTP MCP connectors are available from **Settings → Connectors**.
    IDs, scopes or protocol settings are needed. **Edit connection** holds the
    name, address and authentication kind when you need to change them; the
    normal page stays focused on the sign-in state, tools and bots.
-4. If the service does not need sign-in, it lists up to 100 tools; descriptions
-   are shortened to 1 KB. You can still use **Test and refresh tools** at any
+4. If the service does not need sign-in, it lists up to 500 tools; descriptions
+   are shortened to 1 KB, and the page says when tools were left out. You can still use **Test and refresh tools** at any
    time. If the test fails, a plain message appears at the top of the connector.
    When access can no longer be refreshed, the connector shows **Sign in
    again**, and the bot tells you in the chat that it needs you to sign in. If
@@ -651,14 +651,18 @@ Remote HTTP MCP connectors are available from **Settings → Connectors**.
    connector** delete the stored tokens and ask the service to revoke them when
    it offers that.
 5. Under **Bots and tools**, switch the connector **On** for the bot you want.
-   Each tool has three choices: **Off**, **Ask**, or **Allow**. Every tool,
-   including read-only tools, starts at **Ask**. If the tool list has not been
-   tested yet, the app asks you to test and refresh first.
+   Each tool has three choices: **Off**, **Ask**, or **Allow**. The switch also
+   sets the listed read-only tools to **Allow**, under the same approval. The
+   connector itself says which tools only read, so turn on connectors you trust.
+   Every other tool starts at **Ask**, and so does a tool that the connector
+   adds later. For a connector that is already on, **Allow all read-only tools**
+   does the same with one approval. If the tool list has not been tested yet,
+   the app asks you to test and refresh first.
 6. When a bot calls an **Ask** tool, the chat shows an **Approval needed** card
    with **Allow once**, **Always allow**, and **Deny**. Always allow changes
    that bot's tool setting to **Allow**. Pending approvals expire after 24
    hours or when the run is stopped. Connector results return at most 64 KB of
-   text, and a request has a 60-second deadline. While a decision is pending,
+   text, and one call may take up to three minutes. While a decision is pending,
    the chat's task card says **Waiting for you**, and the bot and its waiting
    session are marked **Approval needed** in the sidebar (or under the bot name
    on a phone). Opening that session shows the card. The marks clear when you

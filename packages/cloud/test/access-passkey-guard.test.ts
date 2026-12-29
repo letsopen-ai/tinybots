@@ -143,6 +143,7 @@ async function seedConnectorWithTool(options: {
   headerName?: string;
   headerValue?: string;
   toolName?: string;
+  readonly?: boolean;
 } = {}): Promise<string> {
   const payload: Record<string, unknown> = {
     name: options.name ?? "Docs MCP",
@@ -160,9 +161,10 @@ async function seedConnectorWithTool(options: {
   await runInDurableObject(rawHub(), (_hub, state) => {
     state.storage.sql.exec(
       `INSERT INTO connector_tools (connector_id, name, description, input_schema_json, readonly, ordinal)
-       VALUES (?, ?, 'Search tool', '{"type":"object","properties":{}}', 0, 0)`,
+       VALUES (?, ?, 'Search tool', '{"type":"object","properties":{}}', ?, 0)`,
       connector.id,
       toolName,
+      options.readonly ? 1 : 0,
     );
   });
   return connector.id;
@@ -245,6 +247,7 @@ describe("walk-the-table guard for connector, secret and machine routes", () => 
       "POST /api/connectors/:id/sign-out",
       "PUT /api/connectors/:id/bots/:botId",
       "PATCH /api/connectors/:id/bots/:botId",
+      "PUT /api/connectors/:id/bots/:botId/read-tools",
       "PUT /api/connectors/:id/bots/:botId/tools/:toolName",
       "PATCH /api/connectors/:id/bots/:botId/tools/:toolName",
     ]);
@@ -271,6 +274,7 @@ describe("walk-the-table guard for connector, secret and machine routes", () => 
     const connId = await seedConnectorWithTool({
       authKind: "token",
       token: "initial-secret-token",
+      readonly: true,
     });
     const reqId = await seedSecretRequest({
       kind: "connector",
@@ -287,6 +291,8 @@ describe("walk-the-table guard for connector, secret and machine routes", () => 
       ["POST", `/api/connectors/${connId}/sign-in`, {}],
       ["PUT", `/api/connectors/${connId}/bots/${botId}`, { enabled: true }],
       ["PATCH", `/api/connectors/${connId}/bots/${botId}`, { enabled: true }],
+      ["PUT", `/api/connectors/${connId}/bots/${botId}`, { enabled: true, readTools: ["search"] }],
+      ["PUT", `/api/connectors/${connId}/bots/${botId}/read-tools`, { readTools: ["search"] }],
       ["PUT", `/api/connectors/${connId}/bots/${botId}/tools/search`, { policy: "allow" }],
       ["PATCH", `/api/connectors/${connId}/bots/${botId}/tools/search`, { policy: "allow" }],
       ["POST", `/api/secrets/connector/${connId}/replace`, { value: "new-secret" }],
@@ -340,6 +346,55 @@ describe("walk-the-table guard for connector, secret and machine routes", () => 
     expect((await sendJson(owner, "POST", `/api/secret-requests/${reqId}/cancel`)).status).toBe(200);
     // Delete connector.
     expect((await sendJson(owner, "DELETE", `/api/connectors/${connId}`)).status).toBe(200);
+  });
+});
+
+describe("read-only tools under one approval", () => {
+  const policies = async (connId: string) => {
+    const response = await sendJson(owner, "GET", `/api/connectors/${connId}`);
+    const { connector } = (await response.json()) as {
+      connector: { bots: Array<{ botId: string; enabled: boolean; tools: Record<string, string> }> };
+    };
+    return connector.bots.find((entry) => entry.botId === botId)!;
+  };
+
+  it("needs a proof made for exactly the listed tools", async () => {
+    const connId = await seedConnectorWithTool({ readonly: true });
+    const path = `/api/connectors/${connId}/bots/${botId}`;
+    const plain = { kind: "connector-bot-enable", connectorId: connId, botId };
+
+    // A proof for the switch alone does not also allow tools, and the other way round.
+    const forSwitch = await passkeyProofFor(owner, plain);
+    expect(
+      (await sendJson(owner, "PUT", path, { enabled: true, readTools: ["search"], proof: forSwitch })).status,
+    ).toBe(403);
+    const forBoth = await passkeyProofFor(owner, { ...plain, readTools: ["search"] });
+    expect((await sendJson(owner, "PUT", path, { enabled: true, proof: forBoth })).status).toBe(403);
+    expect((await policies(connId)).enabled).toBe(false);
+
+    const right = await passkeyProofFor(owner, { ...plain, readTools: ["search"] });
+    expect(
+      (await sendJson(owner, "PUT", path, { enabled: true, readTools: ["search"], proof: right })).status,
+    ).toBe(200);
+    expect((await policies(connId)).tools.search).toBe("allow");
+  });
+
+  it("does not take a switch proof for the button, and uses a button proof once", async () => {
+    const connId = await seedConnectorWithTool({ readonly: true });
+    const path = `/api/connectors/${connId}/bots/${botId}/read-tools`;
+    const forSwitch = await passkeyProofFor(owner, {
+      kind: "connector-bot-enable",
+      connectorId: connId,
+      botId,
+      readTools: ["search"],
+    });
+    expect((await sendJson(owner, "PUT", path, { readTools: ["search"], proof: forSwitch })).status).toBe(403);
+    const change = { kind: "connector-read-tools", connectorId: connId, botId, readTools: ["search"] };
+    const proof = await passkeyProofFor(owner, change);
+    expect((await sendJson(owner, "PUT", path, { readTools: ["search"], proof })).status).toBe(200);
+    await sendJson(owner, "PUT", `/api/connectors/${connId}/bots/${botId}/tools/search`, { policy: "ask" });
+    expect((await sendJson(owner, "PUT", path, { readTools: ["search"], proof })).status).toBe(403);
+    expect((await policies(connId)).tools.search).toBe("ask");
   });
 });
 

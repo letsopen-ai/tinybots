@@ -24,6 +24,7 @@ import { cn } from "@/lib/utils";
 import { ChromeIcon, type ChromeIconName } from "../Art";
 import { BotActor } from "../BotActor";
 import { MachineStatus } from "../BotBits";
+import { askingReadTools, ReadTools, ToolNotes } from "../ReadTools";
 import { Icon } from "../Icon";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
@@ -522,7 +523,13 @@ function AccessPage({ bot }: { bot: Bot }) {
     if (pendingKeys.has(key)) return;
     setPendingKeys((prev) => new Set(prev).add(key));
     try {
-      await store.setConnectorBotEnabled(connectorId, bot.id, enabled);
+      const connector = connectors.find((entry) => entry.id === connectorId);
+      await store.setConnectorBotEnabled(
+        connectorId,
+        bot.id,
+        enabled,
+        enabled && connector ? askingReadTools(connector, bot.id) : undefined,
+      );
     } finally {
       setPendingKeys((prev) => {
         const next = new Set(prev);
@@ -666,6 +673,8 @@ function AccessPage({ bot }: { bot: Bot }) {
                   <span className="switch" aria-hidden="true" />
                 </button>
               </div>
+              <ReadTools connector={connector} bot={bot} />
+              {enabled ? <ToolNotes connector={connector} /> : null}
               {enabled
                 ? connector.tools.map((tool) => {
                     const policy = setting?.tools[tool.name] ?? "ask";

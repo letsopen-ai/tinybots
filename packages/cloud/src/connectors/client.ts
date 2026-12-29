@@ -7,6 +7,8 @@
  * connectors/oauth.ts; a 401 carries its challenge back to the caller.
  */
 
+import { MAX_CONNECTOR_TOOLS } from "@tinybots/protocol";
+
 export type ConnectorAuth =
   | { kind: "none" }
   | { kind: "token"; token: string }
@@ -92,6 +94,9 @@ export function connectorFetch(): typeof fetch {
 }
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
+
+/** One connector call, from the first request to the last byte of the answer. */
+export const CONNECTOR_CALL_MS = 180_000;
 
 /** A connector body is bounded before it is buffered in the Bot Durable Object. */
 export const MAX_CONNECTOR_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -623,10 +628,14 @@ export class StreamableHttpMcpClient {
     }
   }
 
+  /**
+   * Reads the tool list. Tools after `maxTools` are returned by name only, so
+   * the caller can say how many there are without holding all of them.
+   */
   async listTools(
     options: { signal?: AbortSignal; maxTools?: number } = {},
   ): Promise<McpListedTool[]> {
-    const maxTools = Math.max(1, Math.min(100, options.maxTools ?? 100));
+    const maxTools = Math.max(1, options.maxTools ?? MAX_CONNECTOR_TOOLS);
     return this.#run(options.signal, async (signal) => {
       for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt += 1) {
         try {
@@ -640,7 +649,7 @@ export class StreamableHttpMcpClient {
           const tools: McpListedTool[] = [];
           let cursor: string | undefined;
           const seenCursors = new Set<string>();
-          for (let page = 0; page < 100 && tools.length < maxTools; page += 1) {
+          for (let page = 0; page < 100 && tools.length <= maxTools; page += 1) {
             const message = await this.#postRpc(
               "tools/list",
               cursor ? { cursor } : {},
@@ -662,10 +671,13 @@ export class StreamableHttpMcpClient {
             const record = result as Record<string, unknown>;
             const listed = Array.isArray(record.tools) ? record.tools : [];
             for (const raw of listed) {
-              if (tools.length >= maxTools) break;
               if (!raw || typeof raw !== "object") continue;
               const item = raw as Record<string, unknown>;
               if (typeof item.name !== "string" || item.name.length === 0) continue;
+              if (tools.length >= maxTools) {
+                tools.push({ name: item.name, description: "", inputSchema: {}, readonly: false });
+                continue;
+              }
               const annotations =
                 item.annotations && typeof item.annotations === "object"
                   ? (item.annotations as Record<string, unknown>)
@@ -680,7 +692,7 @@ export class StreamableHttpMcpClient {
                 readonly: annotations?.readOnlyHint === true,
               });
             }
-            if (tools.length >= maxTools) break;
+            if (tools.length > maxTools) break;
             const next = record.nextCursor;
             if (typeof next !== "string" || next.length === 0 || next === cursor) break;
             if (seenCursors.has(next)) break;

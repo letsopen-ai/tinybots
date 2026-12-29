@@ -5256,7 +5256,6 @@ export class BotDO extends DurableObject<Env> {
       routine: run?.origin === "routine" && !run.work_id,
     });
     if (!created.ok) return { ok: false, text: created.error };
-    if (created.superseded) this.#emitSecretEvent(created.superseded);
     this.#emitSecretEvent(created.request);
     return {
       ok: true,

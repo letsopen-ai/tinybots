@@ -5798,15 +5798,35 @@ export function createLiveStore(
       }
     },
 
-    async setConnectorBotEnabled(connectorId, botId, enabled) {
+    async allowConnectorReadTools(connectorId, botId, readTools) {
+      try {
+        const result = await withAccessProof(
+          { kind: "connector-read-tools", connectorId, botId, readTools },
+          (proof) => transport.allowConnectorReadTools(connectorId, botId, readTools, proof),
+        );
+        replaceConnector(result.connector);
+      } catch (error) {
+        if (wasCancelled(error)) return;
+        if (handleAuthError(error)) return;
+        updateToast(accessChangeErrorMessage(error, "Could not allow the read-only tools."));
+      }
+    },
+
+    async setConnectorBotEnabled(connectorId, botId, enabled, readTools) {
       const current = (state.connectors ?? []).find((candidate) => candidate.id === connectorId);
       const alreadyEnabled = current?.bots.find((entry) => entry.botId === botId)?.enabled === true;
       try {
         const result =
           enabled && !alreadyEnabled
             ? await withAccessProof(
-                { kind: "connector-bot-enable", connectorId, botId },
-                (proof) => transport.setConnectorBotEnabled(connectorId, botId, enabled, proof),
+                {
+                  kind: "connector-bot-enable",
+                  connectorId,
+                  botId,
+                  ...(readTools?.length ? { readTools } : {}),
+                },
+                (proof) =>
+                  transport.setConnectorBotEnabled(connectorId, botId, enabled, proof, readTools),
               )
             : await transport.setConnectorBotEnabled(connectorId, botId, enabled);
         replaceConnector(result.connector);
@@ -5977,6 +5997,22 @@ export function createLiveStore(
             ok: false,
             message: error instanceof Error ? error.message : `Could not save ${id}.`,
           };
+        });
+    },
+
+    saveModelWindow(id, input) {
+      return transport
+        .saveModelWindow(UI_TO_API[id], input)
+        .then((result) => {
+          const mapped = mapConnection(result.connection);
+          setState((draft) => {
+            draft.cloud = { ...draft.cloud, [mapped.id]: mapped };
+          });
+          return null;
+        })
+        .catch((error) => {
+          if (handleAuthError(error)) return "Signed out.";
+          return error instanceof Error ? error.message : "Could not save the model size.";
         });
     },
 

@@ -97,6 +97,7 @@ import {
 } from "../routines/schedule";
 
 export type HubErrorCode =
+  | "connector_tools_changed"
   | "bot_not_found"
   | "invalid_bot_name"
   | "invalid_bot_personality"
