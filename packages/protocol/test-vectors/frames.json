@@ -362,6 +362,9 @@
       }
     },
     {"name": "hub_features", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true}},
+    {"name": "hub_features_with_open_calls", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true, "open_calls": ["run_1:call_1"]}},
+    {"name": "hub_features_with_no_open_calls", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true, "open_calls": []}},
+    {"name": "lost_calls", "direction": "node_to_hub", "frame": {"t": "lost_calls", "m": "m_1", "ids": ["run_1:call_1"]}},
     {"name": "hub_features_with_agent_usage", "direction": "hub_to_node", "frame": {"t": "hub_features", "remote_update": true, "agent_usage": true}},
     {"name": "update", "direction": "hub_to_node", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "version": "0.3.0"}},
     {"name": "update without version", "direction": "hub_to_node", "frame": {"t": "update", "m": "m_1", "id": "upd_1"}},
@@ -537,6 +540,7 @@
     {"name": "update with url", "reason": "the Hub cannot choose where an update comes from", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "url": "https://example.test/latest.json"}},
     {"name": "update with public key", "reason": "the Hub cannot choose the signing key", "frame": {"t": "update", "m": "m_1", "id": "upd_1", "pubkey": "abc"}},
     {"name": "update_status unknown phase", "reason": "phase", "frame": {"t": "update_status", "m": "m_1", "job": {"id": "upd_1", "phase": "done"}}},
+    {"name": "lost_calls without ids", "reason": "a node sends lost_calls only when a call is lost", "frame": {"t": "lost_calls", "m": "m_1", "ids": []}},
     {"name": "agent_usage unknown agent_id", "reason": "agent_id must be a known local agent enum", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "cursor", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
     {"name": "agent_usage free text rejected", "reason": "agent_usage must never carry free-text fields", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "exhausted", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000, "message": "raw error text"}]}},
     {"name": "agent_usage remaining_pct out of range", "reason": "remaining_pct must be 0..=100", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "remaining_pct": 105, "source": "probe", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use tinybots_protocol::{
-    Frame, JsonRpcId, McpToolsCallRequest, Origin, Platform, ResultStatus, ToolDescriptor,
+    Frame, JsonRpcId, McpToolsCallRequest, Origin, Platform, ResultStatus, ToolDescriptor, ToolKind,
 };
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -61,6 +61,9 @@ pub struct NodeConfig {
     pub idle_heartbeat: Duration,
     pub active_heartbeat: Duration,
     pub heartbeat_abort_timeout: Duration,
+    /// How long commands, file work and agents keep running without a connection
+    /// to a Hub that waits for them. Screen calls always stop at once.
+    pub keep_calls_for: Duration,
     pub idle_heartbeat_timeout: Duration,
     pub reconnect_initial_backoff: Duration,
     pub reconnect_max_backoff: Duration,
@@ -96,6 +99,7 @@ impl NodeConfig {
             idle_heartbeat: Duration::from_secs(30),
             active_heartbeat: Duration::from_secs(5),
             heartbeat_abort_timeout: Duration::from_secs(5),
+            keep_calls_for: Duration::from_secs(5 * 60),
             idle_heartbeat_timeout: Duration::from_secs(10),
             reconnect_initial_backoff: Duration::from_millis(500),
             reconnect_max_backoff: Duration::from_secs(30),
@@ -411,13 +415,14 @@ async fn run_node_loop(
         ctx.config.dedup_max_entries,
         ctx.config.dedup_max_bytes,
     );
+    let mut calls = Calls::new();
     let mut attempt: u32 = 0;
 
     loop {
         if metrics.revoked.load(Ordering::SeqCst) {
             break;
         }
-        let exit = run_single_session(&ctx, &mut cache, &mut cmd_rx).await;
+        let exit = run_single_session(&ctx, &mut cache, &mut calls, &mut cmd_rx).await;
         metrics.connected.store(false, Ordering::SeqCst);
 
         match exit {
@@ -435,29 +440,126 @@ async fn run_node_loop(
                 );
                 attempt = attempt.saturating_add(1);
 
-                let sleep = tokio::time::sleep(delay);
-                tokio::pin!(sleep);
-                let mut shutdown = false;
-                loop {
-                    tokio::select! {
-                        _ = &mut sleep => break,
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(ControlCmd::Shutdown) | None => {
-                                    shutdown = true;
-                                    break;
-                                }
-                                Some(ControlCmd::ForceDisconnect)
-                                | Some(ControlCmd::SetPaused(_)) => {}
-                            }
-                        }
-                    }
-                }
-                if shutdown {
-                    break;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    () = mind_calls_offline(&ctx, &mut cache, &mut calls, &mut cmd_rx) => break,
                 }
             }
         }
+    }
+    abort_in_flight(
+        &ctx,
+        &mut cache,
+        &mut calls.in_flight,
+        "Call aborted: tinybots stopped",
+    );
+}
+
+/// Calls outlive a connection: `offline_since` is set while they run without a
+/// Hub that has confirmed it still wants them.
+struct Calls {
+    in_flight: HashMap<String, InFlightCall>,
+    done_tx: mpsc::UnboundedSender<CallCompletion>,
+    done_rx: mpsc::UnboundedReceiver<CallCompletion>,
+    offline_since: Option<Instant>,
+}
+
+impl Calls {
+    fn new() -> Self {
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        Self {
+            in_flight: HashMap::new(),
+            done_tx,
+            done_rx,
+            offline_since: None,
+        }
+    }
+}
+
+/// Looks after kept calls while there is no connection. Results go to the cache
+/// and are sent after the reconnect. Returns only when the node must stop.
+async fn mind_calls_offline(
+    ctx: &NodeContext,
+    cache: &mut ResultCache,
+    calls: &mut Calls,
+    cmd_rx: &mut mpsc::UnboundedReceiver<ControlCmd>,
+) {
+    let (nowhere, _) = mpsc::unbounded_channel::<Frame>();
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                Some(ControlCmd::Shutdown) | None => return,
+                Some(ControlCmd::ForceDisconnect) => {}
+                Some(ControlCmd::SetPaused(paused)) => {
+                    ctx.metrics.set_paused(paused);
+                    if paused {
+                        stop_in_flight_paused(ctx, cache, &nowhere, &mut calls.in_flight);
+                    }
+                }
+            },
+            Some(done) = calls.done_rx.recv() => {
+                finish_call(ctx, cache, &nowhere, &mut calls.in_flight, done);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)), if !calls.in_flight.is_empty() => {
+                expire_calls(ctx, cache, &nowhere, &mut calls.in_flight);
+                drop_calls_kept_too_long(ctx, cache, calls);
+            }
+        }
+    }
+}
+
+fn drop_calls_kept_too_long(ctx: &NodeContext, cache: &mut ResultCache, calls: &mut Calls) {
+    if calls
+        .offline_since
+        .is_some_and(|since| since.elapsed() >= ctx.config.keep_calls_for)
+    {
+        abort_in_flight(
+            ctx,
+            cache,
+            &mut calls.in_flight,
+            "Call aborted: no connection for too long",
+        );
+        calls.offline_since = None;
+    }
+}
+
+/// The Hub said which calls it still waits for (`None`: an older Hub, which waits
+/// for none). Stops the others, sends finished results again, and names the calls
+/// this computer knows nothing about.
+fn reconcile_calls(
+    ctx: &NodeContext,
+    cache: &mut ResultCache,
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    calls: &mut Calls,
+    open_calls: Option<&[String]>,
+) {
+    let open = open_calls.unwrap_or_default();
+    if calls.offline_since.take().is_some() {
+        abort_matching(
+            ctx,
+            cache,
+            &mut calls.in_flight,
+            "Call aborted: the Hub no longer waits for it",
+            |id, _| !open.iter().any(|open_id| open_id == id),
+        );
+    }
+    let mut lost = Vec::new();
+    for id in open {
+        if calls.in_flight.contains_key(id) {
+            continue;
+        }
+        match cache.result(id) {
+            Some(frame) => {
+                let _ = out_tx.send(frame);
+            }
+            None => lost.push(id.clone()),
+        }
+    }
+    if !lost.is_empty() {
+        let _ = out_tx.send(Frame::LostCalls {
+            m: ctx.config.machine_id.clone(),
+            ids: lost,
+        });
     }
 }
 
@@ -536,9 +638,22 @@ async fn send_frame(ws: &mut NodeWsStream, frame: &Frame) -> Result<()> {
         .map_err(|err| anyhow!("WebSocket send failed: {err}"))
 }
 
+/// The Hub refused this computer: its owner removed it.
+#[derive(Debug)]
+struct ComputerRemoved;
+
+impl std::fmt::Display for ComputerRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Hub no longer knows this computer")
+    }
+}
+
+impl std::error::Error for ComputerRemoved {}
+
+/// Also returns the pause state the first status frame reported.
 async fn connect_and_authenticate(
     ctx: &NodeContext,
-) -> Result<(NodeWsStream, watch::Receiver<u64>)> {
+) -> Result<(NodeWsStream, watch::Receiver<u64>, bool)> {
     let connect = connect_outbound_ws(&ctx.config.ws_url, &ctx.config.proxy_mode);
     let (mut ws, _resolved_proxy) = tokio::time::timeout(ctx.config.connect_timeout, connect)
         .await
@@ -557,6 +672,9 @@ async fn connect_and_authenticate(
         .map_err(|_| anyhow!("challenge timed out"))?;
     let text = match incoming {
         Some(Ok(Message::Text(text))) => text,
+        Some(Ok(Message::Close(Some(close)))) if close.reason == "machine_not_active" => {
+            return Err(ComputerRemoved.into());
+        }
         Some(Ok(Message::Close(_))) | None => bail!("connection closed before challenge"),
         Some(Ok(_)) => {
             ctx.metrics
@@ -591,13 +709,10 @@ async fn connect_and_authenticate(
     let mut policy_rx = ctx.policy.subscribe();
     let _ = policy_rx.borrow_and_update();
     let snapshot = ctx.policy.snapshot();
-    send_frame(
-        &mut ws,
-        &build_status_frame(&ctx.config, ctx.metrics.is_paused(), &snapshot),
-    )
-    .await?;
+    let paused = ctx.metrics.is_paused();
+    send_frame(&mut ws, &build_status_frame(&ctx.config, paused, &snapshot)).await?;
 
-    Ok((ws, policy_rx))
+    Ok((ws, policy_rx, paused))
 }
 
 struct InFlightCall {
@@ -795,6 +910,48 @@ fn finalize_call_with_audit_label(
     }
 }
 
+fn finish_call(
+    ctx: &NodeContext,
+    cache: &mut ResultCache,
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    in_flight: &mut HashMap<String, InFlightCall>,
+    done: CallCompletion,
+) {
+    // A call that was already cancelled, timed out or stopped has no entry.
+    if let Some(call) = in_flight.remove(&done.call_id) {
+        ctx.metrics.calls_executed.fetch_add(1, Ordering::SeqCst);
+        finalize_call(ctx, cache, out_tx, done.call_id, call, done.outcome);
+    }
+}
+
+fn expire_calls(
+    ctx: &NodeContext,
+    cache: &mut ResultCache,
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    in_flight: &mut HashMap<String, InFlightCall>,
+) {
+    let now = Instant::now();
+    let expired_ids: Vec<String> = in_flight
+        .iter()
+        .filter(|(_, call)| call.deadline.is_some_and(|deadline| now >= deadline))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in expired_ids {
+        if let Some(call) = in_flight.remove(&id) {
+            call.cancel.cancel();
+            ctx.metrics.calls_timeout.fetch_add(1, Ordering::SeqCst);
+            finalize_call(
+                ctx,
+                cache,
+                out_tx,
+                id,
+                call,
+                ExecutionOutcome::error(ResultStatus::Timeout, "Deadline exceeded"),
+            );
+        }
+    }
+}
+
 fn stop_in_flight_paused(
     ctx: &NodeContext,
     cache: &mut ResultCache,
@@ -830,7 +987,21 @@ fn abort_in_flight(
     in_flight: &mut HashMap<String, InFlightCall>,
     error: &str,
 ) -> usize {
-    let ids: Vec<String> = in_flight.keys().cloned().collect();
+    abort_matching(ctx, cache, in_flight, error, |_, _| true)
+}
+
+fn abort_matching(
+    ctx: &NodeContext,
+    cache: &mut ResultCache,
+    in_flight: &mut HashMap<String, InFlightCall>,
+    error: &str,
+    matches: impl Fn(&str, &InFlightCall) -> bool,
+) -> usize {
+    let ids: Vec<String> = in_flight
+        .iter()
+        .filter(|(id, call)| matches(id, call))
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut aborted = 0usize;
     for id in ids {
         if let Some(call) = in_flight.remove(&id) {
@@ -860,19 +1031,56 @@ fn abort_in_flight(
 async fn run_single_session(
     ctx: &NodeContext,
     cache: &mut ResultCache,
+    calls: &mut Calls,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlCmd>,
 ) -> SessionExit {
-    let Ok((mut ws, mut policy_rx)) = connect_and_authenticate(ctx).await else {
-        return SessionExit::Disconnected {
-            was_authenticated: false,
-        };
+    let connect = connect_and_authenticate(ctx);
+    tokio::pin!(connect);
+    let connected = tokio::select! {
+        connected = &mut connect => connected,
+        () = mind_calls_offline(ctx, cache, calls, cmd_rx) => {
+            // Stop the work at once; the half-made connection still ends in order.
+            abort_in_flight(
+                ctx,
+                cache,
+                &mut calls.in_flight,
+                "Call aborted: tinybots stopped",
+            );
+            let _ = connect.await;
+            return SessionExit::Shutdown;
+        }
+    };
+    let (mut ws, mut policy_rx, reported_paused) = match connected {
+        Ok(connected) => connected,
+        Err(err) => {
+            if err.is::<ComputerRemoved>() {
+                abort_in_flight(
+                    ctx,
+                    cache,
+                    &mut calls.in_flight,
+                    "Call aborted: this computer was removed",
+                );
+            }
+            return SessionExit::Disconnected {
+                was_authenticated: false,
+            };
+        }
     };
     ctx.metrics.connected.store(true, Ordering::SeqCst);
     ctx.metrics.connect_count.fetch_add(1, Ordering::SeqCst);
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Frame>();
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<CallCompletion>();
-    let mut in_flight: HashMap<String, InFlightCall> = HashMap::new();
+    // Paused or resumed while the connection was being made.
+    if ctx.metrics.is_paused() != reported_paused {
+        let _ = out_tx.send(build_status_frame(
+            &ctx.config,
+            ctx.metrics.is_paused(),
+            &ctx.policy.snapshot(),
+        ));
+    }
+    // This Hub waits for running calls when the connection drops.
+    let mut hub_waits_for_calls = false;
+    let mut lost_connection = "connection closed";
     let mut oldest_unanswered_ping: Option<Instant> = None;
     let mut last_ping_sent_at = Instant::now();
     let mut policy_watch_open = true;
@@ -907,7 +1115,7 @@ async fn run_single_session(
                     Some(ControlCmd::SetPaused(paused)) => {
                         ctx.metrics.set_paused(paused);
                         if paused {
-                            stop_in_flight_paused(ctx, cache, &out_tx, &mut in_flight);
+                            stop_in_flight_paused(ctx, cache, &out_tx, &mut calls.in_flight);
                         }
                         let snapshot = ctx.policy.snapshot();
                         let _ = out_tx.send(build_status_frame(&ctx.config, paused, &snapshot));
@@ -945,7 +1153,10 @@ async fn run_single_session(
                             Frame::HubFeatures {
                                 remote_update,
                                 agent_usage,
+                                open_calls,
                             } => {
+                                hub_waits_for_calls = open_calls.is_some();
+                                reconcile_calls(ctx, cache, &out_tx, calls, open_calls.as_deref());
                                 hub_takes_updates = remote_update;
                                 if remote_update && let Some(link) = &ctx.config.update {
                                     send_report(ctx, &out_tx, &mut sent_report, link.report());
@@ -961,7 +1172,7 @@ async fn run_single_session(
                                 }
                             }
                             Frame::Revoked { .. } => {
-                                abort_in_flight(ctx, cache, &mut in_flight, "Call aborted: machine revoked");
+                                abort_in_flight(ctx, cache, &mut calls.in_flight, "Call aborted: machine revoked");
                                 let _ = ctx.key_store.delete_private_key();
                                 if let Some(path) = &ctx.config.credentials_path {
                                     let _ = std::fs::remove_file(path);
@@ -971,7 +1182,7 @@ async fn run_single_session(
                                 break SessionExit::Revoked;
                             }
                             Frame::Cancel { id, .. } => {
-                                if let Some(call) = in_flight.remove(&id) {
+                                if let Some(call) = calls.in_flight.remove(&id) {
                                     call.cancel.cancel();
                                     ctx.metrics.calls_cancelled.fetch_add(1, Ordering::SeqCst);
                                     finalize_call(
@@ -989,8 +1200,8 @@ async fn run_single_session(
                                     ctx,
                                     cache,
                                     &out_tx,
-                                    &done_tx,
-                                    &mut in_flight,
+                                    &calls.done_tx,
+                                    &mut calls.in_flight,
                                     id,
                                     bot,
                                     bot_name,
@@ -1015,39 +1226,16 @@ async fn run_single_session(
                     _ => {}
                 }
             }
-            Some(done) = done_rx.recv() => {
-                let Some(call) = in_flight.remove(&done.call_id) else {
-                    continue;
-                };
-                ctx.metrics.calls_executed.fetch_add(1, Ordering::SeqCst);
-                finalize_call(ctx, cache, &out_tx, done.call_id, call, done.outcome);
+            Some(done) = calls.done_rx.recv() => {
+                finish_call(ctx, cache, &out_tx, &mut calls.in_flight, done);
             }
             _ = tick.tick() => {
                 let now = Instant::now();
-                let expired_ids: Vec<String> = in_flight
-                    .iter()
-                    .filter_map(|(id, call)| {
-                        call.deadline.map(|deadline| (id.clone(), deadline))
-                    })
-                    .filter(|(_, deadline)| now >= *deadline)
-                    .map(|(id, _)| id)
-                    .collect();
-                for id in expired_ids {
-                    if let Some(call) = in_flight.remove(&id) {
-                        call.cancel.cancel();
-                        ctx.metrics.calls_timeout.fetch_add(1, Ordering::SeqCst);
-                        finalize_call(
-                            ctx,
-                            cache,
-                            &out_tx,
-                            id,
-                            call,
-                            ExecutionOutcome::error(ResultStatus::Timeout, "Deadline exceeded"),
-                        );
-                    }
-                }
+                expire_calls(ctx, cache, &out_tx, &mut calls.in_flight);
+                // Only until the Hub has said which calls it still waits for.
+                drop_calls_kept_too_long(ctx, cache, calls);
 
-                let has_in_flight = !in_flight.is_empty();
+                let has_in_flight = !calls.in_flight.is_empty();
                 if let Some(sent_at) = oldest_unanswered_ping {
                     let timeout = if has_in_flight {
                         ctx.config.heartbeat_abort_timeout
@@ -1055,17 +1243,7 @@ async fn run_single_session(
                         ctx.config.idle_heartbeat_timeout
                     };
                     if now.duration_since(sent_at) >= timeout {
-                        if has_in_flight {
-                            let aborted = abort_in_flight(
-                                ctx,
-                                cache,
-                                &mut in_flight,
-                                "Call aborted: heartbeat lost",
-                            );
-                            ctx.metrics
-                                .calls_aborted_heartbeat
-                                .fetch_add(aborted as u64, Ordering::SeqCst);
-                        }
+                        lost_connection = "heartbeat lost";
                         let _ = ws.close(None).await;
                         break SessionExit::Disconnected { was_authenticated: true };
                     }
@@ -1120,13 +1298,24 @@ async fn run_single_session(
         }
     };
 
-    if !in_flight.is_empty() {
-        abort_in_flight(
-            ctx,
-            cache,
-            &mut in_flight,
-            "Call aborted: connection closed",
-        );
+    let error = format!("Call aborted: {lost_connection}");
+    let dropped = matches!(exit, SessionExit::Disconnected { .. });
+    let aborted = if dropped && (hub_waits_for_calls || calls.offline_since.is_some()) {
+        calls.offline_since.get_or_insert_with(Instant::now);
+        let tools = ctx.policy.snapshot().tools;
+        abort_matching(ctx, cache, &mut calls.in_flight, &error, |_, call| {
+            // The screen may change while nobody watches, so it never waits.
+            !tools
+                .iter()
+                .any(|tool| tool.def.name == call.tool_name && tool.kind != ToolKind::Screen)
+        })
+    } else {
+        abort_in_flight(ctx, cache, &mut calls.in_flight, &error)
+    };
+    if lost_connection == "heartbeat lost" {
+        ctx.metrics
+            .calls_aborted_heartbeat
+            .fetch_add(aborted as u64, Ordering::SeqCst);
     }
     exit
 }

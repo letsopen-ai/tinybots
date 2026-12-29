@@ -56,8 +56,9 @@ describe("@tinybots/protocol thin-envelope v7 §6.4", () => {
       "update_info",
       "update_status",
       "agent_usage",
+      "lost_calls",
     ]);
-    expect(FRAME_TYPES).toHaveLength(15);
+    expect(FRAME_TYPES).toHaveLength(16);
   });
 
   it("declares the exact tool kinds, origins, and result statuses", () => {

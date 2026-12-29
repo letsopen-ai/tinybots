@@ -16,6 +16,10 @@ import { z } from "zod";
  * state for the owner's own Hub, derived locally and visible in the app. A node
  * sends it only after advertising `agent-usage` in `x-tinybots-node-caps` and
  * receiving `hub_features.agent_usage === true`.
+ *
+ * `lost_calls` answers `hub_features.open_calls`, which the Hub sends only to a
+ * node that advertises `keep-calls`. Together they let a command, file or agent
+ * job finish while the connection is briefly down.
  */
 export const FRAME_TYPES = [
   "hello",
@@ -33,6 +37,7 @@ export const FRAME_TYPES = [
   "update_info",
   "update_status",
   "agent_usage",
+  "lost_calls",
 ] as const;
 
 export type FrameType = (typeof FRAME_TYPES)[number];
@@ -47,6 +52,7 @@ export const NODE_TO_HUB_FRAME_TYPES = [
   "update_info",
   "update_status",
   "agent_usage",
+  "lost_calls",
 ] as const;
 
 export type NodeToHubFrameType = (typeof NODE_TO_HUB_FRAME_TYPES)[number];
@@ -68,6 +74,8 @@ export type HubToNodeFrameType = (typeof HUB_TO_NODE_FRAME_TYPES)[number];
 export const NODE_CAPS_HEADER = "x-tinybots-node-caps";
 export const NODE_CAP_BOT_AVATAR = "bot-avatar";
 export const NODE_CAP_AGENT_USAGE = "agent-usage";
+/** The node keeps commands, file work and agents running through a short disconnect. */
+export const NODE_CAP_KEEP_CALLS = "keep-calls";
 
 export const PLATFORMS = ["macos", "windows", "linux"] as const;
 export type Platform = (typeof PLATFORMS)[number];
@@ -233,8 +241,22 @@ export const HubFeaturesFrameSchema = z.strictObject({
   remote_update: z.boolean(),
   /** Only sent to nodes that advertise `agent-usage`. */
   agent_usage: z.boolean().optional(),
+  /**
+   * Calls the Hub still waits for on this computer, possibly none. Only sent to
+   * nodes that advertise `keep-calls`; receiving it tells the node that this
+   * Hub will wait for running calls when the connection drops.
+   */
+  open_calls: z.array(NonEmptyStringSchema).optional(),
 });
 export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
+
+/** The `open_calls` this computer is not running and has no result for. */
+export const LostCallsFrameSchema = z.strictObject({
+  t: z.literal("lost_calls"),
+  m: NonEmptyStringSchema,
+  ids: z.array(NonEmptyStringSchema).min(1),
+});
+export type LostCallsFrame = z.infer<typeof LostCallsFrameSchema>;
 
 /** `version` is the newest release the Hub saw, never a request to downgrade. */
 export const UpdateFrameSchema = z.strictObject({
@@ -354,6 +376,7 @@ export const FrameSchema = z.discriminatedUnion("t", [
   UpdateInfoFrameSchema,
   UpdateStatusFrameSchema,
   AgentUsageFrameSchema,
+  LostCallsFrameSchema,
 ]);
 export type Frame = z.infer<typeof FrameSchema>;
 
@@ -367,6 +390,7 @@ export const NodeToHubFrameSchema = z.discriminatedUnion("t", [
   UpdateInfoFrameSchema,
   UpdateStatusFrameSchema,
   AgentUsageFrameSchema,
+  LostCallsFrameSchema,
 ]);
 export type NodeToHubFrame = z.infer<typeof NodeToHubFrameSchema>;
 

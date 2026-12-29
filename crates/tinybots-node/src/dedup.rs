@@ -122,6 +122,11 @@ impl ResultCache {
         }
     }
 
+    /// The finished result for `call_id`, to send again after a reconnect.
+    pub fn result(&self, call_id: &str) -> Option<Frame> {
+        self.entries.get(call_id)?.result.clone()
+    }
+
     /// Inserts a terminal result for `call_id`. A slot for every in-flight call
     /// is reserved by the node before execution (`len + in_flight < max_entries`),
     /// so this always records either the result or a tombstone keyed by the same

@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 /// "update now"; it carries no address, key or package. `agent_usage` is
 /// narrower than telemetry: operational agent availability state for the
 /// owner's own Hub, derived locally and visible in the app.
-pub const FRAME_TYPES: [&str; 15] = [
+pub const FRAME_TYPES: [&str; 16] = [
     "hello",
     "challenge",
     "auth",
@@ -34,6 +34,7 @@ pub const FRAME_TYPES: [&str; 15] = [
     "update_info",
     "update_status",
     "agent_usage",
+    "lost_calls",
 ];
 
 #[derive(Debug)]
@@ -269,7 +270,7 @@ pub struct AgentUsageEntry {
 
 /// Request header on the node's WebSocket upgrade listing the extras it accepts.
 pub const NODE_CAPS_HEADER: &str = "x-tinybots-node-caps";
-pub const NODE_CAPS: &str = "bot-avatar,agent-usage";
+pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
@@ -336,6 +337,15 @@ pub enum Frame {
         /// Only sent to nodes that advertise `agent-usage`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_usage: Option<bool>,
+        /// Calls the Hub still waits for. Only sent to nodes that advertise
+        /// `keep-calls`; its presence means the Hub waits out a short disconnect.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_calls: Option<Vec<String>>,
+    },
+    /// The `open_calls` this computer is not running and has no result for.
+    LostCalls {
+        m: String,
+        ids: Vec<String>,
     },
     Update {
         m: String,
@@ -478,7 +488,22 @@ impl Frame {
             Self::Revoked { m } => {
                 require_non_empty("m", m)?;
             }
-            Self::HubFeatures { .. } => {}
+            Self::HubFeatures { open_calls, .. } => {
+                for id in open_calls.iter().flatten() {
+                    require_non_empty("open_calls", id)?;
+                }
+            }
+            Self::LostCalls { m, ids } => {
+                require_non_empty("m", m)?;
+                if ids.is_empty() {
+                    return Err(ProtocolError::Validation(
+                        "field 'ids' must be non-empty".to_string(),
+                    ));
+                }
+                for id in ids {
+                    require_non_empty("ids", id)?;
+                }
+            }
             Self::Update { m, id, version } => {
                 require_non_empty("m", m)?;
                 require_non_empty("id", id)?;
@@ -541,6 +566,7 @@ impl Frame {
             Self::UpdateInfo { .. } => "update_info",
             Self::UpdateStatus { .. } => "update_status",
             Self::AgentUsage { .. } => "agent_usage",
+            Self::LostCalls { .. } => "lost_calls",
         }
     }
 
@@ -555,7 +581,8 @@ impl Frame {
             | Self::Update { m, .. }
             | Self::UpdateInfo { m, .. }
             | Self::UpdateStatus { m, .. }
-            | Self::AgentUsage { m, .. } => Some(m),
+            | Self::AgentUsage { m, .. }
+            | Self::LostCalls { m, .. } => Some(m),
             Self::Challenge { .. }
             | Self::Auth { .. }
             | Self::Ping { .. }
@@ -583,6 +610,7 @@ impl Frame {
                 | Self::UpdateInfo { .. }
                 | Self::UpdateStatus { .. }
                 | Self::AgentUsage { .. }
+                | Self::LostCalls { .. }
         )
     }
 
