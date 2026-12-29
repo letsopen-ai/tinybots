@@ -744,6 +744,16 @@ export class FakeLiveServer implements LiveTransport {
     return { session };
   }
 
+  async deleteBot(botId: string): Promise<{ deleted: boolean }> {
+    this.record("deleteBot", botId);
+    this.requireAuth();
+    if (!this.bots.some((bot) => bot.id === botId)) {
+      throw new LiveApiError(404, "bot_not_found", "bot not found");
+    }
+    this.emitApp({ type: "bot.deleted", at: Date.now(), botId });
+    return { deleted: true };
+  }
+
   async deleteSession(botId: string, sessionId: string): Promise<{ deleted: boolean }> {
     this.record("deleteSession", botId, sessionId);
     this.requireAuth();

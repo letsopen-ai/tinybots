@@ -1,6 +1,7 @@
-import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { handleApi } from "../src/api/index";
 import { BotDO } from "../src/bot-do";
 import { HubDO } from "../src/hub-do";
 import { hasMemoriesFts, initializeSchema } from "../src/hub/schema";
@@ -228,7 +229,7 @@ describe("the own storage of a deleted bot", () => {
       expect(await hub.deleteBot(botId)).toBe(true);
       await until(async () => (await instance().catch(() => old)) !== old);
     };
-    return { botId, sessionId, raw, bot, say, holds, remove };
+    return { botId, sessionId, raw, bot, say, holds, instance, remove };
   }
   const botAlarm = (raw: () => never) =>
     runInDurableObject(raw(), (_bot: BotDO, { storage }) => storage.getAlarm());
@@ -253,6 +254,32 @@ describe("the own storage of a deleted bot", () => {
     expect(await botAlarm(gone.raw)).toBeNull();
     expect(await other.holds()).toContain("quince");
     expect(await hub.deleteBot(gone.botId)).toBe(false);
+  });
+
+  it("A1 is deleted through the API without a passkey, once", async () => {
+    const s = await chat("a1");
+    const other = await chat("a1_other");
+    const call = (method: string, botId = s.botId) =>
+      handleApi(
+        new Request(`https://tinybot.test/api/bots/${botId}`, { method }),
+        env,
+        createExecutionContext(),
+        { deviceId: "dev_test" },
+      );
+    expect((await call("POST")).status).toBe(405);
+    const old = await s.instance();
+    const response = await call("DELETE");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ deleted: true });
+    await until(async () => (await s.instance().catch(() => old)) !== old);
+    expect(await s.holds()).not.toContain("quince");
+    expect(await other.holds()).toContain("quince");
+    for (const method of ["GET", "DELETE"]) {
+      const again = await call(method);
+      expect(again.status).toBe(404);
+      expect(await again.json()).toMatchObject({ error: { code: "bot_not_found" } });
+    }
+    expect((await call("DELETE", "bot_missing")).status).toBe(404);
   });
 
   it("E2 stops what the bot is doing first, and still counts its cost", async () => {

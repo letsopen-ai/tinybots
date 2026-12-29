@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../src/App";
 import { createAppStore, type AppStore } from "../src/lib/store";
@@ -390,5 +390,69 @@ describe("The soul editor", () => {
     expect(store.getState().bots.find((bot) => bot.id === "sunny")!.soul).toBe(
       "Learned two. And mine.",
     );
+  });
+});
+
+describe("Delete bot", () => {
+  function twoBots() {
+    const server = serverWithBot();
+    server.bots.push({ ...server.bots[0]!, id: "bot_2", name: "Pip" });
+    server.sessions.set("bot_2", [
+      { id: "sess_2", botId: "bot_2", title: "Notes", lastOpenedAt: 1, createdAt: 1, updatedAt: 1 },
+    ]);
+    server.messages.set("sess_2", []);
+    return server;
+  }
+  const deletes = (server: FakeLiveServer) =>
+    server.calls.filter((entry) => entry.method === "deleteBot").map((entry) => entry.args[0]);
+
+  it("asks once by name, then deletes and shows the other bot", async () => {
+    const server = twoBots();
+    const { store, user } = renderLive(server);
+    await waitFor(() => expect(store.getState().bots).toHaveLength(2));
+    // Only the Identity page has the button.
+    expect(screen.queryByRole("button", { name: /delete bot/i })).toBeNull();
+    act(() => store.selectBotTopSession("bot_1"));
+    const panel = openBots(store, "bot", "bot_1");
+    await user.click(within(panel).getByRole("button", { name: "Delete bot" }));
+    const question = within(panel).getByRole("alert");
+    expect(question.textContent).toContain("Delete Sunny?");
+    expect(question.textContent).toContain("cannot be undone");
+    await user.click(within(question).getByRole("button", { name: "Cancel" }));
+    expect(deletes(server)).toEqual([]);
+
+    await user.click(within(panel).getByRole("button", { name: "Delete bot" }));
+    await user.click(within(panel).getByRole("button", { name: "Delete Sunny" }));
+    await waitFor(() => expect(store.getState().bots.map((bot) => bot.id)).toEqual(["bot_2"]));
+    expect(deletes(server)).toEqual(["bot_1"]);
+    expect(store.getState().activeBotId).toBe("bot_2");
+    expect(store.getState().modalStack).toEqual([{ name: "bots", view: "overview" }]);
+    await waitFor(() =>
+      expect(store.getState().sessions.find((chat) => chat.id === "sess_2")?.loaded).toBe(true),
+    );
+  });
+
+  it("shows the first-bot screen after the last bot is deleted", async () => {
+    const server = serverWithBot();
+    const { store, user } = renderLive(server);
+    await waitFor(() => expect(store.getState().bots).toHaveLength(1));
+    const panel = openBots(store, "bot", "bot_1");
+    await user.click(within(panel).getByRole("button", { name: "Delete bot" }));
+    await user.click(within(panel).getByRole("button", { name: "Delete Sunny" }));
+    await waitFor(() => expect(store.getState().bots).toEqual([]));
+    expect(store.getState().modalStack).toEqual([]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the bot and says so when it could not be deleted", async () => {
+    const server = twoBots();
+    server.deleteBot = () => Promise.reject(new Error("offline"));
+    const { store, user } = renderLive(server);
+    await waitFor(() => expect(store.getState().bots).toHaveLength(2));
+    const panel = openBots(store, "bot", "bot_1");
+    await user.click(within(panel).getByRole("button", { name: "Delete bot" }));
+    await user.click(within(panel).getByRole("button", { name: "Delete Sunny" }));
+    expect(await within(panel).findByText("Could not delete this bot. Try again.")).toBeTruthy();
+    expect(store.getState().bots).toHaveLength(2);
   });
 });
