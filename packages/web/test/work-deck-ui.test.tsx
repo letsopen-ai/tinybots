@@ -357,6 +357,29 @@ describe("Deck Redesign & Real Work UI", () => {
     expect(await screen.findByRole("log", { name: "Daily brief with Sunny" })).toBeTruthy();
   });
 
+  it("offers one tap to turn Work on for an older bot, and nothing for a new one", async () => {
+    const server = workServer(false);
+    const { store, user } = await openDeck(server);
+    const work = () => within(screen.getByRole("region", { name: "Work" }));
+    await user.click(work().getByRole("button", { name: "Turn on" }));
+    await waitFor(() => expect(work().queryByRole("button", { name: "Turn on" })).toBeNull());
+    expect(store.getState().bots[0]?.workEnabled).toBe(true);
+    expect(server.bots[0]?.workEnabled).toBe(true);
+    expect(await screen.findByText("Sunny can work in the background now")).toBeTruthy();
+  });
+
+  it("keeps Turn on and says why when it could not be saved", async () => {
+    const server = workServer(false);
+    const { store, user } = await openDeck(server);
+    server.updateBot = async () => {
+      throw new Error("The server is away.");
+    };
+    await user.click(screen.getByRole("button", { name: "Turn on" }));
+    expect(await screen.findByText("The server is away.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Turn on" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(store.getState().bots[0]?.workEnabled).toBe(false);
+  });
+
   it("toggles Background Work (workEnabled) in Bots -> Run limits and upgrades mobile Chats", async () => {
     const server = workServer(false);
     const { store, user } = await openDeck(server);
@@ -371,6 +394,7 @@ describe("Deck Redesign & Real Work UI", () => {
       ),
     );
     const toggle = within(dialog).getByRole("switch", { name: "Background Work" });
+    expect(toggle.textContent).not.toContain("Beta");
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     await user.click(toggle);
     await waitFor(() =>

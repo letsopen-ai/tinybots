@@ -151,10 +151,12 @@ async function sendChat(
 }
 
 describe("Hub migration v31 and per-bot work_enabled switch", () => {
-  it("hides kind='work' sessions from listSessions and defaults workEnabled to false", async () => {
+  it("hides kind='work' sessions from listSessions and defaults workEnabled to true", async () => {
     const hub = hubStub("hub-work-v31");
     const bot = await hub.createBot({ id: "bot_v31_default", name: "DefaultBot" });
-    expect(bot.workEnabled).toBe(false);
+    expect(bot.workEnabled).toBe(true);
+    const without = await hub.createBot({ id: "bot_v31_off", name: "Off", workEnabled: false });
+    expect(without.workEnabled).toBe(false);
 
     const chat = await hub.createSession({
       id: "sess_v31_chat",
@@ -181,6 +183,19 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
     expect(enabled.workEnabled).toBe(true);
     const disabled = await hub.updateBot(bot.id, { workEnabled: false });
     expect(disabled.workEnabled).toBe(false);
+  });
+
+  it("turns Work on for a bot made over the API, unless it says no", async () => {
+    const make = async (extra: object) => {
+      const response = await api("/api/bots", {
+        method: "POST",
+        body: JSON.stringify({ name: "New bot", ...extra }),
+      });
+      expect(response.status).toBe(201);
+      return (await json<{ bot: ApiBot }>(response)).bot;
+    };
+    expect((await make({})).workEnabled).toBe(true);
+    expect((await make({ workEnabled: false })).workEnabled).toBe(false);
   });
 
   it("exposes workEnabled via HTTP API and hides kind='work' sessions from GET sessions", async () => {

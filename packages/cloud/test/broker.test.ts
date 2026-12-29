@@ -430,6 +430,8 @@ async function setupBot(name: string): Promise<Setup> {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
+    // These tests are about tools in the chat itself, so Work is off.
+    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));
@@ -3401,6 +3403,8 @@ async function setupCustomImageBot(name: string): Promise<{
     name: `Bot ${name}`,
     modelConnectionId: "custom_openai",
     modelId: "bot-model",
+    // These tests are about tools in the chat itself, so Work is off.
+    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));

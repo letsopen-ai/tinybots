@@ -919,9 +919,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
         onClick={() => void toggleWorkEnabled()}
       >
         <span className="grow">
-          <b>
-            Background Work <span className="botPageChip">Beta</span>
-          </b>
+          <b>Background Work</b>
           <small>Run multi-step tasks in separate Work threads while chat stays responsive.</small>
         </span>
         <span className="switch" aria-hidden="true" />

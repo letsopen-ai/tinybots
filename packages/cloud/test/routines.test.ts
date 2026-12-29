@@ -116,6 +116,8 @@ async function setupBot(name: string, options: { connected?: boolean } = {}) {
     ...(options.connected === false
       ? {}
       : { modelConnectionId: "ai_gateway", modelId: "fake-model" }),
+    // These tests are about routines that run as a plain chat turn, so Work is off.
+    workEnabled: false,
   });
   const raw = env.BOT.get(env.BOT.idFromName(botId));
   const stub = raw as unknown as BotRpc;
