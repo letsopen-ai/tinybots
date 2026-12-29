@@ -691,11 +691,21 @@ function LimitsPage({ bot }: { bot: Bot }) {
   const [maxTurns, setMaxTurns] = useState("");
   const [tokenLimit, setTokenLimit] = useState("");
   const [moneyLimit, setMoneyLimit] = useState("");
-  const [routineCaps, setRoutineCaps] = useState(bot.routineCaps !== false);
   const [workBusy, setWorkBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+
+  // A cost cap only counts runs whose cost is known, so say when some are not.
+  const usage = useAppState().usage ?? null;
+  const hasCostCap = bot.runMoneyLimitUsd !== null && bot.runMoneyLimitUsd !== undefined;
+  const costCapMissesRuns =
+    hasCostCap &&
+    (usage?.bots.find((summary) => summary.botId === bot.id)?.last7.missingCostCount ?? 0) > 0;
+
+  useEffect(() => {
+    if (hasCostCap) store.loadUsage();
+  }, [store, hasCostCap]);
 
   async function toggleWorkEnabled(): Promise<void> {
     if (workBusy) return;
@@ -706,7 +716,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
     if (failure) setError(failure);
   }
 
-  const savedKey = `${bot.id}:${bot.maxTurns ?? ""}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}:${bot.routineCaps !== false}`;
+  const savedKey = `${bot.id}:${bot.maxTurns ?? ""}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}`;
   useEffect(() => {
     setMaxTurns(bot.maxTurns === null || bot.maxTurns === undefined ? "" : String(bot.maxTurns));
     setTokenLimit(
@@ -719,7 +729,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
         ? ""
         : String(bot.runMoneyLimitUsd),
     );
-    setRoutineCaps(bot.routineCaps !== false);
     setError("");
     setMessage("");
   }, [savedKey]);
@@ -740,7 +749,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
     if (tokenLimit.trim()) {
       const value = Number(tokenLimit);
       if (!Number.isInteger(value) || value < 1) {
-        setError("Token cap must be a positive whole number, or blank for the default.");
+        setError("Token cap must be a positive whole number, or blank for no cap.");
         return;
       }
       parsedTokens = value;
@@ -749,7 +758,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
     if (moneyLimit.trim()) {
       const value = Number(moneyLimit);
       if (!Number.isFinite(value) || value <= 0) {
-        setError("Cost cap must be a positive number, or blank for the default.");
+        setError("Cost cap must be a positive number, or blank for no cap.");
         return;
       }
       parsedMoney = value;
@@ -760,7 +769,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
         maxTurns: parsedTurns,
         runTokenLimit: parsedTokens,
         runMoneyLimitUsd: parsedMoney,
-        routineCaps,
       }),
     );
     setBusy(false);
@@ -782,7 +790,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
           step={1}
           inputMode="numeric"
           aria-label="Turn limit"
-          placeholder="Chat 50 · routine 20"
+          placeholder="50"
           value={maxTurns}
           onChange={(event) => setMaxTurns(event.target.value)}
         />
@@ -795,7 +803,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
           step={1}
           inputMode="numeric"
           aria-label="Per-run token cap"
-          placeholder="Chat off · routine 250,000"
+          placeholder="No cap"
           value={tokenLimit}
           onChange={(event) => setTokenLimit(event.target.value)}
         />
@@ -808,25 +816,17 @@ function LimitsPage({ bot }: { bot: Bot }) {
           step="any"
           inputMode="decimal"
           aria-label="Per-run cost cap in USD"
-          placeholder="Chat off · routine $2"
+          placeholder="No cap"
           value={moneyLimit}
           onChange={(event) => setMoneyLimit(event.target.value)}
         />
       </label>
-      <button
-        type="button"
-        className="botPageSwitchRow"
-        role="switch"
-        aria-checked={routineCaps}
-        aria-label="Default caps for routines"
-        onClick={() => setRoutineCaps((current) => !current)}
-      >
-        <span className="grow">
-          <b>Routine defaults</b>
-          <small>250,000 tokens and $2 per routine run.</small>
-        </span>
-        <span className="switch" aria-hidden="true" />
-      </button>
+      {costCapMissesRuns ? (
+        <p className="botPageStatus" role="note">
+          The cost cap can&apos;t stop some of this bot&apos;s runs, because they have no reported
+          or set price. Set a price in Usage &amp; budget.
+        </p>
+      ) : null}
       <button
         type="button"
         className="botPageSwitchRow"

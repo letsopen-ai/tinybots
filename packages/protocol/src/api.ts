@@ -109,13 +109,13 @@ export interface ApiBot {
   /** "none" disables paired-computer tools; "auto" keeps the existing choice. */
   computerMode: ApiComputerMode;
   pinnedMachineId: string | null;
-  /** Per-run turn ceiling; absent/null uses the default (50 chat, 20 routine). */
+  /** Per-run turn ceiling; absent/null uses the default (50). */
   maxTurns?: number | null;
-  /** Per-run token ceiling; absent/null uses the default (250,000 for routines, none for chats). */
+  /** Per-run token ceiling; absent/null means no ceiling. */
   runTokenLimit?: number | null;
-  /** Per-run cost ceiling in USD; absent/null uses the default ($2 for routines when prices are set). */
+  /** Per-run cost ceiling in USD; absent/null means no ceiling. */
   runMoneyLimitUsd?: number | null;
-  /** Whether the default routine run caps apply. Default true. */
+  /** @deprecated Has no effect. Still accepted and returned for older apps. */
   routineCaps?: boolean;
   /** Whether first-class Work runtime is enabled for this bot. Default false. */
   workEnabled?: boolean;

@@ -82,7 +82,16 @@ describe("per-bot limits and retry state", () => {
       }),
     );
     const sheet = dialog("Bots");
-    expect(within(sheet).getByText(/250,000 tokens and \$2 per routine run/)).toBeTruthy();
+    // Limits are off unless the owner sets one; the old routine switch is gone.
+    expect(within(sheet).queryByText(/per routine run/)).toBeNull();
+    expect(within(sheet).queryByRole("switch", { name: "Default caps for routines" })).toBeNull();
+    expect(within(sheet).getByLabelText("Turn limit").getAttribute("placeholder")).toBe("50");
+    expect(within(sheet).getByLabelText("Per-run token cap").getAttribute("placeholder")).toBe(
+      "No cap",
+    );
+    expect(
+      within(sheet).getByLabelText("Per-run cost cap in USD").getAttribute("placeholder"),
+    ).toBe("No cap");
 
     const turns = within(sheet).getByLabelText("Turn limit") as HTMLInputElement;
     const tokens = within(sheet).getByLabelText("Per-run token cap") as HTMLInputElement;
@@ -90,9 +99,6 @@ describe("per-bot limits and retry state", () => {
     await user.type(turns, "12");
     await user.type(tokens, "5000");
     await user.type(money, "1.5");
-    await user.click(
-      within(sheet).getByRole("switch", { name: "Default caps for routines" }),
-    );
     await user.click(within(sheet).getByRole("button", { name: "Save limits" }));
 
     expect(await within(sheet).findByText("Limits saved.")).toBeTruthy();
@@ -101,8 +107,50 @@ describe("per-bot limits and retry state", () => {
       maxTurns: 12,
       runTokenLimit: 5000,
       runMoneyLimitUsd: 1.5,
-      routineCaps: false,
     });
+  });
+
+  it("says when a cost cap cannot stop runs that have no known price", async () => {
+    for (const { missing, cap, shown } of [
+      { missing: 3, cap: 1.5, shown: true },
+      { missing: 0, cap: 1.5, shown: false },
+      { missing: 3, cap: null, shown: false },
+    ]) {
+      const server = serverWithBot();
+      server.bots[0]!.runMoneyLimitUsd = cap;
+      const { usage } = await server.getUsage();
+      usage.bots[0]!.last7.missingCostCount = missing;
+      server.usage = usage;
+      const { user, unmount } = renderLive(server);
+      await screen.findByRole("button", { name: /App settings/ });
+      const before = server.calls.filter((entry) => entry.method === "getUsage").length;
+      await user.click(
+        within(screen.getByRole("complementary", { name: "Bots and sessions" })).getByRole(
+          "button",
+          { name: "Bots" },
+        ),
+      );
+      const panel = await screen.findByRole("dialog", { name: "Bots" });
+      await user.click(within(panel).getByRole("button", { name: "Sunny settings" }));
+      await user.click(
+        within(within(panel).getByRole("group", { name: "Sunny settings pages" })).getByRole(
+          "button",
+          { name: "Run limits" },
+        ),
+      );
+      const note = /cost cap can't stop some of this bot's runs/;
+      if (shown) {
+        expect(await within(panel).findByText(note)).toBeTruthy();
+        expect(server.calls.filter((entry) => entry.method === "getUsage").length).toBeGreaterThan(
+          before,
+        );
+      } else {
+        await waitFor(() => expect(within(panel).getByLabelText("Turn limit")).toBeTruthy());
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(within(panel).queryByText(note)).toBeNull();
+      }
+      unmount();
+    }
   });
 
   it("shows Retrying in the run state while the model backs off", async () => {

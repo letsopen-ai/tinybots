@@ -312,14 +312,11 @@ describe("Milestone 1 PR 2 real bot pages", () => {
     ).toBeTruthy();
     expect(within(panel).queryByRole("tablist", { name: "Routines by bot" })).toBeNull();
 
-    // Run limits: per-run caps, routine defaults and the usage link.
+    // Run limits: per-run caps and the usage link.
     await user.click(within(panel).getByRole("button", { name: "Run limits" }));
     expect(within(panel).getByLabelText("Turn limit")).toBeTruthy();
     expect(within(panel).getByLabelText("Per-run token cap")).toBeTruthy();
     expect(within(panel).getByLabelText("Per-run cost cap in USD")).toBeTruthy();
-    expect(
-      within(panel).getByRole("switch", { name: "Default caps for routines" }),
-    ).toBeTruthy();
     expect(within(panel).getByRole("button", { name: "Save limits" })).toBeTruthy();
     expect(within(panel).getByRole("button", { name: /Usage & budget/ })).toBeTruthy();
   });

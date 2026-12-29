@@ -314,12 +314,6 @@ export const DEFAULT_CHAT_MAX_TURNS = 50;
 /** How many chats of one bot may have a run in flight at once. */
 export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 export const MAX_QUEUED_MESSAGES_PER_SESSION = 20;
-/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
-export const DEFAULT_ROUTINE_MAX_TURNS = 20;
-/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
-export const DEFAULT_ROUTINE_RUN_TOKENS = 250_000;
-/** @deprecated Old routine default caps were removed per owner decision; kept for reference only. */
-export const DEFAULT_ROUTINE_RUN_USD = 2;
 export const LONG_CHAT_NOTIFY_MS = 30_000;
 const VIEWER_TTL_MS = 60_000;
 const WORK_WAKE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -746,13 +740,6 @@ function liveOutputChars(live: unknown): number {
   const content = message && typeof message === "object" ? own(message, "content") : null;
   if (!Array.isArray(content) || content.length === 0) return 0;
   return JSON.stringify(content).length;
-}
-
-function defaultMaxTurns(_origin: string, _bot: Pick<BotRecord, "routineCaps">): number {
-  // Old 20-turn / 250k-token / $2 default spending caps on scheduled runs were
-  // removed per owner decision. `bot.routineCaps` is kept intact for backward
-  // compatibility only; explicit manual bot limits still apply.
-  return DEFAULT_CHAT_MAX_TURNS;
 }
 
 function failureText(
@@ -3339,7 +3326,6 @@ export class BotDO extends DurableObject<Env> {
       dailyLimit: ApiUsageDailyLimit | null;
       timeZone: string;
     },
-    origin: string,
     connectionKind: ApiConnectionKind,
     workId?: string | null,
   ): RunCaps {
@@ -3361,11 +3347,9 @@ export class BotDO extends DurableObject<Env> {
         timeZone: settings.timeZone,
       };
     }
-    // Old default routine spending caps ($2 / 250k tokens / 20 turns) were
-    // removed per owner decision; `bot.routineCaps` is kept intact for backward
-    // compatibility only. Explicit manual bot limits still apply.
+    // Chats and routines share one default. Only limits the owner set apply.
     return {
-      maxTurns: bot.maxTurns ?? defaultMaxTurns(origin, bot),
+      maxTurns: bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS,
       tokenLimit: bot.runTokenLimit ?? null,
       moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
       connectionKind,
@@ -3385,7 +3369,7 @@ export class BotDO extends DurableObject<Env> {
         this.#hub().getUsageSettings(),
       ]);
       if (!bot || !settings) return null;
-      const caps = this.#buildRunCaps(bot, settings, run.origin, run.connection_kind, run.work_id);
+      const caps = this.#buildRunCaps(bot, settings, run.connection_kind, run.work_id);
       this.#runCaps.set(run.id, caps);
       return caps;
     } catch {
@@ -6354,7 +6338,7 @@ export class BotDO extends DurableObject<Env> {
           const workMaxTurns = remainingRounds + 1;
           return bot.maxTurns !== null ? Math.min(bot.maxTurns, workMaxTurns) : workMaxTurns;
         })()
-      : (bot.maxTurns ?? defaultMaxTurns(origin, bot));
+      : (bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS);
     const selectedExtensions = [
       this.#tools.extension,
       this.#registry.snapshot().extension(brokerExtensionName(runId)),
@@ -7676,7 +7660,7 @@ export class BotDO extends DurableObject<Env> {
       if (usageSettings) {
         this.#runCaps.set(
           run.id,
-          this.#buildRunCaps(bot, usageSettings, meta.origin, checked.connectionKind, meta.workId),
+          this.#buildRunCaps(bot, usageSettings, checked.connectionKind, meta.workId),
         );
       }
       const runRecord = this.#runRecord(run);
@@ -8317,8 +8301,7 @@ export class BotDO extends DurableObject<Env> {
       : (checkedCeiling ?? this.#ceilingReasons.get(runId) ?? run.limit_reason ?? null);
     const caps = await this.#ensureRunCaps(run).catch(() => null);
     const maxTurns =
-      caps?.maxTurns ??
-      defaultMaxTurns(run.origin, { routineCaps: true });
+      caps?.maxTurns ?? DEFAULT_CHAT_MAX_TURNS;
     const turnLimited =
       !stopped &&
       !ceilingReason &&
