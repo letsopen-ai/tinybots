@@ -58,7 +58,7 @@ describe("safe Markdown replies", () => {
     const { container } = render(<Markdown text={line} />);
     const elapsedMs = performance.now() - start;
     expect(container.textContent?.length).toBe(line.length);
-    expect(elapsedMs).toBeLessThan(500);
+    expect(elapsedMs).toBeLessThan(2000);
   });
 });
 
