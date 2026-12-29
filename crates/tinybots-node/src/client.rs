@@ -27,10 +27,15 @@ use crate::dedup::{
 };
 use crate::executor::{CancelToken, ExecutionOutcome, ExecutionRequest, ToolExecutor};
 use crate::file_registry::FileRegistry;
-use crate::file_relay::{FileFetchRequest, FileRelayConfig, FileRelayTransfers, HubOrigin};
+use crate::file_relay::{
+    ERR_MSG_NOT_FOUND, ERR_MSG_PAUSED, FileFetchRequest, FileRelayConfig, FileRelayTransfers,
+    HubOrigin, send_file_error,
+};
 use crate::gate::{MAX_RESULT_FRAME_BYTES, encode_result_with_cap, validate_authenticated_inbound};
 use crate::identity::{KeyStore, NodeIdentity};
 use crate::notify::ActivityNotifier;
+use crate::permissions::settings::{Settings, load_settings};
+use crate::permissions::tools::{SHARE_FILE, compute_tools_hash};
 use crate::policy::{Decision, LocalPolicy, ToolSnapshot};
 use crate::proxy::{NodeWsStream, ProxyMode, connect_outbound_ws};
 use crate::remote_update::{INSTALLING_REFUSAL, Report, UpdateLink, WorkGuard};
@@ -425,14 +430,21 @@ async fn run_node_loop(
                 return None;
             }
         };
-        let relay_cfg = FileRelayConfig::new(
+        let relay_cfg = match FileRelayConfig::try_new(
             Arc::clone(registry),
             config.settings_path.clone(),
             config.home_dir.clone(),
             Arc::clone(&audit),
             config.machine_id.clone(),
             allowed_origin,
-        );
+            &config.proxy_mode,
+        ) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("file relay disabled: {err}");
+                return None;
+            }
+        };
         Some(Arc::new(FileRelayTransfers::new(relay_cfg)))
     });
     let ctx = NodeContext {
@@ -532,6 +544,9 @@ async fn mind_calls_offline(
                 Some(ControlCmd::SetPaused(paused)) => {
                     ctx.metrics.set_paused(paused);
                     if paused {
+                        if let Some(relay) = &ctx.file_relay {
+                            relay.cancel_all();
+                        }
                         stop_in_flight_paused(ctx, cache, &nowhere, &mut calls.in_flight);
                     }
                 }
@@ -659,12 +674,32 @@ fn send_report(
     *sent = report;
 }
 
-fn build_status_frame(config: &NodeConfig, paused: bool, snapshot: &ToolSnapshot) -> Frame {
+fn build_status_frame(
+    config: &NodeConfig,
+    paused: bool,
+    snapshot: &ToolSnapshot,
+    hub_takes_file_relay: bool,
+) -> Frame {
+    if hub_takes_file_relay || !snapshot.tools.iter().any(|t| t.def.name == SHARE_FILE) {
+        return Frame::Status {
+            m: config.machine_id.clone(),
+            paused,
+            tools_hash: snapshot.tools_hash.clone(),
+            tools: snapshot.tools.clone(),
+        };
+    }
+    let tools: Vec<ToolDescriptor> = snapshot
+        .tools
+        .iter()
+        .filter(|t| t.def.name != SHARE_FILE)
+        .cloned()
+        .collect();
+    let tools_hash = compute_tools_hash(&tools);
     Frame::Status {
         m: config.machine_id.clone(),
         paused,
-        tools_hash: snapshot.tools_hash.clone(),
-        tools: snapshot.tools.clone(),
+        tools_hash,
+        tools,
     }
 }
 
@@ -749,7 +784,11 @@ async fn connect_and_authenticate(
     let _ = policy_rx.borrow_and_update();
     let snapshot = ctx.policy.snapshot();
     let paused = ctx.metrics.is_paused();
-    send_frame(&mut ws, &build_status_frame(&ctx.config, paused, &snapshot)).await?;
+    send_frame(
+        &mut ws,
+        &build_status_frame(&ctx.config, paused, &snapshot, false),
+    )
+    .await?;
 
     Ok((ws, policy_rx, paused))
 }
@@ -1115,6 +1154,7 @@ async fn run_single_session(
             &ctx.config,
             ctx.metrics.is_paused(),
             &ctx.policy.snapshot(),
+            false,
         ));
     }
     // This Hub waits for running calls when the connection drops.
@@ -1155,10 +1195,18 @@ async fn run_single_session(
                     Some(ControlCmd::SetPaused(paused)) => {
                         ctx.metrics.set_paused(paused);
                         if paused {
+                            if let Some(relay) = &ctx.file_relay {
+                                relay.cancel_all();
+                            }
                             stop_in_flight_paused(ctx, cache, &out_tx, &mut calls.in_flight);
                         }
                         let snapshot = ctx.policy.snapshot();
-                        let _ = out_tx.send(build_status_frame(&ctx.config, paused, &snapshot));
+                        let _ = out_tx.send(build_status_frame(
+                            &ctx.config,
+                            paused,
+                            &snapshot,
+                            hub_takes_file_relay,
+                        ));
                     }
                 }
             }
@@ -1206,7 +1254,17 @@ async fn run_single_session(
                                 if hub_takes_agent_usage {
                                     send_agent_usage_if_due(ctx, &out_tx, &mut agent_usage_session);
                                 }
-                                hub_takes_file_relay = file_relay.unwrap_or(false);
+                                let next_file_relay = file_relay.unwrap_or(false);
+                                if next_file_relay != hub_takes_file_relay {
+                                    hub_takes_file_relay = next_file_relay;
+                                    let snapshot = ctx.policy.snapshot();
+                                    let _ = out_tx.send(build_status_frame(
+                                        &ctx.config,
+                                        ctx.metrics.is_paused(),
+                                        &snapshot,
+                                        hub_takes_file_relay,
+                                    ));
+                                }
                             }
                             Frame::FileFetch {
                                 req_id,
@@ -1216,7 +1274,15 @@ async fn run_single_session(
                                 range,
                             } => {
                                 if hub_takes_file_relay {
-                                    if let Some(relay) = &ctx.file_relay {
+                                    if ctx.metrics.is_paused() {
+                                        send_file_error(
+                                            &out_tx,
+                                            &req_id,
+                                            tinybots_protocol::FileErrorCode::Forbidden,
+                                            ERR_MSG_PAUSED,
+                                            None,
+                                        );
+                                    } else if let Some(relay) = &ctx.file_relay {
                                         relay.spawn_fetch(
                                             FileFetchRequest {
                                                 req_id,
@@ -1228,12 +1294,13 @@ async fn run_single_session(
                                             out_tx.clone(),
                                         );
                                     } else {
-                                        let _ = out_tx.send(Frame::FileError {
-                                            req_id,
-                                            code: tinybots_protocol::FileErrorCode::NotFound,
-                                            message: "file relay is not configured on this node"
-                                                .to_string(),
-                                        });
+                                        send_file_error(
+                                            &out_tx,
+                                            &req_id,
+                                            tinybots_protocol::FileErrorCode::NotFound,
+                                            ERR_MSG_NOT_FOUND,
+                                            None,
+                                        );
                                     }
                                 }
                             }
@@ -1248,6 +1315,12 @@ async fn run_single_session(
                                 }
                             }
                             Frame::Revoked { .. } => {
+                                if let Some(relay) = &ctx.file_relay {
+                                    relay.cancel_all();
+                                }
+                                if let Some(registry) = &ctx.config.file_registry {
+                                    let _ = registry.clear();
+                                }
                                 abort_in_flight(ctx, cache, &mut calls.in_flight, "Call aborted: machine revoked");
                                 let _ = ctx.key_store.delete_private_key();
                                 if let Some(path) = &ctx.config.credentials_path {
@@ -1285,6 +1358,7 @@ async fn run_single_session(
                                     origin,
                                     deadline_ms,
                                     mcp,
+                                    hub_takes_file_relay,
                                     &mut oldest_unanswered_ping,
                                     &mut last_ping_sent_at,
                                 );
@@ -1361,11 +1435,39 @@ async fn run_single_session(
             res = policy_rx.changed(), if policy_watch_open => {
                 match res {
                     Ok(()) => {
+                        if let Some(relay) = &ctx.file_relay
+                            && relay.active_count() > 0
+                        {
+                            let settings = match &ctx.config.settings_path {
+                                Some(path) => {
+                                    let path = path.clone();
+                                    match tokio::task::spawn_blocking(move || load_settings(&path))
+                                        .await
+                                    {
+                                        Ok(state) if state.valid => state.settings,
+                                        _ => Settings::all_off(),
+                                    }
+                                }
+                                None => Settings::all_off(),
+                            };
+                            let config_dir = ctx
+                                .config
+                                .settings_path
+                                .as_deref()
+                                .and_then(|p| p.parent())
+                                .filter(|p| !p.as_os_str().is_empty());
+                            relay.cancel_denied_by_policy(
+                                &settings,
+                                ctx.config.home_dir.as_deref(),
+                                config_dir,
+                            );
+                        }
                         let snapshot = ctx.policy.snapshot();
                         let _ = out_tx.send(build_status_frame(
                             &ctx.config,
                             ctx.metrics.is_paused(),
                             &snapshot,
+                            hub_takes_file_relay,
                         ));
                     }
                     Err(_) => policy_watch_open = false,
@@ -1413,6 +1515,7 @@ fn handle_call(
     origin: Origin,
     deadline_ms: Option<u64>,
     mcp: McpToolsCallRequest,
+    hub_takes_file_relay: bool,
     oldest_unanswered_ping: &mut Option<Instant>,
     last_ping_sent_at: &mut Instant,
 ) {
@@ -1546,6 +1649,33 @@ fn handle_call(
         return;
     }
 
+    // Gate `share_file` on `hub_features.file_relay === true`.
+    if tool_name == SHARE_FILE && !hub_takes_file_relay {
+        ctx.metrics
+            .calls_rejected_local
+            .fetch_add(1, Ordering::SeqCst);
+        let reason = "File relay is not enabled on this Hub";
+        write_audit(
+            ctx,
+            &bot_display,
+            origin,
+            &id,
+            &tool_name,
+            &summary,
+            "reject",
+            ResultStatus::RejectedLocal,
+            0,
+            Some(reason),
+        );
+        let _ = out_tx.send(build_simple_result(
+            ctx,
+            &id,
+            ResultStatus::RejectedLocal,
+            Some(reason.to_string()),
+        ));
+        return;
+    }
+
     // Every call is judged by the local policy at execution time (v7 §5.2, §9.1).
     let decision = ctx.policy.evaluate(&tool_name, arguments.as_ref());
     if let Decision::Reject { reason } = decision {
@@ -1576,6 +1706,7 @@ fn handle_call(
             &ctx.config,
             ctx.metrics.is_paused(),
             &snapshot,
+            hub_takes_file_relay,
         ));
         return;
     }

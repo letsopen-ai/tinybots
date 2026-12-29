@@ -273,16 +273,21 @@ pub struct AgentUsageEntry {
     pub measured_at: u64,
 }
 
-/// Optional inclusive/open-ended byte range for `file_fetch`.
+/// Optional byte range for `file_fetch`: either `start` (with optional
+/// inclusive `end >= start`), or trailing `suffix` (`bytes=-<suffix>`) alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileRange {
-    pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<u64>,
 }
 
-/// Machine-readable error codes returned by `file_error` before opening an upload POST.
+/// Machine-readable error codes returned by `file_error` for pre-POST
+/// rejections and upload failures (including non-2xx replies and I/O errors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileErrorCode {
@@ -393,11 +398,14 @@ pub enum Frame {
     FileCancel {
         req_id: String,
     },
-    /// Node → Hub control frame signalling immediate failure before opening an upload POST.
+    /// Node → Hub control frame signalling pre-POST rejection or upload failure.
     FileError {
         req_id: String,
         code: FileErrorCode,
         message: String,
+        /// Live file size in bytes when known (populated on `range_not_satisfiable`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
     },
     Update {
         m: String,
@@ -608,13 +616,35 @@ impl Frame {
                 require_non_empty("file_id", file_id)?;
                 require_non_empty("upload_url", upload_url)?;
                 require_non_empty("token", token)?;
-                if let Some(range) = range
-                    && let Some(end) = range.end
-                    && end < range.start
-                {
-                    return Err(ProtocolError::Validation(
-                        "field 'range.end' must be >= 'range.start'".to_string(),
-                    ));
+                if let Some(range) = range {
+                    match (range.start, range.end, range.suffix) {
+                        (None, None, Some(suffix)) => {
+                            if suffix == 0 {
+                                return Err(ProtocolError::Validation(
+                                    "field 'range.suffix' must be positive".to_string(),
+                                ));
+                            }
+                        }
+                        (_, _, Some(_)) => {
+                            return Err(ProtocolError::Validation(
+                                "field 'range.suffix' is mutually exclusive with 'start'/'end'"
+                                    .to_string(),
+                            ));
+                        }
+                        (Some(start), Some(end), None) => {
+                            if end < start {
+                                return Err(ProtocolError::Validation(
+                                    "field 'range.end' must be >= 'range.start'".to_string(),
+                                ));
+                            }
+                        }
+                        (Some(_), None, None) => {}
+                        (None, _, None) => {
+                            return Err(ProtocolError::Validation(
+                                "range must specify 'start' or 'suffix'".to_string(),
+                            ));
+                        }
+                    }
                 }
             }
             Self::FileCancel { req_id } | Self::FileError { req_id, .. } => {

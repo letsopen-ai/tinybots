@@ -3,16 +3,18 @@
 //! File bytes never travel over the WebSocket. The Hub sends a tiny `file_fetch`
 //! control frame with a single-use token and an `upload_url` that must match
 //! this node's paired Hub origin. The node re-authorizes the stored local path
-//! against live `settings.toml`, opens the file, and streams bytes directly from
-//! disk over HTTPS POST (HTTP is permitted only for loopback test/dev origins).
+//! against live `settings.toml`, opens the file safely (with `O_NONBLOCK` on Unix
+//! so a replaced FIFO cannot hang a worker), re-sniffs MIME on the open handle,
+//! and streams bytes directly from disk over HTTPS POST (HTTP is permitted only
+//! for loopback test/dev origins).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{self, SeekFrom};
+use std::io::{self, Read, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::stream;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -24,18 +26,36 @@ use url::Url;
 
 use crate::audit::{AuditLog, AuditRecord};
 use crate::executor::CancelToken;
-use crate::file_registry::FileRegistry;
-use crate::permissions::folders::authorize_file_path;
+use crate::file_registry::{FileRegistry, detect_mime, metadata_mtime_ms};
+use crate::permissions::folders::{authorize_file_path, paths_equal};
 use crate::permissions::settings::{Settings, load_settings};
-use crate::proxy::is_loopback_host;
+use crate::proxy::{
+    ProxyEnvSnapshot, ProxyMode, classify_proxy_url, is_loopback_host, resolve_proxy_for_url,
+};
 
 /// Stream read buffer size (64 KiB) so large files never buffer in memory.
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Connect timeout for outbound relay POSTs (no total transfer timeout).
+pub const UPLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Idle no-progress timeout between stream chunks / awaiting response headers.
+pub const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub const HEADER_FILE_SIZE: &str = "x-file-size";
 pub const HEADER_FILE_NAME: &str = "x-file-name";
 pub const HEADER_FILE_STATUS: &str = "x-file-status";
+pub const HEADER_FILE_MTIME: &str = "x-file-mtime";
 pub const HEADER_CONTENT_RANGE: &str = "x-content-range";
+
+// Fixed safe strings for `file_error.message` (never include local paths or raw URLs).
+pub const ERR_MSG_NOT_FOUND: &str = "shared file not found";
+pub const ERR_MSG_DELETED: &str = "shared file no longer exists";
+pub const ERR_MSG_FORBIDDEN: &str = "sharing this file is not allowed on this computer";
+pub const ERR_MSG_PAUSED: &str = "tinybots is paused on this computer";
+pub const ERR_MSG_REVOKED: &str = "shared file has been revoked";
+pub const ERR_MSG_RANGE: &str = "requested byte range is out of bounds";
+pub const ERR_MSG_INVALID_URL: &str = "upload URL is not allowed";
+pub const ERR_MSG_IO: &str = "cannot read shared file";
+pub const ERR_MSG_UPLOAD_FAILED: &str = "upload failed";
 
 /// Normalized HTTP(S) origin used to pin `upload_url` to the paired Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,37 +109,42 @@ impl HubOrigin {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    fn as_url(&self) -> Result<Url, String> {
+        Url::parse(&format!("{}://{}:{}", self.scheme, self.host, self.port))
+            .map_err(|err| format!("invalid origin URL: {err}"))
+    }
 }
 
 /// Validates a `file_fetch.upload_url` against the node's paired Hub origin.
 /// Must be `https:` (or `http:` only when both the Hub origin and upload URL are
 /// loopback) with matching scheme, host and port, no userinfo, and no fragment.
 pub fn validate_upload_url(upload_url: &str, allowed_origin: &HubOrigin) -> Result<Url, String> {
-    let url = Url::parse(upload_url).map_err(|err| format!("invalid upload_url: {err}"))?;
+    let url = Url::parse(upload_url).map_err(|_| ERR_MSG_INVALID_URL.to_string())?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("upload_url must not contain credentials".to_string());
+        return Err(ERR_MSG_INVALID_URL.to_string());
     }
     if url.fragment().is_some() {
-        return Err("upload_url must not contain a fragment".to_string());
+        return Err(ERR_MSG_INVALID_URL.to_string());
     }
     let scheme = url.scheme();
     let host = url
         .host_str()
-        .ok_or_else(|| "upload_url is missing a host".to_string())?
+        .ok_or_else(|| ERR_MSG_INVALID_URL.to_string())?
         .to_ascii_lowercase();
     let port = match scheme {
         "https" => url.port().unwrap_or(443),
         "http" => {
             if !is_loopback_host(&host) {
-                return Err("upload_url must use https for non-loopback hosts".to_string());
+                return Err(ERR_MSG_INVALID_URL.to_string());
             }
             url.port().unwrap_or(80)
         }
-        other => return Err(format!("upload_url scheme '{other}' is not allowed")),
+        _ => return Err(ERR_MSG_INVALID_URL.to_string()),
     };
     if scheme != allowed_origin.scheme || host != allowed_origin.host || port != allowed_origin.port
     {
-        return Err("upload_url origin does not match paired Hub origin".to_string());
+        return Err(ERR_MSG_INVALID_URL.to_string());
     }
     Ok(url)
 }
@@ -133,7 +158,8 @@ pub struct ResolvedRange {
 }
 
 /// Computes the concrete byte window and status (`200` or `206`) for a file of
-/// `total_size` bytes. Returns `Err` when the requested range is out of bounds.
+/// `total_size` bytes. Supports full, closed, open-ended, and trailing suffix
+/// ranges. Returns `Err` when the requested range is out of bounds.
 pub fn resolve_range(total_size: u64, range: Option<FileRange>) -> Result<ResolvedRange, String> {
     let Some(range) = range else {
         return Ok(ResolvedRange {
@@ -143,26 +169,41 @@ pub fn resolve_range(total_size: u64, range: Option<FileRange>) -> Result<Resolv
             content_range: None,
         });
     };
-    if total_size == 0 || range.start >= total_size {
-        return Err(format!(
-            "requested range start {} is out of bounds for file size {}",
-            range.start, total_size
-        ));
-    }
-    let end = match range.end {
-        Some(end) if end < range.start => {
-            return Err("range.end must be >= range.start".to_string());
+    match (range.start, range.end, range.suffix) {
+        (None, None, Some(suffix)) => {
+            if suffix == 0 || total_size == 0 {
+                return Err(ERR_MSG_RANGE.to_string());
+            }
+            let length = suffix.min(total_size);
+            let start = total_size - length;
+            let end = total_size - 1;
+            Ok(ResolvedRange {
+                status: 206,
+                start,
+                length,
+                content_range: Some(format!("bytes {start}-{end}/{total_size}")),
+            })
         }
-        Some(end) => end.min(total_size - 1),
-        None => total_size - 1,
-    };
-    let length = end - range.start + 1;
-    Ok(ResolvedRange {
-        status: 206,
-        start: range.start,
-        length,
-        content_range: Some(format!("bytes {}-{end}/{total_size}", range.start)),
-    })
+        (_, _, Some(_)) => Err(ERR_MSG_RANGE.to_string()),
+        (Some(start), end, None) => {
+            if total_size == 0 || start >= total_size {
+                return Err(ERR_MSG_RANGE.to_string());
+            }
+            let end = match end {
+                Some(end) if end < start => return Err(ERR_MSG_RANGE.to_string()),
+                Some(end) => end.min(total_size - 1),
+                None => total_size - 1,
+            };
+            let length = end - start + 1;
+            Ok(ResolvedRange {
+                status: 206,
+                start,
+                length,
+                content_range: Some(format!("bytes {start}-{end}/{total_size}")),
+            })
+        }
+        (None, _, None) => Err(ERR_MSG_RANGE.to_string()),
+    }
 }
 
 /// RFC 3986 percent-encoding for ASCII-safe `X-File-Name` header values.
@@ -197,63 +238,170 @@ pub struct FileRelayConfig {
     pub audit: Arc<AuditLog>,
     pub machine_id: String,
     pub allowed_origin: HubOrigin,
+    pub stall_timeout: Duration,
     http: reqwest::Client,
 }
 
+fn build_relay_http_client(
+    allowed_origin: &HubOrigin,
+    proxy_mode: &ProxyMode,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout);
+
+    match proxy_mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Explicit(raw) => {
+            let (_kind, normalized) = classify_proxy_url(raw);
+            let proxy = reqwest::Proxy::all(&normalized)
+                .map_err(|err| format!("invalid explicit relay proxy: {}", err.without_url()))?;
+            builder = builder.proxy(proxy);
+        }
+        ProxyMode::Auto => {
+            let target_url = allowed_origin.as_url()?;
+            let snap = ProxyEnvSnapshot::from_system();
+            let resolved = resolve_proxy_for_url(&target_url, &snap);
+            if let Some(proxy_url) = resolved.proxy_url {
+                let proxy = reqwest::Proxy::all(&proxy_url)
+                    .map_err(|err| format!("invalid system relay proxy: {}", err.without_url()))?;
+                builder = builder.proxy(proxy);
+            } else {
+                builder = builder.no_proxy();
+            }
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|err| format!("failed to build relay HTTP client: {}", err.without_url()))
+}
+
 impl FileRelayConfig {
-    pub fn new(
+    /// Builds a fail-closed relay configuration honoring `proxy_mode`.
+    /// Returns `Err` if the HTTP client cannot be constructed (never falls back
+    /// to a default client that follows redirects).
+    pub fn try_new(
         registry: Arc<FileRegistry>,
         settings_path: Option<PathBuf>,
         home_dir: Option<PathBuf>,
         audit: Arc<AuditLog>,
         machine_id: impl Into<String>,
         allowed_origin: HubOrigin,
-    ) -> Self {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        proxy_mode: &ProxyMode,
+    ) -> Result<Self, String> {
+        let http = build_relay_http_client(&allowed_origin, proxy_mode, UPLOAD_CONNECT_TIMEOUT)?;
+        Ok(Self {
             registry,
             settings_path,
             home_dir,
             audit,
             machine_id: machine_id.into(),
             allowed_origin,
+            stall_timeout: UPLOAD_STALL_TIMEOUT,
             http,
-        }
+        })
+    }
+
+    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.stall_timeout = timeout;
+        self
     }
 }
 
 struct ActiveTransfer {
     seq: u64,
+    file_id: String,
+    path: Option<PathBuf>,
     cancel: CancelToken,
 }
 
+type ActiveMap = Arc<StdMutex<HashMap<String, ActiveTransfer>>>;
+
+struct TransferGuard {
+    active: ActiveMap,
+    req_id: String,
+    seq: u64,
+}
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.req_id)
+            .is_some_and(|entry| entry.seq == self.seq)
+        {
+            guard.remove(&self.req_id);
+        }
+    }
+}
+
 /// Tracks active asynchronous `file_fetch` uploads so they never block the WS
-/// loop or heartbeat and can be cancelled immediately by `file_cancel`.
+/// loop or heartbeat and can be cancelled immediately by `file_cancel`, pause,
+/// revocation, clear/unpair, or policy changes.
 pub struct FileRelayTransfers {
     config: FileRelayConfig,
     next_seq: AtomicU64,
-    active: Arc<StdMutex<HashMap<String, ActiveTransfer>>>,
+    active: ActiveMap,
     pub transfers_started: Arc<AtomicU64>,
     pub transfers_completed: Arc<AtomicU64>,
     pub transfers_cancelled: Arc<AtomicU64>,
     pub transfers_failed: Arc<AtomicU64>,
     pub bytes_uploaded: Arc<AtomicU64>,
+    _revoke_hook: Arc<dyn Fn(&str) + Send + Sync>,
+    _clear_hook: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl FileRelayTransfers {
+    /// Creates a new tracker and attaches weak revoke/clear listeners to
+    /// `config.registry` so `registry.revoke(id)` and `registry.clear()` stop
+    /// matching in-flight uploads immediately.
     pub fn new(config: FileRelayConfig) -> Self {
+        let active: ActiveMap = Arc::new(StdMutex::new(HashMap::new()));
+        let active_for_revoke = Arc::clone(&active);
+        let revoke_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |file_id: &str| {
+            let tokens: Vec<CancelToken> = {
+                let guard = active_for_revoke
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard
+                    .values()
+                    .filter(|entry| entry.file_id == file_id)
+                    .map(|entry| entry.cancel.clone())
+                    .collect()
+            };
+            for token in tokens {
+                token.cancel();
+            }
+        });
+        let active_for_clear = Arc::clone(&active);
+        let clear_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cancel_all_in(&active_for_clear);
+        });
+        config
+            .registry
+            .add_revoke_listener(Arc::downgrade(&revoke_hook));
+        config
+            .registry
+            .add_clear_listener(Arc::downgrade(&clear_hook));
+
         Self {
             config,
             next_seq: AtomicU64::new(1),
-            active: Arc::new(StdMutex::new(HashMap::new())),
+            active,
             transfers_started: Arc::new(AtomicU64::new(0)),
             transfers_completed: Arc::new(AtomicU64::new(0)),
             transfers_cancelled: Arc::new(AtomicU64::new(0)),
             transfers_failed: Arc::new(AtomicU64::new(0)),
             bytes_uploaded: Arc::new(AtomicU64::new(0)),
+            _revoke_hook: revoke_hook,
+            _clear_hook: clear_hook,
         }
     }
 
@@ -268,6 +416,7 @@ impl FileRelayTransfers {
     /// requested file without blocking the WebSocket loop.
     pub fn spawn_fetch(&self, req: FileFetchRequest, out_tx: mpsc::UnboundedSender<Frame>) {
         let req_id = req.req_id.clone();
+        let file_id = req.file_id.clone();
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let cancel = CancelToken::new();
 
@@ -280,6 +429,8 @@ impl FileRelayTransfers {
                 req_id.clone(),
                 ActiveTransfer {
                     seq,
+                    file_id,
+                    path: None,
                     cancel: cancel.clone(),
                 },
             ) {
@@ -296,15 +447,28 @@ impl FileRelayTransfers {
         let bytes_uploaded = Arc::clone(&self.bytes_uploaded);
 
         tokio::spawn(async move {
-            let outcome = run_transfer(&config, &req, &cancel, &out_tx).await;
-            {
-                let mut guard = active
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.get(&req_id).is_some_and(|entry| entry.seq == seq) {
-                    guard.remove(&req_id);
-                }
-            }
+            let _guard = TransferGuard {
+                active: Arc::clone(&active),
+                req_id: req_id.clone(),
+                seq,
+            };
+            let started = Instant::now();
+            let cancel_for_select = cancel.clone();
+            let outcome = tokio::select! {
+                () = cancel_for_select.cancelled() => TransferOutcome {
+                    kind: TransferKind::Cancelled,
+                    decision: "allow",
+                    status_label: "cancelled".to_string(),
+                    mime: None,
+                    total_size: None,
+                    bytes_sent: 0,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: Some("cancelled".to_string()),
+                },
+                res = run_transfer(&config, &req, seq, &active, &cancel, &out_tx, started) => res,
+            };
+            drop(_guard);
+
             bytes_uploaded.fetch_add(outcome.bytes_sent, Ordering::SeqCst);
             match outcome.kind {
                 TransferKind::Completed => {
@@ -321,7 +485,7 @@ impl FileRelayTransfers {
         });
     }
 
-    /// Cancels an active upload immediately. Returns `true` if a transfer existed.
+    /// Cancels an active upload by `req_id`. Returns `true` if a transfer existed.
     pub fn cancel(&self, req_id: &str) -> bool {
         let cancel = {
             let guard = self
@@ -338,19 +502,78 @@ impl FileRelayTransfers {
         }
     }
 
-    /// Cancels all active uploads (called on disconnect, revocation, or shutdown).
-    pub fn cancel_all(&self) {
+    /// Cancels all active uploads for a given `file_id`.
+    pub fn cancel_file(&self, file_id: &str) -> usize {
         let tokens: Vec<CancelToken> = {
             let guard = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.values().map(|entry| entry.cancel.clone()).collect()
+            guard
+                .values()
+                .filter(|entry| entry.file_id == file_id)
+                .map(|entry| entry.cancel.clone())
+                .collect()
         };
+        let count = tokens.len();
         for token in tokens {
             token.cancel();
         }
+        count
     }
+
+    /// Re-checks every active upload against updated `settings.toml` and cancels
+    /// any transfer whose group was turned off or whose path is now denied.
+    pub fn cancel_denied_by_policy(
+        &self,
+        settings: &Settings,
+        home_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> usize {
+        if !settings.files.enabled {
+            return cancel_all_in(&self.active);
+        }
+        let entries: Vec<(PathBuf, CancelToken)> = {
+            let guard = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .values()
+                .filter_map(|entry| entry.path.clone().map(|p| (p, entry.cancel.clone())))
+                .collect()
+        };
+        let mut cancelled = 0usize;
+        for (path, token) in entries {
+            let raw = path.to_string_lossy();
+            let allowed = authorize_file_path(settings, home_dir, config_dir, &raw, true, false)
+                .is_ok_and(|resolved| paths_equal(&resolved, &path));
+            if !allowed {
+                token.cancel();
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Cancels all active uploads (called on pause, disconnect, revocation, or shutdown).
+    pub fn cancel_all(&self) {
+        cancel_all_in(&self.active);
+    }
+}
+
+fn cancel_all_in(active: &ActiveMap) -> usize {
+    let tokens: Vec<CancelToken> = {
+        let guard = active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.values().map(|entry| entry.cancel.clone()).collect()
+    };
+    let count = tokens.len();
+    for token in tokens {
+        token.cancel();
+    }
+    count
 }
 
 enum TransferKind {
@@ -370,21 +593,23 @@ struct TransferOutcome {
     error: Option<String>,
 }
 
-fn send_file_error(
+pub(crate) fn send_file_error(
     out_tx: &mpsc::UnboundedSender<Frame>,
     req_id: &str,
     code: FileErrorCode,
-    message: impl Into<String>,
+    message: &str,
+    size: Option<u64>,
 ) {
     let _ = out_tx.send(Frame::FileError {
         req_id: req_id.to_string(),
         code,
-        message: message.into(),
+        message: message.to_string(),
+        size,
     });
 }
 
 fn write_relay_audit(config: &FileRelayConfig, req: &FileFetchRequest, outcome: &TransferOutcome) {
-    // Safe metadata summary only — never local path, never upload token, never content.
+    // Safe metadata summary only — never local path, never upload token, never URL, never content.
     let summary = json!({
         "file_id": req.file_id,
         "mime": outcome.mime,
@@ -408,14 +633,47 @@ fn write_relay_audit(config: &FileRelayConfig, req: &FileFetchRequest, outcome: 
     let _ = config.audit.append(&record);
 }
 
-fn classify_auth_error(path: &Path, reason: &str) -> FileErrorCode {
+fn classify_auth_error(path: &Path, reason: &str) -> (FileErrorCode, &'static str, &'static str) {
     if reason.starts_with("The user has forbidden") {
-        return FileErrorCode::Forbidden;
+        return (FileErrorCode::Forbidden, "forbidden", ERR_MSG_FORBIDDEN);
     }
     if reason.contains("is not accessible:") && !path.exists() {
-        return FileErrorCode::NotFound;
+        return (FileErrorCode::NotFound, "not_found", ERR_MSG_DELETED);
     }
-    FileErrorCode::Forbidden
+    (FileErrorCode::Forbidden, "forbidden", ERR_MSG_FORBIDDEN)
+}
+
+fn open_regular_file_nonblocking(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), FileErrorCode> {
+    let pre = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            FileErrorCode::NotFound
+        } else {
+            FileErrorCode::IoError
+        }
+    })?;
+    if !pre.file_type().is_file() {
+        return Err(FileErrorCode::Forbidden);
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            FileErrorCode::NotFound
+        } else {
+            FileErrorCode::IoError
+        }
+    })?;
+    let metadata = file.metadata().map_err(|_| FileErrorCode::IoError)?;
+    if !metadata.is_file() {
+        return Err(FileErrorCode::Forbidden);
+    }
+    Ok((file, metadata))
 }
 
 struct StreamState {
@@ -423,22 +681,28 @@ struct StreamState {
     remaining: u64,
     cancel: CancelToken,
     bytes_sent: Arc<AtomicU64>,
+    last_progress_ms: Arc<AtomicU64>,
+    started: Instant,
 }
 
 async fn run_transfer(
     config: &FileRelayConfig,
     req: &FileFetchRequest,
+    seq: u64,
+    active: &ActiveMap,
     cancel: &CancelToken,
     out_tx: &mpsc::UnboundedSender<Frame>,
+    started: Instant,
 ) -> TransferOutcome {
-    let started = Instant::now();
     let fail = |code: FileErrorCode,
                 decision: &'static str,
                 label: &str,
                 mime: Option<String>,
                 total_size: Option<u64>,
-                msg: String| {
-        send_file_error(out_tx, &req.req_id, code, msg.clone());
+                err_size: Option<u64>,
+                safe_msg: &'static str,
+                audit_err: String| {
+        send_file_error(out_tx, &req.req_id, code, safe_msg, err_size);
         TransferOutcome {
             kind: TransferKind::Failed,
             decision,
@@ -447,21 +711,23 @@ async fn run_transfer(
             total_size,
             bytes_sent: 0,
             duration_ms: started.elapsed().as_millis() as u64,
-            error: Some(msg),
+            error: Some(audit_err),
         }
     };
 
     // 1. Validate upload_url against the paired Hub origin BEFORE touching disk.
     let upload_url = match validate_upload_url(&req.upload_url, &config.allowed_origin) {
         Ok(url) => url,
-        Err(msg) => {
+        Err(_) => {
             return fail(
                 FileErrorCode::InvalidUrl,
                 "reject",
                 "invalid_url",
                 None,
                 None,
-                msg,
+                None,
+                ERR_MSG_INVALID_URL,
+                ERR_MSG_INVALID_URL.to_string(),
             );
         }
     };
@@ -474,7 +740,9 @@ async fn run_transfer(
             "not_found",
             None,
             None,
-            "shared file not found".to_string(),
+            None,
+            ERR_MSG_NOT_FOUND,
+            ERR_MSG_NOT_FOUND.to_string(),
         );
     };
     if record.revoked {
@@ -484,8 +752,22 @@ async fn run_transfer(
             "revoked",
             Some(record.mime),
             Some(record.size),
-            "shared file has been revoked".to_string(),
+            None,
+            ERR_MSG_REVOKED,
+            ERR_MSG_REVOKED.to_string(),
         );
+    }
+
+    // Record the local path on the active entry so live policy updates can cancel it.
+    {
+        let mut guard = active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(&req.req_id)
+            && entry.seq == seq
+        {
+            entry.path = Some(record.path.clone());
+        }
     }
 
     // 3. Reload live settings.toml and re-authorize the stored path.
@@ -506,7 +788,9 @@ async fn run_transfer(
             "forbidden",
             Some(record.mime),
             Some(record.size),
-            "Files are turned off on this computer".to_string(),
+            None,
+            ERR_MSG_FORBIDDEN,
+            "files disabled".to_string(),
         );
     }
     let config_dir = config
@@ -532,18 +816,16 @@ async fn run_transfer(
     let resolved_path = match auth_result {
         Ok(Ok(path)) => path,
         Ok(Err(reason)) => {
-            let code = classify_auth_error(&record.path, &reason);
-            let label = match code {
-                FileErrorCode::NotFound => "not_found",
-                _ => "forbidden",
-            };
+            let (code, label, safe_msg) = classify_auth_error(&record.path, &reason);
             return fail(
                 code,
                 "reject",
                 label,
                 Some(record.mime),
                 Some(record.size),
-                reason,
+                None,
+                safe_msg,
+                safe_msg.to_string(),
             );
         }
         Err(_) => {
@@ -553,98 +835,110 @@ async fn run_transfer(
                 "io_error",
                 Some(record.mime),
                 Some(record.size),
-                "authorization check failed".to_string(),
+                None,
+                ERR_MSG_IO,
+                "authorization task failed".to_string(),
             );
         }
     };
 
-    if cancel.is_cancelled() {
-        return TransferOutcome {
-            kind: TransferKind::Cancelled,
-            decision: "allow",
-            status_label: "cancelled".to_string(),
-            mime: Some(record.mime),
-            total_size: Some(record.size),
-            bytes_sent: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            error: Some("cancelled".to_string()),
-        };
+    // L4: refuse if path now resolves to a different file (e.g. swapped symlink).
+    if !paths_equal(&resolved_path, &record.path) {
+        return fail(
+            FileErrorCode::Forbidden,
+            "reject",
+            "forbidden",
+            Some(record.mime),
+            Some(record.size),
+            None,
+            ERR_MSG_FORBIDDEN,
+            "path target changed".to_string(),
+        );
     }
 
-    // 4. Open file and inspect live size on the open handle (avoids TOCTOU).
-    let mut file = match tokio::fs::File::open(&resolved_path).await {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    // 4. Open safely with O_NONBLOCK (Unix) and verify regular file on handle.
+    let open_path = resolved_path.clone();
+    let open_res = tokio::task::spawn_blocking(move || {
+        let (mut std_file, metadata) = open_regular_file_nonblocking(&open_path)?;
+        let mut header = [0u8; 32];
+        let n = std_file.read(&mut header).map_err(|_| FileErrorCode::IoError)?;
+        let mime = detect_mime(&open_path, &header[..n]).to_string();
+        Ok::<_, FileErrorCode>((std_file, metadata, mime))
+    })
+    .await;
+
+    let (std_file, metadata, mime) = match open_res {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(FileErrorCode::NotFound)) => {
             return fail(
                 FileErrorCode::NotFound,
                 "allow",
                 "not_found",
                 Some(record.mime),
                 Some(record.size),
-                "shared file no longer exists".to_string(),
+                None,
+                ERR_MSG_DELETED,
+                ERR_MSG_DELETED.to_string(),
             );
         }
-        Err(err) => {
+        Ok(Err(FileErrorCode::Forbidden)) => {
+            return fail(
+                FileErrorCode::Forbidden,
+                "reject",
+                "forbidden",
+                Some(record.mime),
+                None,
+                None,
+                ERR_MSG_FORBIDDEN,
+                ERR_MSG_FORBIDDEN.to_string(),
+            );
+        }
+        _ => {
             return fail(
                 FileErrorCode::IoError,
                 "allow",
                 "io_error",
                 Some(record.mime),
                 Some(record.size),
-                format!("cannot open file: {err}"),
+                None,
+                ERR_MSG_IO,
+                ERR_MSG_IO.to_string(),
             );
         }
     };
-    let metadata = match file.metadata().await {
-        Ok(meta) => meta,
-        Err(err) => {
-            return fail(
-                FileErrorCode::IoError,
-                "allow",
-                "io_error",
-                Some(record.mime),
-                Some(record.size),
-                format!("cannot inspect file: {err}"),
-            );
-        }
-    };
-    if !metadata.is_file() {
-        return fail(
-            FileErrorCode::Forbidden,
-            "reject",
-            "forbidden",
-            Some(record.mime),
-            None,
-            "shared path is no longer a regular file".to_string(),
-        );
-    }
-    let total_size = metadata.len();
 
-    // 5. Resolve byte range against live file size.
+    let total_size = metadata.len();
+    let mtime_ms = metadata_mtime_ms(&metadata);
+
+    // 5. Resolve byte range against live file size (report live size on 416).
     let resolved_range = match resolve_range(total_size, req.range) {
         Ok(range) => range,
-        Err(msg) => {
+        Err(_) => {
             return fail(
                 FileErrorCode::RangeNotSatisfiable,
                 "allow",
                 "range_not_satisfiable",
-                Some(record.mime),
+                Some(mime),
                 Some(total_size),
-                msg,
+                Some(total_size),
+                ERR_MSG_RANGE,
+                ERR_MSG_RANGE.to_string(),
             );
         }
     };
 
-    if resolved_range.start > 0
-        && let Err(err) = file.seek(SeekFrom::Start(resolved_range.start)).await
-    {
+    let mut file = tokio::fs::File::from_std(std_file);
+    // Always seek after sniffing the first 32 bytes.
+    if let Err(_) = file.seek(SeekFrom::Start(resolved_range.start)).await {
         return fail(
             FileErrorCode::IoError,
             "allow",
             "io_error",
-            Some(record.mime),
+            Some(mime),
             Some(total_size),
-            format!("cannot seek file: {err}"),
+            Some(total_size),
+            ERR_MSG_IO,
+            ERR_MSG_IO.to_string(),
         );
     }
 
@@ -657,18 +951,21 @@ async fn run_transfer(
                 FileErrorCode::InvalidUrl,
                 "reject",
                 "invalid_token",
-                Some(record.mime),
+                Some(mime),
                 Some(total_size),
-                "invalid relay token header value".to_string(),
+                None,
+                ERR_MSG_INVALID_URL,
+                "invalid relay token".to_string(),
             );
         }
     };
     headers.insert(AUTHORIZATION, auth_value);
-    if let Ok(v) = HeaderValue::from_str(&record.mime) {
+    if let Ok(v) = HeaderValue::from_str(&mime) {
         headers.insert(CONTENT_TYPE, v);
     }
     headers.insert(CONTENT_LENGTH, HeaderValue::from(resolved_range.length));
     headers.insert(HEADER_FILE_SIZE, HeaderValue::from(total_size));
+    headers.insert(HEADER_FILE_MTIME, HeaderValue::from(mtime_ms));
     let encoded_name = percent_encode_header_value(&record.name);
     if let Ok(v) = HeaderValue::from_str(&encoded_name) {
         headers.insert(HEADER_FILE_NAME, v);
@@ -681,11 +978,14 @@ async fn run_transfer(
     }
 
     let bytes_sent_counter = Arc::new(AtomicU64::new(0));
+    let last_progress_ms = Arc::new(AtomicU64::new(started.elapsed().as_millis() as u64));
     let state = StreamState {
         file,
         remaining: resolved_range.length,
         cancel: cancel.clone(),
         bytes_sent: Arc::clone(&bytes_sent_counter),
+        last_progress_ms: Arc::clone(&last_progress_ms),
+        started,
     };
     let body_stream = stream::unfold(state, |mut st| async move {
         if st.cancel.is_cancelled() {
@@ -709,11 +1009,19 @@ async fn run_transfer(
             res = st.file.read(&mut buf) => res,
         };
         match read_res {
-            Ok(0) => None,
+            Ok(0) => Some((
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file truncated during read",
+                )),
+                st,
+            )),
             Ok(n) => {
                 buf.truncate(n);
                 st.remaining = st.remaining.saturating_sub(n as u64);
                 st.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                st.last_progress_ms
+                    .store(st.started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 Some((Ok(buf), st))
             }
             Err(err) => Some((Err(err), st)),
@@ -721,19 +1029,48 @@ async fn run_transfer(
     });
     let body = reqwest::Body::wrap_stream(body_stream);
 
-    // 7. Stream POST with cooperative cancellation.
-    let send_fut = config.http.post(upload_url).headers(headers).body(body).send();
+    // 7. Stream POST with no-progress stall timeout (no total transfer cap).
+    let stall_timeout = config.stall_timeout;
+    let poll_every = (stall_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(2));
+    let stall_progress = Arc::clone(&last_progress_ms);
+    let stall_fut = async move {
+        loop {
+            tokio::time::sleep(poll_every).await;
+            let now_ms = started.elapsed().as_millis() as u64;
+            let last_ms = stall_progress.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) >= stall_timeout.as_millis() as u64 {
+                return;
+            }
+        }
+    };
+
+    let send_fut = config
+        .http
+        .post(upload_url)
+        .headers(headers)
+        .body(body)
+        .send();
+
     let result = tokio::select! {
-        () = cancel.cancelled() => {
+        () = stall_fut => {
+            let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
+            send_file_error(
+                out_tx,
+                &req.req_id,
+                FileErrorCode::IoError,
+                ERR_MSG_UPLOAD_FAILED,
+                Some(total_size),
+            );
+            cancel.cancel();
             return TransferOutcome {
-                kind: TransferKind::Cancelled,
+                kind: TransferKind::Failed,
                 decision: "allow",
-                status_label: "cancelled".to_string(),
-                mime: Some(record.mime),
+                status_label: "stalled".to_string(),
+                mime: Some(mime),
                 total_size: Some(total_size),
-                bytes_sent: bytes_sent_counter.load(Ordering::Relaxed),
+                bytes_sent,
                 duration_ms: started.elapsed().as_millis() as u64,
-                error: Some("cancelled by Hub".to_string()),
+                error: Some("relay upload stalled".to_string()),
             };
         }
         res = send_fut => res,
@@ -746,7 +1083,7 @@ async fn run_transfer(
             kind: TransferKind::Completed,
             decision: "allow",
             status_label: format!("ok_{}", resolved_range.status),
-            mime: Some(record.mime),
+            mime: Some(mime),
             total_size: Some(total_size),
             bytes_sent,
             duration_ms,
@@ -754,11 +1091,18 @@ async fn run_transfer(
         },
         Ok(resp) => {
             let status = resp.status().as_u16();
+            send_file_error(
+                out_tx,
+                &req.req_id,
+                FileErrorCode::IoError,
+                ERR_MSG_UPLOAD_FAILED,
+                Some(total_size),
+            );
             TransferOutcome {
                 kind: TransferKind::Failed,
                 decision: "allow",
                 status_label: format!("http_{status}"),
-                mime: Some(record.mime),
+                mime: Some(mime),
                 total_size: Some(total_size),
                 bytes_sent,
                 duration_ms,
@@ -766,28 +1110,22 @@ async fn run_transfer(
             }
         }
         Err(err) => {
-            if cancel.is_cancelled() {
-                TransferOutcome {
-                    kind: TransferKind::Cancelled,
-                    decision: "allow",
-                    status_label: "cancelled".to_string(),
-                    mime: Some(record.mime),
-                    total_size: Some(total_size),
-                    bytes_sent,
-                    duration_ms,
-                    error: Some("cancelled by Hub".to_string()),
-                }
-            } else {
-                TransferOutcome {
-                    kind: TransferKind::Failed,
-                    decision: "allow",
-                    status_label: "upload_error".to_string(),
-                    mime: Some(record.mime),
-                    total_size: Some(total_size),
-                    bytes_sent,
-                    duration_ms,
-                    error: Some(err.to_string()),
-                }
+            send_file_error(
+                out_tx,
+                &req.req_id,
+                FileErrorCode::IoError,
+                ERR_MSG_UPLOAD_FAILED,
+                Some(total_size),
+            );
+            TransferOutcome {
+                kind: TransferKind::Failed,
+                decision: "allow",
+                status_label: "upload_error".to_string(),
+                mime: Some(mime),
+                total_size: Some(total_size),
+                bytes_sent,
+                duration_ms,
+                error: Some(err.without_url().to_string()),
             }
         }
     }
@@ -819,7 +1157,6 @@ mod tests {
             )
             .is_ok()
         );
-        // Reject wrong host, scheme downgrade, port mismatch, userinfo, fragment.
         assert!(validate_upload_url("https://evil.example/upload", &https_hub).is_err());
         assert!(validate_upload_url("http://hub.tinybots.app/upload", &https_hub).is_err());
         assert!(validate_upload_url("https://hub.tinybots.app:8443/upload", &https_hub).is_err());
@@ -827,11 +1164,9 @@ mod tests {
         assert!(validate_upload_url("https://hub.tinybots.app/upload#frag", &https_hub).is_err());
         assert!(validate_upload_url("file:///etc/passwd", &https_hub).is_err());
 
-        // Remote plaintext ws:// / http:// hub origins are refused.
         assert!(HubOrigin::from_hub_or_ws_url("ws://remote.example.com/ws").is_err());
         assert!(HubOrigin::from_hub_or_ws_url("http://remote.example.com").is_err());
 
-        // Loopback http:// allowed only when matching loopback hub origin.
         let local_hub = HubOrigin::from_hub_or_ws_url("ws://127.0.0.1:8787/ws").expect("local");
         assert!(validate_upload_url("http://127.0.0.1:8787/upload/1", &local_hub).is_ok());
         assert!(validate_upload_url("http://127.0.0.1:9999/upload/1", &local_hub).is_err());
@@ -839,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_range_handles_full_open_closed_clamped_and_oob() {
+    fn resolve_range_handles_full_open_closed_clamped_suffix_and_oob() {
         assert_eq!(
             resolve_range(100, None).expect("full"),
             ResolvedRange {
@@ -859,7 +1194,15 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_range(100, Some(FileRange { start: 10, end: Some(19) })).expect("closed"),
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: Some(10),
+                    end: Some(19),
+                    suffix: None
+                })
+            )
+            .expect("closed"),
             ResolvedRange {
                 status: 206,
                 start: 10,
@@ -868,7 +1211,15 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_range(100, Some(FileRange { start: 80, end: None })).expect("open"),
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: Some(80),
+                    end: None,
+                    suffix: None
+                })
+            )
+            .expect("open"),
             ResolvedRange {
                 status: 206,
                 start: 80,
@@ -876,9 +1227,16 @@ mod tests {
                 content_range: Some("bytes 80-99/100".to_string()),
             }
         );
-        // Clamp end past EOF per RFC 9110.
         assert_eq!(
-            resolve_range(100, Some(FileRange { start: 90, end: Some(500) })).expect("clamped"),
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: Some(90),
+                    end: Some(500),
+                    suffix: None
+                })
+            )
+            .expect("clamped"),
             ResolvedRange {
                 status: 206,
                 start: 90,
@@ -886,9 +1244,74 @@ mod tests {
                 content_range: Some("bytes 90-99/100".to_string()),
             }
         );
-        assert!(resolve_range(100, Some(FileRange { start: 100, end: None })).is_err());
-        assert!(resolve_range(0, Some(FileRange { start: 0, end: Some(0) })).is_err());
-        assert!(resolve_range(100, Some(FileRange { start: 50, end: Some(40) })).is_err());
+        assert_eq!(
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: None,
+                    end: None,
+                    suffix: Some(25)
+                })
+            )
+            .expect("suffix"),
+            ResolvedRange {
+                status: 206,
+                start: 75,
+                length: 25,
+                content_range: Some("bytes 75-99/100".to_string()),
+            }
+        );
+        // Suffix larger than file clamps to full file.
+        assert_eq!(
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: None,
+                    end: None,
+                    suffix: Some(500)
+                })
+            )
+            .expect("suffix clamped"),
+            ResolvedRange {
+                status: 206,
+                start: 0,
+                length: 100,
+                content_range: Some("bytes 0-99/100".to_string()),
+            }
+        );
+        assert!(
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: Some(100),
+                    end: None,
+                    suffix: None
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_range(
+                0,
+                Some(FileRange {
+                    start: None,
+                    end: None,
+                    suffix: Some(10)
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_range(
+                100,
+                Some(FileRange {
+                    start: Some(50),
+                    end: Some(40),
+                    suffix: None
+                })
+            )
+            .is_err()
+        );
     }
 
     #[test]

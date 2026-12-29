@@ -17,10 +17,14 @@ use tinybots_node::clock::ManualClock;
 use tinybots_node::executor::{ExecutionRequest, ToolExecutor};
 use tinybots_node::executors::LocalExecutor;
 use tinybots_node::file_registry::{FileRegistry, SharedFileMeta};
+use tinybots_node::file_relay::{
+    ERR_MSG_UPLOAD_FAILED, FileFetchRequest, FileRelayConfig, FileRelayTransfers, HubOrigin,
+};
 use tinybots_node::identity::{FileKeyStore, NodeIdentity};
 use tinybots_node::notify::{ActivityNotifier, NoopNotifier};
 use tinybots_node::permissions::{EngineOptions, PermissionEngine};
 use tinybots_node::policy::{Decision, LocalPolicy};
+use tinybots_node::proxy::ProxyMode;
 use tinybots_protocol::{
     FileErrorCode, FileRange, Frame, JsonRpcId, McpToolsCallParams, McpToolsCallRequest,
     NODE_CAP_FILE_RELAY, NODE_CAPS_HEADER, Origin, Platform, ResultStatus, ToolKind,
@@ -372,6 +376,23 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                 else {
                     return;
                 };
+                if path.starts_with("/upload/error500") {
+                    let content_len = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while body.len() < content_len {
+                        let mut chunk = [0u8; 16384];
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return;
+                }
                 if path.starts_with("/upload/slow") {
                     let _ = slow_started.send(());
                     // Wait until cancelled or peer closes instead of replying quickly.
@@ -492,8 +513,17 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     )
     .await;
     assert!(matches!(recv_ws(&mut ws).await, Frame::Auth { .. }));
-    let status = recv_ws(&mut ws).await;
-    assert!(matches!(status, Frame::Status { .. }));
+    // M4: Initial status BEFORE hub_features.file_relay must NOT advertise share_file.
+    let initial_status = recv_ws(&mut ws).await;
+    match initial_status {
+        Frame::Status { ref tools, .. } => {
+            assert!(
+                !tools.iter().any(|t| t.def.name == "share_file"),
+                "share_file must be hidden until hub_features.file_relay is true"
+            );
+        }
+        other => panic!("expected status, got {other:?}"),
+    }
     send_ws(
         &mut ws,
         &Frame::HubFeatures {
@@ -504,6 +534,17 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         },
     )
     .await;
+    // M4: Receiving hub_features.file_relay=true pushes fresh status WITH share_file.
+    let relay_status = recv_ws(&mut ws).await;
+    match relay_status {
+        Frame::Status { ref tools, .. } => {
+            assert!(
+                tools.iter().any(|t| t.def.name == "share_file"),
+                "share_file must be advertised after hub_features.file_relay is true"
+            );
+        }
+        other => panic!("expected updated status, got {other:?}"),
+    }
 
     // 1. Register files via share_file tool.
     send_ws(
@@ -569,6 +610,10 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     assert_eq!(full.headers.get("x-file-size").map(String::as_str), Some(payload.len().to_string().as_str()));
     assert_eq!(full.headers.get("x-file-name").map(String::as_str), Some("podcast%20episode.mp3"));
     assert_eq!(full.headers.get("x-file-status").map(String::as_str), Some("200"));
+    assert!(
+        full.headers.get("x-file-mtime").and_then(|v| v.parse::<u64>().ok()).is_some(),
+        "expected numeric X-File-Mtime header"
+    );
     assert!(!full.headers.contains_key("x-content-range"));
     assert_eq!(full.body, payload);
 
@@ -581,8 +626,9 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
             upload_url: format!("{hub_url}/upload/req_range"),
             token: "tok_r1".to_string(),
             range: Some(FileRange {
-                start: 100,
+                start: Some(100),
                 end: Some(5000),
+                suffix: None,
             }),
         },
     )
@@ -608,8 +654,9 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
             upload_url: format!("{hub_url}/upload/req_open"),
             token: "tok_r2".to_string(),
             range: Some(FileRange {
-                start: 200_000,
+                start: Some(200_000),
                 end: None,
+                suffix: None,
             }),
         },
     )
@@ -626,7 +673,34 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     );
     assert_eq!(open.body, payload[200_000..]);
 
-    // 5. Out-of-bounds Range -> file_error(range_not_satisfiable).
+    // 4b. Suffix Range fetch (M1: bytes=-500).
+    send_ws(
+        &mut ws,
+        &Frame::FileFetch {
+            req_id: "req_suffix".to_string(),
+            file_id: meta.file_id.clone(),
+            upload_url: format!("{hub_url}/upload/req_suffix"),
+            token: "tok_suf".to_string(),
+            range: Some(FileRange {
+                start: None,
+                end: None,
+                suffix: Some(500),
+            }),
+        },
+    )
+    .await;
+    let suf = tokio::time::timeout(Duration::from_secs(5), upload_rx.recv())
+        .await
+        .expect("suffix upload timeout")
+        .expect("suffix upload");
+    assert_eq!(suf.headers.get("x-file-status").map(String::as_str), Some("206"));
+    assert_eq!(
+        suf.headers.get("x-content-range").map(String::as_str),
+        Some(format!("bytes {}-{}/{}", payload.len() - 500, payload.len() - 1, payload.len()).as_str())
+    );
+    assert_eq!(suf.body, payload[payload.len() - 500..]);
+
+    // 5. Out-of-bounds Range -> file_error(range_not_satisfiable) WITH live size (M1).
     send_ws(
         &mut ws,
         &Frame::FileFetch {
@@ -635,15 +709,35 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
             upload_url: format!("{hub_url}/upload/req_oob"),
             token: "tok_oob".to_string(),
             range: Some(FileRange {
-                start: payload.len() as u64,
+                start: Some(payload.len() as u64),
                 end: None,
+                suffix: None,
             }),
         },
     )
     .await;
     assert!(matches!(
         recv_ws(&mut ws).await,
-        Frame::FileError { ref req_id, code: FileErrorCode::RangeNotSatisfiable, .. } if req_id == "req_oob"
+        Frame::FileError { ref req_id, code: FileErrorCode::RangeNotSatisfiable, size: Some(sz), .. }
+            if req_id == "req_oob" && sz == payload.len() as u64
+    ));
+
+    // 5b. H3: Non-2xx upload reply -> file_error(io_error, "upload failed").
+    send_ws(
+        &mut ws,
+        &Frame::FileFetch {
+            req_id: "req_500".to_string(),
+            file_id: meta.file_id.clone(),
+            upload_url: format!("{hub_url}/upload/error500"),
+            token: "tok_500".to_string(),
+            range: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_ws(&mut ws).await,
+        Frame::FileError { ref req_id, code: FileErrorCode::IoError, ref message, size: Some(sz) }
+            if req_id == "req_500" && message == ERR_MSG_UPLOAD_FAILED && sz == payload.len() as u64
     ));
 
     // 6. Wrong origin upload_url -> file_error(invalid_url), never connects.
@@ -693,12 +787,15 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         },
     )
     .await;
+    let deleted_err = recv_ws(&mut ws).await;
+    let deleted_json = deleted_err.to_json_string().unwrap();
+    assert!(!deleted_json.contains(&media_dir.to_string_lossy().to_string()), "H1 path leak: {deleted_json}");
     assert!(matches!(
-        recv_ws(&mut ws).await,
+        deleted_err,
         Frame::FileError { ref req_id, code: FileErrorCode::NotFound, .. } if req_id == "req_deleted"
     ));
 
-    // 9. Live deny-list update blocks subsequent file_fetch -> file_error(forbidden).
+    // 9. Live deny-list update blocks subsequent file_fetch -> file_error(forbidden) with NO path leak (H1).
     write_settings(&settings_path, true, &[media_dir.clone()]);
     send_ws(
         &mut ws,
@@ -711,8 +808,15 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         },
     )
     .await;
+    let denied_err = recv_ws(&mut ws).await;
+    let denied_json = denied_err.to_json_string().unwrap();
+    assert!(
+        !denied_json.contains(&media_dir.to_string_lossy().to_string())
+            && !denied_json.contains(&file_path.to_string_lossy().to_string()),
+        "H1: file_error must never leak local path: {denied_json}"
+    );
     assert!(matches!(
-        recv_ws(&mut ws).await,
+        denied_err,
         Frame::FileError { ref req_id, code: FileErrorCode::Forbidden, .. } if req_id == "req_denied"
     ));
     write_settings(&settings_path, true, &[]);
@@ -758,7 +862,6 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         },
     )
     .await;
-    // WS stays responsive while/after cancelling.
     send_ws(&mut ws, &Frame::Ping { ts: Some(42) }).await;
     assert!(matches!(recv_ws(&mut ws).await, Frame::Pong { ts: Some(42) }));
 
@@ -770,13 +873,54 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         "mid-stream cancel must abort outbound upload before completion"
     );
 
+    // 12. H2: Pausing mid-stream cancels active upload, and new fetches while paused fail with forbidden.
+    slow_aborted.store(false, Ordering::SeqCst);
+    send_ws(
+        &mut ws,
+        &Frame::FileFetch {
+            req_id: "req_slow_pause".to_string(),
+            file_id: big_meta.file_id.clone(),
+            upload_url: format!("{hub_url}/upload/slow_pause"),
+            token: "tok_slow_pause".to_string(),
+            range: None,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), slow_started_rx.recv())
+        .await
+        .expect("slow pause upload started timeout")
+        .expect("slow pause upload started");
+    handle.set_paused(true);
+    let pause_status = recv_ws(&mut ws).await;
+    assert!(matches!(pause_status, Frame::Status { paused: true, .. }));
+    tokio::time::timeout(Duration::from_secs(5), slow_release.notified())
+        .await
+        .expect("pause must abort active upload promptly");
+    assert!(slow_aborted.load(Ordering::SeqCst), "H2: pause must abort active upload");
+
+    send_ws(
+        &mut ws,
+        &Frame::FileFetch {
+            req_id: "req_while_paused".to_string(),
+            file_id: big_meta.file_id.clone(),
+            upload_url: format!("{hub_url}/upload/while_paused"),
+            token: "tok_paused".to_string(),
+            range: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_ws(&mut ws).await,
+        Frame::FileError { ref req_id, code: FileErrorCode::Forbidden, .. } if req_id == "req_while_paused"
+    ));
+
     // Ensure no stray unexpected uploads were sent for error cases.
     assert!(upload_rx.try_recv().is_err(), "no unexpected uploads");
 
     handle.shutdown().await;
     server_task.abort();
 
-    // Verify audit.jsonl records safe file_relay metadata and NEVER leaks token or full path.
+    // H1 & L2: Verify ENTIRE audit.jsonl line for file_relay NEVER leaks local path or token.
     let audit_text = fs::read_to_string(&audit_path).expect("read audit.jsonl");
     assert!(audit_text.contains("\"tool\":\"file_relay\""));
     assert!(audit_text.contains(&meta.file_id));
@@ -784,11 +928,280 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     for line in audit_text.lines() {
         let rec: Value = serde_json::from_str(line).expect("audit json");
         if rec.get("tool") == Some(&Value::String("file_relay".to_string())) {
-            let summary = rec["argument_summary"].as_str().unwrap_or("");
             assert!(
-                !summary.contains(&file_path.to_string_lossy().to_string()),
-                "file_relay audit summary must never leak local path: {summary}"
+                !line.contains(&media_dir.to_string_lossy().to_string())
+                    && !line.contains(&file_path.to_string_lossy().to_string())
+                    && !line.contains(&temp_file.to_string_lossy().to_string()),
+                "H1: entire file_relay audit line must never leak local path: {line}"
             );
         }
     }
+}
+
+#[tokio::test]
+async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let home_dir = temp.path().join("home");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    let settings_path = config_dir.join("settings.toml");
+    write_settings(&settings_path, true, &[]);
+
+    let file_path = home_dir.join("sample.bin");
+    fs::write(&file_path, vec![0x42u8; 4096]).unwrap();
+    let canonical_file_path = fs::canonicalize(&file_path).expect("canonical");
+
+    let registry = Arc::new(FileRegistry::in_dir(&config_dir));
+    let meta = registry
+        .register(
+            canonical_file_path,
+            "sample.bin".to_string(),
+            "application/octet-stream".to_string(),
+            4096,
+            1000,
+        )
+        .expect("register");
+
+    let audit_path = config_dir.join("audit.jsonl");
+    let audit = Arc::new(AuditLog::new(
+        &audit_path,
+        Arc::new(ManualClock::new(1_700_000_000_000)),
+    ));
+
+    // H3: Connection refused emits file_error(io_error, "upload failed") and does not leak URL.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = dead_listener.local_addr().expect("addr").port();
+    drop(dead_listener);
+    let dead_origin = HubOrigin::from_hub_or_ws_url(&format!("http://127.0.0.1:{dead_port}"))
+        .expect("origin");
+    let cfg = FileRelayConfig::try_new(
+        Arc::clone(&registry),
+        Some(settings_path.clone()),
+        Some(home_dir.clone()),
+        Arc::clone(&audit),
+        "m_test",
+        dead_origin,
+        &ProxyMode::Direct,
+    )
+    .expect("cfg")
+    .with_stall_timeout(Duration::from_millis(200));
+    let transfers = FileRelayTransfers::new(cfg);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    transfers.spawn_fetch(
+        FileFetchRequest {
+            req_id: "req_refused".to_string(),
+            file_id: meta.file_id.clone(),
+            upload_url: format!("http://127.0.0.1:{dead_port}/upload/secret?q=xyz"),
+            token: "tok_refused".to_string(),
+            range: None,
+        },
+        tx,
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("refused timeout")
+        .expect("refused frame");
+    assert!(
+        matches!(
+            frame,
+            Frame::FileError { ref req_id, code: FileErrorCode::IoError, ref message, .. }
+                if req_id == "req_refused" && message == ERR_MSG_UPLOAD_FAILED
+        ),
+        "unexpected frame: {frame:?}"
+    );
+    let audit_text = fs::read_to_string(&audit_path).expect("audit");
+    assert!(!audit_text.contains("q=xyz"), "L2: audit must not leak URL query string");
+    assert_eq!(transfers.active_count(), 0);
+
+    // M3: No-progress stall timeout when server accepts TCP and never replies.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let stall_port = stall_listener.local_addr().expect("addr").port();
+    let stall_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = stall_listener.accept().await {
+            // Read request headers then hold socket open without responding.
+            let _ = read_http_head(&mut stream).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    let stall_origin = HubOrigin::from_hub_or_ws_url(&format!("http://127.0.0.1:{stall_port}"))
+        .expect("origin");
+    let stall_cfg = FileRelayConfig::try_new(
+        Arc::clone(&registry),
+        Some(settings_path.clone()),
+        Some(home_dir.clone()),
+        Arc::clone(&audit),
+        "m_test",
+        stall_origin,
+        &ProxyMode::Direct,
+    )
+    .expect("cfg")
+    .with_stall_timeout(Duration::from_millis(150));
+    let stall_transfers = FileRelayTransfers::new(stall_cfg);
+    let (stx, mut srx) = mpsc::unbounded_channel();
+    stall_transfers.spawn_fetch(
+        FileFetchRequest {
+            req_id: "req_stall".to_string(),
+            file_id: meta.file_id.clone(),
+            upload_url: format!("http://127.0.0.1:{stall_port}/upload/stall"),
+            token: "tok_stall".to_string(),
+            range: None,
+        },
+        stx,
+    );
+    let stall_frame = tokio::time::timeout(Duration::from_secs(5), srx.recv())
+        .await
+        .expect("stall timeout")
+        .expect("stall frame");
+    assert!(matches!(
+        stall_frame,
+        Frame::FileError { ref req_id, code: FileErrorCode::IoError, ref message, .. }
+            if req_id == "req_stall" && message == ERR_MSG_UPLOAD_FAILED
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(stall_transfers.active_count(), 0);
+    stall_task.abort();
+
+    // L4: Replacing shared path with a symlink to a different allowed file is refused.
+    #[cfg(unix)]
+    {
+        let other_file = home_dir.join("other.bin");
+        fs::write(&other_file, b"different").unwrap();
+        let swap_path = home_dir.join("swap.bin");
+        fs::write(&swap_path, b"original").unwrap();
+        let canonical_swap_path = fs::canonicalize(&swap_path).expect("canonical swap");
+        let swap_meta = registry
+            .register(
+                canonical_swap_path,
+                "swap.bin".to_string(),
+                "application/octet-stream".to_string(),
+                8,
+                1000,
+            )
+            .expect("register swap");
+        fs::remove_file(&swap_path).unwrap();
+        std::os::unix::fs::symlink(&other_file, &swap_path).unwrap();
+
+        let (swtx, mut swrx) = mpsc::unbounded_channel();
+        transfers.spawn_fetch(
+            FileFetchRequest {
+                req_id: "req_swap".to_string(),
+                file_id: swap_meta.file_id,
+                upload_url: format!("http://127.0.0.1:{dead_port}/upload/swap"),
+                token: "tok_swap".to_string(),
+                range: None,
+            },
+            swtx,
+        );
+        let sw_frame = tokio::time::timeout(Duration::from_secs(5), swrx.recv())
+            .await
+            .expect("swap timeout")
+            .expect("swap frame");
+        assert!(matches!(
+            sw_frame,
+            Frame::FileError { ref req_id, code: FileErrorCode::Forbidden, .. }
+                if req_id == "req_swap"
+        ));
+    }
+
+    // M2: Opening a FIFO does not hang (O_NONBLOCK returns Forbidden immediately).
+    #[cfg(unix)]
+    {
+        let fifo_path = home_dir.join("pipe.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let canonical_fifo_path = fs::canonicalize(&fifo_path).expect("canonical fifo");
+        let fifo_meta = registry
+            .register(
+                canonical_fifo_path,
+                "pipe.fifo".to_string(),
+                "application/octet-stream".to_string(),
+                0,
+                1000,
+            )
+            .expect("register fifo");
+        let (ftx, mut frx) = mpsc::unbounded_channel();
+        transfers.spawn_fetch(
+            FileFetchRequest {
+                req_id: "req_fifo".to_string(),
+                file_id: fifo_meta.file_id,
+                upload_url: format!("http://127.0.0.1:{dead_port}/upload/fifo"),
+                token: "tok_fifo".to_string(),
+                range: None,
+            },
+            ftx,
+        );
+        let fifo_frame = tokio::time::timeout(Duration::from_secs(2), frx.recv())
+            .await
+            .expect("FIFO must not hang")
+            .expect("fifo frame");
+        assert!(matches!(
+            fifo_frame,
+            Frame::FileError { ref req_id, code: FileErrorCode::Forbidden, .. }
+                if req_id == "req_fifo"
+        ));
+    }
+
+    // M5: registry.revoke(file_id) automatically cancels active transfer for that file_id.
+    let revoke_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let revoke_port = revoke_listener.local_addr().expect("addr").port();
+    let (rev_started_tx, mut rev_started_rx) = mpsc::unbounded_channel::<()>();
+    let rev_aborted = Arc::new(AtomicBool::new(false));
+    let rev_aborted_srv = Arc::clone(&rev_aborted);
+    let rev_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = revoke_listener.accept().await {
+            let _ = read_http_head(&mut stream).await;
+            let _ = rev_started_tx.send(());
+            let mut buf = [0u8; 4096];
+            let res = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            rev_aborted_srv.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            if res.is_err() {
+                rev_aborted_srv.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    let rev_origin = HubOrigin::from_hub_or_ws_url(&format!("http://127.0.0.1:{revoke_port}"))
+        .expect("origin");
+    let rev_cfg = FileRelayConfig::try_new(
+        Arc::clone(&registry),
+        Some(settings_path),
+        Some(home_dir),
+        audit,
+        "m_test",
+        rev_origin,
+        &ProxyMode::Direct,
+    )
+    .expect("cfg");
+    let rev_transfers = FileRelayTransfers::new(rev_cfg);
+    let (rtx, _rrx) = mpsc::unbounded_channel();
+    rev_transfers.spawn_fetch(
+        FileFetchRequest {
+            req_id: "req_rev_live".to_string(),
+            file_id: meta.file_id.clone(),
+            upload_url: format!("http://127.0.0.1:{revoke_port}/upload/rev"),
+            token: "tok_rev_live".to_string(),
+            range: None,
+        },
+        rtx,
+    );
+    tokio::time::timeout(Duration::from_secs(5), rev_started_rx.recv())
+        .await
+        .expect("rev started");
+    assert_eq!(rev_transfers.active_count(), 1);
+    registry.revoke(&meta.file_id).expect("revoke live");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rev_transfers.active_count(), 0);
+    assert!(rev_aborted.load(Ordering::SeqCst));
+    rev_task.abort();
 }

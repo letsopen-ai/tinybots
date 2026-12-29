@@ -394,5 +394,6 @@ export interface SharedFileMetadata {
   size: number;
   mtime_ms: number;
   kind: SharedFileKind;
+  /** Optional media duration in ms (reserved; not yet emitted by the node). */
   duration_ms?: number;
 }

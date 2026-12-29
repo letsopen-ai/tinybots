@@ -14,7 +14,7 @@ tinybots is licensed under the MIT License. The Linux desktop package embeds the
 
 Generated from the lockfiles, installed package metadata and the committed license text store by `node scripts/notices.mjs`. Do not edit by hand.
 Target: `x86_64-unknown-linux-gnu`.
-Cargo.lock SHA-256: `8270850e2b1cdb38192c7c8148a4e014f347dbfba932466452bed95a4edecd1e`.
+Cargo.lock SHA-256: `ba6b35fad7a52d8b1b609aed84cbadc804d7a8201cc925d3f1d9c00740da11ef`.
 It lists the Rust crates reachable from `tinybots-node` for this target in `Cargo.lock`, excluding dev-only and packaging build tools. License identifiers come from `cargo metadata --offline --filter-platform`; license texts come from the installed crate sources or, where the crate ships none, from `third-party-licenses/cargo/`.
 
 - `adler2 2.0.1` — `0BSD OR MIT OR Apache-2.0`

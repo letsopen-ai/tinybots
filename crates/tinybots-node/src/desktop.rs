@@ -723,6 +723,9 @@ impl DesktopApp {
         let key_guard = self.key_ops.lock().await;
         self.shutdown_node().await;
         self.screen_host.shutdown().await;
+        if let Err(err) = self.file_registry.clear() {
+            eprintln!("could not clear shared_files registry on unpair: {err}");
+        }
         let credentials_result = match fs::remove_file(&self.paths.credentials_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),

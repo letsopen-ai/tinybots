@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore;
@@ -118,10 +118,15 @@ impl Default for PersistedRegistry {
     }
 }
 
+type RevokeListener = dyn Fn(&str) + Send + Sync;
+type ClearListener = dyn Fn() + Send + Sync;
+
 /// Thread-safe, atomically persisted registry of shared files.
 pub struct FileRegistry {
     storage_path: Option<PathBuf>,
     state: Mutex<PersistedRegistry>,
+    revoke_listeners: Mutex<Vec<Weak<RevokeListener>>>,
+    clear_listeners: Mutex<Vec<Weak<ClearListener>>>,
 }
 
 impl std::fmt::Debug for FileRegistry {
@@ -134,16 +139,27 @@ impl std::fmt::Debug for FileRegistry {
 
 impl FileRegistry {
     /// Opens or initializes the registry at `storage_path`.
-    /// Missing files start empty; unreadable/corrupt JSON starts empty with a
-    /// warning on stderr so node startup is never blocked.
+    /// Missing files start empty; unreadable/corrupt JSON or an unsupported
+    /// schema version is renamed aside to `<path>.corrupt-<ts>` before starting
+    /// empty so node startup is never blocked and forensic state is preserved.
     pub fn load(storage_path: impl Into<PathBuf>) -> Self {
         let storage_path = storage_path.into();
         let state = match fs::read(&storage_path) {
             Ok(bytes) => match serde_json::from_slice::<PersistedRegistry>(&bytes) {
-                Ok(parsed) => parsed,
-                Err(err) => {
+                Ok(parsed) if parsed.version == REGISTRY_SCHEMA_VERSION => parsed,
+                Ok(parsed) => {
+                    quarantine_corrupt_registry(&storage_path);
                     eprintln!(
-                        "shared_files registry at {} is unreadable ({err}); starting empty",
+                        "shared_files registry at {} has unsupported schema version {}; moved aside and starting empty",
+                        storage_path.display(),
+                        parsed.version
+                    );
+                    PersistedRegistry::default()
+                }
+                Err(err) => {
+                    quarantine_corrupt_registry(&storage_path);
+                    eprintln!(
+                        "shared_files registry at {} is unreadable ({err}); moved aside and starting empty",
                         storage_path.display()
                     );
                     PersistedRegistry::default()
@@ -161,6 +177,8 @@ impl FileRegistry {
         Self {
             storage_path: Some(storage_path),
             state: Mutex::new(state),
+            revoke_listeners: Mutex::new(Vec::new()),
+            clear_listeners: Mutex::new(Vec::new()),
         }
     }
 
@@ -174,7 +192,29 @@ impl FileRegistry {
         Self {
             storage_path: None,
             state: Mutex::new(PersistedRegistry::default()),
+            revoke_listeners: Mutex::new(Vec::new()),
+            clear_listeners: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Registers a weak callback invoked whenever a `file_id` is revoked.
+    pub fn add_revoke_listener(&self, listener: Weak<RevokeListener>) {
+        let mut listeners = self
+            .revoke_listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        listeners.retain(|l| l.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    /// Registers a weak callback invoked whenever the registry is cleared.
+    pub fn add_clear_listener(&self, listener: Weak<ClearListener>) {
+        let mut listeners = self
+            .clear_listeners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        listeners.retain(|l| l.strong_count() > 0);
+        listeners.push(listener);
     }
 
     pub fn storage_path(&self) -> Option<&Path> {
@@ -182,7 +222,7 @@ impl FileRegistry {
     }
 
     /// Registers a canonical local regular file under a fresh opaque `file_id`
-    /// and persists the updated registry atomically.
+    /// and persists the updated registry atomically before committing in memory.
     pub fn register(
         &self,
         canonical_path: PathBuf,
@@ -216,8 +256,11 @@ impl FileRegistry {
             revoked: false,
         };
         let meta = SharedFileMeta::from(&record);
-        guard.files.insert(file_id, record);
-        self.save_locked(&guard)?;
+        guard.files.insert(file_id.clone(), record);
+        if let Err(err) = self.save_locked(&guard) {
+            guard.files.remove(&file_id);
+            return Err(err);
+        }
         Ok(meta)
     }
 
@@ -229,19 +272,45 @@ impl FileRegistry {
         guard.files.get(file_id).cloned()
     }
 
-    /// Marks `file_id` revoked and persists. Returns `Ok(true)` if the entry
-    /// existed and transitioned or was already present, `Ok(false)` if unknown.
+    /// Marks `file_id` revoked, persists atomically before committing in memory,
+    /// and notifies revoke listeners so active transfers stop immediately.
+    /// Returns `Ok(true)` if the entry existed, `Ok(false)` if unknown.
     pub fn revoke(&self, file_id: &str) -> io::Result<bool> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = guard.files.get_mut(file_id) else {
-            return Ok(false);
-        };
-        entry.revoked = true;
-        self.save_locked(&guard)?;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = guard.files.get_mut(file_id) else {
+                return Ok(false);
+            };
+            let prev = entry.revoked;
+            entry.revoked = true;
+            if let Err(err) = self.save_locked(&guard) {
+                if let Some(entry) = guard.files.get_mut(file_id) {
+                    entry.revoked = prev;
+                }
+                return Err(err);
+            }
+        }
+        self.notify_revoke(file_id);
         Ok(true)
+    }
+
+    /// Removes all entries (e.g. on unpair or revocation), persists atomically
+    /// before clearing memory, and notifies clear listeners.
+    pub fn clear(&self) -> io::Result<()> {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let empty = PersistedRegistry::default();
+            self.save_locked(&empty)?;
+            *guard = empty;
+        }
+        self.notify_clear();
+        Ok(())
     }
 
     pub fn list(&self) -> Vec<SharedFileRecord> {
@@ -260,6 +329,60 @@ impl FileRegistry {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         write_private_file(path, &bytes)
     }
+
+    fn notify_revoke(&self, file_id: &str) {
+        let active: Vec<_> = {
+            let mut listeners = self
+                .revoke_listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = Vec::new();
+            listeners.retain(|weak| {
+                if let Some(cb) = weak.upgrade() {
+                    out.push(cb);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        for cb in active {
+            cb(file_id);
+        }
+    }
+
+    fn notify_clear(&self) {
+        let active: Vec<_> = {
+            let mut listeners = self
+                .clear_listeners
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = Vec::new();
+            listeners.retain(|weak| {
+                if let Some(cb) = weak.upgrade() {
+                    out.push(cb);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        for cb in active {
+            cb();
+        }
+    }
+}
+
+fn quarantine_corrupt_registry(path: &Path) {
+    let ts = unix_now_ms();
+    let base_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| SHARED_FILES_FILENAME.to_string());
+    let backup = path.with_file_name(format!("{base_name}.corrupt-{ts}"));
+    let _ = fs::rename(path, backup);
 }
 
 pub fn generate_file_id() -> String {
@@ -475,12 +598,61 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_registry_starts_empty() {
+    fn corrupt_and_unsupported_version_registry_quarantined_and_starts_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("shared_files.json");
         fs::write(&path, b"{not valid json").expect("write");
         let reg = FileRegistry::load(&path);
         assert!(reg.list().is_empty());
+        assert!(!path.exists(), "corrupt file should be moved aside");
+        let quarantined: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("shared_files.json.corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+
+        // Unsupported schema version is also quarantined.
+        fs::write(&path, r#"{"version": 99, "files": {}}"#).expect("write v99");
+        let reg2 = FileRegistry::load(&path);
+        assert!(reg2.list().is_empty());
+        assert!(!path.exists(), "unsupported version file should be moved aside");
+    }
+
+    #[test]
+    fn register_and_revoke_rollback_when_persist_fails_and_clear_empties() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Point storage_path at a non-empty directory so rename/write fails.
+        let bad_path = dir.path().join("not_a_file");
+        fs::create_dir_all(bad_path.join("inner")).expect("mkdir");
+        let reg = FileRegistry::load(&bad_path);
+        let err = reg.register(
+            dir.path().join("a.mp3"),
+            "a.mp3".to_string(),
+            "audio/mpeg".to_string(),
+            10,
+            100,
+        );
+        assert!(err.is_err(), "persist failure must surface");
+        assert!(reg.list().is_empty(), "in-memory state must roll back");
+
+        // Normal clear() removes entries and persists empty file.
+        let ok_path = dir.path().join("shared_files.json");
+        let ok_reg = FileRegistry::load(&ok_path);
+        ok_reg
+            .register(
+                dir.path().join("b.mp3"),
+                "b.mp3".to_string(),
+                "audio/mpeg".to_string(),
+                20,
+                200,
+            )
+            .expect("register");
+        assert_eq!(ok_reg.list().len(), 1);
+        ok_reg.clear().expect("clear");
+        assert!(ok_reg.list().is_empty());
+        let reloaded = FileRegistry::load(&ok_path);
+        assert!(reloaded.list().is_empty());
     }
 
     #[test]

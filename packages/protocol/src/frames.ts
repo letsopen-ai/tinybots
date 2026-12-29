@@ -25,7 +25,8 @@ import { z } from "zod";
  * outbound file relay. File bytes never traverse the WebSocket; instead the
  * node streams bytes over outbound HTTPS POST to `upload_url`. The Hub sends
  * `hub_features.file_relay` and `file_fetch`/`file_cancel` only to a node that
- * advertises `file-relay`.
+ * advertises `file-relay`. `file_error` signals both pre-POST rejections and
+ * mid-upload failures (including non-2xx upload responses and I/O errors).
  */
 export const FRAME_TYPES = [
   "hello",
@@ -268,12 +269,24 @@ export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
 
 export const FileRangeSchema = z
   .strictObject({
-    start: z.number().int().nonnegative(),
+    start: z.number().int().nonnegative().optional(),
     end: z.number().int().nonnegative().optional(),
+    /** Trailing byte count (`bytes=-<suffix>`). Mutually exclusive with `start`/`end`. */
+    suffix: z.number().int().positive().optional(),
   })
-  .refine((range) => range.end === undefined || range.end >= range.start, {
-    message: "field 'range.end' must be >= 'range.start'",
-  });
+  .refine(
+    (range) => {
+      if (range.suffix !== undefined) {
+        return range.start === undefined && range.end === undefined;
+      }
+      if (range.start === undefined) return false;
+      return range.end === undefined || range.end >= range.start;
+    },
+    {
+      message:
+        "range must specify either non-negative 'start' (with optional 'end' >= 'start') or positive 'suffix' alone",
+    },
+  );
 export type FileRange = z.infer<typeof FileRangeSchema>;
 
 /** Hub → Node control frame asking the node to stream a shared file over HTTPS POST. */
@@ -305,12 +318,14 @@ export const FILE_ERROR_CODES = [
 export type FileErrorCode = (typeof FILE_ERROR_CODES)[number];
 export const FileErrorCodeSchema = z.enum(FILE_ERROR_CODES);
 
-/** Node → Hub control frame signalling immediate failure before opening an upload POST. */
+/** Node → Hub control frame signalling pre-POST rejection or upload failure. */
 export const FileErrorFrameSchema = z.strictObject({
   t: z.literal("file_error"),
   req_id: NonEmptyStringSchema,
   code: FileErrorCodeSchema,
   message: z.string(),
+  /** Live file size in bytes when known (populated on `range_not_satisfiable`). */
+  size: z.number().int().nonnegative().optional(),
 });
 export type FileErrorFrame = z.infer<typeof FileErrorFrameSchema>;
 
