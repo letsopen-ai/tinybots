@@ -58,6 +58,7 @@ export const SCHEMA_TABLES = [
   "soul_versions",
   "memory_batches",
   "memory_batch_ops",
+  "deleted_bots",
   "screen_lease_fences",
   "screen_leases",
   "screen_lease_queue",
@@ -448,6 +449,35 @@ export function getSchemaVersion(sql: SqlDatabase): number {
     .toArray();
   return rows[0]?.version ?? 0;
 }
+
+/** Every place a deleted bot's id may still be saved. Used once, by v37. */
+const BOT_ID_COLUMNS = [
+  ["memories", "bot_id"],
+  ["memories", "author_bot_id"],
+  ["memory_tool_calls", "bot_id"],
+  ["memory_batches", "bot_id"],
+  ["soul_changes", "bot_id"],
+  ["soul_versions", "bot_id"],
+  ["sessions", "bot_id"],
+  ["routines", "bot_id"],
+  ["routine_occurrences", "bot_id"],
+  ["routine_tool_calls", "bot_id"],
+  ["approvals", "bot_id"],
+  ["actions", "bot_id"],
+  ["usage_records", "bot_id"],
+  ["machine_calls", "bot_id"],
+  ["machine_notes", "author_bot_id"],
+  ["machine_usage_marks", "bot_id"],
+  ["bot_connectors", "bot_id"],
+  ["bot_connector_tools", "bot_id"],
+  ["credential_requests", "bot_id"],
+  ["credential_events", "bot_id"],
+  ["unknown_results", "bot_id"],
+  ["due_intents", "bot_id"],
+  ["screen_leases", "bot_id"],
+  ["screen_lease_queue", "bot_id"],
+  ["screen_lease_wakeups", "bot_id"],
+] as const;
 
 /**
  * Applies pending versioned migrations exactly once. Safe to call on every
@@ -1850,6 +1880,38 @@ export function initializeSchema(
         );
       `);
       recordMigration(36, "memory_batches");
+    });
+  }
+
+  // v37: deleting a bot left its chats in the Bot object's own storage, and at
+  // first its private memories here. Save the ids of every deleted bot before
+  // anything that still names it goes; the Hub then has each Bot object erase
+  // itself. Shared memories stay, also when a deleted bot wrote them.
+  if (!applied.has(37)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE deleted_bots (
+          bot_id     TEXT PRIMARY KEY,
+          deleted_at INTEGER NOT NULL,
+          erased_at  INTEGER
+        )
+      `);
+      for (const [table, column] of BOT_ID_COLUMNS) {
+        sql.exec(
+          `INSERT OR IGNORE INTO deleted_bots (bot_id, deleted_at)
+           SELECT DISTINCT ${column}, ? FROM ${table}
+            WHERE ${column} <> ''
+              AND NOT EXISTS (SELECT 1 FROM bots WHERE bots.id = ${table}.${column})`,
+          now(),
+        );
+      }
+      sql.exec(`
+        DELETE FROM memories WHERE scope = 'bot'
+          AND NOT EXISTS (SELECT 1 FROM bots WHERE bots.id = memories.bot_id);
+        DELETE FROM memory_tool_calls
+          WHERE NOT EXISTS (SELECT 1 FROM bots WHERE bots.id = memory_tool_calls.bot_id);
+      `);
+      recordMigration(37, "deleted_bots");
     });
   }
 

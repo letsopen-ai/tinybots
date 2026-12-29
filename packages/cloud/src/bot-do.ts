@@ -768,6 +768,10 @@ function normalizedTimeZone(value: string | undefined): string {
   }
 }
 
+const BOT_DELETED_ERROR = "This bot was deleted.";
+/** How long deleting a bot waits for its runs to stop. */
+const ERASE_STOP_WAIT_MS = 5_000;
+
 export class BotDO extends DurableObject<Env> {
   readonly botId: string;
   readonly instanceId = crypto.randomUUID();
@@ -849,6 +853,8 @@ export class BotDO extends DurableObject<Env> {
 
   #started = false;
   #recovered = false;
+  /** The bot was deleted: nothing may run here or be saved again. */
+  #erased = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1291,6 +1297,10 @@ export class BotDO extends DurableObject<Env> {
     this.lifecycle = Lifecycle.install(this).use(this.pi);
 
     this.#gate = ctx.blockConcurrencyWhile(async () => {
+      if (await this.#isDeleted()) {
+        await this.#eraseAll();
+        return;
+      }
       await this.#prepareActiveRunModels();
       const activeRuns = this.#activeRunRows();
       this.#pruneStaleRunRows(activeRuns.map((run) => run.id));
@@ -1878,7 +1888,50 @@ export class BotDO extends DurableObject<Env> {
   // Lifecycle / recovery
   // -------------------------------------------------------------------------
 
+  /** Asks the Hub. When it can not answer, the bot starts as usual. */
+  async #isDeleted(): Promise<boolean> {
+    if (!this.botId) return false;
+    return await this.#hub().isBotDeleted(this.botId).catch(() => false);
+  }
+
+  /** Chats, images, artifacts, Work, saved prompts and the alarm: all of it. */
+  async #eraseAll(): Promise<void> {
+    this.#erased = true;
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    await this.ctx.storage.sync();
+  }
+
+  /**
+   * Called by the Hub after it deleted this bot. Only the Hub's own record counts,
+   * so a wrong call can not erase a bot that exists.
+   */
+  async eraseStorage(): Promise<void> {
+    if (this.#erased) return this.#eraseAll();
+    if (!(await this.#isDeleted())) throw new Error("This bot was not deleted.");
+    // Stop work on computers and save its cost first, but do not wait for long.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(this.#activeRunRows().map((run) => this.#stopAndWaitForSession(run.session_id))),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, ERASE_STOP_WAIT_MS);
+      }),
+    ]).catch(() => undefined);
+    clearTimeout(timer);
+    for (const socket of this.ctx.getWebSockets()) {
+      try {
+        socket.close(1000, "bot_deleted");
+      } catch {
+        // Socket may already be closing.
+      }
+    }
+    await this.#eraseAll();
+    // Drops timers and unfinished work with the memory of this object.
+    setTimeout(() => this.ctx.abort("bot_deleted"), 0);
+  }
+
   async #ensureReady(): Promise<void> {
+    if (this.#erased) throw new Error(BOT_DELETED_ERROR);
     if (!this.#started) {
       await this.lifecycle.start();
       this.#started = true;
@@ -5526,12 +5579,6 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     await this.#ensureReady();
     return readArtifact(this.ctx.storage.sql, artifactId);
-  }
-
-  async deleteAllImages(botId: string): Promise<void> {
-    void botId;
-    await this.#ensureReady();
-    this.ctx.storage.sql.exec("DELETE FROM bot_images");
   }
 
   async setImageLimitsForTests(
