@@ -20,6 +20,13 @@ import { z } from "zod";
  * `lost_calls` answers `hub_features.open_calls`, which the Hub sends only to a
  * node that advertises `keep-calls`. Together they let a command, file or agent
  * job finish while the connection is briefly down.
+ *
+ * `file_fetch`, `file_cancel` and `file_error` are tiny control frames for the
+ * outbound file relay. File bytes never traverse the WebSocket; instead the
+ * node streams bytes over outbound HTTPS POST to `upload_url`. The Hub sends
+ * `hub_features.file_relay` and `file_fetch`/`file_cancel` only to a node that
+ * advertises `file-relay`. `file_error` signals both pre-POST rejections and
+ * mid-upload failures (including non-2xx upload responses and I/O errors).
  */
 export const FRAME_TYPES = [
   "hello",
@@ -38,6 +45,9 @@ export const FRAME_TYPES = [
   "update_status",
   "agent_usage",
   "lost_calls",
+  "file_fetch",
+  "file_cancel",
+  "file_error",
 ] as const;
 
 export type FrameType = (typeof FRAME_TYPES)[number];
@@ -53,6 +63,7 @@ export const NODE_TO_HUB_FRAME_TYPES = [
   "update_status",
   "agent_usage",
   "lost_calls",
+  "file_error",
 ] as const;
 
 export type NodeToHubFrameType = (typeof NODE_TO_HUB_FRAME_TYPES)[number];
@@ -66,6 +77,8 @@ export const HUB_TO_NODE_FRAME_TYPES = [
   "revoked",
   "hub_features",
   "update",
+  "file_fetch",
+  "file_cancel",
 ] as const;
 
 export type HubToNodeFrameType = (typeof HUB_TO_NODE_FRAME_TYPES)[number];
@@ -76,6 +89,8 @@ export const NODE_CAP_BOT_AVATAR = "bot-avatar";
 export const NODE_CAP_AGENT_USAGE = "agent-usage";
 /** The node keeps commands, file work and agents running through a short disconnect. */
 export const NODE_CAP_KEEP_CALLS = "keep-calls";
+/** The node supports outbound HTTPS streaming file relay controlled by `file_fetch` / `file_cancel`. */
+export const NODE_CAP_FILE_RELAY = "file-relay";
 
 export const PLATFORMS = ["macos", "windows", "linux"] as const;
 export type Platform = (typeof PLATFORMS)[number];
@@ -247,8 +262,72 @@ export const HubFeaturesFrameSchema = z.strictObject({
    * Hub will wait for running calls when the connection drops.
    */
   open_calls: z.array(NonEmptyStringSchema).optional(),
+  /** Only sent to nodes that advertise `file-relay`. */
+  file_relay: z.boolean().optional(),
 });
 export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
+
+export const FileRangeSchema = z
+  .strictObject({
+    start: z.number().int().nonnegative().optional(),
+    end: z.number().int().nonnegative().optional(),
+    /** Trailing byte count (`bytes=-<suffix>`). Mutually exclusive with `start`/`end`. */
+    suffix: z.number().int().positive().optional(),
+  })
+  .refine(
+    (range) => {
+      if (range.suffix !== undefined) {
+        return range.start === undefined && range.end === undefined;
+      }
+      if (range.start === undefined) return false;
+      return range.end === undefined || range.end >= range.start;
+    },
+    {
+      message:
+        "range must specify either non-negative 'start' (with optional 'end' >= 'start') or positive 'suffix' alone",
+    },
+  );
+export type FileRange = z.infer<typeof FileRangeSchema>;
+
+/** Hub → Node control frame asking the node to stream a shared file over HTTPS POST. */
+export const FileFetchFrameSchema = z.strictObject({
+  t: z.literal("file_fetch"),
+  req_id: NonEmptyStringSchema,
+  file_id: NonEmptyStringSchema,
+  upload_url: NonEmptyStringSchema,
+  token: NonEmptyStringSchema,
+  range: FileRangeSchema.optional(),
+});
+export type FileFetchFrame = z.infer<typeof FileFetchFrameSchema>;
+
+/** Hub → Node control frame cancelling an in-flight `file_fetch` stream. */
+export const FileCancelFrameSchema = z.strictObject({
+  t: z.literal("file_cancel"),
+  req_id: NonEmptyStringSchema,
+});
+export type FileCancelFrame = z.infer<typeof FileCancelFrameSchema>;
+
+export const FILE_ERROR_CODES = [
+  "not_found",
+  "forbidden",
+  "revoked",
+  "range_not_satisfiable",
+  "io_error",
+  "invalid_url",
+] as const;
+export type FileErrorCode = (typeof FILE_ERROR_CODES)[number];
+export const FileErrorCodeSchema = z.enum(FILE_ERROR_CODES);
+
+/** Node → Hub control frame signalling pre-POST rejection or upload failure. */
+export const FileErrorFrameSchema = z.strictObject({
+  t: z.literal("file_error"),
+  req_id: NonEmptyStringSchema,
+  code: FileErrorCodeSchema,
+  message: z.string(),
+  /** Live file size in bytes when known (populated on `range_not_satisfiable`). */
+  size: z.number().int().nonnegative().optional(),
+});
+export type FileErrorFrame = z.infer<typeof FileErrorFrameSchema>;
 
 /** The `open_calls` this computer is not running and has no result for. */
 export const LostCallsFrameSchema = z.strictObject({
@@ -377,6 +456,9 @@ export const FrameSchema = z.discriminatedUnion("t", [
   UpdateStatusFrameSchema,
   AgentUsageFrameSchema,
   LostCallsFrameSchema,
+  FileFetchFrameSchema,
+  FileCancelFrameSchema,
+  FileErrorFrameSchema,
 ]);
 export type Frame = z.infer<typeof FrameSchema>;
 
@@ -391,6 +473,7 @@ export const NodeToHubFrameSchema = z.discriminatedUnion("t", [
   UpdateStatusFrameSchema,
   AgentUsageFrameSchema,
   LostCallsFrameSchema,
+  FileErrorFrameSchema,
 ]);
 export type NodeToHubFrame = z.infer<typeof NodeToHubFrameSchema>;
 
@@ -403,6 +486,8 @@ export const HubToNodeFrameSchema = z.discriminatedUnion("t", [
   RevokedFrameSchema,
   HubFeaturesFrameSchema,
   UpdateFrameSchema,
+  FileFetchFrameSchema,
+  FileCancelFrameSchema,
 ]);
 export type HubToNodeFrame = z.infer<typeof HubToNodeFrameSchema>;
 

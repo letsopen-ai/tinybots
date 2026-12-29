@@ -14,6 +14,8 @@ pub mod default_policy;
 pub mod desktop;
 pub mod executor;
 pub mod executors;
+pub mod file_registry;
+pub mod file_relay;
 pub mod fsutil;
 pub mod gate;
 pub mod hub_open;

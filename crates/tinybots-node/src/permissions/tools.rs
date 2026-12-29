@@ -15,6 +15,7 @@ use super::settings::Settings;
 pub const FS_LIST: &str = "fs_list";
 pub const FS_READ: &str = "fs_read";
 pub const FS_WRITE: &str = "fs_write";
+pub const SHARE_FILE: &str = "share_file";
 pub const RUN_EXEC: &str = "run_exec";
 pub const AGENT_CODEX: &str = "agent_codex";
 pub const AGENT_CLAUDE: &str = "agent_claude";
@@ -102,6 +103,24 @@ fn fs_write_tool() -> ToolDescriptor {
     )
 }
 
+fn share_file_tool() -> ToolDescriptor {
+    native_tool(
+        SHARE_FILE,
+        "Share a local file by registering an opaque file_id and returning its metadata (name, MIME, size, mtime, kind). File bytes stay on this computer and are never placed in the tool result. Refused for paths inside folders the user denied and for tinybots' own data folder.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Absolute path or ~/ path to an existing regular file." },
+                "title": { "type": "string", "description": "Optional display name (directory separators are stripped)." }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        })),
+        ToolKind::Fs,
+        true,
+    )
+}
+
 fn run_exec_tool() -> ToolDescriptor {
     native_tool(
         RUN_EXEC,
@@ -149,6 +168,7 @@ fn native_descriptors(settings: &Settings) -> Vec<ToolDescriptor> {
         tools.push(fs_list_tool());
         tools.push(fs_read_tool());
         tools.push(fs_write_tool());
+        tools.push(share_file_tool());
     }
     if settings.commands.enabled {
         tools.push(run_exec_tool());

@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::executor::{ExecutionOutcome, ExecutionRequest};
 use crate::executors::{respond, tool_error};
+use crate::file_registry::{FileRegistry, detect_mime, metadata_mtime_ms};
 use crate::permissions::folders::{authorize_file_path, with_full_disk_access_hint};
 use crate::permissions::settings::Settings;
 
@@ -294,6 +295,87 @@ fn fs_write(
         format!("wrote {} bytes to {raw_path}", content.len()),
         false,
     )
+}
+
+/// Registers an existing regular file under an opaque `file_id` and returns
+/// cloud-safe metadata JSON only (no local path, no file bytes).
+pub fn share_file(
+    request: &ExecutionRequest,
+    settings: &Settings,
+    home_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+    registry: &FileRegistry,
+) -> ExecutionOutcome {
+    if !settings.files.enabled {
+        return tool_error(request, "Files are turned off on this computer");
+    }
+    let raw_path = match required_string(request, "path") {
+        Ok(path) => path,
+        Err(reason) => return tool_error(request, reason),
+    };
+    let title = match argument(request, "title") {
+        Ok(None) | Ok(Some(Value::Null)) => None,
+        Ok(Some(Value::String(value))) => Some(value),
+        Ok(Some(_)) => return tool_error(request, "argument 'title' must be a string"),
+        Err(reason) => return tool_error(request, reason),
+    };
+    let resolved = match authorize_file_path(settings, home_dir, config_dir, &raw_path, true, false)
+    {
+        Ok(resolved) => resolved,
+        Err(reason) => return tool_error(request, reason),
+    };
+    let metadata = match fs::metadata(&resolved) {
+        Ok(metadata) => metadata,
+        Err(err) => {
+            return tool_error(
+                request,
+                with_full_disk_access_hint(format!("cannot inspect {raw_path}: {err}"), &err),
+            );
+        }
+    };
+    if metadata.is_dir() {
+        return tool_error(request, format!("{raw_path} is a directory; share_file requires a file"));
+    }
+    if !metadata.is_file() {
+        return tool_error(request, format!("{raw_path} is not a regular file"));
+    }
+
+    let mut file = match fs::File::open(&resolved) {
+        Ok(file) => file,
+        Err(err) => {
+            return tool_error(
+                request,
+                with_full_disk_access_hint(format!("cannot open {raw_path}: {err}"), &err),
+            );
+        }
+    };
+    let mut header = [0u8; 32];
+    let n = match file.read(&mut header) {
+        Ok(n) => n,
+        Err(err) => {
+            return tool_error(
+                request,
+                with_full_disk_access_hint(format!("cannot read {raw_path}: {err}"), &err),
+            );
+        }
+    };
+    let mime = detect_mime(&resolved, &header[..n]).to_string();
+    let display_name = title.unwrap_or_else(|| {
+        resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string())
+    });
+    let size = metadata.len();
+    let mtime_ms = metadata_mtime_ms(&metadata);
+    let meta = match registry.register(resolved, display_name, mime, size, mtime_ms) {
+        Ok(meta) => meta,
+        Err(err) => return tool_error(request, format!("cannot register shared file: {err}")),
+    };
+    match serde_json::to_string(&meta) {
+        Ok(json) => respond(request, json, false),
+        Err(err) => tool_error(request, format!("cannot serialize shared file metadata: {err}")),
+    }
 }
 
 fn argument(request: &ExecutionRequest, key: &str) -> Result<Option<Value>, String> {

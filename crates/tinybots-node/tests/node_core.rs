@@ -2450,6 +2450,7 @@ async fn a_newer_hub_gets_the_capability_request_progress_and_refused_work() {
             remote_update: true,
             agent_usage: None,
             open_calls: None,
+            file_relay: None,
         },
     )
     .await;
@@ -2522,6 +2523,7 @@ fn hub_waits_for(ids: &[&str]) -> Frame {
         remote_update: false,
         agent_usage: None,
         open_calls: Some(ids.iter().map(|id| id.to_string()).collect()),
+        file_relay: None,
     }
 }
 
@@ -2652,6 +2654,7 @@ async fn a_kept_call_stops_when_the_hub_no_longer_wants_it() {
         remote_update: false,
         agent_usage: None,
         open_calls: None,
+        file_relay: None,
     };
     for second in [hub_waits_for(&[]), older_hub] {
         let node = KeepNode::start(|_| {}).await;

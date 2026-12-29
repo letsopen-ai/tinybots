@@ -294,7 +294,7 @@ pub fn host_matches_exception(host: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn classify_proxy_url(raw: &str) -> (ProxyKind, String) {
+pub(crate) fn classify_proxy_url(raw: &str) -> (ProxyKind, String) {
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
         (ProxyKind::Socks5, raw.to_string())

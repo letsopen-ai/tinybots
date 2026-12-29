@@ -21,7 +21,7 @@ use super::settings::{
 };
 use super::tools::{
     AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_OPENCODE, AGENT_PI, FS_LIST, FS_READ,
-    FS_WRITE, RUN_EXEC, build_snapshot,
+    FS_WRITE, RUN_EXEC, SHARE_FILE, build_snapshot,
 };
 use super::watcher::{SettingsWatcher, WatcherOptions};
 
@@ -192,6 +192,7 @@ impl PermissionEngine {
             FS_LIST => self.evaluate_fs_list(settings, args),
             FS_READ => self.evaluate_fs_read(settings, args),
             FS_WRITE => self.evaluate_fs_write(settings, args),
+            SHARE_FILE => self.evaluate_share_file(settings, args),
             RUN_EXEC => self.evaluate_run_exec(settings, args),
             AGENT_CODEX => self.evaluate_agent(settings, args, settings.agents.codex),
             AGENT_CLAUDE => self.evaluate_agent(settings, args, settings.agents.claude),
@@ -290,6 +291,40 @@ impl PermissionEngine {
                 }
                 Decision::Allow
             }
+            Err(reason) => reject(reason),
+        }
+    }
+
+    fn evaluate_share_file(&self, settings: &Settings, args: &Map<String, Value>) -> Decision {
+        if !settings.files.enabled {
+            return reject("Files are turned off on this computer");
+        }
+        if let Err(reason) = reject_unknown_keys(args, &["path", "title"]) {
+            return reject(reason);
+        }
+        let raw_path = match required_string(args, "path") {
+            Ok(path) => path,
+            Err(reason) => return reject(reason),
+        };
+        if let Err(reason) = optional_string(args, "title") {
+            return reject(reason);
+        }
+        match authorize_file_path(
+            settings,
+            self.home_dir.as_deref(),
+            self.settings_dir(),
+            raw_path,
+            true,
+            false,
+        ) {
+            Ok(resolved) => match fs::metadata(&resolved) {
+                Ok(metadata) if metadata.is_file() => Decision::Allow,
+                Ok(metadata) if metadata.is_dir() => {
+                    reject(format!("path {raw_path} is a directory; share_file requires a file"))
+                }
+                Ok(_) => reject(format!("path {raw_path} is not a regular file")),
+                Err(err) => reject(format!("path '{raw_path}' is not accessible: {err}")),
+            },
             Err(reason) => reject(reason),
         }
     }

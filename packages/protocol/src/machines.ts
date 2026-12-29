@@ -370,3 +370,30 @@ export interface MachineCancelResult {
   code?: "machine_offline" | "call_not_found";
   error?: string;
 }
+
+export const SHARED_FILE_KINDS = [
+  "audio",
+  "video",
+  "image",
+  "pdf",
+  "html",
+  "markdown",
+  "text",
+  "other",
+] as const;
+export type SharedFileKind = (typeof SHARED_FILE_KINDS)[number];
+
+/**
+ * Cloud-safe metadata returned by the node's `share_file` tool.
+ * Never carries the local filesystem path or file bytes.
+ */
+export interface SharedFileMetadata {
+  file_id: string;
+  name: string;
+  mime: string;
+  size: number;
+  mtime_ms: number;
+  kind: SharedFileKind;
+  /** Optional media duration in ms (reserved; not yet emitted by the node). */
+  duration_ms?: number;
+}
