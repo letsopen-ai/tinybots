@@ -97,7 +97,7 @@ export interface StepApprovalToolDeps {
 
 const DESCRIPTION = [
   "Ask the owner before the last step of paying or booking, sending or posting to other people, deleting something that cannot be restored, or changing an account or its security.",
-  "Call this right before the final click or command. When the owner's current message orders exactly this step, copy that part word for word into owner_words and take every fact word for word from it: the app then checks it and may allow the step without a question.",
+  "Call this right before the final click or command. When the owner's current message orders exactly this step, copy that part word for word into owner_words and take every fact word for word from it (each name, amount and thing in it is a fact), with a short question that names nothing else: the app then checks it and may allow the step without a question.",
   "Do not use it for reading, drafts, saving, or working on your own files.",
   "One question per step with all key facts (amount, recipient, item). Wait for the answer. If denied, do not try another way; say what was not done.",
 ].join(" ");

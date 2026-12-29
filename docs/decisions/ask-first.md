@@ -170,23 +170,36 @@ believes it:
 2. **An order.** The first line has an order word for the same kind of step (in
    the eight languages of the screen net), at the start or after a comma or
    "and". A message with a condition, a limit, a no, a question, another
-   person's words ("he said") or signs of pasted text asks. So does a message of
-   more than 600 characters.
+   person's words ("he said"), a time ("on Friday", "5pm"), a second thought or a
+   joke, or signs of pasted text asks. So does a message of more than 600
+   characters.
 3. **Every fact, word for word.** Each fact on the receipt must stand in the
    quoted words as a whole: "Bob" is not in "Bobby", "$50" is not in "$500", and
    "fifty dollars" is not "$50". "It" and "them" are not facts. A payment needs
-   exactly one amount with a currency plus a payee or item. Every number and
-   address in the message must be one of the facts, so nothing is left out.
-4. **The Hub checks again** in the transaction that writes the grant: the same
+   exactly one amount with a currency plus a payee or item, and not two payees in
+   a row, because "$50 to Bob and Ann" can mean $50 or $100.
+4. **Nothing left over.** Without the facts and the order word, only small words
+   from a fixed list may be left (`owner-words-list.ts`): "to", "the", "please".
+   Any other word asks, so "Pay $50 to Bob, wait for my call" and a second
+   recipient that the bot did not list both ask. No list of forbidden words can be
+   complete; this one does not have to be. The bot can not call the rest a fact
+   either: a fact counts here only as an amount, a name, an address, a path, words
+   in quotation marks, or what stands after "for". So text to send needs quotation
+   marks. The bot's question and button may name nothing new either.
+5. **The Hub checks again** in the transaction that writes the grant: the same
    rules, that the chat belongs to the bot, one grant for each step in a message, and no
    second grant for the same facts within 24 hours. That second one asks,
    because it may be a payment made twice.
-5. **Spending it.** It is the same single-use 30-minute grant, but stricter. A
+6. **Spending it.** It is the same single-use 30-minute grant, but stricter. A
    button that means two kinds needs the strictest one (`Send payment` is
-   `pay`). A button that shows another amount is refused. A delete runs only for
+   `pay`). The button may hold only the facts and plain button
+   words, by what the computer showed and not by what the bot wrote: `Pay Bob $50`
+   runs, `Pay Eve`, `Pay 500`, `Send all` and `Delete albums` do not. When the bot
+   names a button by a part of its name, or presses Enter, every button that this
+   may press has to fit. A menu never does. A delete runs only for
    the folders that the message names with a full path (`~/Downloads/old`), as a
    direct `rm` or `rmdir`, never in a script.
-6. **Receipt.** The chat keeps an open record: **Allowed by your own words**, the
+7. **Receipt.** The chat keeps an open record: **Allowed by your own words**, the
    owner's whole message, the facts, and the button or command that ran. In the
    Hub the row has `proof_type = 'owner_words'`, so it is never mistaken for a
    passkey approval.
@@ -199,6 +212,9 @@ A card to send or delete can offer **Always allow in Mail**. It needs the same
 passkey proof as **Allow once**, and counts for this bot, this computer, this app
 and this kind of step. Never for `pay` or `account`, never for a button that
 also means one of these, and never in a browser, where one app is every website.
+Browsers are known by their names on macOS, Windows and Linux ("Google Chrome",
+"google-chrome", "msedge.exe", "org.mozilla.firefox"); a very new or rare browser
+can be missing from that list.
 The app name comes from what the computer reported, not from the bot; without it
 the card has no such choice. The owner sees and removes these choices on the
 bot's **Access** page. They end when the bot is deleted.

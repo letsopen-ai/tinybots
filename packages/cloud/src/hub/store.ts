@@ -101,7 +101,7 @@ import {
 } from "../connectors/approval";
 import {
   checkOwnerWords,
-  labelFitsFacts,
+  labelFitsWords,
   pathsFitFacts,
   strictestKind,
 } from "../ask-first/owner-words";
@@ -7941,6 +7941,8 @@ export class HubStore {
     /** The button or command, and the folders it deletes when all are known. */
     label?: string;
     paths?: readonly string[];
+    /** Every button this may press, as the computer showed it. Never the bot's words. */
+    seen?: readonly string[];
     /** A recursive delete by a command, and not a button. */
     command?: boolean;
     at?: number;
@@ -8027,12 +8029,21 @@ export class HubStore {
 
   /** Nobody looked at this step, so it may only do what the Hub can compare. */
   #fitsOwnerWords(
-    words: StepApprovalArguments,
-    input: { kinds: readonly StepKind[]; label?: string; paths?: readonly string[]; command?: boolean },
+    words: StepApprovalArguments & { ownerWords: StepOwnerWords },
+    input: {
+      kinds: readonly StepKind[];
+      seen?: readonly string[];
+      paths?: readonly string[];
+      command?: boolean;
+    },
   ): boolean {
     if (strictestKind(input.kinds) !== words.kind) return false;
     if (input.command) return pathsFitFacts(input.paths ?? [], words.facts);
-    return labelFitsFacts(input.label ?? "", words.facts);
+    const seen = input.seen ?? [];
+    return (
+      seen.length > 0 &&
+      seen.every((label) => labelFitsWords(label, words.kind, words.facts, words.ownerWords.text))
+    );
   }
 
   /**

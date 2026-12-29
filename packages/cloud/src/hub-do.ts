@@ -4678,7 +4678,8 @@ export class HubDO extends DurableObject<Env> {
             machineId,
             kinds: inspection.kinds,
             callId,
-            label: inspection.label,
+            label: inspection.seen?.[0] ?? inspection.label,
+            ...(inspection.seen ? { seen: inspection.seen } : {}),
           }) !== null;
         if (!granted) {
           if (screenInflight) this.completeScreenInflight(callId, false);

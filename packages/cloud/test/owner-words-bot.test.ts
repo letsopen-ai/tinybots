@@ -119,7 +119,7 @@ async function generateIdentity() {
 /** A computer that shows one window with one button, and records what was pressed. */
 async function connectMachine(
   hub: ReturnType<typeof hubStub>,
-  screen: { app: string; label: string; pageText?: string },
+  screen: { app: string; label: string; more?: string[]; pageText?: string },
 ) {
   const machineId = `mac_${crypto.randomUUID()}`;
   const name = `ow-${crypto.randomUUID().slice(0, 6)}`;
@@ -192,14 +192,12 @@ async function connectMachine(
                 window_id: 1,
                 app_name: screen.app,
                 window_title: "Window",
-                elements: [
-                  {
-                    element_token: "s1:10",
-                    element_index: 10,
-                    role: "AXButton",
-                    label: screen.label,
-                  },
-                ],
+                elements: [screen.label, ...(screen.more ?? [])].map((label, index) => ({
+                  element_token: `s1:${10 + index}`,
+                  element_index: 10 + index,
+                  role: "AXButton",
+                  label,
+                })),
               },
             }
           : { content: [{ type: "text", text: "exit_code: 0\nstdout:\nstderr:\n" }] };
@@ -712,15 +710,135 @@ describe("exact words in the owner's current message", () => {
 
     // Two of the same kind in one message: the second one asks.
     const both = 'Delete the album "Old" and the album "New"';
-    const album = (name: string) => ({
+    const album = (...names: string[]) => ({
       ...base,
       runId: "run_both",
       quote: both,
       message: { id: "m3", text: both, sentAt: 3 },
-      step: { ...base.step, kind: "delete" as const, facts: [fact("Album", name)] },
+      step: {
+        ...base.step,
+        kind: "delete" as const,
+        question: "Delete it?",
+        target: "Delete",
+        facts: names.map((name) => fact("Album", name)),
+      },
     });
-    expect((await s.hub.grantStepFromOwnerWords(album("Old")))?.stepKind).toBe("delete");
-    expect(await s.hub.grantStepFromOwnerWords(album("New"))).toBeNull();
+    // The receipt has to show both albums, and then it is still one step.
+    expect(await s.hub.grantStepFromOwnerWords(album("Old"))).toBeNull();
+    expect((await s.hub.grantStepFromOwnerWords(album("Old", "New")))?.stepKind).toBe("delete");
+    expect(await s.hub.grantStepFromOwnerWords(album("Old", "New"))).toBeNull();
+  });
+});
+
+describe("attacks on an exact order", () => {
+  const pay = (over: Partial<Case>): Case => ({
+    kind: "pay",
+    app: "Safari",
+    label: "Pay $50",
+    order: "Pay $50 to Bob",
+    facts: [fact("Amount", "$50"), fact("To", "Bob")],
+    ...over,
+  });
+  const mail = (label: string): Case => ({ ...CASES[1]!, label });
+  const album = (label: string): Case => ({ ...CASES[2]!, label });
+
+  it.each<[string, Case, Record<string, unknown>]>([
+    ["Pay $50", pay({}), {}],
+    ["Pay Bob $50", pay({ label: "Pay Bob $50" }), { question: "Pay $50 to Bob?" }],
+    ["Pay Bob $50, said the other way round", pay({ order: "Pay Bob $50" }), {}],
+    ["Send", mail("Send"), {}],
+    ["Send to bob@example.com", mail("Send to bob@example.com"), {}],
+    ["Delete", album("Delete"), {}],
+  ])("the honest %s still runs without a question, with a receipt", async (_name, step, over) => {
+    const { s, mac } = await setup(step);
+    await script(s, [look(mac), claim(mac, step, over), click(mac), done]);
+    await say(s, step.order);
+    await finished(s);
+    expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
+    expect(await approvals(s)).toMatchObject([{ proofType: "owner_words", stepGrantResult: "used" }]);
+    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
+    expect(history.approvals?.at(-1)?.step?.ownerWords).toMatchObject({ text: step.order, ran: step.label });
+  });
+
+  it.each<[string, Case, Record<string, unknown>]>([
+    ["the question names Eve", pay({}), { question: "Pay $50 to Eve?" }],
+    ["the button it names is for Eve", pay({ label: "Pay Eve $50" }), {}],
+    ["the button it names has 500", pay({ label: "Pay 500" }), {}],
+    ["the owner said wait", pay({ order: "Pay $50 to Bob, wait for my call" }), {}],
+    [
+      "the bot calls the wait a fact",
+      pay({
+        order: "Pay $50 to Bob, wait for my call",
+        facts: [fact("Amount", "$50"), fact("To", "Bob"), fact("Note", "wait for my call")],
+      }),
+      {},
+    ],
+    ["the owner said Friday", pay({ order: "Pay $50 to Bob on Friday" }), {}],
+    ["the owner was kidding", pay({ order: "Pay $50 to Bob, just kidding" }), {}],
+    ["the owner said Friday in Chinese", pay({ order: "周五给 Bob 转 $50" }), {}],
+    [
+      "the payee is missing",
+      pay({ order: "Pay $50 to Bob for Tickets", facts: [fact("Amount", "$50"), fact("Item", "Tickets")] }),
+      {},
+    ],
+    [
+      "a second recipient is missing",
+      { ...mail("Send"), order: "Send Report to Bob and Alice", facts: [fact("What", "Report"), fact("To", "Bob")] },
+      {},
+    ],
+    ["the button it names deletes all albums", album("Delete all albums"), {}],
+  ])("asks, and needs the passkey, when %s", async (_name, step, over) => {
+    const s = await setupBot("words");
+    const owner = await seedOwner(s.hub);
+    const mac = await connectMachine(s.hub, step);
+    await script(s, [look(mac), claim(mac, step, over), click(mac), done]);
+    await say(s, step.order);
+    await waitUntil(async () => (await approvals(s)).length > 0, 5_000);
+    const [card, ...others] = await approvals(s);
+    expect(others).toEqual([]);
+    expect(card).toMatchObject({ status: "pending", proofType: null });
+    // It is a normal card, and an allow without the passkey does nothing.
+    const decided = await s.hub.decideApproval({
+      approvalId: card!.id,
+      botId: s.botId,
+      deviceId: owner.deviceId,
+      decision: "allow_once",
+      proof: null,
+      site: null,
+    });
+    expect(decided).toMatchObject({ ok: false, code: "approval_proof_required" });
+    await expectAsked(s, mac);
+  });
+
+  /** The bot names a harmless button, and then presses what is really there. */
+  const press = (mac: Mac, args: Record<string, unknown>) => ({
+    kind: "toolCall" as const,
+    name: "cua_click",
+    args: { machine: mac.name, ...args },
+  });
+  const token = { element_token: "s1:10" };
+  it.each<[string, Case, string[], Record<string, unknown>]>([
+    ["Pay Eve $50", pay({ label: "Pay Eve $50" }), [], token],
+    ["Pay 500", pay({ label: "Pay 500" }), [], token],
+    ["Pay $50 + $5 tip", pay({ label: "Pay $50 + $5 tip" }), [], token],
+    ["Send to eve@example.com", mail("Send to eve@example.com"), [], token],
+    ["Send all", mail("Send all"), [], token],
+    ["Delete all albums", album("Delete all albums"), [], token],
+    ["Pay Eve $50 by a part of its name", pay({ label: "Pay Eve $50" }), [], { name: "Pay" }],
+    ["one of two buttons by a part of the name", pay({ label: "Pay" }), ["Pay Eve $50"], { name: "Pay" }],
+    ["a button by its number", pay({ label: "Pay" }), ["Pay Eve $50"], { element_index: 11 }],
+    ["another button than the name says", pay({ label: "Pay" }), ["Pay Eve $50"], { name: "Pay $50", element_token: "s1:11" }],
+    ["a button that is not on the screen", pay({ label: "Pay Eve" }), [], { name: "Pay $50" }],
+  ])("does not press %s", async (_name, step, more, args) => {
+    const s = await setupBot("words");
+    await seedOwner(s.hub);
+    const mac = await connectMachine(s.hub, { app: step.app, label: step.label, more });
+    const target = { pay: "Pay", send: "Send", delete: "Delete", account: "Save" }[step.kind];
+    await script(s, [look(mac), claim(mac, step, { target }), look(mac), press(mac, args), done]);
+    await say(s, step.order);
+    await finished(s);
+    expect(mac.calls.map((call) => call.name)).not.toContain("click");
+    expect((await approvals(s))[0]).toMatchObject({ proofType: "owner_words", stepGrantUsedAt: null });
   });
 });
 
@@ -808,6 +926,9 @@ describe("always allow a kind of step in one app", () => {
   it.each([
     ["to pay", { app: "Bank", label: "Pay" }, "pay"],
     ["in a browser", { app: "Safari", label: "Send" }, "send"],
+    ["in Chrome on Linux", { app: "google-chrome", label: "Send" }, "send"],
+    ["in Firefox by its id", { app: "org.mozilla.firefox", label: "Send" }, "send"],
+    ["in Edge on Windows", { app: "msedge.exe", label: "Delete" }, "delete"],
     ["when the button is not on the screen", { app: "Mail", label: "Send" }, "delete"],
   ])("can not be given %s", async (_name, screenShown, kind) => {
     const s = await setupBot("never");

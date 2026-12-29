@@ -82,13 +82,29 @@ export interface ApiStepRule {
   kind: StepKind;
 }
 
-/** Every website is the same app in a browser, so "in this app" would mean everywhere. */
-const BROWSER_APPS =
-  /^(?:safari|(?:google )?chrome|chromium|firefox|tor browser|microsoft edge|msedge|edge|brave|brave browser|opera|vivaldi|arc|dia|zen|zen browser|orion|librewolf|waterfox|duckduckgo|comet|chatgpt atlas|atlas)\b/i;
+/**
+ * Every website is the same app in a browser, so "in this app" would mean everywhere.
+ * The same browser has many names: "Google Chrome", "google-chrome", "chrome.exe",
+ * "org.mozilla.firefox", "Microsoft\u200bEdge". These are found anywhere in the name...
+ */
+const BROWSER_PARTS =
+  /browser|chrome|chromium|firefox|safari|msedge|microsoftedge|iexplore|internetexplorer|librewolf|waterfox|vivaldi|duckduckgo|yandex|samsunginternet|epiphany|gnomeweb|konqueror|palemoon|seamonkey|falkon|floorp|thorium|sigmaos|ladybird|maxthon|coccoc|icecat|iceweasel|basilisk|mullvad|wavebox|sogouexplorer|chatgptatlas|operagx|operasoftware|webkit|naver|puffin|dooble|slimjet|浏览器|瀏覽器|ブラウザ|브라우저|navegador|navigateur/u;
+/** ...and these only as a word of their own, because "arc" is also in "Search". */
+const BROWSER_WORDS = new Set(
+  "edge edgemac brave opera arc dia zen orion comet atlas helium tor web min navigator midori whale nyxt lynx surf quark aloha ecosia iridium sidekick".split(
+    " ",
+  ),
+);
+
+export function isBrowserApp(app: string): boolean {
+  const name = app.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, " ");
+  const parts = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return BROWSER_PARTS.test(parts.join("")) || parts.some((part) => BROWSER_WORDS.has(part));
+}
 
 /** Whether the owner can say "Always allow" for this step. Never to pay or change an account. */
 export function stepAllowsAlways(kind: StepKind | null | undefined, app: string | null | undefined): app is string {
-  return (kind === "send" || kind === "delete") && !!app && !BROWSER_APPS.test(app.trim());
+  return (kind === "send" || kind === "delete") && !!app && !!app.trim() && !isBrowserApp(app);
 }
 
 export function isStepKind(value: unknown): value is StepKind {
