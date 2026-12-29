@@ -250,12 +250,13 @@ export function sanitizeRelayResponseHeaders(input: {
   if (input.contentRange) {
     headers.set("content-range", input.contentRange);
   }
-  // Omit `object-src 'none'` on verified inline PDF responses so built-in
-  // browser PDF viewers inside iframes do not render blank.
+  // Explicitly set `object-src 'self'` only on verified inline PDF responses
+  // (omitting it falls back to `default-src 'none'`, which can blank built-in
+  // browser PDF viewers inside iframes). Keep sandbox everywhere else.
   headers.set(
     "content-security-policy",
     isPdfInline
-      ? "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+      ? "default-src 'none'; object-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
       : "default-src 'none'; sandbox",
   );
   return { headers, isPdfInline };
@@ -590,13 +591,10 @@ export async function streamSharedFile(options: StreamSharedFileOptions): Promis
     return rangeNotSatisfiableResponse(0);
   }
 
-  // M3: HEAD always probes with a bounded 1-byte range (or no range for 0-byte files).
+  // M3: HEAD always probes with a bounded 1-byte range (even for files shared at
+  // 0 bytes, so a file that has since grown never triggers a full-file POST).
   if (options.method === "HEAD") {
-    if (options.file.size === 0 && parsedRange) {
-      return rangeNotSatisfiableResponse(0);
-    }
-    const probeRange: FileRange | undefined =
-      options.file.size > 0 ? { start: 0, end: 0 } : undefined;
+    const probeRange: FileRange = { start: 0, end: 0 };
     const transfer = await runSingleRelayTransfer({
       request: options.request,
       env: options.env,
@@ -606,12 +604,15 @@ export async function streamSharedFile(options: StreamSharedFileOptions): Promis
       botId: options.botId,
       file: options.file,
       method: "HEAD",
-      ...(probeRange ? { range: probeRange } : {}),
+      range: probeRange,
       timeoutMs: options.timeoutMs,
     });
     if (!transfer.response.ok) {
-      // File shrank to 0 bytes since share_file.
-      if (isEmptyFile416(transfer.response) && !parsedRange) {
+      // File is still 0 bytes (or shrank to 0 bytes since share_file).
+      if (isEmptyFile416(transfer.response)) {
+        if (parsedRange) {
+          return rangeNotSatisfiableResponse(0);
+        }
         const { headers } = sanitizeRelayResponseHeaders({
           upstream: transfer.response.headers,
           file: { ...options.file, size: 0 },
@@ -980,18 +981,12 @@ export async function streamSharedFile(options: StreamSharedFileOptions): Promis
   return new Response(readable, { status: outStatus, headers });
 }
 
-function injectLockdownScript(sanitizedHtml: string): string {
-  const headOpen = /<head\b[^>]*>/i.exec(sanitizedHtml);
-  if (headOpen && headOpen.index !== undefined) {
-    const insertAt = headOpen.index + headOpen[0].length;
-    return `${sanitizedHtml.slice(0, insertAt)}<script>${LOCKDOWN_SCRIPT}</script>${sanitizedHtml.slice(insertAt)}`;
-  }
-  const doctype = /^\s*<!doctype[^>]*>/i.exec(sanitizedHtml);
-  if (doctype) {
-    const insertAt = doctype[0].length;
-    return `${sanitizedHtml.slice(0, insertAt)}<head><script>${LOCKDOWN_SCRIPT}</script></head>${sanitizedHtml.slice(insertAt)}`;
-  }
-  return `<!doctype html><head><script>${LOCKDOWN_SCRIPT}</script></head>${sanitizedHtml}`;
+export function injectLockdownScript(sanitizedHtml: string): string {
+  // Never search untrusted HTML for <head> (scripts before <head> or fake
+  // <!--<head>--> comments bypass it). Strip any optional leading doctype
+  // and always prepend our lockdown script first, matching artifact-frame.ts.
+  const withoutLeadingDoctype = sanitizedHtml.replace(/^\uFEFF?\s*<!doctype\b[^>]*>/i, "");
+  return `<!doctype html><script>${LOCKDOWN_SCRIPT}</script>${withoutLeadingDoctype}`;
 }
 
 export async function streamSharedFilePreview(options: {

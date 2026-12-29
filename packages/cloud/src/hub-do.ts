@@ -253,6 +253,8 @@ interface NodeWsAttachment {
   agentUsage?: boolean;
   /** The node advertises `file-relay` and accepts `hub_features.file_relay`. */
   fileRelay?: boolean;
+  /** True once this socket sent its first `status` frame (survives hibernation). */
+  seenFileRelayStatus?: boolean;
 }
 
 /**
@@ -424,7 +426,6 @@ export class HubDO extends DurableObject<Env> {
     string,
     { machineId: string; fileId: string; connectionId: string; createdAt: number }
   >();
-  private readonly seenFileRelayStatus = new Set<string>();
   private readonly appStates = new Map<string, AppSocketState>();
   private schemaInfo: InitializeSchemaResult = {
     version: 0,
@@ -5532,8 +5533,10 @@ export class HubDO extends DurableObject<Env> {
       case "status": {
         try {
           let reportedTools = frame.tools;
-          if (att.fileRelay && !this.seenFileRelayStatus.has(updatedAtt.connectionId)) {
-            this.seenFileRelayStatus.add(updatedAtt.connectionId);
+          let nextAtt = updatedAtt;
+          if (att.fileRelay && !att.seenFileRelayStatus) {
+            nextAtt = { ...updatedAtt, seenFileRelayStatus: true };
+            this.setAttachment(ws, nextAtt);
             // PR #217 nodes send an initial status frame before `hub_features`
             // arrives (so `share_file` is momentarily absent); preserve any
             // previously stored `share_file` descriptor until the second frame.
@@ -5552,7 +5555,7 @@ export class HubDO extends DurableObject<Env> {
             reportedTools,
           );
           if (toolSet.droppedCount !== (att.droppedTools ?? 0)) {
-            this.setAttachment(ws, { ...updatedAtt, droppedTools: toolSet.droppedCount });
+            this.setAttachment(ws, { ...nextAtt, droppedTools: toolSet.droppedCount });
             if (toolSet.droppedCount > 0) {
               console.warn(
                 `Left out ${toolSet.droppedCount} of ${toolSet.inputCount} tools one computer reported.`,
@@ -5836,7 +5839,6 @@ export class HubDO extends DurableObject<Env> {
     } catch {
       // Machine may have been removed.
     }
-    this.seenFileRelayStatus.delete(att.connectionId);
     this.holdOrFailCallsForConnection(att.connectionId, callFailure);
     for (const [reqId, entry] of this.activeFileFetches) {
       if (entry.connectionId !== att.connectionId) continue;

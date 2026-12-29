@@ -1,4 +1,4 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   NODE_CAPS_HEADER,
@@ -23,6 +23,7 @@ import {
   buildContentDisposition,
   buildRelayUploadUrl,
   ifRangeMatches,
+  injectLockdownScript,
   isSafeInlineMime,
   isValidRelayReqId,
   parseRangeHeader,
@@ -457,6 +458,24 @@ describe("file relay helpers", () => {
     expect(mapFileErrorToResponse("io_error").status).toBe(502);
   });
 
+  it("prepends lockdown script ahead of all untrusted HTML including <head> bypasses (R1)", () => {
+    const bypasses = [
+      "<!doctype html><script>evil</script><head></head>",
+      "<!doctype html><!--<head>--><script>evil</script>",
+      "<!DOCTYPE HTML><script>evil</script>",
+      "<script>evil</script>",
+    ];
+    for (const input of bypasses) {
+      const out = injectLockdownScript(input);
+      expect(out.startsWith("<!doctype html><script>")).toBe(true);
+      const lockdownIdx = out.indexOf("XSLTProcessor");
+      const evilIdx = out.indexOf("<script>evil</script>");
+      expect(lockdownIdx).toBeGreaterThan(0);
+      expect(evilIdx).toBeGreaterThan(lockdownIdx);
+      expect(out.toLowerCase().match(/<!doctype\b/g)?.length).toBe(1);
+    }
+  });
+
   it("whitelists file preview route in isArtifactFramePath", () => {
     expect(isArtifactFramePath("/api/bots/b1/files/f1/preview")).toBe(true);
     expect(isArtifactFramePath("/api/bots/b1/files/f1")).toBe(false);
@@ -854,12 +873,79 @@ describe("HubDO control relay + API routes + review fixes", () => {
     node.close();
   });
 
-  it("preserves share_file across the first reconnect status frame (L7)", async () => {
+  it("preserves share_file across first reconnect status frame and survives hibernation (R2)", async () => {
     const testEnv = makeEnv();
-    const node = await pairAndConnectNode(testEnv, {
+    const { privateKey, pubkey } = await generateIdentity();
+    const codeHash = await sha256Hex(`pair_r2_${Math.random()}`);
+    const auth = await realAccessProof(hubStub(), { kind: "pairing-code" }, { host: HOST });
+    const codeRes = await hubStub().createPairingCode(
+      { codeHash, expiresAt: Date.now() + 60_000 },
+      auth,
+    );
+    if (!codeRes.ok) throw new Error(codeRes.error);
+    const paired = await hubStub().pairMachine({
+      pairingCodeHash: codeHash,
       name: "reconn-mac",
-      caps: [NODE_CAP_FILE_RELAY],
+      platform: "macos",
+      pubkey,
+      now: Date.now(),
     });
+    await hubStub().approveMachine(paired.id);
+    const machineId = paired.id;
+
+    const connectSocket = async () => {
+      const { ctx } = makeCtx();
+      const up = await workerFetch(
+        new Request(`${ORIGIN}/ws/node`, {
+          headers: {
+            Upgrade: "websocket",
+            Host: HOST,
+            [NODE_CAPS_HEADER]: NODE_CAP_FILE_RELAY,
+          },
+        }),
+        testEnv,
+        ctx,
+      );
+      expect(up.status).toBe(101);
+      const ws = up.webSocket!;
+      ws.accept();
+      const queue: Frame[] = [];
+      const waiters: Array<(f: Frame) => void> = [];
+      ws.addEventListener("message", (event) => {
+        if (typeof event.data !== "string") return;
+        const frame = parseFrameJson(event.data);
+        const w = waiters.shift();
+        if (w) w(frame);
+        else queue.push(frame);
+      });
+      const next = () =>
+        queue.length > 0
+          ? Promise.resolve(queue.shift()!)
+          : new Promise<Frame>((resolve) => waiters.push(resolve));
+      ws.send(
+        serializeFrame({
+          t: "hello",
+          m: machineId,
+          hub_id: DEFAULT_HUB_ID,
+          platform: "macos",
+          node_version: "0.9.0",
+        }),
+      );
+      const challenge = await next();
+      if (challenge.t !== "challenge") throw new Error("expected challenge");
+      const sig = await signChallenge(privateKey, challenge.nonce, machineId, DEFAULT_HUB_ID);
+      ws.send(serializeFrame({ t: "auth", sig }));
+      const features = await next();
+      expect(features).toMatchObject({ t: "hub_features", file_relay: true });
+      return ws;
+    };
+
+    const storedToolNames = async (): Promise<string[]> => {
+      const info = (await hubStub().listMachineInfo()).find((m) => m.id === machineId);
+      const tools = JSON.parse(info?.toolsJson ?? "[]") as ToolDescriptor[];
+      return tools.map((t) => t.def.name);
+    };
+
     const shareFileTool: ToolDescriptor = {
       def: { name: "share_file", inputSchema: { type: "object" } },
       kind: "fs",
@@ -870,30 +956,53 @@ describe("HubDO control relay + API routes + review fixes", () => {
       kind: "fs",
       readonly: true,
     };
-    // First status frame has no share_file (nothing stored yet), second has share_file.
-    node.send({ t: "status", m: node.machineId, paused: false, tools_hash: "h1", tools: [otherTool] });
-    node.send({
-      t: "status",
-      m: node.machineId,
-      paused: false,
-      tools_hash: "h2",
-      tools: [otherTool, shareFileTool],
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    node.close();
 
-    // Reconnect with same identity: test directly via a fresh status frame on a new socket.
-    const headers = new Headers({
-      Upgrade: "websocket",
-      Host: HOST,
-      [NODE_CAPS_HEADER]: NODE_CAP_FILE_RELAY,
-    });
-    const { ctx } = makeCtx();
-    const up = await workerFetch(new Request(`${ORIGIN}/ws/node`, { headers }), testEnv, ctx);
-    expect(up.status).toBe(101);
-    // Verify the helper didn't break HubDO status handling on reconnect.
-    up.webSocket!.accept();
-    up.webSocket!.close(1000, "done");
+    // Initial connection enables Files (reports share_file).
+    const ws1 = await connectSocket();
+    ws1.send(
+      serializeFrame({
+        t: "status",
+        m: machineId,
+        paused: false,
+        tools_hash: "h1",
+        tools: [otherTool, shareFileTool],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await storedToolNames()).toContain("share_file");
+    ws1.close(1000, "reconnect");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Reconnect: first status frame omits share_file -> preserved!
+    const ws2 = await connectSocket();
+    ws2.send(
+      serializeFrame({
+        t: "status",
+        m: machineId,
+        paused: false,
+        tools_hash: "h2",
+        tools: [otherTool],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await storedToolNames()).toContain("share_file");
+
+    // Evict HubDO (simulate hibernation) before second status frame!
+    await evictDurableObject(hubStub() as never);
+
+    // After wake, turning Files off (second status frame without share_file) MUST remove share_file!
+    ws2.send(
+      serializeFrame({
+        t: "status",
+        m: machineId,
+        paused: false,
+        tools_hash: "h3",
+        tools: [otherTool],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(await storedToolNames()).not.toContain("share_file");
+    ws2.close(1000, "done");
   });
 
   it("blocks cross-machine file_error spoofing and fails in-flight transfers on disconnect", async () => {
@@ -1128,6 +1237,31 @@ describe("HubDO control relay + API routes + review fixes", () => {
     expect(emptyRes.status).toBe(416);
     expect(emptyRes.headers.get("content-range")).toBe("bytes */0");
     expect(node.received.filter((f) => f.t === "file_fetch").length).toBe(0);
+
+    // HEAD on a file shared at 0 bytes MUST still probe { start: 0, end: 0 }!
+    const zeroHeadP = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${emptyId}`, { method: "HEAD" }),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: emptyFile,
+      method: "HEAD",
+    });
+    const zeroHeadFetch = await node.waitForFrame("file_fetch", (f) => !answered.has(f.req_id));
+    answered.add(zeroHeadFetch.req_id);
+    expect(zeroHeadFetch.range).toEqual({ start: 0, end: 0 });
+    node.send({
+      t: "file_error",
+      req_id: zeroHeadFetch.req_id,
+      code: "range_not_satisfiable",
+      message: "empty",
+      size: 0,
+    });
+    const zeroHeadRes = await zeroHeadP;
+    expect(zeroHeadRes.status).toBe(200);
+    expect(zeroHeadRes.headers.get("content-length")).toBe("0");
 
     // M3: HEAD on a 5 GB file asks for a bounded range { start: 0, end: 0 }.
     const fiveGb = 5 * 1024 * 1024 * 1024;
@@ -1571,7 +1705,7 @@ describe("HubDO control relay + API routes + review fixes", () => {
     expect(previewHtml).toContain("XSLTProcessor"); // lockdown script injected
     expect((await prevUp).status).toBe(200);
 
-    // PR 3 prep: inline PDF allows SAMEORIGIN and omits `object-src 'none'`.
+    // PR 3 prep: inline PDF allows SAMEORIGIN and explicitly sets `object-src 'self'`.
     const pdfP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${pdfId}`, { headers: { cookie } }),
       testEnv,
@@ -1583,6 +1717,7 @@ describe("HubDO control relay + API routes + review fixes", () => {
     expect(pdfRes.headers.get("content-disposition")).toMatch(/^inline;/);
     expect(pdfRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
     expect(pdfRes.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
+    expect(pdfRes.headers.get("content-security-policy")).toContain("object-src 'self'");
     expect(pdfRes.headers.get("content-security-policy")).not.toContain("object-src 'none'");
     expect(new Uint8Array(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
     expect((await pdfUp).status).toBe(200);
