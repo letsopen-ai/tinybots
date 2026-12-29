@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde::Serialize;
-use tinybots_protocol::Platform;
+use tinybots_protocol::{Origin, Platform};
 
 use crate::NODE_VERSION;
-use crate::audit::AuditLog;
+use crate::audit::{ActivityDetail, AuditLog};
 use crate::autostart::{Autostart, system_autostart};
 use crate::client::BotPresence;
 use crate::client::NodeMetrics;
@@ -212,12 +212,19 @@ pub struct ScreenView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActivityItem {
+    pub call_id: String,
     pub timestamp_ms: u64,
     pub bot: String,
+    pub origin: Origin,
     pub tool: String,
     pub result: String,
+    pub duration_ms: u64,
     pub error: Option<String>,
     pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ActivityDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1155,12 +1162,17 @@ struct SettingsView {
 
 fn activity_item(record: crate::audit::MergedActivity) -> ActivityItem {
     ActivityItem {
+        call_id: record.call_id,
         timestamp_ms: record.timestamp,
         bot: record.bot,
+        origin: record.origin,
         tool: record.tool,
         result: record.result,
+        duration_ms: record.duration_ms,
         error: record.error,
         count: record.count,
+        detail: record.detail,
+        tools: record.tools,
     }
 }
 
