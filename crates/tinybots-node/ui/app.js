@@ -1088,7 +1088,7 @@ export function createApp(options = {}) {
       make(
         "p",
         "note",
-        "Agents load your own config, MCP servers and skills, so they can use every tool you set up there. Settings that come with a project folder are not used. OpenCode always uses your setup."
+        "Agents load your own config, MCP servers and skills, so they can use every tool you set up there. Claude skips settings that come with a project folder. Codex uses them in folders you already trust in Codex. OpenCode always uses your setup."
       )
     );
     body.appendChild(timeLimitForm("agents", "Minutes before an agent stops", 240));

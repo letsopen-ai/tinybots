@@ -517,8 +517,8 @@ on every agent found on this computer.
 **Use my own setup** is on by default: Codex, Claude, Antigravity and Pi load
 your own config, MCP servers and skills, so a bot that hands them work can
 reach every tool you set up there. Turn it off to start them without that
-setup. OpenCode always uses your setup. Settings that come with a project
-folder are not used by Claude and Pi.
+setup. OpenCode always uses your setup. Claude skips settings that come with a
+project folder. Codex uses them in folders you already trust in Codex.
 
 ### If settings.toml is damaged
 

@@ -247,6 +247,9 @@ describe("desktop window", () => {
     app.openDetail("agents");
     const find = () => document.querySelector('[data-focus-key="switch-ownSetup"]');
     expect(find().getAttribute("aria-checked")).toBe("true");
+    expect(document.getElementById("detailBody").textContent).toContain(
+      "Claude skips settings that come with a project folder. Codex uses them in folders you already trust in Codex."
+    );
     find().click();
     await tick();
     await tick();

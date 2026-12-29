@@ -661,8 +661,9 @@ fn build_stdin(kind: AgentKind, task: &str) -> Vec<u8> {
 }
 
 /// `own_setup` lets a CLI load the owner's own config, MCP servers and skills.
-/// The write sandbox, the "never ask" flags and the ban on settings that come
-/// with a project folder stay the same either way.
+/// The write sandbox and the "never ask" flags stay the same either way.
+/// Claude skips settings that come with a project folder; Codex uses them in
+/// folders you already trust in Codex.
 fn build_args(
     kind: AgentKind,
     cwd: &Path,
@@ -688,7 +689,7 @@ fn build_args(
     if !own_setup {
         args.splice(at..at, isolation.iter().map(|flag| flag.to_string()));
     } else if kind == AgentKind::Claude {
-        // The owner's settings only, not ones a project folder brings along.
+        // Claude: the owner's settings only, not ones a project folder brings along.
         args.splice(
             at..at,
             ["--setting-sources".to_string(), "user".to_string()],
@@ -1869,7 +1870,7 @@ mod tests {
                 assert!(!args(kind, true).contains(flag), "{}", args(kind, true));
             }
         }
-        // These stay either way: write sandbox, no questions, no project settings.
+        // These stay either way: write sandbox and no questions.
         for own_setup in [true, false] {
             let codex = args(AgentKind::Codex, own_setup);
             assert!(codex.starts_with("exec "), "{codex}");
