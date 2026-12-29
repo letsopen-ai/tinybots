@@ -7,6 +7,8 @@ import type { ReplyProps } from "./text";
 
 /** Guard against freezing the tab on huge Markdown/text previews. */
 export const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
+/** Matches `MAX_FILE_PREVIEW_BYTES` in `packages/cloud/src/file-relay.ts`. */
+export const MAX_HTML_PREVIEW_BYTES = 4 * 1024 * 1024;
 
 export interface SharedFileMetaResponse {
   fileId: string;
@@ -64,6 +66,10 @@ export function formatDurationMs(durationMs: number): string {
   return `${minutes}:${paddedSec}`;
 }
 
+function stripMimeParams(raw: string | undefined): string {
+  return (raw ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+}
+
 const KIND_LABELS: Record<SharedFileKind, string> = {
   audio: "Audio",
   video: "Video",
@@ -104,7 +110,7 @@ function inferKind(
 ): SharedFileKind {
   if (metaKind) return metaKind;
   if (propKind) return propKind;
-  const cleanMime = (mime ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  const cleanMime = stripMimeParams(mime);
   if (cleanMime.startsWith("audio/")) return "audio";
   if (cleanMime.startsWith("video/")) return "video";
   if (cleanMime.startsWith("image/")) return "image";
@@ -137,15 +143,44 @@ function isValidMetaResponse(value: unknown): value is SharedFileMetaResponse {
   );
 }
 
+async function fetchSharedFileMeta(
+  botId: string,
+  fileId: string,
+  signal: AbortSignal,
+): Promise<Exclude<MetaState, { status: "idle" | "no_host" | "streaming" | "loading" }>> {
+  const response = await fetch(`${fileStreamUrl(botId, fileId)}/meta`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (response.status === 404 || response.status === 403) {
+    return { status: "not_found" };
+  }
+  if (!response.ok) {
+    return { status: "error" };
+  }
+  const data: unknown = await response.json();
+  if (!isValidMetaResponse(data)) {
+    return { status: "error" };
+  }
+  return { status: "ready", meta: data };
+}
+
 function useSharedFileMeta(
   botId: string | undefined,
   fileId: string,
   live: boolean,
   skip = false,
-): { state: MetaState; retry: () => void } {
+): { state: MetaState; setState: (next: MetaState) => void; retry: () => void } {
   const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<MetaState>(() =>
-    skip ? { status: "idle" } : live ? { status: "streaming" } : botId ? { status: "loading" } : { status: "no_host" },
+    skip
+      ? { status: "idle" }
+      : live
+        ? { status: "streaming" }
+        : botId
+          ? { status: "loading" }
+          : { status: "no_host" },
   );
 
   useEffect(() => {
@@ -163,35 +198,20 @@ function useSharedFileMeta(
     }
     const controller = new AbortController();
     setState({ status: "loading" });
-    fetch(`${fileStreamUrl(botId, fileId)}/meta`, {
-      credentials: "same-origin",
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (response.status === 404 || response.status === 403) {
-          setState({ status: "not_found" });
-          return;
-        }
-        if (!response.ok) {
-          setState({ status: "error" });
-          return;
-        }
-        const data: unknown = await response.json();
-        if (!isValidMetaResponse(data)) {
-          setState({ status: "error" });
-          return;
-        }
-        setState({ status: "ready", meta: data });
+    fetchSharedFileMeta(botId, fileId, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setState(next);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setState({ status: "error" });
+        if (controller.signal.aborted) return;
+        setState({ status: "error" });
       });
     return () => controller.abort();
   }, [botId, fileId, live, skip, attempt]);
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  return { state, retry };
+  return { state, setState, retry };
 }
 
 function StatusPill({ online }: { online: boolean }) {
@@ -209,7 +229,13 @@ interface ReplyAudioInnerProps extends ReplyProps<"Audio"> {
   embedded?: boolean;
 }
 
-export function ReplyAudio({
+export function ReplyAudio(props: ReplyAudioInnerProps) {
+  const context = useContext(ReplyActionContext);
+  const key = `${context?.botId ?? ""}:${props.fileId}`;
+  return <ReplyAudioInner key={key} {...props} />;
+}
+
+function ReplyAudioInner({
   fileId,
   title,
   caption,
@@ -242,7 +268,7 @@ export function ReplyAudio({
   const durationLabel = displayDurationMs !== null ? formatDurationMs(displayDurationMs) : "";
   const src = botId ? fileStreamUrl(botId, fileId) : "";
   const downloadHref = botId ? fileDownloadUrl(botId, fileId) : "";
-  const canPlay = Boolean(botId && !live && meta && meta.fileRelay && meta.online);
+  const canPlay = Boolean(botId && !live && meta && meta.online && meta.fileRelay);
 
   const retryPlayback = () => {
     setPlaybackError(false);
@@ -314,14 +340,25 @@ export function ReplyAudio({
             Try again
           </button>
         </div>
-      ) : meta && !meta.fileRelay ? (
-        <p className="replyMediaNote replyMediaNoteWarn" role="status">
-          Update desktop app to play this file
-        </p>
       ) : meta && !meta.online ? (
-        <p className="replyMediaNote replyMediaNoteWarn" role="status">
-          Computer offline — come back when online
-        </p>
+        // Check offline before fileRelay: an offline machine reports { online: false, fileRelay: false }.
+        <div className="replyMediaBanner replyMediaNoteWarn" role="status">
+          <span>Computer offline — come back when online</span>
+          {!embedded ? (
+            <button type="button" className="replyChip" onClick={retry}>
+              Check again
+            </button>
+          ) : null}
+        </div>
+      ) : meta && !meta.fileRelay ? (
+        <div className="replyMediaBanner replyMediaNoteWarn" role="status">
+          <span>Update desktop app to play this file</span>
+          {!embedded ? (
+            <button type="button" className="replyChip" onClick={retry}>
+              Check again
+            </button>
+          ) : null}
+        </div>
       ) : canPlay ? (
         <div className="replyAudioPlayer">
           {playbackError ? (
@@ -388,6 +425,7 @@ function MarkdownTextPreview({
       signal: controller.signal,
     })
       .then(async (response) => {
+        if (controller.signal.aborted) return;
         if (response.status === 404 || response.status === 403) {
           setTextState({ status: "not_found" });
           return;
@@ -403,10 +441,12 @@ function MarkdownTextPreview({
         const rawLength = response.headers.get("content-length");
         if (rawLength && Number(rawLength) > MAX_TEXT_PREVIEW_BYTES) {
           await response.body?.cancel().catch(() => undefined);
+          if (controller.signal.aborted) return;
           setTextState({ status: "too_large" });
           return;
         }
         const text = await response.text();
+        if (controller.signal.aborted) return;
         if (new TextEncoder().encode(text).byteLength > MAX_TEXT_PREVIEW_BYTES) {
           setTextState({ status: "too_large" });
           return;
@@ -414,7 +454,8 @@ function MarkdownTextPreview({
         setTextState({ status: "ready", text });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setTextState({ status: "error" });
+        if (controller.signal.aborted) return;
+        setTextState({ status: "error" });
       });
     return () => controller.abort();
   }, [botId, fileId, sizeHint]);
@@ -464,33 +505,79 @@ function MarkdownTextPreview({
   );
 }
 
-export function ReplyFile({ fileId, name, caption, kind: propKind, size, mime }: ReplyProps<"File">) {
+export function ReplyFile(props: ReplyProps<"File">) {
+  const context = useContext(ReplyActionContext);
+  const key = `${context?.botId ?? ""}:${props.fileId}`;
+  return <ReplyFileInner key={key} {...props} />;
+}
+
+function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: ReplyProps<"File">) {
   const context = useContext(ReplyActionContext);
   const botId = context?.botId;
   const live = context?.live === true;
-  const { state, retry } = useSharedFileMeta(botId, fileId, live);
+  const { state, setState, retry } = useSharedFileMeta(botId, fileId, live);
   const [expanded, setExpanded] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
   const [mediaError, setMediaError] = useState(false);
   const titleId = useId();
   const previewBtnRef = useRef<HTMLButtonElement>(null);
+  const recheckAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => recheckAbortRef.current?.abort(), []);
 
   const meta = state.status === "ready" ? state.meta : undefined;
   const kind = inferKind(meta?.kind, propKind, meta?.mime ?? mime, meta?.name ?? name);
   const displayName = meta?.name ?? name ?? fileId;
   const displaySize = meta?.size ?? size ?? null;
   const sizeLabel = displaySize !== null ? formatBytes(displaySize) : "";
-  const mimeLabel = meta?.mime ?? mime ?? "";
+  const mimeLabel = stripMimeParams(meta?.mime ?? mime);
   const showMime = Boolean(mimeLabel && mimeLabel !== "application/octet-stream");
-  const canAccess = Boolean(botId && !live && meta && meta.fileRelay && meta.online);
+  const canAccess = Boolean(botId && !live && meta && meta.online && meta.fileRelay);
   const canPreview = canAccess && PREVIEWABLE_KINDS.has(kind);
+  const htmlTooLarge = kind === "html" && displaySize !== null && displaySize > MAX_HTML_PREVIEW_BYTES;
   const streamHref = botId ? fileStreamUrl(botId, fileId) : "";
   const downloadHref = botId ? fileDownloadUrl(botId, fileId) : "";
   const previewHref = botId ? filePreviewUrl(botId, fileId) : "";
 
   const closePreview = () => {
+    recheckAbortRef.current?.abort();
+    setRechecking(false);
     setExpanded(false);
     setMediaError(false);
     previewBtnRef.current?.focus();
+  };
+
+  const togglePreview = async () => {
+    if (expanded) {
+      closePreview();
+      return;
+    }
+    if (!botId) return;
+    setMediaError(false);
+    if (kind === "html" && htmlTooLarge) {
+      setExpanded(true);
+      return;
+    }
+    // Recheck live availability before mounting an iframe that would hit X-Frame-Options: DENY.
+    recheckAbortRef.current?.abort();
+    const controller = new AbortController();
+    recheckAbortRef.current = controller;
+    setRechecking(true);
+    try {
+      const next = await fetchSharedFileMeta(botId, fileId, controller.signal);
+      if (controller.signal.aborted) return;
+      setState(next);
+      if (next.status === "ready" && next.meta.online && next.meta.fileRelay) {
+        setExpanded(true);
+      }
+    } catch {
+      if (controller.signal.aborted) return;
+      setState({ status: "error" });
+    } finally {
+      if (!controller.signal.aborted) {
+        setRechecking(false);
+      }
+    }
   };
 
   return (
@@ -499,6 +586,7 @@ export function ReplyFile({ fileId, name, caption, kind: propKind, size, mime }:
       aria-labelledby={titleId}
       data-kind={kind}
       onKeyDown={(event) => {
+        // Closes preview when focus is inside the card chrome (focus inside an iframe does not bubble here; Close buttons always work).
         if (event.key === "Escape" && expanded) {
           event.stopPropagation();
           closePreview();
@@ -547,14 +635,21 @@ export function ReplyFile({ fileId, name, caption, kind: propKind, size, mime }:
             Try again
           </button>
         </div>
-      ) : meta && !meta.fileRelay ? (
-        <p className="replyMediaNote replyMediaNoteWarn" role="status">
-          Update desktop app to access this file
-        </p>
       ) : meta && !meta.online ? (
-        <p className="replyMediaNote replyMediaNoteWarn" role="status">
-          Computer offline — come back when online
-        </p>
+        // Check offline before fileRelay: an offline machine reports { online: false, fileRelay: false }.
+        <div className="replyMediaBanner replyMediaNoteWarn" role="status">
+          <span>Computer offline — come back when online</span>
+          <button type="button" className="replyChip" onClick={retry}>
+            Check again
+          </button>
+        </div>
+      ) : meta && !meta.fileRelay ? (
+        <div className="replyMediaBanner replyMediaNoteWarn" role="status">
+          <span>Update desktop app to access this file</span>
+          <button type="button" className="replyChip" onClick={retry}>
+            Check again
+          </button>
+        </div>
       ) : null}
 
       {canAccess ? (
@@ -563,22 +658,20 @@ export function ReplyFile({ fileId, name, caption, kind: propKind, size, mime }:
             <button
               ref={previewBtnRef}
               type="button"
-              className="replyMediaBtn replyMediaBtnPrimary"
+              className={`replyMediaBtn ${expanded ? "replyMediaBtnGhost" : "replyMediaBtnPrimary"}`}
               aria-expanded={expanded}
-              onClick={() => {
-                setMediaError(false);
-                setExpanded((value) => !value);
-              }}
+              disabled={rechecking}
+              onClick={() => void togglePreview()}
             >
               {expanded ? (
                 <>
                   <Icon name="x" size={14} />
-                  <span>Close preview</span>
+                  <span>Hide</span>
                 </>
               ) : (
                 <>
                   <Icon name={kind === "audio" || kind === "video" ? "play" : "file"} size={14} />
-                  <span>{kind === "audio" ? "Play" : "Preview"}</span>
+                  <span>{rechecking ? "Checking…" : kind === "audio" ? "Play" : "Preview"}</span>
                 </>
               )}
             </button>
@@ -656,19 +749,29 @@ export function ReplyFile({ fileId, name, caption, kind: propKind, size, mime }:
               />
             )
           ) : kind === "html" ? (
-            <div className="replyMediaFrameWrap">
-              <p className="replyMediaSandboxHint">
-                Runs in a sandbox. Don't type passwords or keys into it.
-              </p>
-              <iframe
-                className="replyMediaFrame"
-                title={displayName}
-                // Never add allow-same-origin: untrusted HTML must stay opaque-origin.
-                sandbox="allow-scripts"
-                referrerPolicy="no-referrer"
-                src={previewHref}
-              />
-            </div>
+            htmlTooLarge ? (
+              <div className="replyMediaBanner" role="status">
+                <span>This HTML file is too large to preview here. Download it to view.</span>
+                <a className="replyMediaBtn" href={downloadHref} download={displayName}>
+                  <Icon name="download" size={15} />
+                  <span>Download</span>
+                </a>
+              </div>
+            ) : (
+              <div className="replyMediaFrameWrap">
+                <p className="replyMediaSandboxHint">
+                  Runs in a sandbox. Don't type passwords or keys into it. If the preview looks blank, download it.
+                </p>
+                <iframe
+                  className="replyMediaFrame"
+                  title={displayName}
+                  // Never add allow-same-origin: untrusted HTML must stay opaque-origin.
+                  sandbox="allow-scripts"
+                  referrerPolicy="no-referrer"
+                  src={previewHref}
+                />
+              </div>
+            )
           ) : kind === "pdf" ? (
             <div className="replyMediaFrameWrap">
               <p className="replyMediaSandboxHint">

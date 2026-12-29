@@ -226,11 +226,26 @@ describe("Audio and File strict validation", () => {
     "dir/file.mp3",
     "fl_abc?x=1",
     "fl_abc#frag",
+    "fl_abc.mp3",
+    "fl_abc-1",
+    "fl_",
+    "not_prefixed",
+    ".",
+    "..",
     "",
-    "a".repeat(81),
+    `fl_${"a".repeat(78)}`,
   ])("rejects invalid fileId %j", (badId) => {
     expect(parseReplyText(single("Audio", { fileId: badId })).valid).toBe(false);
     expect(parseReplyText(single("File", { fileId: badId })).valid).toBe(false);
+  });
+
+  it("allows File.name up to 512 characters and rejects 513", () => {
+    expect(parseReplyText(single("File", { fileId: "fl_abc123", name: "a".repeat(512) })).valid).toBe(
+      true,
+    );
+    expect(parseReplyText(single("File", { fileId: "fl_abc123", name: "a".repeat(513) })).valid).toBe(
+      false,
+    );
   });
 
   it("rejects unknown url/path props and invalid numeric hints", () => {

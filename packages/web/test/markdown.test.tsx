@@ -51,6 +51,15 @@ describe("safe Markdown replies", () => {
     expect(links[0]?.getAttribute("href")).toBe("https://example.com");
     expect(container.textContent).toContain("javascript:alert(1)");
   });
+
+  it("renders repeated unclosed brackets in linear time", () => {
+    const line = "[INFO ".repeat(16_000); // ~96 KB of unclosed '['
+    const start = performance.now();
+    const { container } = render(<Markdown text={line} />);
+    const elapsedMs = performance.now() - start;
+    expect(container.textContent?.length).toBe(line.length);
+    expect(elapsedMs).toBeLessThan(500);
+  });
 });
 
 describe("Markdown list marker styles", () => {

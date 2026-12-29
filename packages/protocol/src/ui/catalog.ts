@@ -18,15 +18,12 @@ import { linkDestination } from "./links";
 
 const str = (max: number) => z.string().max(max);
 const list = <T extends z.ZodType>(item: T, max: number) => z.array(item).max(max);
-const OPAQUE_FILE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const OPAQUE_FILE_ID_PATTERN = /^fl_[A-Za-z0-9]+$/;
 const opaqueFileId = z
   .string()
-  .min(1)
+  .min(4)
   .max(80)
-  .refine(
-    (id) => OPAQUE_FILE_ID_PATTERN.test(id) && !id.includes(".."),
-    "opaque file id only",
-  );
+  .refine((id) => OPAQUE_FILE_ID_PATTERN.test(id), "opaque file id only");
 
 export const REPLY_TONES = ["neutral", "ok", "warn", "error"] as const;
 const tone = z.enum(REPLY_TONES).optional();
@@ -173,7 +170,7 @@ export const REPLY_COMPONENT_SCHEMAS = {
   }),
   File: z.strictObject({
     fileId: opaqueFileId,
-    name: str(160).optional(),
+    name: str(512).optional(),
     caption: str(300).optional(),
     kind: z.enum(SHARED_FILE_KINDS).optional(),
     size: z.number().int().min(0).optional(),
