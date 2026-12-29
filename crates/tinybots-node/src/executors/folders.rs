@@ -368,7 +368,21 @@ pub fn share_file(
     });
     let size = metadata.len();
     let mtime_ms = metadata_mtime_ms(&metadata);
-    let meta = match registry.register(resolved, display_name, mime, size, mtime_ms) {
+    let bot_label = if !request.bot_name.trim().is_empty() {
+        Some(request.bot_name.clone())
+    } else if !request.bot.trim().is_empty() {
+        Some(request.bot.clone())
+    } else {
+        None
+    };
+    let meta = match registry.register_with_bot(
+        resolved,
+        display_name,
+        mime,
+        size,
+        mtime_ms,
+        bot_label,
+    ) {
         Ok(meta) => meta,
         Err(err) => return tool_error(request, format!("cannot register shared file: {err}")),
     };

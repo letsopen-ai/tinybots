@@ -573,6 +573,84 @@ describe("desktop window", () => {
     expect(more.getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("shows inline targets and expandable details on successful calls and keeps same-ms rows independent via call_id", async () => {
+    const now = Date.now();
+    const { app, setActivity } = setup(snapshot());
+    await tick();
+    setActivity([
+      {
+        call_id: "run_1:tc_read_a",
+        timestamp_ms: now,
+        bot: "nauty",
+        origin: "chat",
+        tool: "fs_read",
+        result: "ok",
+        duration_ms: 7,
+        error: null,
+        count: 1,
+        detail: { path: "/Users/cnie/repo/alpha.ts" },
+      },
+      {
+        call_id: "run_1:tc_read_b",
+        timestamp_ms: now,
+        bot: "nauty",
+        origin: "chat",
+        tool: "fs_read",
+        result: "ok",
+        duration_ms: 9,
+        error: null,
+        count: 1,
+        detail: { path: "/Users/cnie/repo/beta.ts" },
+      },
+      {
+        call_id: "run_1:tc_exec",
+        timestamp_ms: now - 500,
+        bot: "nauty",
+        origin: "chat",
+        tool: "run_exec",
+        result: "stopped",
+        duration_ms: 1400,
+        error: "Stopped while running.",
+        count: 1,
+        detail: { cmd: "rg", cwd: "/Users/cnie/repo", args_count: 3 },
+      },
+    ]);
+    await app.refresh();
+    await tick();
+
+    const rows = [...document.querySelectorAll("#activity .actRow")];
+    expect(rows).toHaveLength(3);
+    expect(rows[0].querySelector(".actTitle").textContent).toBe("Read alpha.ts");
+    expect(rows[0].querySelector(".actBot").textContent).toBe("nauty · 7 ms");
+    expect(rows[1].querySelector(".actTitle").textContent).toBe("Read beta.ts");
+    expect(rows[2].querySelector(".actTitle").textContent).toBe("Ran rg");
+    expect(rows[2].querySelector(".actBot").textContent).toBe("nauty, stopped while it ran");
+
+    // Collapsed by default.
+    const btn0 = rows[0].querySelector(".actMore");
+    const btn1 = rows[1].querySelector(".actMore");
+    const btn2 = rows[2].querySelector(".actMore");
+    expect(btn0.getAttribute("aria-expanded")).toBe("false");
+    expect(btn1.getAttribute("aria-expanded")).toBe("false");
+    expect(rows[0].querySelector(".actDetails").hidden).toBe(true);
+
+    // Expanding first same-ms row does NOT collide with second same-ms row.
+    btn0.click();
+    expect(btn0.getAttribute("aria-expanded")).toBe("true");
+    expect(btn0.textContent).toBe("Hide details");
+    expect(rows[0].querySelector(".actDetails").hidden).toBe(false);
+    expect(rows[0].querySelector(".actDetails").textContent).toContain("/Users/cnie/repo/alpha.ts");
+    expect(btn1.getAttribute("aria-expanded")).toBe("false");
+    expect(rows[1].querySelector(".actDetails").hidden).toBe(true);
+
+    // Error row shows both structured metadata and error text when expanded.
+    btn2.click();
+    const details2 = rows[2].querySelector(".actDetails");
+    expect(details2.hidden).toBe(false);
+    expect(details2.textContent).toContain("/Users/cnie/repo");
+    expect(details2.querySelector(".actError").textContent).toBe("Stopped while running.");
+  });
+
 
   it("lists background commands while they run", async () => {
     const command = {

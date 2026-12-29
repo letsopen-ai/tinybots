@@ -676,8 +676,9 @@ select:focus-visible,
 }
 
 .actMore {
-  margin-top: 6px;
-  padding: 4px 0;
+  margin-top: 4px;
+  padding: 2px 0;
+  border-radius: 4px;
   color: var(--mintx);
   font-size: 12px;
   font-weight: 700;
@@ -687,6 +688,47 @@ select:focus-visible,
   text-decoration: underline;
 }
 
+.actDetails {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--frost);
+}
+
+.actMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.actMeta > div {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 2px 10px;
+  align-items: baseline;
+}
+
+.actMeta dt {
+  color: var(--sub);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.actMeta dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.actMeta dd.actMono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
 .actError {
   margin-top: 6px;
   color: var(--bad);
@@ -694,6 +736,16 @@ select:focus-visible,
   line-height: 1.45;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+.actDetails > .actError:first-child {
+  margin-top: 0;
+}
+
+.actMeta + .actError {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
 }
 
 .note,
@@ -1430,6 +1482,11 @@ input:not([type]):focus {
 
   .actTitle {
     font-size: 14px;
+  }
+
+  .actMeta > div {
+    grid-template-columns: 66px minmax(0, 1fr);
+    gap: 2px 8px;
   }
 }
 

@@ -18,7 +18,7 @@ import {
  * Bumped to 9 for one-time tasks and soul changes without approval; the prefix
  * also records which soul it was built from.
  * Bumped to 10 for `ask_owner_first` and the ask-first rule.
- * Bumped to 11 for `owner_words`, so existing chats follow exact instructions.
+ * Bumped to 11 for `Audio` and `File` reply card guidance after `share_file`.
  */
 export const CONVERSATION_PREFIX_VERSION = 11;
 

@@ -326,6 +326,7 @@ type CancelReasonSlot = Arc<StdMutex<Option<CancelReason>>>;
 
 #[derive(Default)]
 struct TransferMeta {
+    bot: Option<String>,
     mime: Option<String>,
     total_size: Option<u64>,
 }
@@ -495,11 +496,11 @@ impl FileRelayTransfers {
                 biased;
                 () = cancel_for_select.cancelled() => {
                     let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
-                    let (mime, total_size) = {
+                    let (bot, mime, total_size) = {
                         let meta = meta_slot
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        (meta.mime.clone(), meta.total_size)
+                        (meta.bot.clone(), meta.mime.clone(), meta.total_size)
                     };
                     let reason = reason_slot
                         .lock()
@@ -542,8 +543,10 @@ impl FileRelayTransfers {
                     };
                     TransferOutcome {
                         kind: TransferKind::Cancelled,
+                        bot,
                         decision: "allow",
                         status_label: status_label.to_string(),
+                        http_status: None,
                         mime,
                         total_size,
                         bytes_sent,
@@ -697,8 +700,10 @@ enum TransferKind {
 
 struct TransferOutcome {
     kind: TransferKind,
+    bot: Option<String>,
     decision: &'static str,
     status_label: String,
+    http_status: Option<u16>,
     mime: Option<String>,
     total_size: Option<u64>,
     bytes_sent: u64,
@@ -723,17 +728,26 @@ pub(crate) fn send_file_error(
 
 fn write_relay_audit(config: &FileRelayConfig, req: &FileFetchRequest, outcome: &TransferOutcome) {
     // Safe metadata summary only — never local path, never upload token, never URL, never content.
-    let summary = json!({
-        "file_id": req.file_id,
-        "mime": outcome.mime,
-        "size": outcome.total_size,
-        "bytes_sent": outcome.bytes_sent,
-        "status": outcome.status_label,
-    })
-    .to_string();
+    let mut summary_obj = serde_json::Map::new();
+    summary_obj.insert("file_id".to_string(), json!(req.file_id));
+    summary_obj.insert("mime".to_string(), json!(outcome.mime));
+    summary_obj.insert("size".to_string(), json!(outcome.total_size));
+    summary_obj.insert("bytes_sent".to_string(), json!(outcome.bytes_sent));
+    summary_obj.insert("status".to_string(), json!(outcome.status_label));
+    if let Some(http_status) = outcome.http_status {
+        summary_obj.insert("http_status".to_string(), json!(http_status));
+    }
+    let summary = serde_json::Value::Object(summary_obj).to_string();
+    let bot = outcome
+        .bot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
     let record = AuditRecord {
         timestamp: config.audit.now_ms(),
-        bot: config.machine_id.clone(),
+        bot,
         origin: Origin::Chat,
         call_id: req.req_id.clone(),
         tool: "file_relay".to_string(),
@@ -816,11 +830,18 @@ async fn run_transfer(
                 err_size: Option<u64>,
                 safe_msg: &'static str,
                 audit_err: String| {
+        let bot = meta_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .bot
+            .clone();
         send_file_error(out_tx, &req.req_id, code, safe_msg, err_size);
         TransferOutcome {
             kind: TransferKind::Failed,
+            bot,
             decision,
             status_label: label.to_string(),
+            http_status: None,
             mime,
             total_size,
             bytes_sent: 0,
@@ -859,6 +880,12 @@ async fn run_transfer(
             ERR_MSG_NOT_FOUND.to_string(),
         );
     };
+    if let Some(bot) = record.bot.clone() {
+        let mut meta = meta_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        meta.bot = Some(bot);
+    }
     if record.revoked {
         return fail(
             FileErrorCode::Revoked,
@@ -1156,11 +1183,14 @@ async fn run_transfer(
 
     let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
     let duration_ms = started.elapsed().as_millis() as u64;
+    let bot = record.bot.clone();
     match result {
         Ok(resp) if resp.status().is_success() => TransferOutcome {
             kind: TransferKind::Completed,
+            bot,
             decision: "allow",
-            status_label: format!("ok_{}", resolved_range.status),
+            status_label: "ok".to_string(),
+            http_status: Some(resolved_range.status),
             mime: Some(mime),
             total_size: Some(total_size),
             bytes_sent,
@@ -1178,8 +1208,10 @@ async fn run_transfer(
             );
             TransferOutcome {
                 kind: TransferKind::Failed,
+                bot,
                 decision: "allow",
                 status_label: format!("http_{status}"),
+                http_status: Some(status),
                 mime: Some(mime),
                 total_size: Some(total_size),
                 bytes_sent,
@@ -1197,8 +1229,10 @@ async fn run_transfer(
             );
             TransferOutcome {
                 kind: TransferKind::Failed,
+                bot,
                 decision: "allow",
                 status_label: "upload_error".to_string(),
+                http_status: None,
                 mime: Some(mime),
                 total_size: Some(total_size),
                 bytes_sent,
@@ -1399,5 +1433,88 @@ mod tests {
             percent_encode_header_value("my song\r\n测试.mp3"),
             "my%20song%0D%0A%E6%B5%8B%E8%AF%95.mp3"
         );
+    }
+
+    #[test]
+    fn relay_audit_logs_ok_result_http_status_and_owning_bot_not_machine_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = Arc::new(AuditLog::new(
+            &audit_path,
+            Arc::new(crate::clock::ManualClock::new(1_700_000_000_000)),
+        ));
+        let cfg = FileRelayConfig::try_new(
+            Arc::new(FileRegistry::in_memory()),
+            None,
+            None,
+            Arc::clone(&audit),
+            "m_01jxyz_raw_machine_id",
+            HubOrigin::from_hub_or_ws_url("http://127.0.0.1:8787").expect("origin"),
+            &ProxyMode::Direct,
+        )
+        .expect("relay cfg");
+
+        let req = FileFetchRequest {
+            req_id: "req_1".to_string(),
+            file_id: "fl_abc".to_string(),
+            upload_url: "http://127.0.0.1:8787/upload/1".to_string(),
+            token: "secret".to_string(),
+            range: None,
+        };
+        write_relay_audit(
+            &cfg,
+            &req,
+            &TransferOutcome {
+                kind: TransferKind::Completed,
+                bot: Some("nauty".to_string()),
+                decision: "allow",
+                status_label: "ok".to_string(),
+                http_status: Some(206),
+                mime: Some("application/pdf".to_string()),
+                total_size: Some(2_048),
+                bytes_sent: 512,
+                duration_ms: 42,
+                error: None,
+            },
+        );
+        // Unknown / legacy file without owning bot falls back to empty string, never machine_id.
+        write_relay_audit(
+            &cfg,
+            &FileFetchRequest {
+                req_id: "req_2".to_string(),
+                ..req
+            },
+            &TransferOutcome {
+                kind: TransferKind::Completed,
+                bot: None,
+                decision: "allow",
+                status_label: "ok".to_string(),
+                http_status: Some(200),
+                mime: Some("text/plain".to_string()),
+                total_size: Some(12),
+                bytes_sent: 12,
+                duration_ms: 5,
+                error: None,
+            },
+        );
+
+        let records = audit.read_all().expect("read audit");
+        assert_eq!(records.len(), 2);
+
+        assert_eq!(records[0].bot, "nauty");
+        assert_eq!(records[0].result, "ok");
+        assert_eq!(records[0].call_id, "req_1");
+        let summary0: serde_json::Value =
+            serde_json::from_str(&records[0].argument_summary).expect("summary 0");
+        assert_eq!(summary0["http_status"], 206);
+        assert_eq!(summary0["bytes_sent"], 512);
+        assert_eq!(summary0["size"], 2048);
+
+        assert_eq!(records[1].bot, "");
+        assert_ne!(records[1].bot, "m_01jxyz_raw_machine_id");
+        assert_eq!(records[1].result, "ok");
+        let summary1: serde_json::Value =
+            serde_json::from_str(&records[1].argument_summary).expect("summary 1");
+        assert_eq!(summary1["http_status"], 200);
     }
 }

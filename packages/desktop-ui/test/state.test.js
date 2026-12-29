@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   activityBotLine,
+  activityDetails,
   activityGroups,
+  activityHasDetails,
+  activityItemKey,
   activityView,
   canStartWindowDrag,
   activityIcon,
@@ -9,12 +12,15 @@ import {
   activityReason,
   activityRowTitle,
   dayLabel,
+  formatBytes,
+  formatDuration,
   joinNames,
   localDayKey,
   localDayStarts,
   missingScreenPermissions,
   panelState,
   settingValue,
+  shortPath,
   tileStatus,
   tileTone,
 } from "../../../crates/tinybots-node/ui/state.js";
@@ -642,6 +648,8 @@ describe("activity wording", () => {
     expect(activityLabel("fs_list")).toBe("Listed a folder");
     expect(activityLabel("fs_read")).toBe("Read a file");
     expect(activityLabel("fs_write")).toBe("Wrote a file");
+    expect(activityLabel("share_file")).toBe("Shared a file");
+    expect(activityLabel("file_relay")).toBe("Sent a shared file");
     expect(activityLabel("run_exec")).toBe("Ran a command");
     expect(activityLabel("agent_codex")).toBe("Used Codex");
     expect(activityLabel("agent_claude")).toBe("Used Claude");
@@ -651,6 +659,8 @@ describe("activity wording", () => {
     expect(activityLabel("screenshot")).toBe("Used the screen");
     expect(activityLabel("browser_click")).toBe("Used the screen");
     expect(activityLabel("mystery_tool")).toBe("mystery_tool");
+    expect(activityIcon("share_file")).toBe("folder");
+    expect(activityIcon("file_relay")).toBe("folder");
     expect(activityIcon("run_exec")).toBe("cli");
     expect(activityIcon("screenshot")).toBe("screen");
     expect(activityIcon("mystery_tool")).toBe("clock");
@@ -677,6 +687,7 @@ describe("activity wording", () => {
     expect(activityReason({ result: "busy" })).toBe("This Mac was busy");
     expect(activityReason({ result: "too_large" })).toBe("The result was too large");
     expect(activityReason({ result: "cancelled" })).toBe("Stopped while it ran");
+    expect(activityReason({ result: "stopped" })).toBe("Stopped while it ran");
     expect(activityReason({ result: "timeout" })).toBe("Took too long");
     expect(activityReason({ result: "odd_result" })).toBe("odd result");
     expect(activityBotLine({ bot: "Atlas", result: "ok" })).toBe("Atlas");
@@ -785,5 +796,136 @@ describe("activity wording", () => {
       heading: "What they did today",
       groups: [],
     });
+  });
+
+  it("formats inline targets, durations, bytes, and expandable safe details", () => {
+    expect(shortPath("/Users/cnie/GitHub/tinybot/work-queue-repro.test.ts")).toBe(
+      "work-queue-repro.test.ts"
+    );
+    expect(shortPath("/Users/cnie/Documents/")).toBe("Documents");
+    expect(shortPath("C:\\Users\\alice\\report.pdf")).toBe("report.pdf");
+    expect(shortPath("~")).toBe("~");
+    expect(shortPath("/")).toBe("/");
+
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(1_258_291)).toBe("1.2 MB");
+    expect(formatDuration(0)).toBe("");
+    expect(formatDuration(7)).toBe("7 ms");
+    expect(formatDuration(2716)).toBe("2.7 s");
+    expect(formatDuration(375_980)).toBe("6m 16s");
+    expect(formatDuration(3_900_000)).toBe("1h 5m");
+
+    expect(activityItemKey({ call_id: "run_1:tc_2", timestamp_ms: 1, tool: "fs_read", bot: "nauty" })).toBe(
+      "run_1:tc_2"
+    );
+    expect(activityItemKey({ timestamp_ms: 1, tool: "fs_read", bot: "nauty" })).toBe(
+      "1-fs_read-nauty"
+    );
+
+    expect(
+      activityRowTitle({
+        tool: "fs_read",
+        detail: { path: "/Users/cnie/work-queue-repro.test.ts" },
+      })
+    ).toBe("Read work-queue-repro.test.ts");
+    expect(
+      activityRowTitle({
+        tool: "run_exec",
+        detail: { cmd: "rg", args_count: 3 },
+      })
+    ).toBe("Ran rg");
+    expect(
+      activityRowTitle({
+        tool: "agent_codex",
+        detail: { cwd: "/Users/cnie/GitHub/tinybot", task_chars: 3401 },
+      })
+    ).toBe("Used Codex · tinybot");
+    expect(
+      activityRowTitle({
+        tool: "launch_app",
+        count: 1,
+        detail: { bundle_id: "com.apple.Preview" },
+      })
+    ).toBe("Opened Preview");
+    expect(
+      activityRowTitle({
+        tool: "share_file",
+        detail: { path: "/Users/cnie/Documents/report.pdf" },
+      })
+    ).toBe("Shared report.pdf");
+    expect(
+      activityRowTitle({
+        tool: "file_relay",
+        detail: { size: 1_258_291, bytes_sent: 1_258_291, http_status: 200 },
+      })
+    ).toBe("Sent shared file · 1.2 MB");
+
+    expect(
+      activityBotLine({
+        bot: "nauty",
+        result: "ok",
+        duration_ms: 7,
+      })
+    ).toBe("nauty · 7 ms");
+    expect(
+      activityBotLine({
+        bot: "nauty",
+        tool: "run_exec",
+        result: "ok",
+        duration_ms: 24,
+        detail: { cmd: "rg", args_count: 3 },
+      })
+    ).toBe("nauty · 3 args · 24 ms");
+    expect(
+      activityBotLine({
+        bot: "nauty",
+        tool: "agent_codex",
+        origin: "routine",
+        result: "ok",
+        duration_ms: 375_980,
+        detail: { cwd: "/Users/cnie/GitHub/tinybot", task_chars: 3401 },
+      })
+    ).toBe("nauty · Routine · 6m 16s");
+    expect(
+      activityBotLine({
+        bot: "",
+        tool: "file_relay",
+        result: "ok",
+        duration_ms: 420,
+        detail: { http_status: 206, bytes_sent: 512, size: 2048 },
+      })
+    ).toBe("Shared file · Partial · 420 ms");
+
+    const codexDetails = activityDetails({
+      tool: "agent_codex",
+      origin: "routine",
+      duration_ms: 375_980,
+      detail: { cwd: "/Users/cnie/GitHub/tinybot", task_chars: 3401 },
+    });
+    expect(codexDetails).toEqual([
+      { label: "Folder", value: "/Users/cnie/GitHub/tinybot", mono: true },
+      { label: "Prompt", value: "3,401 chars" },
+      { label: "Duration", value: "6m 16s" },
+      { label: "Source", value: "Routine" },
+    ]);
+
+    const screenDetails = activityDetails({
+      tool: "click",
+      origin: "chat",
+      count: 3,
+      duration_ms: 3200,
+      detail: { bundle_id: "com.apple.Preview" },
+      tools: ["click", "get_desktop_state", "launch_app"],
+    });
+    expect(screenDetails).toEqual([
+      { label: "App", value: "Preview (com.apple.Preview)" },
+      { label: "Actions", value: "Clicked, Read the screen, Opened an app" },
+      { label: "Duration", value: "3.2 s" },
+      { label: "Source", value: "Chat" },
+    ]);
+
+    expect(activityHasDetails({ tool: "screenshot", result: "ok" })).toBe(false);
+    expect(activityHasDetails({ tool: "fs_read", result: "ok", detail: { path: "~/a.txt" } })).toBe(true);
   });
 });

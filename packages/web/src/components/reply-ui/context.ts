@@ -10,6 +10,8 @@ export interface ReplyFormsContext {
 }
 
 export interface ReplyActionContextValue {
+  /** Bot owning this reply, used for same-origin shared file relay routes. */
+  botId?: string;
   /** `option` is the tapped index of a `Choices` element. */
   pressElement?: (element: unknown, option?: number) => void;
   elementId?: (element: unknown) => string | undefined;

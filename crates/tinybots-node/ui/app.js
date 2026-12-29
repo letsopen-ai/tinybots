@@ -8,7 +8,9 @@ import {
   LOCAL_AGENTS,
   TILE_KEYS,
   activityBotLine,
+  activityDetails,
   activityIcon,
+  activityItemKey,
   activityRowTitle,
   activityView,
   backgroundDetail,
@@ -607,11 +609,14 @@ export function createApp(options = {}) {
         box.appendChild(make("p", "empty", "Nothing yet."));
         return;
       }
+      let rowIndex = 0;
       for (const group of view.groups) {
         if (group.showLabel) box.appendChild(make("h3", "day", group.label));
         const ul = make("ul", "acts");
         for (const item of group.items) {
-          const actKey = `${item.timestamp_ms}-${item.tool}-${item.bot}`;
+          const actKey = activityItemKey(item);
+          const detailsId = `act-details-${rowIndex}`;
+          rowIndex += 1;
           const row = make("li", "actRow");
           row.dataset.focusKey = `act-${actKey}`;
           const icon = make("span", "actIcon");
@@ -619,24 +624,41 @@ export function createApp(options = {}) {
           const main = make("span", "actMain");
           main.appendChild(make("b", "actTitle", activityRowTitle(item)));
           main.appendChild(make("small", "actBot", activityBotLine(item)));
-          if (item.error) {
+          const detailEntries = activityDetails(item);
+          const hasError = Boolean(item && item.error);
+          if (detailEntries.length > 0 || hasError) {
             const open = expandedActivity.has(actKey);
             const more = make("button", "actMore", open ? "Hide details" : "Show details");
             more.type = "button";
             more.setAttribute("aria-expanded", open ? "true" : "false");
+            more.setAttribute("aria-controls", detailsId);
             more.dataset.focusKey = `act-more-${actKey}`;
-            const error = make("p", "actError", String(item.error));
-            error.hidden = !open;
+            const details = make("div", "actDetails");
+            details.id = detailsId;
+            details.hidden = !open;
+            if (detailEntries.length > 0) {
+              const dl = make("dl", "actMeta");
+              for (const entry of detailEntries) {
+                const pair = doc.createElement("div");
+                pair.appendChild(make("dt", "", entry.label));
+                pair.appendChild(make("dd", entry.mono ? "actMono" : "", entry.value));
+                dl.appendChild(pair);
+              }
+              details.appendChild(dl);
+            }
+            if (hasError) {
+              details.appendChild(make("p", "actError", String(item.error)));
+            }
             more.addEventListener("click", () => {
               const nextOpen = more.getAttribute("aria-expanded") !== "true";
               if (nextOpen) expandedActivity.add(actKey);
               else expandedActivity.delete(actKey);
               more.setAttribute("aria-expanded", nextOpen ? "true" : "false");
               more.textContent = nextOpen ? "Hide details" : "Show details";
-              error.hidden = !nextOpen;
+              details.hidden = !nextOpen;
             });
             main.appendChild(more);
-            main.appendChild(error);
+            main.appendChild(details);
           }
           const time = doc.createElement("time");
           time.className = "actTime";
@@ -1826,6 +1848,7 @@ export function createApp(options = {}) {
     void refreshAll();
     startPolling();
     void pollPresence();
+    if (presenceTimer) clearInterval(presenceTimer);
     presenceTimer = win.setInterval(() => void pollPresence(), PRESENCE_MS);
   }
 

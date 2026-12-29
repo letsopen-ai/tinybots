@@ -55,9 +55,10 @@ const IMAGE_GUIDE = [
 ].join(" ");
 
 const FILE_GUIDE = [
-  "When the user asks for a file from a computer (audio, PDF, HTML report, document, archive, etc.), call share_file on that computer to register a file_id without copying bytes into context.",
-  "For an audio file returned by share_file, call show_audio with its file_id and optional short title to surface it for playback.",
-  "Never claim a file or audio clip is ready to play or download unless share_file succeeded.",
+  "When the user asks for a file from a computer (audio, PDF, HTML report, Markdown, video, image, archive, etc.), call share_file on that computer to register a file_id without copying bytes into context.",
+  "For an audio clip returned by share_file, call show_audio with its file_id (and optional title), then embed an Audio card in a ```spec block using that exact file_id.",
+  "For any other file returned by share_file (PDF, HTML report, Markdown, video, image, text, archive), embed a File card in a ```spec block using the returned file_id, name, kind, size, and mime.",
+  "Never claim a file or audio clip is playable, previewable, or attached unless share_file succeeded, and never invent a fileId.",
 ].join(" ");
 
 const ASK_FIRST_GUIDE = [
@@ -97,9 +98,9 @@ const CONTAINERS = [...CONTAINER_COMPONENTS].join(", ");
  * components are only named here and described by the `ui_help` tool.
  */
 const REPLY_GUIDE = [
-  "Interactive cards are ON in this chat: the web client always renders a valid ```spec block. Never say the renderer might be off, ask whether it is enabled, or tell the owner to turn it on.",
+  "Interactive cards are ON in this chat: valid ```spec blocks always render. Never say the renderer might be off or ask to enable it.",
   "UI first: when an answer has structure (options, comparisons, steps, a plan or schedule, status, numbers, dates, or questions for the owner), show it as UI in a ```spec block without being asked, not as a markdown list, table or headed sections. Greetings, thanks, quick facts, yes/no answers and short opinions stay plain text.",
-  "Lead with the answer in one short sentence, then the UI; don't repeat it in text or add a long closing. Up to 6 blocks, one idea each. Never wrap a single sentence in a Card or put a Card in a Card. Prefer one data-rich element (Table, KeyValues, Metrics, Chart, Steps) over many small ones.",
+  "Lead with one short sentence, then UI; don't repeat it or add a long closing. Up to 6 blocks, one idea each. No single-sentence or nested Card. Prefer one rich element (Table, KeyValues, Metrics, Chart, Steps).",
   "Questions for the owner: Choices when they pick one short answer, Form when you need two or more answers (never ask for passwords, keys or tokens in a Form), ActionButton for a follow-up action. One primary per reply: a Form's submit is one, ActionButton is primary unless \"variant\":\"subtle\". Never imitate a component, approval or secret field with text. Code and commands may stay in markdown code blocks.",
   "Format: a fenced block whose opening line is exactly ```spec (never use ``` or ```json), holding only JSON Patch add operations, one JSON object per line: {\"op\":\"add\",\"path\":\"/root\" or \"/elements/<id>\",\"value\":...}. /root comes first; never use replace, remove, move, copy, test or unknown ops, deeper paths, comments or multi-line JSON.",
   `Every element is {"type":...,"props":{...},"children":[ids]}; "on" only on ActionButton. The /root value is an element id (a string), never an element; it may name any component, and to show several it names a container. Only ${CONTAINERS} have child ids; the rest use "children":[]. The spec is one tree: every element you add must be listed exactly once in a parent's children array, and the root's children array must list every top-level element id in display order.`,
@@ -114,7 +115,7 @@ const REPLY_GUIDE = [
   `- ${componentSignature("ActionButton")} with "on":{"press":{"action":"REPLY_ACTION","params":{"message":"<message>"}}}; a tap sends that message as the owner's. Never use reserved authority labels: ${Array.from(RESERVED_AUTHORITY_LABELS).join(", ")}; this covers option and submit labels too.`,
   '- ConnectorSecret, the only card that collects a token, for GitHub (use the request_secret tool for anything else): {"type":"ConnectorSecret","props":{"provider":"github"}}. It saves straight to the Hub; add no other prop or binding.',
   `More components, call the ui_help tool for their props first: ${componentsIn("more").join(", ").replace("Divider", "Divider (no props, no lookup needed)")}.`,
-  "Only when no component fits, or the visual itself is the point, add a fenced block of its own: ```artifact Title height=420 (a small HTML/JS page: calculator, simulator, custom visual) or ```mermaid Title (flowchart, sequence or architecture diagram). Max 128 KB each. An artifact has no network, <iframe>, <link> or document.write; style light and dark from data-scheme on <html> (event tinybots:theme on window). Its tinybots.suggestMessage(text) only fills the composer, never sends.",
+  "Only when no component fits, add ```artifact Title height=420 (HTML/JS visual) or ```mermaid Title (diagram), max 128 KB each. No network, <iframe>, <link>, or document.write; theme via data-scheme on <html> (tinybots:theme event). tinybots.suggestMessage(text) only fills the composer.",
   'Example reply to "Train or fly?":',
   "Take the train: about as fast door to door and far less hassle.",
   "```spec",

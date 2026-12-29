@@ -160,12 +160,57 @@ const TOOL_WORDS = {
   fs_list: { label: "Listed a folder", icon: "folder" },
   fs_read: { label: "Read a file", icon: "folder" },
   fs_write: { label: "Wrote a file", icon: "folder" },
+  share_file: { label: "Shared a file", icon: "folder" },
+  file_relay: { label: "Sent a shared file", icon: "folder" },
   run_exec: { label: "Ran a command", icon: "cli" },
   agent_codex: { label: "Used Codex", icon: "model" },
   agent_claude: { label: "Used Claude", icon: "model" },
   agent_antigravity: { label: "Used Antigravity", icon: "model" },
   agent_opencode: { label: "Used opencode", icon: "model" },
   agent_pi: { label: "Used Pi", icon: "model" },
+};
+
+const SCREEN_TOOL_WORDS = {
+  click: "Clicked",
+  double_click: "Double-clicked",
+  right_click: "Right-clicked",
+  drag: "Dragged",
+  type_text: "Typed text",
+  browser_type: "Typed in browser",
+  press_key: "Pressed a key",
+  hotkey: "Pressed a shortcut",
+  scroll: "Scrolled",
+  move_cursor: "Moved cursor",
+  set_window_frame: "Resized a window",
+  run_script: "Ran a script",
+  run_steps: "Ran steps",
+  get_desktop_state: "Read the screen",
+  get_window_state: "Read a window",
+  get_browser_state: "Read the browser",
+  get_accessibility_tree: "Read UI elements",
+  verify_state: "Checked the screen",
+  zoom: "Zoomed in",
+  screenshot: "Took a screenshot",
+  launch_app: "Opened an app",
+  kill_app: "Closed an app",
+  list_apps: "Listed apps",
+  list_windows: "Listed windows",
+  bring_to_front: "Focused a window",
+  invoke_menu: "Used a menu",
+  set_value: "Set a field value",
+  clipboard_read: "Read clipboard",
+  clipboard_write: "Copied to clipboard",
+  clipboard_clear: "Cleared clipboard",
+  browser_click: "Clicked in browser",
+  browser_navigate: "Opened a page",
+  browser_select: "Picked a browser option",
+  browser_dialog: "Handled a browser dialog",
+  browser_set_input_files: "Attached files in browser",
+  browser_download: "Downloaded a file",
+  browser_pointer: "Moved browser pointer",
+  browser_prepare: "Prepared browser",
+  get_screen_size: "Checked screen size",
+  get_cursor_position: "Checked cursor position",
 };
 
 export const LOCAL_AGENTS = [
@@ -182,6 +227,7 @@ const RESULT_REASONS = {
   busy: "This Mac was busy",
   too_large: "The result was too large",
   cancelled: "Stopped while it ran",
+  stopped: "Stopped while it ran",
   timeout: "Took too long",
 };
 
@@ -567,6 +613,89 @@ export function backgroundDetail(command) {
   return `${bot}, in ${command.folder}, process ${command.pid}`;
 }
 
+export function shortPath(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (text === "/" || text === "~" || /^[A-Za-z]:[\\/]?$/.test(text)) {
+    return text;
+  }
+  const stripped = text.replace(/[\\/]+$/, "");
+  if (!stripped) return text;
+  const parts = stripped.split(/[\\/]+/).filter(Boolean);
+  if (parts.length === 0) return text;
+  const last = parts[parts.length - 1];
+  if (last === "…" && parts.length > 1) {
+    return `${parts[parts.length - 2]}/…`;
+  }
+  return last;
+}
+
+function appDisplayName(detail) {
+  if (!detail || typeof detail !== "object") return "";
+  const app = typeof detail.app === "string" ? detail.app.trim() : "";
+  if (app) return app;
+  const bundle = typeof detail.bundle_id === "string" ? detail.bundle_id.trim() : "";
+  if (!bundle) return "";
+  const segments = bundle.split(".").filter(Boolean);
+  return segments.length > 1 ? segments[segments.length - 1] : bundle;
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = n / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const formatted =
+    value >= 10 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, "");
+  return `${formatted} ${units[unit]}`;
+}
+
+export function formatDuration(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1000) return `${Math.round(n)} ms`;
+  if (n < 60_000) {
+    const secs = (n / 1000).toFixed(1).replace(/\.0$/, "");
+    return `${secs} s`;
+  }
+  const totalSec = Math.round(n / 1000);
+  if (totalSec < 3600) {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  const totalMin = Math.round(totalSec / 60);
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+function originLabel(origin) {
+  const raw = String(origin || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "chat") return "Chat";
+  if (raw === "routine") return "Routine";
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function screenToolWord(tool) {
+  const raw = String(tool || "").trim();
+  if (!raw) return "";
+  return SCREEN_TOOL_WORDS[raw] || raw.replace(/_/g, " ");
+}
+
+export function activityItemKey(item) {
+  const callId = item && typeof item.call_id === "string" ? item.call_id.trim() : "";
+  if (callId) return callId;
+  return `${item && item.timestamp_ms}-${item && item.tool}-${item && item.bot}`;
+}
+
 export function activityLabel(tool) {
   const raw = String(tool || "").trim();
   if (TOOL_WORDS[raw]) return TOOL_WORDS[raw].label;
@@ -582,9 +711,41 @@ export function activityIcon(tool) {
 }
 
 export function activityRowTitle(item) {
-  const label = activityLabel(item && item.tool);
+  const tool = String((item && item.tool) || "").trim();
+  const detail = item && item.detail && typeof item.detail === "object" ? item.detail : null;
   const count = Number(item && item.count) || 1;
-  return count > 1 ? `${label} · ${count} times` : label;
+  let title = activityLabel(tool);
+
+  if (detail) {
+    if (tool === "fs_read" && detail.path) {
+      title = `Read ${shortPath(detail.path)}`;
+    } else if (tool === "fs_write" && detail.path) {
+      title = `Wrote ${shortPath(detail.path)}`;
+    } else if (tool === "fs_list" && detail.path) {
+      title = `Listed ${shortPath(detail.path)}`;
+    } else if (tool === "share_file" && detail.path) {
+      title = `Shared ${shortPath(detail.path)}`;
+    } else if (tool === "file_relay") {
+      const size =
+        Number(detail.bytes_sent) > 0
+          ? Number(detail.bytes_sent)
+          : Number(detail.size) > 0
+            ? Number(detail.size)
+            : 0;
+      title = size > 0 ? `Sent shared file · ${formatBytes(size)}` : "Sent a shared file";
+    } else if (tool === "run_exec" && detail.cmd) {
+      title = `Ran ${shortPath(detail.cmd)}`;
+    } else if (tool.startsWith("agent_") && TOOL_WORDS[tool] && detail.cwd) {
+      title = `${TOOL_WORDS[tool].label} · ${shortPath(detail.cwd)}`;
+    } else if (count === 1 && SCREEN_TOOLS.has(tool)) {
+      const app = appDisplayName(detail);
+      if (app && tool === "launch_app") title = `Opened ${app}`;
+      else if (app && tool === "kill_app") title = `Closed ${app}`;
+      else if (app && tool === "bring_to_front") title = `Focused ${app}`;
+    }
+  }
+
+  return count > 1 ? `${title} · ${count} times` : title;
 }
 
 export function activityReason(item) {
@@ -598,11 +759,150 @@ export function activityReason(item) {
 
 export function activityBotLine(item) {
   if (!item) return "";
-  const bot = String(item.bot || "").trim() || "A bot";
+  const rawBot = String(item.bot || "").trim();
+  const tool = String(item.tool || "").trim();
+  const bot = rawBot || (tool === "file_relay" ? "Shared file" : "A bot");
   const reason = activityReason(item);
-  if (!reason) return bot;
-  const sentence = reason.charAt(0).toLowerCase() + reason.slice(1);
-  return `${bot}, ${sentence}`;
+  if (reason) {
+    const sentence = reason.charAt(0).toLowerCase() + reason.slice(1);
+    return `${bot}, ${sentence}`;
+  }
+
+  const parts = [bot];
+  if (String(item.origin || "").toLowerCase() === "routine") {
+    parts.push("Routine");
+  }
+  const detail = item.detail && typeof item.detail === "object" ? item.detail : null;
+  if (detail) {
+    if (tool === "run_exec") {
+      if (detail.background === true) {
+        parts.push("Background");
+      } else if (Number.isFinite(Number(detail.args_count)) && Number(detail.args_count) > 0) {
+        const n = Math.round(Number(detail.args_count));
+        parts.push(`${n} ${n === 1 ? "arg" : "args"}`);
+      }
+    } else if (tool === "fs_write" && detail.content_bytes != null) {
+      const bytes = formatBytes(detail.content_bytes);
+      if (bytes) parts.push(bytes);
+    } else if (tool === "file_relay" && Number(detail.http_status) === 206) {
+      parts.push("Partial");
+    }
+  }
+  const duration = formatDuration(item.duration_ms);
+  if (duration) parts.push(duration);
+  return parts.join(" · ");
+}
+
+export function activityDetails(item) {
+  if (!item || typeof item !== "object") return [];
+  const tool = String(item.tool || "").trim();
+  const detail = item.detail && typeof item.detail === "object" ? item.detail : null;
+  const rows = [];
+
+  if (detail) {
+    if (detail.path) {
+      rows.push({
+        label: tool === "fs_list" ? "Folder" : "File",
+        value: String(detail.path),
+        mono: true,
+      });
+    }
+    if (detail.cmd) {
+      rows.push({ label: "Program", value: String(detail.cmd), mono: true });
+    }
+    if (detail.args_count != null && Number.isFinite(Number(detail.args_count))) {
+      const n = Math.round(Number(detail.args_count));
+      rows.push({ label: "Arguments", value: String(n) });
+    }
+    if (detail.background === true) {
+      rows.push({ label: "Mode", value: "Background" });
+    }
+    if (detail.cwd) {
+      rows.push({ label: "Folder", value: String(detail.cwd), mono: true });
+    }
+    if (detail.content_bytes != null && Number.isFinite(Number(detail.content_bytes))) {
+      const size = formatBytes(detail.content_bytes);
+      if (size) rows.push({ label: "Written", value: size });
+    }
+    if (detail.task_chars != null && Number.isFinite(Number(detail.task_chars))) {
+      const chars = Math.round(Number(detail.task_chars)).toLocaleString("en-US");
+      rows.push({ label: "Prompt", value: `${chars} chars` });
+    }
+    const app = typeof detail.app === "string" ? detail.app.trim() : "";
+    const bundle = typeof detail.bundle_id === "string" ? detail.bundle_id.trim() : "";
+    if (app || bundle) {
+      const friendly = appDisplayName(detail);
+      const value =
+        app && bundle && app !== bundle
+          ? `${app} (${bundle})`
+          : bundle && friendly && friendly !== bundle
+            ? `${friendly} (${bundle})`
+            : app || bundle;
+      rows.push({ label: "App", value });
+    }
+    if (detail.mime) {
+      rows.push({ label: "Type", value: String(detail.mime), mono: true });
+    }
+    const hasSize = detail.size != null && Number.isFinite(Number(detail.size));
+    const hasSent = detail.bytes_sent != null && Number.isFinite(Number(detail.bytes_sent));
+    if (hasSize && hasSent) {
+      const sizeNum = Number(detail.size);
+      const sentNum = Number(detail.bytes_sent);
+      if (sentNum === sizeNum) {
+        rows.push({ label: "Size", value: formatBytes(sizeNum) });
+      } else {
+        rows.push({
+          label: "Sent",
+          value: `${formatBytes(sentNum)} of ${formatBytes(sizeNum)}`,
+        });
+      }
+    } else if (hasSize) {
+      rows.push({ label: "Size", value: formatBytes(detail.size) });
+    } else if (hasSent) {
+      rows.push({ label: "Sent", value: formatBytes(detail.bytes_sent) });
+    }
+    if (detail.http_status != null && Number.isFinite(Number(detail.http_status))) {
+      const code = Math.round(Number(detail.http_status));
+      rows.push({
+        label: "HTTP",
+        value: code === 206 ? "206 Partial" : String(code),
+      });
+    }
+    if (detail.file_id) {
+      rows.push({ label: "File ID", value: String(detail.file_id), mono: true });
+    }
+  }
+
+  if (Array.isArray(item.tools) && item.tools.length > 0) {
+    const labels = [];
+    for (const name of item.tools) {
+      const word = screenToolWord(name);
+      if (word && !labels.includes(word)) labels.push(word);
+    }
+    if (labels.length > 0) {
+      const count = Number(item.count) || 1;
+      rows.push({
+        label: labels.length === 1 && count === 1 ? "Action" : "Actions",
+        value: labels.join(", "),
+      });
+    }
+  }
+
+  const duration = formatDuration(item.duration_ms);
+  if (duration) {
+    rows.push({ label: "Duration", value: duration });
+  }
+  const source = originLabel(item.origin);
+  if (source) {
+    rows.push({ label: "Source", value: source });
+  }
+
+  return rows;
+}
+
+export function activityHasDetails(item) {
+  if (!item || typeof item !== "object") return false;
+  return Boolean(item.error) || activityDetails(item).length > 0;
 }
 
 export function localDayKey(timestampMs) {
