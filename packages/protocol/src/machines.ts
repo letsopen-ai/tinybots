@@ -259,6 +259,8 @@ export interface ApiMachine {
   bots: string[] | null;
   toolsHash: string | null;
   tools: ToolDescriptor[];
+  /** Reported tools the Hub left out (too many or not usable). Absent when none. */
+  droppedTools?: number;
   paused: boolean;
   nodeVersion: string | null;
   /** Absent from a Hub without remote updates. */

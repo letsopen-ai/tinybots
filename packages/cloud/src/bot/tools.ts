@@ -849,7 +849,7 @@ const artifactReadTool = (deps: ToolDeps): ToolRegistration =>
   defineTool({
     name: "artifact_read",
     description:
-      "Read part of a full tool output saved as a run-scoped artifact. Use the artifact id from an [Output truncated] result. offset and limit are UTF-8 bytes (default offset 0, limit 4096, max 8192).",
+      "Read part of a full tool output saved as a run-scoped artifact. Use the artifact id from an [Output truncated] result. offset and limit are UTF-8 bytes (default offset 0, limit 4096, max 32768).",
     replay: "safe",
     parameters: obj({
       id: str(),

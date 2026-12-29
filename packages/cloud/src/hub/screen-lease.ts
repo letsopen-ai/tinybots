@@ -2,7 +2,7 @@ import type { ApiScreenLeaseHolder } from "@tinybots/protocol";
 import type { SqlDatabase } from "./schema";
 
 export const SCREEN_LEASE_IDLE_MS = 60_000;
-export const SCREEN_LEASE_WAIT_TIMEOUT_MS = 10 * 60_000;
+export const SCREEN_LEASE_WAIT_TIMEOUT_MS = 30 * 60_000;
 export const SCREEN_LEASE_OFFLINE_GRACE_MS = 30_000;
 export const SCREEN_LEASE_WAKEUP_RETENTION_MS = 60 * 60_000;
 export const SCREEN_LEASE_MAX_WAKEUPS = 500;

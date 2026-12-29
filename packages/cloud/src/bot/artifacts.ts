@@ -3,7 +3,7 @@ import { utf8ByteLength } from "../hub/capabilities";
 /** Bounded in-memory artifacts for one run; never persisted in DO SQLite. */
 export const MAX_ARTIFACTS_PER_RUN = 32;
 export const MAX_ARTIFACT_BYTES_PER_RUN = 4 * 1024 * 1024;
-export const MAX_ARTIFACT_READ_BYTES = 8 * 1024;
+export const MAX_ARTIFACT_READ_BYTES = 32 * 1024;
 export const DEFAULT_ARTIFACT_READ_BYTES = 4 * 1024;
 
 export interface CachedRunArtifact {

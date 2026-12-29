@@ -1,7 +1,7 @@
 import { utf8ByteLength } from "../hub/capabilities";
 
 /** Concise default result cap for machine/connector tool text. */
-export const CONCISE_RESULT_MAX_BYTES = 8 * 1024;
+export const CONCISE_RESULT_MAX_BYTES = 16 * 1024;
 /** Hard cap on the full output kept in a run-scoped artifact. */
 export const FULL_RESULT_MAX_BYTES = 64 * 1024;
 export const ARTIFACT_ID_RE = /\bart_[A-Za-z0-9_-]+\b/;
@@ -114,7 +114,7 @@ function buildConcise(
 }
 
 /**
- * Applies the concise 8 KiB result cap with clear head+tail truncation. When
+ * Applies the concise 16 KiB result cap with clear head+tail truncation. When
  * the result overflows, the capped full output (up to 64 KiB) is registered as
  * a run-scoped artifact and the returned marker points the model to it.
  */

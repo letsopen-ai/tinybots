@@ -12,6 +12,9 @@ import { truncateUtf8, utf8ByteLength } from "../hub/capabilities";
  */
 export const MAX_MODEL_TOOL_DESCRIPTION_BYTES = 256;
 export const MAX_MODEL_FIELD_DESCRIPTION_BYTES = 160;
+/** Connector tools come from other services, so their docs get more room. */
+export const MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES = 1024;
+export const MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES = 512;
 
 const NOISE_KEYS = new Set([
   "examples",
@@ -226,10 +229,11 @@ function compactNode(
   includesPropertyDescription: boolean,
   requiredHere: ReadonlySet<string> = EMPTY_REQUIRED,
   policy: FieldDescriptionPolicy = "critical",
+  fieldBytes = MAX_MODEL_FIELD_DESCRIPTION_BYTES,
 ): unknown {
   if (Array.isArray(node)) {
     return node.map((entry) =>
-      compactNode(entry, propertyName, includesPropertyDescription, EMPTY_REQUIRED, policy),
+      compactNode(entry, propertyName, includesPropertyDescription, EMPTY_REQUIRED, policy, fieldBytes),
     );
   }
   if (!isPlainObject(node)) {
@@ -255,7 +259,7 @@ function compactNode(
           ? HIGH_RISK_FIELD_NAMES.has(propertyName)
           : CRITICAL_FIELD_NAMES.has(propertyName) || requiredHere.has(propertyName));
       if (keepDescription) {
-        const compact = compactDescription(value, MAX_MODEL_FIELD_DESCRIPTION_BYTES);
+        const compact = compactDescription(value, fieldBytes);
         if (compact.length > 0) out[key] = compact;
       }
       continue;
@@ -267,16 +271,16 @@ function compactNode(
     if (key === "properties" && isPlainObject(value)) {
       const props: Record<string, unknown> = {};
       for (const propKey of canonicalKeys(value)) {
-        props[propKey] = compactNode(value[propKey], propKey, true, requiredNames, policy);
+        props[propKey] = compactNode(value[propKey], propKey, true, requiredNames, policy, fieldBytes);
       }
       out[key] = props;
       continue;
     }
     if (key === "items" || key === "additionalProperties" || key === "contains") {
-      out[key] = compactNode(value, null, false, EMPTY_REQUIRED, policy);
+      out[key] = compactNode(value, null, false, EMPTY_REQUIRED, policy, fieldBytes);
       continue;
     }
-    out[key] = compactNode(value, null, false, EMPTY_REQUIRED, policy);
+    out[key] = compactNode(value, null, false, EMPTY_REQUIRED, policy, fieldBytes);
   }
   return out;
 }
@@ -288,7 +292,7 @@ function compactNode(
  */
 export function compactInputSchema(
   input: Record<string, unknown> | undefined,
-  options?: { fieldDescriptions?: FieldDescriptionPolicy },
+  options?: { fieldDescriptions?: FieldDescriptionPolicy; maxFieldBytes?: number },
 ): Record<string, unknown> {
   if (!isPlainObject(input)) return { type: "object", properties: {} };
   let cloned: unknown;
@@ -329,6 +333,7 @@ export function compactInputSchema(
     false,
     EMPTY_REQUIRED,
     options?.fieldDescriptions ?? "critical",
+    options?.maxFieldBytes,
   ) as Record<string, unknown>;
   delete compacted.$defs;
   delete compacted.definitions;
@@ -345,6 +350,7 @@ export function compactInputSchema(
         false,
         EMPTY_REQUIRED,
         options?.fieldDescriptions ?? "critical",
+        options?.maxFieldBytes,
       );
     }
     compacted[containerKey] = emitted;

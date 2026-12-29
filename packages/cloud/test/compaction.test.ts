@@ -6,12 +6,15 @@ import {
 } from "../src/broker/model";
 import { assembleConnectorTools } from "../src/connectors/model";
 import {
+  MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES,
+  MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES,
   MAX_MODEL_FIELD_DESCRIPTION_BYTES,
   MAX_MODEL_TOOL_DESCRIPTION_BYTES,
   compactDescription,
   compactInputSchema,
 } from "../src/tools/compact-schema";
-import { truncateUtf8 } from "../src/hub/capabilities";
+import { buildConnectorCatalog } from "../src/tools/catalog";
+import { truncateUtf8, utf8ByteLength } from "../src/hub/capabilities";
 
 function screenTool(
   name: string,
@@ -49,6 +52,42 @@ function machine(name: string, tools: ToolDescriptor[]): BrokerMachine {
 }
 
 describe("model tool schema compaction", () => {
+  it("gives connector tools more room for their docs than computer tools", () => {
+    const inputSchema = {
+      type: "object",
+      properties: { query: { type: "string", description: "q".repeat(2000) } },
+      required: ["query"],
+    };
+    const [tool] = assembleConnectorTools({
+      connectors: [
+        {
+          connectorId: "c_docs",
+          connectorName: "Docs",
+          tools: [
+            {
+              name: "search",
+              description: "d".repeat(2000),
+              inputSchema,
+              readonly: true,
+              policy: "allow" as const,
+            },
+          ],
+        },
+      ],
+      reservedNames: new Set(),
+    });
+    const [entry] = buildConnectorCatalog([tool!]);
+    expect(utf8ByteLength(entry!.description)).toBe(MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES);
+    const query = (entry!.inputSchema.properties as Record<string, { description: string }>).query;
+    expect(utf8ByteLength(query!.description)).toBe(MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES);
+
+    const [computerTool] = assembleMachineTools({
+      machines: [machine("mbp", [screenTool("click", "d".repeat(2000), inputSchema)])],
+      reservedNames: new Set(),
+    });
+    expect(utf8ByteLength(computerTool!.description)).toBe(MAX_MODEL_TOOL_DESCRIPTION_BYTES);
+  });
+
   it("caps broker descriptions at 256 bytes and keeps machine/partial suffixes", () => {
     const longDescription = `Click the target. ${"Very verbose guidance. ".repeat(80)}`;
     const schema = {
@@ -210,7 +249,7 @@ describe("model tool schema compaction", () => {
     expect(names).toEqual([...names].sort());
     const zeta = assembled.find((entry) => entry.wireName === "zeta")!;
     expect(new TextEncoder().encode(zeta.description).length).toBeLessThanOrEqual(
-      MAX_MODEL_TOOL_DESCRIPTION_BYTES,
+      MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES,
     );
     expect(zeta.inputSchema.oneOf).toEqual([{ required: ["query"] }, { required: ["window_id"] }]);
     expect(zeta.inputSchema.definitions).toBeUndefined();
@@ -219,7 +258,7 @@ describe("model tool schema compaction", () => {
     expect(props.window_id?.description).toContain("Target window id");
     expect(
       new TextEncoder().encode(String(props.window_id!.description)).length,
-    ).toBeLessThanOrEqual(MAX_MODEL_FIELD_DESCRIPTION_BYTES);
+    ).toBeLessThanOrEqual(MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES);
     expect(props.session?.description).toBeUndefined();
     expect("examples" in zeta.inputSchema).toBe(false);
     expect("title" in zeta.inputSchema).toBe(false);

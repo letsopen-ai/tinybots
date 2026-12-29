@@ -5,7 +5,8 @@ import {
 } from "../hub/capabilities";
 import { fitModelToolName } from "../broker/model";
 import {
-  MAX_MODEL_TOOL_DESCRIPTION_BYTES,
+  MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES,
+  MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES,
   compactDescription,
   compactInputSchema,
 } from "../tools/compact-schema";
@@ -177,8 +178,10 @@ export function assembleConnectorTools(input: {
         wireName: tool.name,
         name,
         catalogName,
-        description: compactDescription(tool.description, MAX_MODEL_TOOL_DESCRIPTION_BYTES),
-        inputSchema: compactInputSchema(cloneSchema(tool.inputSchema)),
+        description: compactDescription(tool.description, MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES),
+        inputSchema: compactInputSchema(cloneSchema(tool.inputSchema), {
+          maxFieldBytes: MAX_CONNECTOR_FIELD_DESCRIPTION_BYTES,
+        }),
         readonly: tool.readonly,
         policy: tool.policy,
         alwaysLoad: tool.alwaysLoad === true,

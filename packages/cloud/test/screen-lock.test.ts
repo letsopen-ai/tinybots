@@ -1517,7 +1517,7 @@ describe("Screen lock review fixes and stress test", () => {
     expect("isError" in timeoutRes && timeoutRes.isError).toBe(false);
     if ("output" in timeoutRes && timeoutRes.output) {
       const text = timeoutRes.output.map((b) => (b.type === "text" ? b.text : "")).join("\n");
-      expect(text).toMatch(/10 minutes/i);
+      expect(text).toMatch(/30 minutes/i);
       expect(text).toContain("Sunny");
     }
 
