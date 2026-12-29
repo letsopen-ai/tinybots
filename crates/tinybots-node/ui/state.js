@@ -221,10 +221,43 @@ export const LOCAL_AGENTS = [
   { key: "pi", label: "Pi", foundKey: "pi_found" },
 ];
 
+export function platformOf(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return "";
+  const raw =
+    typeof snapshot.platform === "string" ? snapshot.platform.trim().toLowerCase() : "";
+  if (snapshot.is_macos === false && raw === "macos") return "linux";
+  if (raw === "macos" || raw === "windows" || raw === "linux") return raw;
+  if (snapshot.is_macos === true) return "macos";
+  if (snapshot.is_macos === false) return "linux";
+  return "";
+}
+
+export function isMacos(snapshot) {
+  return platformOf(snapshot) === "macos";
+}
+
+export function computerNoun(snapshot) {
+  const platform = platformOf(snapshot);
+  if (platform === "macos") return "this Mac";
+  if (platform === "windows") return "this PC";
+  return "this computer";
+}
+
+export function computerNounCapitalized(snapshot) {
+  const noun = computerNoun(snapshot);
+  return noun.charAt(0).toUpperCase() + noun.slice(1);
+}
+
+export function credentialStoreName(snapshot) {
+  const platform = platformOf(snapshot);
+  if (platform === "macos") return "macOS Keychain";
+  if (platform === "windows") return "Windows Credential Manager";
+  if (platform === "linux") return "Secret Service";
+  return "your credential store";
+}
+
 const RESULT_REASONS = {
-  rejected_local: "Not allowed by this Mac's settings",
   paused: "Stopped by you",
-  busy: "This Mac was busy",
   too_large: "The result was too large",
   cancelled: "Stopped while it ran",
   stopped: "Stopped while it ran",
@@ -280,7 +313,7 @@ export function tileName(key) {
 }
 
 function screenPermissionMissing(snapshot) {
-  if (!snapshot || !snapshot.is_macos) return false;
+  if (!isMacos(snapshot)) return false;
   const permissions = snapshot.permissions || {};
   return !permissions.accessibility || !permissions.screen_recording;
 }
@@ -294,7 +327,7 @@ export function screenNeedsHelp(snapshot) {
 }
 
 function filesNeedFullDiskAccess(snapshot) {
-  if (!snapshot || !snapshot.is_macos) return false;
+  if (!isMacos(snapshot)) return false;
   const permissions = snapshot.permissions || {};
   return !permissions.full_disk_access;
 }
@@ -414,13 +447,17 @@ export function panelState(snapshot, options = {}) {
       tone: "neutral",
       key: "loading",
       headline: "Starting…",
-      body: "Getting this Mac ready.",
+      body: "Getting this computer ready.",
       actions: [],
       showTiles: false,
       view: "main",
     };
   }
 
+  const platform = platformOf(snapshot);
+  const macos = platform === "macos";
+  const noun = computerNoun(snapshot);
+  const Noun = computerNounCapitalized(snapshot);
   const paired = Boolean(snapshot.paired);
   const paused = Boolean(snapshot.paused);
   const keyStatus = snapshot.key_status || "ready";
@@ -448,7 +485,7 @@ export function panelState(snapshot, options = {}) {
     return panel(
       "neutral",
       "pair",
-      "Connect this Mac.",
+      `Connect ${noun}.`,
       "Pair it with your tinybots account so bots can use it.",
       actions,
       { showTiles: false, view: "pair" }
@@ -459,11 +496,19 @@ export function panelState(snapshot, options = {}) {
   if (keyStatus === "unavailable") {
     const actions = [{ id: "retry_key", label: "Retry", primary: true }];
     if (paused) actions.push({ id: "resume", label: "Resume", primary: false });
+    let body = "Check your credential store, then try again. Unpair is in Settings.";
+    if (platform === "macos") {
+      body = "Allow keychain access if macOS asked, then try again. Unpair is in Settings.";
+    } else if (platform === "windows") {
+      body = "Check Windows Credential Manager, then try again. Unpair is in Settings.";
+    } else if (platform === "linux") {
+      body = "Unlock your Secret Service keyring, then try again. Unpair is in Settings.";
+    }
     return panel(
       "apricot",
       "key_unavailable",
-      "This Mac can’t use its key.",
-      "Allow keychain access if macOS asked, then try again. Unpair is in Settings.",
+      `${Noun} can’t use its key.`,
+      body,
       withStop(actions, snapshot, opts)
     );
   }
@@ -471,11 +516,23 @@ export function panelState(snapshot, options = {}) {
     let actions = [];
     if (paused) actions = [{ id: "resume", label: "Resume", primary: true }];
     else actions = withStop([], snapshot, opts);
+    let headline = "Reading your pairing key.";
+    let body = "tinybots is waiting for your credential store before it can connect.";
+    if (platform === "macos") {
+      headline = "Answer the macOS dialog.";
+      body = "tinybots is waiting for keychain access before it can connect.";
+    } else if (platform === "windows") {
+      headline = "Reading Windows credentials.";
+      body = "tinybots is waiting for Windows Credential Manager before it can connect.";
+    } else if (platform === "linux") {
+      headline = "Unlock your keyring.";
+      body = "tinybots is waiting for Secret Service before it can connect.";
+    }
     return panel(
       "apricot",
       "key_pending",
-      "Answer the macOS dialog.",
-      "tinybots is waiting for keychain access before it can connect.",
+      headline,
+      body,
       actions
     );
   }
@@ -497,18 +554,18 @@ export function panelState(snapshot, options = {}) {
       "apricot",
       "settings_broken",
       "Settings need a fix.",
-      "tinybots can’t read settings.toml, so bots can’t use this Mac.",
+      `tinybots can’t read settings.toml, so bots can’t use ${noun}.`,
       withStop([{ id: "reload_settings", label: "Reload", primary: true }], snapshot, opts)
     );
   }
 
-  // 7. Offline. Never mint while the Mac is not connected.
+  // 7. Offline. Never mint while the computer is not connected.
   if (!snapshot.connected) {
     return panel(
       "neutral",
       "offline",
       "Reconnecting…",
-      "tinybots is trying to reach your account. Bots can’t use this Mac until it connects.",
+      `tinybots is trying to reach your account. Bots can’t use ${noun} until it connects.`,
       withStop([], snapshot, opts)
     );
   }
@@ -530,9 +587,8 @@ export function panelState(snapshot, options = {}) {
   // Screen is on but macOS permission is missing, or the driver failed.
   if (screenOn && screenNeedsHelp(snapshot)) {
     const screen = snapshot.screen || {};
-    const missing = snapshot.is_macos ? missingScreenPermissions(snapshot) : [];
+    const missing = macos ? missingScreenPermissions(snapshot) : [];
     const failed = screen.state === "failed";
-    const macos = Boolean(snapshot && snapshot.is_macos);
     let headline = "Screen needs your permission.";
     let body = "Allow it in macOS so bots can use the screen.";
     if (failed) {
@@ -574,7 +630,7 @@ export function panelState(snapshot, options = {}) {
       return panel(
         "mint",
         `working_${bots[0]}`,
-        `${bots[0]} is using this Mac.`,
+        `${bots[0]} is using ${noun}.`,
         "Working right now.",
         withStop([], snapshot, opts)
       );
@@ -583,7 +639,7 @@ export function panelState(snapshot, options = {}) {
     return panel(
       "mint",
       `working_${bots.join(",")}`,
-      `${count} are using this Mac.`,
+      `${count} are using ${noun}.`,
       `${joinNames(bots)}.`,
       withStop([], snapshot, opts)
     );
@@ -593,7 +649,7 @@ export function panelState(snapshot, options = {}) {
   return panel(
     "mint",
     "online",
-    "Bots can use this Mac.",
+    `Bots can use ${noun}.`,
     backgroundLine(snapshot) || "Nothing is running right now.",
     withStop([], snapshot, opts)
   );
@@ -696,11 +752,11 @@ export function activityItemKey(item) {
   return `${item && item.timestamp_ms}-${item && item.tool}-${item && item.bot}`;
 }
 
-export function activityLabel(tool) {
+export function activityLabel(tool, snapshot) {
   const raw = String(tool || "").trim();
   if (TOOL_WORDS[raw]) return TOOL_WORDS[raw].label;
   if (SCREEN_TOOLS.has(raw)) return "Used the screen";
-  return raw || "Used this Mac";
+  return raw || `Used ${computerNoun(snapshot)}`;
 }
 
 export function activityIcon(tool) {
@@ -710,11 +766,11 @@ export function activityIcon(tool) {
   return "clock";
 }
 
-export function activityRowTitle(item) {
+export function activityRowTitle(item, snapshot) {
   const tool = String((item && item.tool) || "").trim();
   const detail = item && item.detail && typeof item.detail === "object" ? item.detail : null;
   const count = Number(item && item.count) || 1;
-  let title = activityLabel(tool);
+  let title = activityLabel(tool, snapshot);
 
   if (detail) {
     if (tool === "fs_read" && detail.path) {
@@ -748,21 +804,27 @@ export function activityRowTitle(item) {
   return count > 1 ? `${title} · ${count} times` : title;
 }
 
-export function activityReason(item) {
+export function activityReason(item, snapshot) {
   if (!item) return "";
   const result = String(item.result || "");
   if (!result || result === "ok") return "";
+  if (result === "rejected_local") {
+    return `Not allowed by ${computerNoun(snapshot)}'s settings`;
+  }
+  if (result === "busy") {
+    return `${computerNounCapitalized(snapshot)} was busy`;
+  }
   const known = RESULT_REASONS[result];
   if (known) return known;
   return result.replace(/_/g, " ");
 }
 
-export function activityBotLine(item) {
+export function activityBotLine(item, snapshot) {
   if (!item) return "";
   const rawBot = String(item.bot || "").trim();
   const tool = String(item.tool || "").trim();
   const bot = rawBot || (tool === "file_relay" ? "Shared file" : "A bot");
-  const reason = activityReason(item);
+  const reason = activityReason(item, snapshot);
   if (reason) {
     const sentence = reason.charAt(0).toLowerCase() + reason.slice(1);
     return `${bot}, ${sentence}`;

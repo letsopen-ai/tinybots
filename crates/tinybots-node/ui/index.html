@@ -20,7 +20,7 @@
       <aside id="panel" class="now" data-tone="neutral" data-window-drag="true" aria-labelledby="panelHeadline">
         <div class="panelText">
           <h1 id="panelHeadline">Starting…</h1>
-          <p id="panelBody">Getting this Mac ready.</p>
+          <p id="panelBody">Getting this computer ready.</p>
         </div>
         <div id="panelHero" class="panelHero">
           <div class="actorStage"><div id="actorFrame" class="actorFrame"></div></div>
@@ -108,7 +108,7 @@
 
             <h2 id="activityTitle" class="activityTitle">What they did today</h2>
             <div id="activity" class="activity" data-window-drag="false"></div>
-            <p class="note activityNote" data-window-drag="false">Kept on this Mac and never uploaded.</p>
+            <p id="activityNote" class="note activityNote" data-window-drag="false">Kept on this computer and never uploaded.</p>
           </section>
 
           <section id="detailView" class="view detail" aria-labelledby="detailTitle" hidden>
@@ -184,9 +184,9 @@
               </div>
               <pre id="aboutNotices" class="notices" aria-label="Third-party notices" tabindex="0" hidden></pre>
               <p id="keyProblem" class="problemText" role="alert" hidden></p>
-              <p class="note">
-                Unpairing stops tinybots on this Mac and removes its local credentials. Also remove
-                this Mac in the tinybots web app. Only this Mac can resume a pause.
+              <p id="settingsNote" class="note">
+                Unpairing stops tinybots on this computer and removes its local credentials. Also remove
+                this computer in the tinybots web app. Only this computer can resume a pause.
               </p>
             </div>
           </section>
@@ -226,7 +226,7 @@
 
           <section id="pairView" class="view pairView" aria-labelledby="pairTitle" hidden>
             <div class="sh">
-              <h1 id="pairTitle" tabindex="-1">Pair this Mac</h1>
+              <h1 id="pairTitle" tabindex="-1">Pair this computer</h1>
             </div>
             <div class="pairBody" data-window-drag="false">
             <p class="lead">
@@ -243,7 +243,7 @@
                   inputmode="url"
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder="https://tinybot.example.com/#pair=XXXX-XXXX-XXXX"
+                  placeholder="https://tinybots.example.com/#pair=XXXX-XXXX-XXXX"
                   aria-describedby="pairHint"
                 />
               </div>
@@ -258,7 +258,7 @@
                     inputmode="url"
                     autocomplete="off"
                     spellcheck="false"
-                    placeholder="https://tinybot.example.com"
+                    placeholder="https://tinybots.example.com"
                     aria-describedby="pairHint"
                   />
                 </div>
@@ -276,7 +276,7 @@
                   />
                 </div>
               </details>
-              <button id="pairBtn" class="btn primary" type="submit">Pair this Mac</button>
+              <button id="pairBtn" class="btn primary" type="submit">Pair this computer</button>
             </form>
             <p id="pairHint" class="hint">
               Paste the full pairing link from the web app. Or open “Enter a Hub address and code
