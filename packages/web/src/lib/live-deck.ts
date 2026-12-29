@@ -4,6 +4,7 @@ import type {
   ApiInboxPage,
   ApiMemoryBatch,
   ApiSendToWorkResult,
+  ApiTaskDecision,
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
@@ -395,6 +396,27 @@ export function createLiveDeck(deps: LiveDeckDeps) {
             message: error instanceof Error ? error.message : "Could not save that answer.",
           };
         }
+      }
+    },
+
+    /** Null when it was saved, else what to tell the owner. */
+    async resolveTask(
+      botId: string,
+      itemId: string,
+      decision: ApiTaskDecision,
+    ): Promise<string | null> {
+      try {
+        const { pending } = await transport.resolveInboxTask(botId, itemId, decision);
+        setState((draft) => {
+          const deck = deckFor(draft, botId);
+          deck.inbox = deck.inbox.filter((item) => item.id !== itemId);
+          setCount(draft, botId, pending);
+        });
+        return null;
+      } catch (error) {
+        if (deps.handleAuthError(error)) return "Signed out.";
+        void load(botId, "inbox");
+        return error instanceof Error ? error.message : "Could not save that answer.";
       }
     },
 

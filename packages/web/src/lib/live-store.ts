@@ -1225,9 +1225,13 @@ export function createLiveStore(
     }
   }
 
-  function updateToast(text: string | null): void {
+  /** What the last failed send said, so the next send can take it away. */
+  let sendProblem: string | null = null;
+
+  function updateToast(text: string | null, isNote = false): void {
     setState((draft) => {
       draft.toast = text;
+      draft.toastIsNote = isNote;
     });
   }
 
@@ -3502,7 +3506,7 @@ export function createLiveStore(
           ]
         : [{ name: "appSettings", page: "connectors" }];
     });
-    updateToast(message);
+    updateToast(message, signin === "ready");
   }
 
   function replaceConnector(connector: ApiConnector): void {
@@ -3908,6 +3912,9 @@ export function createLiveStore(
     const clientId = randomId();
     const createdAt = now();
     pendingSends.set(sessionId, { clientId, text, createdAt });
+    // This try replaces the one that failed, so its message no longer applies.
+    if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
+    sendProblem = null;
     // Atomic send: the thread entry and the cleared composer are one state
     // update, so nothing on screen waits for the Hub round trip. The Hub uses
     // the client id as the message id, so its echo and the acceptance response
@@ -3963,7 +3970,8 @@ export function createLiveStore(
         }
       });
       if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
-      updateToast(error instanceof Error ? error.message : "Could not send. Your draft is kept.");
+      sendProblem = error instanceof Error ? error.message : "Could not send. Your draft is kept.";
+      updateToast(sendProblem);
     } finally {
       pendingSends.delete(sessionId);
     }
@@ -4643,7 +4651,7 @@ export function createLiveStore(
             upsertRoutine(draft, result.routine);
           });
           if (result.waiting) {
-            updateToast("This bot is busy. The routine starts when it has a free place.");
+            updateToast("This bot is busy. The routine starts when it has a free place.", true);
             return null;
           }
           if (!result.started) {
@@ -4654,7 +4662,7 @@ export function createLiveStore(
             updateToast(message);
             return message;
           }
-          updateToast("Routine started.");
+          updateToast("Routine started.", true);
           return null;
         })
         .catch((error) => {
@@ -4726,6 +4734,10 @@ export function createLiveStore(
 
     resolveUnknown(botId, itemId, decision) {
       return deck.resolveUnknown(botId, itemId, decision);
+    },
+
+    resolveTask(botId, itemId, decision) {
+      return deck.resolveTask(botId, itemId, decision);
     },
 
     inboxCallDetails(botId, itemId) {
@@ -5168,10 +5180,8 @@ export function createLiveStore(
         });
     },
 
-    setToast(text) {
-      setState((draft) => {
-        draft.toast = text;
-      });
+    setToast(text, isNote) {
+      updateToast(text, isNote);
     },
 
     dispatch() {

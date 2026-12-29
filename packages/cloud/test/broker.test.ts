@@ -1,5 +1,5 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   parseFrameJson,
   serializeFrame,
@@ -3762,6 +3762,11 @@ describe("shown images in chat", () => {
 
   it("removes the oldest stored image when the bot reaches its byte budget", async () => {
     const s = await setupCustomImageBot("budget");
+    const lines: unknown[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation((line) => {
+      if ((line as { event?: string })?.event === "old_images_removed") lines.push(line);
+    });
+    onTestFinished(() => log.mockRestore());
     const runId = "run_image_budget";
     await runInDurableObject(s.rawStub as never, async (bot: BotDO, state) => {
       state.storage.sql.exec(
@@ -3833,6 +3838,9 @@ describe("shown images in chat", () => {
     const reply = history.messages.find((message) => message.id === "msg_budget");
     expect(reply?.text).toBe("");
     expect(reply?.images?.map((image) => image.id)).toEqual(ids);
+    // History says which one was deleted, so the chat can say why.
+    expect(reply?.images?.map((image) => image.removed)).toEqual([true, undefined, undefined]);
+    expect(lines).toEqual([{ event: "old_images_removed", botId: s.botId, removed: 1 }]);
     const gone = await handleApi(
       new Request(`https://hub.example.test/api/bots/${s.botId}/images/${ids[0]}`),
       testEnv,

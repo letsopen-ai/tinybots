@@ -1845,7 +1845,7 @@ footer {
   width: max-content;
   max-width: 90%;
   background: var(--ink);
-  color: white;
+  color: var(--paper);
   border-radius: 24px;
   padding: 12px 18px;
   opacity: 0;
@@ -1854,6 +1854,30 @@ footer {
 }
 #toast.show {
   opacity: 1;
+}
+/* Stays until closed, so it sits above the message box instead of on it. */
+#toast.stays {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+  padding: 4px 4px 4px 18px;
+  pointer-events: auto;
+}
+#toast.stays span {
+  overflow-wrap: anywhere;
+}
+#toast.stays button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
 }
 .modalOverlay {
   position: fixed;

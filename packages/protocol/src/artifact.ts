@@ -6,7 +6,7 @@
 export type ArtifactKind = "html" | "mermaid";
 
 /** Per-artifact cap, in UTF-8 bytes. */
-export const MAX_ARTIFACT_BYTES = 128 * 1024;
+export const MAX_ARTIFACT_BYTES = 512 * 1024;
 export const MAX_ARTIFACT_TITLE_CHARS = 120;
 /** Frame height bounds in CSS pixels, shared by the parser and the viewer. */
 export const MIN_ARTIFACT_HEIGHT = 120;

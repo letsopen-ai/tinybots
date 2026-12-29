@@ -5564,13 +5564,17 @@ export class BotDO extends DurableObject<Env> {
 
   #imagesForMessage(messageId: string): ApiImage[] {
     return this.ctx.storage.sql
-      .exec<ImageRow>(
-        `SELECT id, mime_type, width, height, caption, source_kind, source_label, created_at
+      .exec<ImageRow & { removed: number }>(
+        `SELECT id, mime_type, width, height, caption, source_kind, source_label, created_at,
+                data IS NULL AS removed
          FROM bot_images WHERE message_id = ? ORDER BY created_at ASC, rowid ASC`,
         messageId,
       )
       .toArray()
-      .map((row) => this.#imageRowToApi(row));
+      .map((row) => ({
+        ...this.#imageRowToApi(row),
+        ...(row.removed === 1 ? { removed: true as const } : {}),
+      }));
   }
 
   #claimRunImages(runId: string, messageId: string): ApiImage[] {
@@ -5589,23 +5593,27 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #freeImageSpace(incomingBytes: number, maxTotalBytes: number): void {
+  /** Deletes the oldest images until the new one fits. Returns how many went. */
+  #freeImageSpace(incomingBytes: number, maxTotalBytes: number): number {
     const rows = this.ctx.storage.sql
       .exec<{ id: string; byte_length: number }>(
-        "SELECT id, byte_length FROM bot_images ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, byte_length FROM bot_images WHERE data IS NOT NULL ORDER BY created_at ASC, rowid ASC",
       )
       .toArray();
+    let removed = 0;
     let total = rows.reduce((sum, row) => sum + Math.max(0, row.byte_length), 0);
     for (const row of rows) {
       if (total + incomingBytes <= maxTotalBytes) break;
       // Keep the small metadata row so history still shows the image and the
-      // chat can say it is no longer available. Only the bytes go.
+      // chat can say why it is gone. Only the bytes go.
       this.ctx.storage.sql.exec(
         "UPDATE bot_images SET data = NULL, byte_length = 0 WHERE id = ?",
         row.id,
       );
       total -= Math.max(0, row.byte_length);
+      removed += 1;
     }
+    return removed;
   }
 
   #normalizeCaption(value: string | undefined): string | undefined {
@@ -5688,9 +5696,10 @@ export class BotDO extends DurableObject<Env> {
     }
     const caption = this.#normalizeCaption(input.caption);
     const createdAt = this.#now();
+    let removed = 0;
     try {
       this.ctx.storage.transactionSync(() => {
-        this.#freeImageSpace(decoded.bytes.length, policy.maxTotalBytes);
+        removed = this.#freeImageSpace(decoded.bytes.length, policy.maxTotalBytes);
         this.ctx.storage.sql.exec(
           `INSERT INTO bot_images
              (id, session_id, run_id, message_id, call_id, mime_type, width, height,
@@ -5730,6 +5739,9 @@ export class BotDO extends DurableObject<Env> {
         ok: false,
         text: "The image could not be stored.",
       };
+    }
+    if (removed > 0) {
+      console.log({ event: "old_images_removed", botId: this.botId, removed });
     }
     const image = this.#imageRowToApi({
       id: cached.id,

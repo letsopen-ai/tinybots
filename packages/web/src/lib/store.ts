@@ -20,6 +20,7 @@ import {
   type ApiMemoryBatch,
   type ApiSoulHistory,
   type ApiSoulVersion,
+  type ApiTaskDecision,
   type ApiUnknownDecision,
   modelWindowProblem,
   type ApiModelWindowRequest,
@@ -217,7 +218,8 @@ export interface AppActions {
   setChatGptState(state: "connected" | "expired" | "off"): void;
   setCustomState(state: "off" | "settings" | "stored" | "unreachable" | "rejected"): void;
   disconnectConnection(id: CloudConnectionId): void;
-  setToast(text: string | null): void;
+  /** A problem stays until it is closed. `isNote` is for news that needs no reading. */
+  setToast(text: string | null, isNote?: boolean): void;
   dispatch(event: TinybotsEvent): void;
   destroy(): void;
   refresh(): void;
@@ -418,6 +420,8 @@ export interface AppActions {
   /** Loads one bot's Work, Inbox, Learned and Scheduled; events keep them current. */
   loadDeck(botId: string): Promise<void>;
   loadMoreDeck(botId: string, list: DeckList): Promise<void>;
+  /** The owner's answer about a task the server gave up on. Null when it was saved. */
+  resolveTask(botId: string, itemId: string, decision: ApiTaskDecision): Promise<string | null>;
   /** The owner's answer about an action whose result is unknown. */
   resolveUnknown(
     botId: string,
@@ -1174,6 +1178,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         if (looksSensitive(text)) {
           session.draft = "";
           draft.toast = "Keep credentials out of this demo.";
+          draft.toastIsNote = false;
           return;
         }
 
@@ -1426,14 +1431,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     setDelegateToCodex(botId, enabled) {
       setState((draft) => {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
-        if (!bot) return;
-        if (enabled) {
-          const available = draft.machines.some(
-            (machine) => canUseMachine(machine, botId) && machine.online && hasCliAccess(machine),
-          );
-          if (!available) return;
-        }
-        bot.delegateToCodex = enabled;
+        if (bot) bot.delegateToCodex = enabled;
       });
     },
 
@@ -1643,8 +1641,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
           }
           syncDemoBotRun(draft, bot.id);
           const available = draft.machines.some(
-            (candidate) =>
-              canUseMachine(candidate, bot.id) && candidate.online && hasCliAccess(candidate),
+            (candidate) => canUseMachine(candidate, bot.id) && hasCliAccess(candidate),
           );
           if (!available) bot.delegateToCodex = false;
         }
@@ -1805,9 +1802,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       });
     },
 
-    setToast(text) {
+    setToast(text, isNote = false) {
       setState((draft) => {
         draft.toast = text;
+        draft.toastIsNote = isNote;
       });
     },
 
@@ -2386,6 +2384,11 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     loadMoreDeck() {
       return Promise.resolve();
+    },
+
+    resolveTask(botId, itemId) {
+      setState((draft) => removeDemoInboxItem(draft, botId, itemId));
+      return Promise.resolve(null);
     },
 
     resolveUnknown(botId, itemId) {

@@ -3,7 +3,7 @@ import type { ArtifactKind, ReplyArtifact } from "@tinybots/protocol";
 /** Content of ```artifact and ```mermaid blocks, kept out of bot_messages. */
 export const STORED_ARTIFACT_LIMITS = {
   maxPerSession: 200,
-  maxBytesPerBot: 25 * 1024 * 1024,
+  maxBytesPerBot: 100 * 1024 * 1024,
 };
 export type StoredArtifactLimits = typeof STORED_ARTIFACT_LIMITS;
 

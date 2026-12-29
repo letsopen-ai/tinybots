@@ -52,8 +52,8 @@ describe("artifact bridge messages", () => {
 describe("artifact viewer", () => {
   const onSuggest = vi.fn();
   const html = { id: "b1", type: "artifact", artifactId: "artifact_1", title: "Counter", kind: "html", height: 300 };
-  const show = (block: object) =>
-    render(<ReplyBlocks blocks={[block]} artifactHost={{ botId: "bot 1", botName: "Sunny", onSuggest }} />);
+  const show = (block: object, isNew = false) =>
+    render(<ReplyBlocks blocks={[block]} artifactHost={{ botId: "bot 1", botName: "Sunny", onSuggest, isNew }} />);
   const frame = () => document.querySelector("iframe");
   const say = (data: unknown, overrides: Partial<MessageEventInit> = {}) =>
     act(() => {
@@ -83,6 +83,39 @@ describe("artifact viewer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Stop Counter" }));
     expect(frame()).toBeNull();
     expect(screen.getByRole("button", { name: "Run" })).toBeTruthy();
+  });
+
+  it("starts new HTML by itself in the same sandbox, keeps the warning, and stays stopped", () => {
+    const view = show(html, true);
+    expect(frame()!.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
+    expect(screen.getByText(/Don't type passwords or keys/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stop Counter" }));
+    view.rerender(
+      <ReplyBlocks blocks={[html]} artifactHost={{ botId: "bot 1", botName: "Sunny", onSuggest, isNew: true }} />,
+    );
+    expect(frame()).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(frame()).not.toBeNull();
+  });
+
+  it("waits until new HTML is close to the screen", () => {
+    let seen: (entries: Array<{ isIntersecting: boolean }>) => void = () => undefined;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: typeof seen) {
+          seen = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    show(html, true);
+    act(() => seen([{ isIntersecting: false }]));
+    expect(frame()).toBeNull();
+    act(() => seen([{ isIntersecting: true }]));
+    expect(frame()).not.toBeNull();
   });
 
   it("listens only to its own frame and only fills the composer", () => {
@@ -141,7 +174,7 @@ describe("artifact viewer", () => {
   });
 
   it("names a failed artifact and still draws older blocks beside it", () => {
-    show({ id: "b1", type: "broken", raw: "<p>", reason: "It is larger than 128 KB.", source: "artifact" });
+    show({ id: "b1", type: "broken", raw: "<p>", reason: "It is larger than 512 KB.", source: "artifact" });
     expect(screen.getByText("Couldn't show this artifact.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Show source" })).toBeTruthy();
   });

@@ -282,6 +282,8 @@ describe("live app: sign-in, onboarding and chat", () => {
     };
     await user.click(screen.getByRole("button", { name: "Send message" }));
     const alert = await screen.findByRole("alert");
+    // The new try takes the old problem away.
+    expect(screen.queryByText(/Network error/)).toBeNull();
     expect(alert.textContent).toContain("Nothing ran");
     expect(input.value).toBe("Remember my draft");
     await user.click(within(alert).getByRole("button", { name: /Open Model/ }));

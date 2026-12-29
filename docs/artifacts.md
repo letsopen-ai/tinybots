@@ -28,7 +28,7 @@ flowchart TD
   of `<!-- title: … -->` or `%% title: …` is used. Titles are cut at 120
   characters.
 - `height=N` is the starting height, clamped to 120–1200 px.
-- At most 128 KB (UTF-8) each. Larger or empty ones become a `broken` block. An
+- At most 512 KB (UTF-8) each. Larger or empty ones become a `broken` block. An
   artifact past the six-block cap is kept as a code block.
 - While a reply streams, a fixed line ("Making something interactive…") stands in
   for the source.
@@ -36,7 +36,7 @@ flowchart TD
 
 The message holds only `{ type: "artifact", artifactId, title, kind, height? }`.
 The content is in the Bot DO table `bot_artifacts`. The newest 200 per chat and
-25 MB per bot are kept, and deleting a chat deletes its artifacts. The data
+100 MB per bot are kept, and deleting a chat deletes its artifacts. The data
 export includes them as `.txt`, because an exported page opened directly would
 run outside the sandbox.
 
@@ -98,13 +98,21 @@ parsing and customized built-in elements.
 
 ## Viewer
 
-- HTML runs only after **Run**. Nothing is fetched before that.
+- A new HTML artifact runs by itself when its reply comes in to the chat that is
+  open, once it is close to the screen. After a reload or in an older chat, HTML
+  runs only after **Run** and nothing is fetched before that, so a page that
+  freezes can not do it again each time the chat opens. **Stop** also brings
+  **Run** back.
+- The browser does not let a page in a frame take the keyboard before the owner
+  clicks in it, so one that starts by itself does not catch what the owner is
+  typing. `scripts/check-artifacts.mjs` checks this.
 - Diagrams draw on their own when close to the screen. Their frame runs our
   Mermaid code; the bot supplies only diagram text.
 - **Stop** removes the frame. **Full screen** uses a popover, because moving an
   iframe in the page would restart it.
-- The header always says who made it. The Run panel warns against typing
-  passwords, because a page can still imitate a sign-in form.
+- The header always says who made it. The Run panel, and the line
+  under a page that started by itself, warn against typing passwords, because a
+  page can still imitate a sign-in form.
 
 ## Messages between app and frame
 

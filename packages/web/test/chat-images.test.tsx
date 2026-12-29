@@ -229,6 +229,17 @@ describe("images in chat", () => {
     expect(screen.queryByRole("button", { name: /Open image/ })).toBeNull();
   });
 
+  it("says when an old image was deleted to make room, without asking for it", async () => {
+    const { server } = serverWithImage([image({ removed: true }), image({ id: "img_2" })]);
+    const fetchMock = stubImageFetch(() => imageResponse());
+    renderLive(server);
+    await waitReady();
+    await screen.findByText("Deleted to make room for newer images.");
+    await screen.findByRole("button", { name: "Open image: Screenshot from mbp" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String((fetchMock.mock.calls as unknown[][])[0]![0])).toContain("img_2");
+  });
+
   it("shows a failed image with Retry and recovers", async () => {
     const { server } = serverWithImage([image()]);
     let attempts = 0;

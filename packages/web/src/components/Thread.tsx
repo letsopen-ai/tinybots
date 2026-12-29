@@ -107,6 +107,7 @@ function MessageEntry({
   onReplyClick,
   forms,
   receipts,
+  isNew,
   memoryUse,
   streaming,
 }: {
@@ -119,6 +120,8 @@ function MessageEntry({
   onReplyClick?: ((elementId: string, blockId?: string, option?: number) => void) | undefined;
   forms?: Parameters<typeof ReplyBlocks>[0]["forms"];
   receipts: MemoryReceipt[];
+  /** It came in while this chat was open, not with the chat's history. */
+  isNew?: boolean;
   memoryUse?: ApiMemoryUse | undefined;
   /**
    * Set while the reply is still being written. The finished message takes over
@@ -161,6 +164,7 @@ function MessageEntry({
                 artifactHost={{
                   botId,
                   botName,
+                  isNew: isNew === true,
                   onSuggest: (text) => {
                     const session = store
                       .getState()
@@ -284,6 +288,7 @@ export function Thread() {
   );
   const threadRef = useRef<HTMLDivElement>(null);
   const followRef = useRef(true);
+  const openedRef = useRef<{ sessionId: string; at: number } | null>(null);
   const lastSessionRef = useRef<string | null>(null);
   const lastMessageCountRef = useRef(0);
   const lastStreamTextRef = useRef<string | undefined>(undefined);
@@ -380,6 +385,17 @@ export function Thread() {
   const showMemoryReceipts = !(state.mode === "live" && state.memoriesAvailable === false);
   // Keep messages in their authoritative array order even when a client clock
   // is behind the server. Only approval cards are inserted by timestamp.
+  // The newest reply the history came with. Server times only, so a wrong clock
+  // here changes nothing. A later page of older messages stays old.
+  if (openedRef.current?.sessionId !== session.id) openedRef.current = null;
+  if (openedRef.current === null && session.loaded !== false) {
+    const replies = session.messages.filter((message) => message.role === "assistant");
+    openedRef.current = {
+      sessionId: session.id,
+      at: Math.max(0, ...replies.map((message) => message.createdAt)),
+    };
+  }
+  const openedAt = openedRef.current?.at ?? Number.POSITIVE_INFINITY;
   let previousMessageAt = Number.NEGATIVE_INFINITY;
   const messageEntries = session.messages.map((message, index) => {
     const at = Math.max(message.createdAt, previousMessageAt);
@@ -551,6 +567,7 @@ export function Thread() {
                 botId={bot.id}
                 botName={bot.name}
                 isLast={index === lastMessageIndex}
+                isNew={message.createdAt > openedAt}
                 sessionId={session.id}
                 onReplyAction={(text) => store.sendMessage(text, session.id)}
                 onReplyClick={

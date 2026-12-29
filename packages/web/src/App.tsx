@@ -5,6 +5,7 @@ import { useAppearanceSync } from "@/lib/appearance";
 import { saveLastBotId } from "@/lib/last-bot";
 import { darkSurfaceAccent, getBotTheme, lightSurfaceAccent, onAccentForTheme } from "@/lib/theme";
 import { Header } from "@/components/Header";
+import { Icon } from "@/components/Icon";
 import { MobileChatHeader } from "@/components/MobileChatHeader";
 import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { Sidebar } from "@/components/Sidebar";
@@ -27,14 +28,25 @@ function Toast() {
   const state = useAppState();
   const store = useAppStore();
   useEffect(() => {
-    if (!state.toast) return;
+    if (!state.toast || !state.toastIsNote) return;
     const timer = setTimeout(() => store.setToast(null), 2800);
     return () => clearTimeout(timer);
-  }, [state.toast, store]);
+  }, [state.toast, state.toastIsNote, store]);
   if (!state.toast) return null;
+  if (state.toastIsNote) {
+    return (
+      <div id="toast" role="status" className="show">
+        {state.toast}
+      </div>
+    );
+  }
   return (
-    <div id="toast" role="status" className="show">
-      {state.toast}
+    // Works above an open dialog too: a click here is not a click outside it.
+    <div id="toast" role="alert" className="show stays" data-react-aria-top-layer="true">
+      <span>{state.toast}</span>
+      <button type="button" aria-label="Close message" onClick={() => store.setToast(null)}>
+        <Icon name="x" size={16} />
+      </button>
     </div>
   );
 }

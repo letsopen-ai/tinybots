@@ -439,6 +439,8 @@ export interface AppState {
   modalStack: Screen[];
   modalNotice: string;
   toast: string | null;
+  /** The toast only says that something worked, so it goes away by itself. */
+  toastIsNote?: boolean;
   pairing: PairingState | null;
   pairingBusy?: boolean;
   mode?: "mock" | "live";

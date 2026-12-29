@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   decodeImageBase64,
   MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_BOT_BYTES,
   RunImageCache,
 } from "../src/bot/images";
 
@@ -95,6 +96,10 @@ describe("shown image decoding", () => {
     if (!first.ok || !second.ok) return;
     expect(cache.get("run_bytes", first.image.id)).toBeNull();
     expect(cache.get("run_bytes", second.image.id)).not.toBeNull();
+  });
+
+  it("keeps 500 MiB of shown images per bot", () => {
+    expect(MAX_IMAGES_PER_BOT_BYTES).toBe(500 * 1024 * 1024);
   });
 
   it("evicts only the oldest cached image for one run", () => {

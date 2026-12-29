@@ -438,7 +438,7 @@ tinyBot’s private daemon and the daemon of a CuaDriver.app the user installed 
 > screenshot or connector image in its chat reply with the `show_image` tool.
 > Only those chosen images are stored, as rows in the Bot DO SQLite database:
 > at most 1 MiB each, PNG/JPEG/WebP/GIF checked by their bytes, at most 4 per
-> reply and 100 MB per bot, oldest removed first. The image bytes are served
+> reply and 500 MB per bot, oldest removed first. The image bytes are served
 > from an authenticated same-origin endpoint scoped to the bot and image id;
 > they are never put in events, logs, the activity list or tool-call records.
 > Deleting a chat or bot removes its images. This replaces the seven-day topic

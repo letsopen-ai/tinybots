@@ -61,6 +61,7 @@ function App() {
                 artifactHost={{
                   botId: "bot_harness",
                   botName: "Sunny",
+                  isNew: params.has("new"),
                   onSuggest: (text) => store.setDraft(session().id, suggestDraft(session().draft, text)),
                 }}
               />

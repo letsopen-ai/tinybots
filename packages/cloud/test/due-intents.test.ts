@@ -1,7 +1,7 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { WORK_STATES, type ApiWorkV2 } from "@tinybots/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BotDO } from "../src/bot-do";
 import { HubDO } from "../src/hub-do";
 import {
@@ -247,6 +247,236 @@ describe("due intents in the Hub", () => {
       expect(initializeSchema(sql, { transactionSync: tx }).appliedVersions).toEqual([]);
       expect(rowsOf(state)).toEqual([]);
     });
+  });
+});
+
+describe("given-up due intents in the Inbox", () => {
+  type Inbox = Hub & {
+    listInbox(input: { botId: string; limit?: number; cursor?: { at: number; id: string } }): Promise<{
+      items: Array<Record<string, unknown>>;
+      nextCursor: string | null;
+      pending: number;
+    }>;
+    resolveParkedTask(
+      botId: string,
+      id: string,
+      decision: "retry" | "dismiss",
+    ): Promise<{ ok: boolean; value?: { pending: number }; code?: string }>;
+    updateBot(id: string, patch: object): Promise<unknown>;
+    broadcastAppEvent(event: object): void;
+  };
+  /** Gives up on everything planned for now. Returns the last time. */
+  async function giveUp(hub: Hub, start: number): Promise<number> {
+    let now = start;
+    hub.runDueIntent = async () => {
+      throw new Error("private detail");
+    };
+    for (const wait of [0, MIN, 5 * MIN, 30 * MIN]) {
+      now += wait;
+      hub.setTestNow(now);
+      await hub.alarm();
+    }
+    return now;
+  }
+  const withInbox = (
+    name: string,
+    fn: (hub: Inbox, state: DurableObjectState, seen: { events: Row[]; logs: unknown[] }) => Promise<void>,
+  ) =>
+    inHub(name, async (raw, state) => {
+      const hub = raw as Inbox;
+      const events: Row[] = [];
+      hub.broadcastAppEvent = (event) => void events.push(event as Row);
+      const logs: unknown[] = [];
+      const log = vi.spyOn(console, "log").mockImplementation((line) => void logs.push(line));
+      try {
+        await fn(hub, state, { events, logs });
+      } finally {
+        log.mockRestore();
+        hub.setTestNow(null);
+      }
+    });
+
+  it("P1 logs one short line and shows the task once it is parked", async () => {
+    await withInbox("parked-1", async (hub, state, { events, logs }) => {
+      await hub.createBot({ id: "a", name: "A" });
+      await hub.createBot({ id: "b", name: "B" });
+      const start = Date.now();
+      hub.setTestNow(start);
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: [intent("work_1", start)] });
+      hub.runDueIntent = async () => {
+        throw new Error("private detail");
+      };
+      await hub.alarm();
+      expect((await hub.listInbox({ botId: "a" })).items).toEqual([]);
+      expect(logs).toEqual([]);
+      events.length = 0;
+
+      const now = await giveUp(hub, start + MIN);
+      expect(await hub.listInbox({ botId: "a" })).toEqual({
+        items: [
+          {
+            type: "task",
+            id: "task:work.question:work_1",
+            botId: "a",
+            task: "work",
+            workId: "work_1",
+            attempts: 4,
+            createdAt: rowsOf(state)[0]!.parked_at,
+          },
+        ],
+        nextCursor: null,
+        pending: 1,
+      });
+      expect(now).toBeGreaterThan(start);
+      expect(logs).toEqual([
+        { event: "due_intent_parked", kind: "work.question", botId: "a", attempts: 4 },
+      ]);
+      expect(events.filter((event) => event.type === "inbox.changed")).toMatchObject([
+        { botId: "a", pending: 1 },
+      ]);
+      expect((await hub.listInbox({ botId: "b" })).pending).toBe(0);
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("P2 also shows a task whose last try never reported back, and no unknown kind", async () => {
+    await withInbox("parked-2", async (hub, state, { logs }) => {
+      await hub.createBot({ id: "a", name: "A" });
+      const now = Date.now();
+      hub.setTestNow(now);
+      state.storage.sql.exec(
+        `INSERT INTO due_intents (kind, bot_id, subject_id, revision, due_at, attempts, lease_token, lease_until, created_at)
+         VALUES ('memory.dream', 'a', 'a', 'r', 1, 4, 'gone', 2, 1), ('later.kind', 'a', 's', 'r', 1, 4, 'gone', 2, 1)`,
+      );
+      await hub.alarm();
+      const page = await hub.listInbox({ botId: "a" });
+      expect(page.items).toMatchObject([{ id: "task:memory.dream:a", task: "memory", createdAt: now }]);
+      expect(page.items[0]).not.toHaveProperty("workId");
+      expect(page.pending).toBe(1);
+      expect(logs).toEqual([{ event: "due_intent_parked", kind: "memory.dream", botId: "a", attempts: 4 }]);
+      await hub.alarm();
+      expect(logs).toHaveLength(1);
+    });
+  });
+
+  it("P3 tries four more times after Try again, and then shows it again", async () => {
+    await withInbox("parked-3", async (hub, state) => {
+      await hub.createBot({ id: "a", name: "A" });
+      const start = Date.now();
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: [intent("w", start)] });
+      const now = await giveUp(hub, start);
+      const id = "task:work.question:w";
+      expect(await hub.resolveParkedTask("other", id, "retry")).toMatchObject({ code: "task_not_found" });
+      expect(await hub.resolveParkedTask("a", id, "retry")).toEqual({ ok: true, value: { pending: 0 } });
+      expect(await state.storage.getAlarm()).toBe(now);
+      expect(await hub.resolveParkedTask("a", id, "retry")).toMatchObject({ ok: false });
+      let tries = 0;
+      hub.runDueIntent = async () => void (tries += 1);
+      await hub.alarm();
+      expect(tries).toBe(1);
+      expect(rowsOf(state)).toEqual([]);
+
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: [intent("w", now)] });
+      const later = await giveUp(hub, now);
+      await hub.resolveParkedTask("a", id, "retry");
+      await giveUp(hub, later);
+      expect(rowsOf(state)[0]).toMatchObject({ attempts: 4 });
+      expect((await hub.listInbox({ botId: "a" })).pending).toBe(1);
+    });
+  });
+
+  it("P4 keeps a dismissed task away until its reason is new", async () => {
+    await withInbox("parked-4", async (hub, state) => {
+      await hub.createBot({ id: "a", name: "A" });
+      const start = Date.now();
+      const list = [intent("w", start)];
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: list });
+      const now = await giveUp(hub, start);
+      const id = "task:work.question:w";
+      expect(await hub.resolveParkedTask("a", id, "dismiss")).toEqual({ ok: true, value: { pending: 0 } });
+      expect(await hub.resolveParkedTask("a", id, "dismiss")).toMatchObject({ ok: false });
+      expect(await hub.resolveParkedTask("a", id, "retry")).toMatchObject({ ok: false });
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: list });
+      await hub.alarm();
+      expect(await hub.listInbox({ botId: "a" })).toMatchObject({ items: [], pending: 0 });
+      expect(await state.storage.getAlarm()).toBeNull();
+
+      const fresh = [intent("w", now, { revision: "r2" })];
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: fresh });
+      await giveUp(hub, now);
+      expect((await hub.listInbox({ botId: "a" })).pending).toBe(1);
+    });
+  });
+
+  it("P5 takes the task away when the bot moved on or its memory was turned off", async () => {
+    await withInbox("parked-5", async (hub, _state, { events }) => {
+      await hub.createBot({ id: "a", name: "A" });
+      const start = Date.now();
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: [intent("w", start)] });
+      hub.dueIntents.replace(
+        "a",
+        ["memory.dream"],
+        [{ kind: "memory.dream", subjectId: "a", revision: "r", dueAt: start }],
+        start,
+      );
+      await giveUp(hub, start);
+      expect((await hub.listInbox({ botId: "a" })).pending).toBe(2);
+      events.length = 0;
+      await hub.syncDueIntents({ botId: "a", kinds: KINDS, intents: [] });
+      await hub.updateBot("a", { autoMemory: false });
+      expect(events.filter((event) => event.type === "inbox.changed")).toMatchObject([
+        { pending: 1 },
+        { pending: 0 },
+      ]);
+    });
+  });
+
+  it("P6 pages tasks that were parked at the same moment", async () => {
+    await withInbox("parked-6", async (hub) => {
+      await hub.createBot({ id: "a", name: "A" });
+      const start = Date.now();
+      await hub.syncDueIntents({
+        botId: "a",
+        kinds: KINDS,
+        intents: ["w1", "w2", "w3"].map((id) => intent(id, start)),
+      });
+      await giveUp(hub, start);
+      const ids: unknown[] = [];
+      let cursor: { at: number; id: string } | undefined;
+      for (let page = 0; page < 3; page += 1) {
+        const read = await hub.listInbox({ botId: "a", limit: 1, ...(cursor ? { cursor } : {}) });
+        ids.push(...read.items.map((item) => item.workId));
+        const [at, ...id] = (read.nextCursor ?? "0~").split("~");
+        cursor = { at: Number(at), id: id.join("~") };
+      }
+      expect(ids).toEqual(["w3", "w2", "w1"]);
+    });
+  });
+
+  it("P7 answers over the API and refuses other answers", async () => {
+    const { handleDeckApi } = await import("../src/deck/api");
+    const hub = hubStub("hub");
+    await hub.createBot({ id: "parked_api", name: "A" });
+    await inHub("hub", async (_hub, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO due_intents (kind, bot_id, subject_id, revision, due_at, attempts, parked_at, created_at)
+         VALUES ('work.question', 'parked_api', 'w/1', 'r', 1, 4, 5, 1)`,
+      );
+    });
+    const id = encodeURIComponent("task:work.question:w/1");
+    const post = async (itemId: string, decision: string) =>
+      (await handleDeckApi(
+        new Request("https://hub.example.test/", { method: "POST", body: JSON.stringify({ decision }) }),
+        env as never,
+        hub as never,
+        ["api", "bots", "parked_api", "inbox", itemId],
+      ))!;
+    expect((await post(id, "happened")).status).toBe(400);
+    expect((await post(id, "dismiss")).status).toBe(200);
+    expect((await post(id, "dismiss")).status).toBe(404);
+    // Another kind of item still takes only its own answers.
+    expect((await post("some_result", "dismiss")).status).toBe(400);
+    await hub.deleteBot("parked_api");
   });
 });
 

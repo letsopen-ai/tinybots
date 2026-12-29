@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   stepHeadline,
+  type ApiInboxTask,
   type ApiInboxUnknown,
+  type ApiTaskDecision,
   type ApiUnknownDecision,
 } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
@@ -33,7 +35,12 @@ function inWords(name: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
-function rowTitle(row: InboxRow): string {
+function rowTitle(row: InboxRow, botName: string): string {
+  if (row.type === "task") {
+    return row.task === "work"
+      ? `${botName} couldn’t check on a Work`
+      : `${botName} couldn’t tidy its memory`;
+  }
   if (row.type === "secret") return `Secret needed: ${row.request.target.label}`;
   if (row.type === "unknown" && row.status === "already_ran") return `${row.summary}: already done`;
   if (row.type === "unknown") return `${row.summary}: did it happen?`;
@@ -42,6 +49,13 @@ function rowTitle(row: InboxRow): string {
     if (row.stepKind) return stepHeadline(row.stepKind, row.machineName ?? row.connectorName);
   }
   return `${inWords(row.toolName)} in ${row.connectorName}?`;
+}
+
+function whyTask(row: ApiInboxTask): string {
+  const tried = `This was planned, but it failed ${row.attempts} times and is no longer tried.`;
+  return row.task === "work"
+    ? `${tried} The Work may be waiting for you, or may have stopped.`
+    : `${tried} What was already learned is still there.`;
 }
 
 function whyUnknown(row: ApiInboxUnknown, botName: string): string {
@@ -183,7 +197,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
   const collapsed = read.loaded && !read.failed && rows.length === 0;
 
   function settle(row: InboxRow, answer: string): void {
-    const title = rowTitle(row);
+    const title = rowTitle(row, bot.name);
     setReceipts((list) => [
       ...list.filter((receipt) => receipt.id !== row.id),
       { id: row.id, createdAt: row.createdAt, title, answer },
@@ -194,7 +208,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
     focusNext(next ? `ask:${next.id}` : "heading");
   }
 
-  function approvalAnswered(row: InboxRow): void {
+  function approvalAnswered(row: Extract<InboxRow, { type: "approval" }>): void {
     const after = store.getState();
     // A failed answer leaves the item waiting; ApprovalActions says why.
     if (selectInbox(after, bot.id).items.some((item) => item.id === row.id)) return;
@@ -214,6 +228,15 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
     else if (decision === "happened") settle(row, "Marked as done");
     else if (!result.repeatInChat) settle(row, `${bot.name} will try again`);
     else settle(row, `${bot.name} can’t find exactly what was sent. Say it again in the chat`);
+  }
+
+  async function answerTask(row: InboxRow, decision: ApiTaskDecision): Promise<void> {
+    setBusyId(row.id);
+    setProblem(null);
+    const failed = await store.resolveTask(bot.id, row.id, decision);
+    setBusyId(null);
+    if (failed) setProblem({ id: row.id, text: failed });
+    else settle(row, decision === "retry" ? "Trying again" : "Dismissed");
   }
 
   function openSourceButton(sessionId: string) {
@@ -236,7 +259,54 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
     );
   }
 
+  function taskCard(row: ApiInboxTask) {
+    const work = works.find((candidate) => candidate.id === row.workId);
+    return (
+      <article className="dkAsk" key={row.id} data-inbox-id={row.id}>
+        <h3 tabIndex={-1} data-focus={`ask:${row.id}`}>
+          {rowTitle(row, bot.name)}
+        </h3>
+        <p className="dkWhy">
+          {[agoLabel(row.createdAt, now), work?.title].filter(Boolean).join(" · ")}. {whyTask(row)}
+        </p>
+        <div className="approvalActions">
+          <button
+            type="button"
+            className="pill primary"
+            disabled={busyId === row.id || offline}
+            onClick={() => void answerTask(row, "retry")}
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            className="pill"
+            disabled={busyId === row.id || offline}
+            onClick={() => void answerTask(row, "dismiss")}
+          >
+            Dismiss
+          </button>
+          {work ? (
+            <button
+              type="button"
+              className="dkText"
+              onClick={() => store.openWorkThread(bot.id, work.id)}
+            >
+              Open Work
+            </button>
+          ) : null}
+        </div>
+        {problem?.id === row.id ? (
+          <p className="dkError" role="alert">
+            {problem.text}
+          </p>
+        ) : null}
+      </article>
+    );
+  }
+
   function card(row: InboxRow) {
+    if (row.type === "task") return taskCard(row);
     const openSource = openSourceButton(row.sessionId);
 
     if (row.type === "secret") {
@@ -244,7 +314,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
         <article className="dkAsk dkAskSecret" key={row.id} data-inbox-id={row.id}>
           <div className="dkSecretCardHead">
             <h3 tabIndex={-1} data-focus={`ask:${row.id}`}>
-              {rowTitle(row)}
+              {rowTitle(row, bot.name)}
             </h3>
             {openSource}
           </div>
@@ -264,7 +334,7 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
     return (
       <article className="dkAsk" key={row.id} data-inbox-id={row.id}>
         <h3 tabIndex={-1} data-focus={`ask:${row.id}`}>
-          {rowTitle(row)}
+          {rowTitle(row, bot.name)}
         </h3>
         <p className="dkWhy">
           {row.type === "unknown"
@@ -408,8 +478,8 @@ export function DeckInbox({ bot, announce }: { bot: Bot; announce: (text: string
                     }}
                   >
                     <span className="grow">
-                      <b>{rowTitle(item)}</b>
-                      {item.type === "unknown" || item.type === "secret" ? (
+                      <b>{rowTitle(item, bot.name)}</b>
+                      {item.type !== "approval" ? (
                         <small>
                           {item.type === "secret" ? <span className="dkTag isWarn">Secret</span> : null}
                           {agoLabel(item.createdAt, now)}

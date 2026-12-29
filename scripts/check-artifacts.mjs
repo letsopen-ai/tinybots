@@ -137,6 +137,15 @@ async function main() {
         title: "Blob",
         content: `<script>location.href = URL.createObjectURL(new Blob(["<script>new RTCPeerConnection({iceServers:[{urls:'stun:${lanAddress}:${stun.address().port}'}]}).createDataChannel('x')</scr" + "ipt><img src='${canaryUrl}/blob'>"], { type: "text/html" }))</script>`,
       },
+      grabFocus: {
+        kind: "html",
+        title: "Focus",
+        content: `<input id="field"><script>
+          field.focus(); HTMLElement.prototype.focus.call(field); window.focus();
+          tinybots.suggestMessage("focused " + document.activeElement.tagName);
+          setInterval(() => { field.focus(); window.focus(); }, 50);
+        </script>`,
+      },
       busy: { kind: "html", title: "Busy", content: `<p>busy</p><script>setTimeout(() => { for (;;); }, 300)</script>` },
     };
     const frameRequests = [];
@@ -222,7 +231,7 @@ async function main() {
     });
     cleanup.unshift(() => chrome.close());
 
-    const open = async (id, { scheme = "light", mobile = false, prose } = {}) => {
+    const open = async (id, { scheme = "light", mobile = false, prose, isNew = false } = {}) => {
       const page = await chrome.newPage({ width: mobile ? 390 : 900, height: mobile ? 844 : 1000, mobile, newWindow: true });
       const query = new URLSearchParams({
         artifact: id,
@@ -230,6 +239,7 @@ async function main() {
         title: artifacts[id].title,
         scheme,
         ...(prose ? { prose } : {}),
+        ...(isNew ? { new: "1" } : {}),
       });
       await page.goto(`${base}/artifacts-harness.html?${query}`);
       await page.waitFor("Boolean(window.__artifacts)", { label: `harness ${id}`, timeout: 10000 }).catch(async (error) => {
@@ -290,6 +300,23 @@ async function main() {
       assert(request.signedIn && request.dest === "iframe", "frame did not carry the Strict cookie as an iframe load");
       await page.clickByText("Stop");
       assert(!(await page.evaluate("Boolean(document.querySelector('iframe'))")), "Stop left the frame");
+      await page.close();
+    });
+
+    check("a new HTML artifact starts by itself but can not take the keyboard", async () => {
+      const page = await open("grabFocus", { isNew: true });
+      await page.evaluate("document.querySelector('textarea').focus()");
+      await page.waitFor("Boolean(document.querySelector('.artifactFrame'))", { label: "started by itself" });
+      await sleep(1000);
+      const inside = await page.evaluate("window.__artifacts.draft()");
+      assert(inside === "focused BODY", `the page moved its own focus before a click: ${inside}`);
+      assert(
+        await page.evaluate("document.hasFocus() && document.activeElement?.tagName === 'TEXTAREA'"),
+        `the page took the focus: ${await page.evaluate("document.activeElement?.tagName")}`,
+      );
+      await page.clickByText("Stop");
+      await sleep(300);
+      assert(!(await page.evaluate("Boolean(document.querySelector('iframe'))")), "it started again after Stop");
       await page.close();
     });
 
@@ -437,6 +464,10 @@ async function main() {
           await tip.clickByText("Full screen");
           await save(tip, "html-full-screen");
           await tip.close();
+          const fresh = await open("tip", { scheme, mobile, prose: "Here is a small calculator for the bill.", isNew: true });
+          await fresh.waitFor(`(() => { const h = ${frameHeight}; return h > 200 && h !== 320; })()`, { label: "new tip height" });
+          await save(fresh, "html-new-started-by-itself");
+          await fresh.close();
           for (const id of ["flowchart", "sequence", "brokenDiagram"]) {
             const page = await open(id, { scheme, mobile, prose: "Here is how it works." });
             await page.waitFor("Boolean(document.querySelector('.artifactFrame'))");

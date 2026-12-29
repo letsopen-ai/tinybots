@@ -3,6 +3,7 @@ import type {
   ApiInboxItem,
   ApiInboxPage,
   ApiInboxSecret,
+  ApiInboxTask,
   ApiInboxUnknown,
   ApiLearnedItem,
   ApiLearnedPage,
@@ -24,6 +25,7 @@ import {
   parseStepApprovalArguments,
 } from "@tinybots/protocol";
 import type { SqlDatabase } from "../hub/schema";
+import { PARKED_INTENTS } from "../hub/due-intents";
 import type { HubStore } from "../hub/store";
 import { newId } from "../hub/store";
 import type { StoredSecretTarget } from "../secrets/store";
@@ -72,6 +74,14 @@ export function callOutcomeOf(
 export type DeckResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: string; message: string };
+
+const TASK_ID = "'task:' || kind || ':' || subject_id";
+
+/** The kind and subject in the id of a `task` item, or null for another item. */
+export function parseTaskId(id: string): { kind: string; subjectId: string } | null {
+  const match = /^task:([a-z_.]+):(.+)$/s.exec(id);
+  return match ? { kind: match[1]!, subjectId: match[2]! } : null;
+}
 
 type UnknownRow = {
   id: string;
@@ -365,6 +375,8 @@ export class DeckStore {
            SELECT bot_id FROM unknown_results WHERE ${OPEN_UNKNOWN}
            UNION ALL
            SELECT r.bot_id AS bot_id ${OPEN_SECRETS}
+           UNION ALL
+           SELECT bot_id ${PARKED_INTENTS}
          ) GROUP BY bot_id`,
         now,
         now,
@@ -532,8 +544,36 @@ export class DeckStore {
           },
         ];
       });
+    const tasks = this.sql
+      .exec<{ id: string; kind: string; subject_id: string; attempts: number; parked_at: number }>(
+        `SELECT ${TASK_ID} AS id, kind, subject_id, attempts, parked_at
+         ${PARKED_INTENTS} AND bot_id = ?
+           AND (parked_at < ? OR (parked_at = ? AND ${TASK_ID} < ?))
+         ORDER BY parked_at DESC, id DESC LIMIT ?`,
+        input.botId,
+        at,
+        at,
+        after,
+        limit + 1,
+      )
+      .toArray()
+      .map(
+        (row): ApiInboxTask => ({
+          type: "task",
+          id: row.id,
+          botId: input.botId,
+          ...(row.kind.startsWith("work.")
+            ? { task: "work", workId: row.subject_id }
+            : { task: "memory" }),
+          attempts: row.attempts,
+          createdAt: row.parked_at,
+        }),
+      );
     const page = pageOf(
-      newestFirst<ApiInboxItem>([...approvals, ...unknown, ...secrets], (i) => i.createdAt),
+      newestFirst<ApiInboxItem>(
+        [...approvals, ...unknown, ...secrets, ...tasks],
+        (i) => i.createdAt,
+      ),
       limit,
       (item) => ({
         at: item.createdAt,

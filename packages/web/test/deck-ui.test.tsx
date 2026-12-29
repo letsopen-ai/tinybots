@@ -240,6 +240,46 @@ describe("Deck inbox", () => {
     expect(within(inbox).queryByRole("heading", { level: 3 })).toBeNull();
   });
 
+  it("shows a task that was given up, and tries it again or hides it", async () => {
+    const server = liveServer();
+    const task = (id: string, extra: object): ApiInboxItem =>
+      ({ type: "task", id, botId: "bot_1", attempts: 4, createdAt: Date.now() - 5 * MINUTE, ...extra }) as ApiInboxItem;
+    server.inbox = [
+      task("task:work.question:w1", { task: "work", workId: "w1", createdAt: Date.now() }),
+      task("task:memory.dream:bot_1", { task: "memory" }),
+    ];
+    const { user } = await openLive(server);
+    const inbox = within(section("Inbox"));
+    expect(await inbox.findByRole("heading", { name: "Sunny couldn’t check on a Work" })).toBeTruthy();
+    expect(inbox.getByText(/failed 4 times and is no longer tried/)).toBeTruthy();
+    expect(inbox.getByText("2 waiting for you")).toBeTruthy();
+    await user.click(inbox.getByRole("button", { name: "Try again" }));
+    expect(await inbox.findByText("Trying again")).toBeTruthy();
+    expect(await inbox.findByRole("heading", { name: "Sunny couldn’t tidy its memory" })).toBeTruthy();
+    await user.click(inbox.getByRole("button", { name: "Dismiss" }));
+    expect(await inbox.findByText("Dismissed")).toBeTruthy();
+    expect(server.calls.filter((call) => call.method === "resolveInboxTask").map((call) => call.args)).toEqual([
+      ["bot_1", "task:work.question:w1", "retry"],
+      ["bot_1", "task:memory.dream:bot_1", "dismiss"],
+    ]);
+    expect(server.inbox).toEqual([]);
+  });
+
+  it("says why a given-up task could not be answered", async () => {
+    const server = liveServer();
+    server.inbox = [
+      { type: "task", id: "task:memory.dream:bot_1", botId: "bot_1", task: "memory", attempts: 4, createdAt: 1 },
+    ];
+    const { user } = await openLive(server);
+    const button = await screen.findByRole("button", { name: "Try again" });
+    server.resolveInboxTask = async () => {
+      throw new Error("The server is away.");
+    };
+    await user.click(button);
+    expect(await screen.findByText("The server is away.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+  });
+
   it("shows what was sent only when asked", async () => {
     const server = liveServer();
     server.inbox = [lost("one", 1)];

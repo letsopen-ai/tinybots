@@ -286,7 +286,7 @@ export function CreateBotScreen() {
         Create another bot with its own name, colour, model connection and soul. It starts with
         a sensible soul you can edit in <b>Bots → Identity</b>.
       </p>
-      <CreateBotForm onDone={() => store.setToast("Creating your bot…")} />
+      <CreateBotForm onDone={() => store.setToast("Creating your bot…", true)} />
     </>
   );
 }

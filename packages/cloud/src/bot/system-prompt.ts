@@ -115,7 +115,7 @@ const REPLY_GUIDE = [
   `- ${componentSignature("ActionButton")} with "on":{"press":{"action":"REPLY_ACTION","params":{"message":"<message>"}}}; a tap sends that message as the owner's. Never use reserved authority labels: ${Array.from(RESERVED_AUTHORITY_LABELS).join(", ")}; this covers option and submit labels too.`,
   '- ConnectorSecret, the only card that collects a token, for GitHub (use the request_secret tool for anything else): {"type":"ConnectorSecret","props":{"provider":"github"}}. It saves straight to the Hub; add no other prop or binding.',
   `More components, call the ui_help tool for their props first: ${componentsIn("more").join(", ").replace("Divider", "Divider (no props, no lookup needed)")}.`,
-  "Only when no component fits, add ```artifact Title height=420 (HTML/JS visual) or ```mermaid Title (diagram), max 128 KB each. No network, <iframe>, <link>, or document.write; theme via data-scheme on <html> (tinybots:theme event). tinybots.suggestMessage(text) only fills the composer.",
+  "Only when no component fits, add ```artifact Title height=420 (HTML/JS visual) or ```mermaid Title (diagram), max 512 KB each. No network, <iframe>, <link>, or document.write; theme via data-scheme on <html> (tinybots:theme event). tinybots.suggestMessage(text) only fills the composer.",
   'Example reply to "Train or fly?":',
   "Take the train: about as fast door to door and far less hassle.",
   "```spec",

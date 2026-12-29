@@ -19,6 +19,7 @@ import type {
   ApiOutputsResponse,
   ApiResolveUnknownResult,
   ApiSendToWorkResult,
+  ApiTaskDecision,
   ApiUnknownDecision,
   ApiWorkControlAction,
   ApiWorkControlResult,
@@ -2675,6 +2676,16 @@ export class FakeLiveServer implements LiveTransport {
     );
     await this.holdDeckReads;
     return { items, nextCursor };
+  }
+
+  async resolveInboxTask(botId: string, itemId: string, decision: ApiTaskDecision) {
+    this.record("resolveInboxTask", botId, itemId, decision);
+    this.requireAuth();
+    if (!this.inbox.some((candidate) => candidate.id === itemId)) {
+      throw new LiveApiError(404, "task_not_found", "That was already answered.");
+    }
+    this.inbox = this.inbox.filter((candidate) => candidate.id !== itemId);
+    return { pending: this.inbox.filter((candidate) => candidate.botId === botId).length };
   }
 
   async resolveInboxItem(
