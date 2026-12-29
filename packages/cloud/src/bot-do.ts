@@ -140,6 +140,14 @@ import {
   type StoredArtifact,
 } from "./bot/stored-artifacts";
 import {
+  deleteSharedFilesForChat,
+  ensureFileSchema,
+  readSharedFile,
+  saveSharedFile,
+  type SaveSharedFileInput,
+  type StoredSharedFile,
+} from "./bot/stored-files";
+import {
   AsyncJobSignal,
   FolderWaitSignal,
   createToolRegistry,
@@ -1189,6 +1197,15 @@ export class BotDO extends DurableObject<Env> {
         imageId: string;
         caption?: string;
       }) => this.#showImageFromTool(input),
+      saveSharedFile: (input: SaveSharedFileInput) =>
+        saveSharedFile(this.ctx.storage.sql, { ...input, createdAt: this.#now() }),
+      showAudio: (input: {
+        callId: string;
+        runId: string;
+        sessionId: string;
+        fileId: string;
+        title?: string;
+      }) => this.#showAudioFromTool(input),
       createRoutineFromTool: (input: {
         callId: string;
         runId: string;
@@ -1611,6 +1628,7 @@ export class BotDO extends DurableObject<Env> {
       );
     `);
     ensureArtifactSchema(this.ctx.storage.sql);
+    ensureFileSchema(this.ctx.storage.sql);
     ensureWorkSchema(this.ctx.storage.sql);
     // Additive migration for objects created by the first Bot DO version.
     for (const statement of [
@@ -2316,6 +2334,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     this.ctx.storage.sql.exec("DELETE FROM bot_images WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_artifacts WHERE session_id = ?", sessionId);
+    deleteSharedFilesForChat(this.ctx.storage.sql, sessionId);
     this.ctx.storage.sql.exec(
       "DELETE FROM bot_replies WHERE message_id IN (SELECT id FROM bot_messages WHERE session_id = ?)",
       sessionId,
@@ -5661,6 +5680,45 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     await this.#ensureReady();
     return readArtifact(this.ctx.storage.sql, artifactId);
+  }
+
+  async getSharedFile(botId: string, fileId: string): Promise<StoredSharedFile | null> {
+    await this.#ensureReady();
+    if (this.botId && botId !== this.botId) return null;
+    return readSharedFile(this.ctx.storage.sql, fileId);
+  }
+
+  async #showAudioFromTool(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    fileId: string;
+    title?: string;
+  }): Promise<{ ok: boolean; text: string; file?: StoredSharedFile }> {
+    const run = this.#runRow(input.runId);
+    if (!run) return { ok: false, text: "No active run." };
+    if (run.status === "stopping") {
+      return { ok: false, text: "Run was stopped; the audio file was not shown." };
+    }
+    const file = readSharedFile(this.ctx.storage.sql, input.fileId);
+    if (!file) {
+      return {
+        ok: false,
+        text: `Shared file '${input.fileId}' was not found for this bot. Call share_file on the computer first.`,
+      };
+    }
+    if (file.kind !== "audio" && !file.mime.toLowerCase().startsWith("audio/")) {
+      return {
+        ok: false,
+        text: `File '${input.fileId}' (${file.mime}) is not an audio file.`,
+      };
+    }
+    const label = input.title?.trim() || file.name;
+    return {
+      ok: true,
+      text: `Audio file '${label}' (file_id=${file.fileId}, mime=${file.mime}, size=${file.size}) is ready to play or download.`,
+      file,
+    };
   }
 
   async setImageLimitsForTests(

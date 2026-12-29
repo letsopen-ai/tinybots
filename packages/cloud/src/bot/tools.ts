@@ -16,9 +16,11 @@ import {
   type ApiUnknownReason,
   type MachineCallResult,
   type Origin,
+  type SharedFileMetadata,
   type WorkLocalAgent,
 } from "@tinybots/protocol";
 import type { MemoryKind, MemoryScope } from "../hub/store";
+import type { StoredSharedFile } from "./stored-files";
 import type {
   CachedRunImage,
   RegisterRunImageInput,
@@ -291,6 +293,21 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
     imageId: string;
     caption?: string;
   }): Promise<{ ok: boolean; text: string; image?: ApiImage }>;
+  /** Persists metadata returned by a node's `share_file` tool (no bytes, no local path). */
+  saveSharedFile?(input: {
+    chatId: string;
+    runId: string;
+    machineId: string;
+    metadata: SharedFileMetadata;
+  }): StoredSharedFile | null;
+  /** Marks a previously shared audio file as ready to play/display in this reply. */
+  showAudio?(input: {
+    callId: string;
+    runId: string;
+    sessionId: string;
+    fileId: string;
+    title?: string;
+  }): Promise<{ ok: boolean; text: string; file?: StoredSharedFile }>;
 }
 
 export interface UnknownResultReport {
@@ -308,6 +325,7 @@ export type BotToolName =
   | "memory_forget"
   | "soul_propose"
   | "show_image"
+  | "show_audio"
   | "ui_help"
   | "request_secret"
   | "ask_owner_first"
@@ -841,6 +859,88 @@ const showImageTool = (deps: ToolDeps): ToolRegistration =>
     },
   });
 
+const showAudioTool = (deps: ToolDeps): ToolRegistration =>
+  defineTool({
+    name: "show_audio",
+    description:
+      "Prepare an audio file shared via share_file to be played in chat. Pass the file_id returned by share_file and an optional short title.",
+    replay: "safe",
+    parameters: obj({
+      file_id: str(),
+      title: opt(str()),
+    }),
+    execute: async (args, api): Promise<ToolExecutionResult> => {
+      const run = deps.currentRun(api.conversationId);
+      if (!run) {
+        const text = "No active run.";
+        deps.recordToolCall({
+          runId: null,
+          callId: api.callId,
+          toolName: "show_audio",
+          status: "error",
+          output: text,
+        });
+        return { isError: true, output: [{ type: "text", text }] };
+      }
+      if (!(await deps.verifyRunToken(run.id, "show_audio"))) {
+        const text = "Run credential is missing or expired.";
+        deps.recordToolCall({
+          runId: run.id,
+          callId: api.callId,
+          toolName: "show_audio",
+          status: "error",
+          output: text,
+        });
+        return { isError: true, output: [{ type: "text", text }] };
+      }
+      const ceiling = await ceilingBlock(deps, run, "show_audio", api.callId);
+      if (ceiling) return ceiling;
+      if (!deps.showAudio) {
+        const text = "Audio sharing is unavailable.";
+        deps.recordToolCall({
+          runId: run.id,
+          callId: api.callId,
+          toolName: "show_audio",
+          status: "error",
+          output: text,
+        });
+        return { isError: true, output: [{ type: "text", text }] };
+      }
+      deps.recordToolCall({
+        runId: run.id,
+        callId: api.callId,
+        toolName: "show_audio",
+        status: "started",
+      });
+      const outcome = await deps.showAudio({
+        callId: api.callId,
+        runId: run.id,
+        sessionId: run.sessionId,
+        fileId: args.file_id,
+        ...(args.title ? { title: args.title } : {}),
+      });
+      deps.recordToolCall({
+        runId: run.id,
+        callId: api.callId,
+        toolName: "show_audio",
+        status: outcome.ok ? "finished" : "error",
+        output: outcome.text,
+      });
+      return outcome.ok
+        ? { output: [{ type: "text", text: outcome.text }] }
+        : { isError: true, output: [{ type: "text", text: outcome.text }] };
+    },
+    cancel: async (_args, api) => {
+      deps.recordToolCall({
+        runId: deps.currentRun(api.conversationId)?.id ?? null,
+        callId: api.callId,
+        toolName: "show_audio",
+        status: "error",
+        output: "cancelled",
+      });
+    },
+  });
+
 const artifactReadTool = (deps: ToolDeps): ToolRegistration =>
   defineTool({
     name: "artifact_read",
@@ -1007,6 +1107,7 @@ export function createToolRegistry(deps: ToolDeps): BotToolRegistry {
     memory_forget: memoryForgetTool(deps),
     soul_propose: soulProposeTool(deps),
     show_image: showImageTool(deps),
+    show_audio: showAudioTool(deps),
     ui_help: uiHelpTool(deps),
     request_secret: requestSecretTool(deps),
     [ASK_OWNER_FIRST_TOOL]: askOwnerFirstTool(deps),

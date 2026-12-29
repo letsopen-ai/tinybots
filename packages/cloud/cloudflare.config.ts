@@ -48,6 +48,10 @@ export default defineConfig(({ mode }) => {
 					worker: "tinybots-cloud",
 					exportName: "BotDO",
 				}),
+				FILE_RELAY: bindings.durableObject({
+					worker: "tinybots-cloud",
+					exportName: "FileRelayDO",
+				}),
 				// AI bindings always proxy to the remote service, so local
 				// development uses the fake model entry file without AI.
 				...(localDev ? {} : { AI: bindings.ai({}) }),
@@ -83,6 +87,9 @@ export default defineConfig(({ mode }) => {
 					storage: "sqlite",
 				}),
 				BotDO: exports.durableObject({
+					storage: "sqlite",
+				}),
+				FileRelayDO: exports.durableObject({
 					storage: "sqlite",
 				}),
 			},

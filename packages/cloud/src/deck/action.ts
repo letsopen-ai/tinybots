@@ -56,6 +56,7 @@ const BOT_ACTIONS: Record<string, string> = {
   memory_forget: "Forgetting something",
   soul_propose: "Updating my soul",
   show_image: "Showing a picture",
+  show_audio: "Sharing audio",
   request_secret: "Asking for a key",
   ask_owner_first: "Waiting for your okay",
   routine_create: "Setting up a schedule",

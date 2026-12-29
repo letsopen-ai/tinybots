@@ -16,6 +16,7 @@ function testEnv(bootstrapCodeHash: string): Env {
   return {
     HUB: env.HUB,
     BOT: env.BOT,
+    FILE_RELAY: env.FILE_RELAY,
     ASSETS: env.ASSETS,
     AI: env.AI,
     PUBLIC_HOST,

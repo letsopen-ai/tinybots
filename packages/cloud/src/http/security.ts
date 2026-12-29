@@ -82,7 +82,7 @@ export function buildCsp(scriptNonce?: string): string {
  */
 export function withSecurityHeaders(
   response: Response,
-  options: { scriptNonce?: string; artifactFrame?: boolean } = {},
+  options: { scriptNonce?: string; artifactFrame?: boolean; allowSameOriginFrame?: boolean } = {},
 ): Response {
   if (response.webSocket) {
     return response;
@@ -93,8 +93,10 @@ export function withSecurityHeaders(
   }
   headers.set("x-content-type-options", "nosniff");
   headers.set("referrer-policy", "no-referrer");
-  // An artifact frame carries its own stricter policies; see artifact-frame.ts.
-  headers.set("x-frame-options", options.artifactFrame ? "SAMEORIGIN" : "DENY");
+  // An artifact/preview frame carries its own stricter policies; see artifact-frame.ts.
+  // Verified inline PDFs may also be framed same-origin.
+  const canFrame = Boolean(options.artifactFrame || options.allowSameOriginFrame);
+  headers.set("x-frame-options", canFrame ? "SAMEORIGIN" : "DENY");
   if (!options.artifactFrame) {
     headers.set(
       "permissions-policy",
