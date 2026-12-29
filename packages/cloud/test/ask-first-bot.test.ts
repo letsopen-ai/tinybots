@@ -336,6 +336,8 @@ describe("ask_owner_first BotDO end-to-end and activation truth", () => {
     ]) {
       const stepApprovals: StepApprovalToolDeps = {
         resolveStepMachine: async () => ({ ok: true, id: "m1", name: "macbook-pro" }),
+        grantFromOwnerWords: async () => null,
+        stepApp: async () => null,
         createStepApproval: async () => approvedRecord,
         getApproval: async () => approvedRecord,
         expireApproval: async () => null,
@@ -402,6 +404,8 @@ describe("ask_owner_first BotDO end-to-end and activation truth", () => {
       checkCeiling: async () => null,
       stepApprovals: {
         resolveStepMachine: async () => ({ ok: true, id: "m1", name: "macbook-pro" }),
+        grantFromOwnerWords: async () => null,
+        stepApp: async () => null,
         createStepApproval: async () => ({ ...approvedRecord, id: "apr_park", status: "pending", decision: null }),
         getApproval: async () => null,
         expireApproval: async () => null,

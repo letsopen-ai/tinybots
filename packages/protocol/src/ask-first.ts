@@ -45,6 +45,19 @@ export interface StepApprovalArguments {
   machineId: string;
   machineName: string;
   target: string;
+  /** The app with the target button, as the computer named it. Never the bot's words. */
+  app?: string;
+  /** Set only by the server, when the owner's own message already ordered this step. */
+  ownerWords?: StepOwnerWords;
+}
+
+export interface StepOwnerWords {
+  /** The owner's whole message. */
+  text: string;
+  messageId: string;
+  sentAt: number;
+  /** The button or command this was used for, once it ran. */
+  ran?: string;
 }
 
 /** Step approval fields exposed to the web app (reusing `ApiApproval`). */
@@ -57,7 +70,41 @@ export interface ApiStepApproval {
   target: string;
   /** Deadline once the bot has resumed after "Allow once"; null before then. */
   grantExpiresAt: number | null;
+  app?: string;
+  ownerWords?: StepOwnerWords;
   result: StepApprovalResult | null;
+}
+
+/** One "Always allow", for one bot, computer, app and kind of step. */
+export interface ApiStepRule {
+  machineId: string;
+  app: string;
+  kind: StepKind;
+}
+
+/**
+ * Every website is the same app in a browser, so "in this app" would mean everywhere.
+ * The same browser has many names: "Google Chrome", "google-chrome", "chrome.exe",
+ * "org.mozilla.firefox", "Microsoft\u200bEdge". These are found anywhere in the name...
+ */
+const BROWSER_PARTS =
+  /browser|chrome|chromium|firefox|safari|msedge|microsoftedge|iexplore|internetexplorer|librewolf|waterfox|vivaldi|duckduckgo|yandex|samsunginternet|epiphany|gnomeweb|konqueror|palemoon|seamonkey|falkon|floorp|thorium|sigmaos|ladybird|maxthon|coccoc|icecat|iceweasel|basilisk|mullvad|wavebox|sogouexplorer|chatgptatlas|operagx|operasoftware|webkit|naver|puffin|dooble|slimjet|浏览器|瀏覽器|ブラウザ|브라우저|navegador|navigateur/u;
+/** ...and these only as a word of their own, because "arc" is also in "Search". */
+const BROWSER_WORDS = new Set(
+  "edge edgemac brave opera arc dia zen orion comet atlas helium tor web min navigator midori whale nyxt lynx surf quark aloha ecosia iridium sidekick".split(
+    " ",
+  ),
+);
+
+export function isBrowserApp(app: string): boolean {
+  const name = app.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, " ");
+  const parts = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  return BROWSER_PARTS.test(parts.join("")) || parts.some((part) => BROWSER_WORDS.has(part));
+}
+
+/** Whether the owner can say "Always allow" for this step. Never to pay or change an account. */
+export function stepAllowsAlways(kind: StepKind | null | undefined, app: string | null | undefined): app is string {
+  return (kind === "send" || kind === "delete") && !!app && !!app.trim() && !isBrowserApp(app);
 }
 
 export function isStepKind(value: unknown): value is StepKind {
@@ -179,7 +226,23 @@ export function parseStepApprovalArguments(
       if (label && value) facts.push({ label, value });
     }
   }
+  const app = typeof args.app === "string" ? sanitizeStepLine(args.app, STEP_TARGET_MAX_CHARS) : "";
+  const words =
+    args.ownerWords && typeof args.ownerWords === "object"
+      ? (args.ownerWords as Partial<StepOwnerWords>)
+      : null;
   return {
+    ...(app ? { app } : {}),
+    ...(words && typeof words.text === "string" && typeof words.sentAt === "number"
+      ? {
+          ownerWords: {
+            text: words.text,
+            messageId: String(words.messageId ?? ""),
+            sentAt: words.sentAt,
+            ...(typeof words.ran === "string" ? { ran: words.ran } : {}),
+          },
+        }
+      : {}),
     kind: args.kind,
     question: sanitizeStepLine(args.question, STEP_QUESTION_MAX_CHARS),
     facts,

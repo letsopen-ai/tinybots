@@ -4,6 +4,7 @@ import {
   API_RECOMMENDED_MODELS,
   MEMORY_RANDOM_TEXT_MESSAGE,
   WORK_LOCAL_AGENTS,
+  isStepKind,
   modelWindowProblem,
   type ApiBlocked,
   type ApiBotAvatar,
@@ -1254,6 +1255,21 @@ export async function handleApi(
     }
 
     // /api/bots/:botId/memories
+    // "Always allow this kind of step in this app". Only an approval adds one.
+    if (parts[1] === "bots" && parts[3] === "step-rules" && parts.length === 4) {
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      if (method === "GET") return json({ rules: await hub.listStepRules(botId) });
+      if (method === "DELETE") {
+        const body = await readJson<Record<string, unknown>>(request);
+        const { machineId, app, kind } = body;
+        if (typeof machineId !== "string" || typeof app !== "string" || !isStepKind(kind)) {
+          return json(errorBody("invalid_setting", "name the computer, app and kind"), 400);
+        }
+        return json({ rules: await hub.removeStepRule(botId, { machineId, app, kind }) });
+      }
+      return json(errorBody("method_not_allowed", "method not allowed"), 405);
+    }
     if (parts[1] === "bots" && parts[3] === "memories" && parts.length === 4) {
       const botId = parts[2]!;
       await getBotOrThrow(hub, botId);

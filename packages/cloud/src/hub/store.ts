@@ -17,6 +17,15 @@ import {
   MAX_APPROVAL_WINDOW_MS,
   SESSION_KINDS,
   STEP_GRANT_TTL_MS,
+  STEP_TARGET_MAX_CHARS,
+  canonicalJson,
+  parseStepApprovalArguments,
+  sanitizeStepLine,
+  stepAllowsAlways,
+  type ApiStepRule,
+  type StepApprovalArguments,
+  type StepFact,
+  type StepOwnerWords,
   isApprovalWindowChoice,
   isApprovalWindowMinutes,
   isStepKind,
@@ -85,7 +94,17 @@ import {
 } from "../bot/soul";
 import { keptLocks, locksAfterRestore } from "../deck/soul";
 import { connectorHostOnly } from "../connectors/address";
-import { APPROVAL_TTL_MS } from "../connectors/approval";
+import {
+  APPROVAL_TTL_MS,
+  parseApprovalArguments,
+  stepApprovalAllowsAlways,
+} from "../connectors/approval";
+import {
+  checkOwnerWords,
+  labelFitsWords,
+  pathsFitFacts,
+  strictestKind,
+} from "../ask-first/owner-words";
 import {
   describeNextRun,
   describeRoutineSchedule,
@@ -205,6 +224,22 @@ export class HubError extends Error {
 }
 
 export const RESERVED_SETTING_PREFIX = "__";
+
+/** Reserved, so that no settings request can write a rule without a passkey. */
+const STEP_RULES_PREFIX = `${RESERVED_SETTING_PREFIX}step_always:`;
+/** How long the same step from the same words counts as a possible repeat. */
+const OWNER_WORDS_REPEAT_MS = 24 * 60 * 60 * 1000;
+
+const sameStepRule = (a: ApiStepRule, b: ApiStepRule): boolean =>
+  a.machineId === b.machineId && a.app === b.app && a.kind === b.kind;
+
+function stepRuleOf(approval: ApprovalRecord): ApiStepRule | null {
+  const app = parseStepApprovalArguments(parseApprovalArguments(approval.argumentsJson))?.app;
+  return approval.stepKind && app
+    ? { machineId: approval.machineId, app, kind: approval.stepKind }
+    : null;
+}
+
 
 export function isReservedSettingKey(key: string): boolean {
   return (
@@ -739,7 +774,8 @@ export interface ApprovalRecord {
   /** The device that answered, and how an allow was proven. */
   decisionDeviceId: string | null;
   decisionDeviceLabel: string | null;
-  proofType: "passkey" | "delegation" | "not_required" | null;
+  /** `owner_words`: the owner's own message ordered this step. Only for steps. */
+  proofType: "passkey" | "delegation" | "not_required" | "owner_words" | null;
   proofCredentialId: string | null;
   /** Set when an upgrade, not a person, closed it. */
   closedReason: ApprovalClosedReason | null;
@@ -1744,7 +1780,8 @@ function rowToApproval(row: ApprovalRow): ApprovalRecord {
     proofType:
       row.proof_type === "passkey" ||
       row.proof_type === "delegation" ||
-      row.proof_type === "not_required"
+      row.proof_type === "not_required" ||
+      row.proof_type === "owner_words"
         ? row.proof_type
         : null,
     proofCredentialId: row.proof_credential_id ?? null,
@@ -3347,8 +3384,13 @@ export class HubStore {
         .toArray()
         .map(({ id }) => this.getApproval(id)!);
       // An "Always allow" that never ran does not count for later calls either.
-      for (const { connectorId, botId, toolName, decision } of closedApprovals) {
+      for (const closed of closedApprovals) {
+        const { connectorId, botId, toolName, decision, kind } = closed;
         if (decision !== "always_allow") continue;
+        if (kind === "step") {
+          this.#dropStepRule(botId, stepRuleOf(closed));
+          continue;
+        }
         this.sql.exec(
           `UPDATE bot_connector_tools SET policy = 'ask'
             WHERE connector_id = ? AND bot_id = ? AND tool_name = ? AND policy = 'allow'`,
@@ -7020,6 +7062,7 @@ export class HubStore {
         "DELETE FROM hub_settings WHERE key = ?",
         `${MEMORY_EPOCH_SETTING_PREFIX}bot:${botId}`,
       );
+      this.sql.exec("DELETE FROM hub_settings WHERE key = ?", `${STEP_RULES_PREFIX}${botId}`);
       this.sql.exec("DELETE FROM bots WHERE id = ?", botId);
       // Kept, so the Bot object can still be found and erased if this stops here.
       this.sql.exec(
@@ -7668,10 +7711,10 @@ export class HubStore {
         return this.getApproval(id)!;
       }
       if (current.kind === "step") {
-        if (decision === "always_allow") {
+        if (decision === "always_allow" && !stepApprovalAllowsAlways(current)) {
           throw new HubError(
             "approval_invalid_decision",
-            "step approvals only support allow_once or deny",
+            "this step only supports allow_once or deny",
           );
         }
         const status: ApprovalStatus = decision === "deny" ? "denied" : "approved";
@@ -7702,6 +7745,7 @@ export class HubStore {
           decision === "deny" ? "denied" : null,
           id,
         );
+        if (decision === "always_allow") this.#addStepRule(current);
         return this.getApproval(id)!;
       }
       if (current.kind !== "connector" || !current.connectorId) {
@@ -7824,7 +7868,7 @@ export class HubStore {
     return this.tx(() => {
       const current = this.getApproval(approvalId);
       if (!current || current.kind !== "step") return current;
-      if (current.status !== "approved" || current.decision !== "allow_once") return current;
+      if (current.status !== "approved" || current.decision === "deny") return current;
       if (current.stepGrantUsedAt !== null || current.stepGrantResult !== null) return current;
       if (current.stepGrantExpiresAt !== null) return current;
       const now = at ?? this.now();
@@ -7834,7 +7878,7 @@ export class HubStore {
           `UPDATE approvals
               SET step_grant_expires_at = ?
             WHERE id = ? AND kind = 'step' AND status = 'approved'
-              AND decision = 'allow_once' AND step_grant_used_at IS NULL
+              AND decision IN ('allow_once', 'always_allow') AND step_grant_used_at IS NULL
               AND step_grant_result IS NULL AND step_grant_expires_at IS NULL
             RETURNING id`,
           expiresAt,
@@ -7873,7 +7917,7 @@ export class HubStore {
       .exec<{ id: string }>(
         `UPDATE approvals
             SET step_grant_result = CASE WHEN step_grant_saw_unknown = 1 THEN 'unknown' ELSE 'expired' END
-          WHERE kind = 'step' AND status = 'approved' AND decision = 'allow_once'
+          WHERE kind = 'step' AND status = 'approved' AND decision IN ('allow_once', 'always_allow')
             AND step_grant_used_at IS NULL AND step_grant_result IS NULL
             AND step_grant_expires_at IS NOT NULL AND step_grant_expires_at <= ?
           RETURNING id`,
@@ -7894,6 +7938,13 @@ export class HubStore {
     machineId: string;
     kinds: readonly StepKind[];
     callId: string;
+    /** The button or command, and the folders it deletes when all are known. */
+    label?: string;
+    paths?: readonly string[];
+    /** Every button this may press, as the computer showed it. Never the bot's words. */
+    seen?: readonly string[];
+    /** A recursive delete by a command, and not a button. */
+    command?: boolean;
     at?: number;
   }): ApprovalRecord | null {
     if (!input.runId || !input.sessionId || input.kinds.length === 0) return null;
@@ -7906,7 +7957,7 @@ export class HubStore {
           `SELECT id FROM approvals
             WHERE kind = 'step'
               AND status = 'approved'
-              AND decision = 'allow_once'
+              AND decision IN ('allow_once', 'always_allow')
               AND proof_type IS NOT NULL
               AND bot_id = ?
               AND session_id = ?
@@ -7928,6 +7979,8 @@ export class HubStore {
         )
         .toArray()[0];
       if (!candidate) return null;
+      const words = this.#ownerWordsOf(candidate.id);
+      if (words && !this.#fitsOwnerWords(words, input)) return null;
       const spent = this.sql
         .exec(
           `UPDATE approvals
@@ -7943,8 +7996,208 @@ export class HubStore {
         )
         .toArray();
       if (spent.length !== 1) return null;
+      if (words) {
+        // The receipt in the chat says what the owner's words were used for.
+        words.ownerWords.ran = sanitizeStepLine(input.label ?? "", STEP_TARGET_MAX_CHARS);
+        this.sql.exec(
+          "UPDATE approvals SET arguments_json = ? WHERE id = ?",
+          canonicalJson(words),
+          candidate.id,
+        );
+      }
       return this.getApproval(candidate.id);
     });
+  }
+
+  /** The facts of a grant from the owner's own words, or null for any other grant. */
+  #ownerWordsOf(
+    id: string,
+  ): (StepApprovalArguments & { ownerWords: StepOwnerWords }) | null {
+    const row = this.sql
+      .exec<{ arguments_json: string | null }>(
+        "SELECT arguments_json FROM approvals WHERE id = ? AND proof_type = 'owner_words'",
+        id,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    const args = parseStepApprovalArguments(
+      JSON.parse(row.arguments_json ?? "{}") as Record<string, unknown>,
+    );
+    if (!args?.ownerWords) throw new HubError("approval_invalid", "the owner's words are missing");
+    return { ...args, ownerWords: args.ownerWords };
+  }
+
+  /** Nobody looked at this step, so it may only do what the Hub can compare. */
+  #fitsOwnerWords(
+    words: StepApprovalArguments & { ownerWords: StepOwnerWords },
+    input: {
+      kinds: readonly StepKind[];
+      seen?: readonly string[];
+      paths?: readonly string[];
+      command?: boolean;
+    },
+  ): boolean {
+    if (strictestKind(input.kinds) !== words.kind) return false;
+    if (input.command) return pathsFitFacts(input.paths ?? [], words.facts);
+    const seen = input.seen ?? [];
+    return (
+      seen.length > 0 &&
+      seen.every((label) => labelFitsWords(label, words.kind, words.facts, words.ownerWords.text))
+    );
+  }
+
+  /**
+   * Gives the single-use grant for a step that the owner's current message
+   * orders in exact words, without a question and without a passkey. The Hub
+   * checks the words again here. Null means: ask as usual.
+   */
+  grantStepFromOwnerWords(input: {
+    runId: string;
+    botId: string;
+    sessionId: string;
+    callId: string;
+    machineId: string;
+    machineName: string;
+    argsSummary: string;
+    step: StepApprovalArguments;
+    quote: string;
+    message: { id: string; text: string; sentAt: number };
+  }): ApprovalRecord | null {
+    const { step, message } = input;
+    const check = checkOwnerWords(message.text, {
+      kind: step.kind,
+      question: step.question,
+      facts: step.facts,
+      target: step.target,
+      machineName: input.machineName,
+      quote: input.quote,
+    });
+    if (!check.ok || !message.id) return null;
+    const session = this.getSession(input.sessionId);
+    if (!session || session.botId !== input.botId) return null;
+    return this.tx(() => {
+      const now = this.now();
+      // One message orders a step of one kind once, also when the grant ended
+      // unused, and "Send $50 to Bob" is not one step to pay and one to send. The
+      // same step again within a day may be a second payment.
+      const before = this.sql
+        .exec<{ run_id: string; step_kind: string; arguments_json: string | null; used: number }>(
+          `SELECT run_id, step_kind, arguments_json, step_grant_used_at IS NOT NULL OR step_grant_result = 'unknown' AS used
+             FROM approvals
+            WHERE bot_id = ? AND kind = 'step' AND proof_type = 'owner_words'
+              AND (run_id = ? OR created_at > ?)`,
+          input.botId,
+          input.runId,
+          now - OWNER_WORDS_REPEAT_MS,
+        )
+        .toArray();
+      const values = (facts: readonly StepFact[]) =>
+        facts.map((fact) => fact.value.toLowerCase()).sort();
+      const wanted = values(step.facts);
+      for (const row of before) {
+        const earlier = parseStepApprovalArguments(
+          JSON.parse(row.arguments_json ?? "{}") as Record<string, unknown>,
+        );
+        if (!earlier) return null;
+        const said = values(earlier.facts);
+        if (row.run_id === input.runId || earlier.ownerWords?.messageId === message.id) {
+          if (row.step_kind === step.kind || said.some((value) => wanted.includes(value))) return null;
+        }
+        if (row.used && canonicalJson(said) === canonicalJson(wanted)) return null;
+      }
+      const created = this.createApproval({
+        runId: input.runId,
+        botId: input.botId,
+        machineId: input.machineId,
+        toolName: "ask_owner_first",
+        argsSummary: input.argsSummary,
+        createdAt: now,
+        expiresAt: now + STEP_GRANT_TTL_MS,
+        kind: "step",
+        stepKind: step.kind,
+        connectorName: input.machineName,
+        sessionId: input.sessionId,
+        callId: input.callId,
+        argumentsJson: canonicalJson({
+          ...step,
+          ownerWords: { text: check.text, messageId: message.id, sentAt: message.sentAt },
+        }),
+      });
+      this.sql.exec(
+        `UPDATE approvals
+            SET status = 'approved', decision = 'allow_once', decision_by = 'owner', resolved_at = ?,
+                proof_type = 'owner_words', step_grant_expires_at = ?
+          WHERE id = ? AND kind = 'step' AND status = 'pending'`,
+        now,
+        now + STEP_GRANT_TTL_MS,
+        created.id,
+      );
+      return this.getApproval(created.id);
+    });
+  }
+
+  // "Always allow this kind of step in this app": kept per bot in the settings table.
+
+  listStepRules(botId: string): ApiStepRule[] {
+    const row = this.sql
+      .exec<{ value_json: string }>(
+        "SELECT value_json FROM hub_settings WHERE key = ?",
+        `${STEP_RULES_PREFIX}${botId}`,
+      )
+      .toArray()[0];
+    return row ? (JSON.parse(row.value_json) as ApiStepRule[]) : [];
+  }
+
+  #saveStepRules(botId: string, rules: readonly ApiStepRule[]): void {
+    const key = `${STEP_RULES_PREFIX}${botId}`;
+    if (rules.length === 0) {
+      this.sql.exec("DELETE FROM hub_settings WHERE key = ?", key);
+      return;
+    }
+    this.sql.exec(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      key,
+      JSON.stringify(rules),
+      this.now(),
+    );
+  }
+
+  #addStepRule(approval: ApprovalRecord): void {
+    const rule = stepRuleOf(approval);
+    const rules = this.listStepRules(approval.botId);
+    if (!rule || rules.some((entry) => sameStepRule(entry, rule))) return;
+    this.#saveStepRules(approval.botId, [...rules, rule]);
+  }
+
+  #dropStepRule(botId: string, rule: ApiStepRule | null): void {
+    if (!rule) return;
+    this.#saveStepRules(
+      botId,
+      this.listStepRules(botId).filter((entry) => !sameStepRule(entry, rule)),
+    );
+  }
+
+  /** The owner takes an "Always allow" back. This only narrows, so it needs no proof. */
+  removeStepRule(botId: string, rule: ApiStepRule): ApiStepRule[] {
+    this.tx(() => this.#dropStepRule(botId, rule));
+    return this.listStepRules(botId);
+  }
+
+  /** Whether the owner always allows every meaning of this button in this app. */
+  isStepAlwaysAllowed(input: {
+    botId: string;
+    machineId: string;
+    app: string | null | undefined;
+    kinds: readonly StepKind[];
+  }): boolean {
+    const { app, machineId, kinds } = input;
+    if (kinds.length === 0 || !kinds.every((kind) => stepAllowsAlways(kind, app))) return false;
+    const rules = this.listStepRules(input.botId);
+    return kinds.every((kind) =>
+      rules.some((rule) => sameStepRule(rule, { machineId, app: app!, kind })),
+    );
   }
 
   /**
@@ -7956,7 +8209,7 @@ export class HubStore {
     this.sql.exec(
       `UPDATE approvals
           SET step_grant_saw_unknown = 1
-        WHERE kind = 'step' AND status = 'approved' AND decision = 'allow_once'
+        WHERE kind = 'step' AND status = 'approved' AND decision IN ('allow_once', 'always_allow')
           AND run_id = ? AND machine_id = ?
           AND step_grant_used_at IS NULL AND step_grant_result IS NULL
           AND (step_grant_expires_at IS NULL OR step_grant_expires_at > ?)`,

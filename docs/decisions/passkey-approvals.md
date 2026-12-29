@@ -21,7 +21,9 @@ approval.
 - Each device chooses how often approving asks: every time, once per 5 minutes
   (default), once per 15 minutes, or until restart or sign-out (trusted device).
 - Allowing needs proof: allow once and always allow, from a chat card, the
-  Deck's Inbox or anywhere else. Denying never does.
+  Deck's Inbox or anywhere else. Denying never does. One case has no approval at
+  all: a step that the owner's current chat message orders in exact words. See
+  [ask-first.md](ask-first.md).
 - Settings that widen access need the same proof (using the same per-device
   setting): setting a connector tool to Allow, adding a connector, turning a
   connector on for a bot, changing its address, sign-in kind, token or header,

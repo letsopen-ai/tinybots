@@ -71,6 +71,8 @@ import type {
   WorkSendStatus,
   WorkState,
   WorkWhenDone,
+  StepApprovalArguments,
+  StepKind,
 } from "@tinybots/protocol";
 import { API_DREAM_REFUSALS, MAX_MEMORY_CHARS, MAX_MESSAGE_CHARS } from "@tinybots/protocol";
 import {
@@ -84,6 +86,7 @@ import { getHub } from "./auth/session";
 import {
   MEMORY_SUPPRESSED_MESSAGE,
   normalizeCanonicalMemory,
+  type ApprovalRecord,
   type BotRecord,
   type MemoryKind,
   type MemoryBatchRecord,
@@ -1120,6 +1123,15 @@ export class BotDO extends DurableObject<Env> {
             callId: input.callId,
             argumentsJson: input.argumentsJson,
           }),
+        grantFromOwnerWords: (input: {
+          run: ToolRun;
+          callId: string;
+          quote: string;
+          argsSummary: string;
+          step: StepApprovalArguments;
+        }) => this.#grantFromOwnerWords(input),
+        stepApp: (run: ToolRun, machineId: string, kind: StepKind, target: string) =>
+          this.#hub().appOfStep({ botId: this.botId, runId: run.id, machineId, kind, target }),
         getApproval: (approvalId: string) => this.#hub().getApproval(approvalId),
         expireApproval: (approvalId: string, resolvedAt: number) =>
           this.#hub()
@@ -1919,7 +1931,10 @@ export class BotDO extends DurableObject<Env> {
         type === "approval.resolved" &&
         approval.kind === "step" &&
         approval.step?.grantExpiresAt != null &&
-        !existing[0]!.data_json.includes(`"grantExpiresAt":${approval.step.grantExpiresAt}`);
+        (!existing[0]!.data_json.includes(`"grantExpiresAt":${approval.step.grantExpiresAt}`) ||
+          // A receipt for the owner's own words also says how it ended.
+          (approval.step.ownerWords !== undefined &&
+            !existing[0]!.data_json.includes(`"result":${JSON.stringify(approval.step.result)}`)));
       if (!canUpdateGrant) return;
     }
     this.#appendEvent(
@@ -4896,6 +4911,91 @@ export class BotDO extends DurableObject<Env> {
       }
     }
     return null;
+  }
+
+  /**
+   * The owner's current chat message, when this run answers it. This is the only
+   * text that may stand in for an approval, so everything else is refused by name:
+   * routines, Works, buttons, forms, party turns, continued runs, older messages,
+   * and a message with a newer one behind it.
+   */
+  #currentOwnerMessage(run: ToolRun): { id: string; text: string; sentAt: number } | null {
+    const row = this.#runRow(run.id);
+    if (
+      !row ||
+      row.source_kind !== "owner_chat" ||
+      row.origin !== "chat" ||
+      row.work_id !== null ||
+      row.status !== "running" ||
+      row.session_id !== run.sessionId ||
+      this.#isRunPaused(run.id) ||
+      this.#isWorkSession(row.session_id) ||
+      this.#queuedCountForSession(row.session_id) > 0
+    ) {
+      return null;
+    }
+    const newest = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        text: string;
+        created_at: number;
+        run_id: string | null;
+        source_kind: string | null;
+        via: string | null;
+      }>(
+        `SELECT id, text, created_at, run_id, source_kind, via FROM bot_messages
+          WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        row.session_id,
+      )
+      .toArray()[0];
+    if (
+      !newest ||
+      newest.run_id !== run.id ||
+      newest.source_kind !== "owner_chat" ||
+      newest.via !== null
+    ) {
+      return null;
+    }
+    return { id: newest.id, text: newest.text, sentAt: newest.created_at };
+  }
+
+  /** Asks the Hub for a grant when the owner's current message orders this step. */
+  async #grantFromOwnerWords(input: {
+    run: ToolRun;
+    callId: string;
+    quote: string;
+    argsSummary: string;
+    step: StepApprovalArguments;
+  }): Promise<ApprovalRecord | null> {
+    const message = this.#currentOwnerMessage(input.run);
+    if (!message) return null;
+    return this.#hub().grantStepFromOwnerWords({
+      runId: input.run.id,
+      botId: this.botId,
+      sessionId: input.run.sessionId,
+      callId: input.callId,
+      machineId: input.step.machineId,
+      machineName: input.step.machineName,
+      argsSummary: input.argsSummary,
+      step: input.step,
+      quote: input.quote,
+      message,
+    });
+  }
+
+  /** Writes into the chat what an exact-words grant of this run was used for. */
+  async #updateOwnerWordsReceipts(runId: string): Promise<void> {
+    const ids = this.ctx.storage.sql
+      .exec<{ call_id: string }>(
+        `SELECT DISTINCT call_id FROM bot_events
+          WHERE event_type = 'approval.resolved' AND run_id = ? AND instr(data_json, '"ownerWords"') > 0`,
+        runId,
+      )
+      .toArray();
+    for (const { call_id: id } of ids) {
+      const approval = await this.#hub().getApproval(id);
+      if (approval) this.#emitApprovalEvent("resolved", toApiApproval(approval));
+    }
   }
 
   /**
@@ -8487,6 +8587,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#hub()
       .endStepGrantsForRun(runId, stoppedEarly ? "stopped" : "finished")
       .catch(() => undefined);
+    await this.#updateOwnerWordsReceipts(runId).catch(() => undefined);
 
     await this.#broker.clearUsage(runId).catch(() => undefined);
     this.#flushDelta(runId);
@@ -9175,7 +9276,7 @@ export class BotDO extends DurableObject<Env> {
     if (approval.kind === "step") {
       if (approval.status !== "pending") {
         const decision: ApiApprovalDecision =
-          approval.decision === "allow_once" ? "allow_once" : "deny";
+          approval.status === "approved" ? (approval.decision ?? "deny") : "deny";
         const outcome = await this.#wakeStepApproval(approvalId, decision);
         if (outcome === "failed") {
           throw new Error("The approval was saved but the waiting step could not be woken.");

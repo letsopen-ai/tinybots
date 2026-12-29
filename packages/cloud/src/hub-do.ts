@@ -33,6 +33,8 @@ import {
   type ResultFrame,
   type RevokedFrame,
   type ToolDescriptor,
+  type ApiStepRule,
+  type StepKind,
 } from "@tinybots/protocol";
 import {
   createdByMkdir,
@@ -40,6 +42,7 @@ import {
   type MkdirRequest,
   inspectCommandForRecursiveDelete,
 } from "./ask-first/command-net";
+import { normalizeLabel } from "./ask-first/labels";
 import {
   extractObserveResult,
   formatStepRefusalMessage,
@@ -2423,6 +2426,47 @@ export class HubDO extends DurableObject<Env> {
     return resolved;
   }
 
+  /** The owner's current message orders this step: see `HubStore.grantStepFromOwnerWords`. */
+  async grantStepFromOwnerWords(
+    input: Parameters<HubStore["grantStepFromOwnerWords"]>[0],
+  ): Promise<ApprovalRecord | null> {
+    return this.store.grantStepFromOwnerWords(input);
+  }
+
+  /** The app whose last look in this run has the button `target`, by the computer's own word. */
+  async appOfStep(input: {
+    botId: string;
+    runId: string;
+    machineId: string;
+    kind: StepKind;
+    target: string;
+  }): Promise<{ app: string; always: boolean } | null> {
+    const wanted = normalizeLabel(input.target);
+    const looks = this.store
+      .listScreenLooks(input.machineId, input.runId)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const look of looks) {
+      const matched = JSON.parse(look.matchedJson) as MatchedScreenElement[];
+      const found = matched.some(
+        (element) => element.kinds.includes(input.kind) && normalizeLabel(element.label) === wanted,
+      );
+      if (!found) continue;
+      const { appName: app } = look;
+      const { botId, machineId, kind } = input;
+      if (!app) return null;
+      return { app, always: this.store.isStepAlwaysAllowed({ botId, machineId, app, kinds: [kind] }) };
+    }
+    return null;
+  }
+
+  async listStepRules(botId: string): Promise<ApiStepRule[]> {
+    return this.store.listStepRules(botId);
+  }
+
+  async removeStepRule(botId: string, rule: ApiStepRule): Promise<ApiStepRule[]> {
+    return this.store.removeStepRule(botId, rule);
+  }
+
   /** Idempotent cancel for step approvals so abort/stop never throws an RPC error. */
   async cancelStepApproval(id: string, resolvedAt?: number): Promise<ApprovalRecord | null> {
     const current = this.store.getApproval(id);
@@ -4520,6 +4564,9 @@ export class HubDO extends DurableObject<Env> {
           machineId,
           kinds: ["delete"],
           callId,
+          label: targetLabel,
+          command: true,
+          ...(deleteCheck.paths ? { paths: deleteCheck.paths } : {}),
         });
         if (!granted) {
           if (screenInflight) this.completeScreenInflight(callId, false);
@@ -4616,14 +4663,24 @@ export class HubDO extends DurableObject<Env> {
       }
       if (inspection.action === "match") {
         const refusalKey = refusalKeyForStep(inspection.label, inspection.kinds);
-        const granted = this.store.consumeStepGrant({
+        const always = this.store.isStepAlwaysAllowed({
           botId,
-          sessionId: effectiveSessionId,
-          runId: effectiveRunId,
           machineId,
+          app: inspection.app,
           kinds: inspection.kinds,
-          callId,
         });
+        const granted =
+          always ||
+          this.store.consumeStepGrant({
+            botId,
+            sessionId: effectiveSessionId,
+            runId: effectiveRunId,
+            machineId,
+            kinds: inspection.kinds,
+            callId,
+            label: inspection.seen?.[0] ?? inspection.label,
+            ...(inspection.seen ? { seen: inspection.seen } : {}),
+          }) !== null;
         if (!granted) {
           if (screenInflight) this.completeScreenInflight(callId, false);
           const refusalCount = effectiveRunId

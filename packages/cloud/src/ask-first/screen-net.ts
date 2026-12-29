@@ -60,7 +60,19 @@ export interface ParsedScreenLook {
 export type ScreenInspection =
   | { action: "allow" }
   | { action: "unknown"; reason: string; targetKey: string }
-  | { action: "match"; kinds: StepKind[]; label: string; targetKey: string }
+  | {
+      action: "match";
+      kinds: StepKind[];
+      label: string;
+      targetKey: string;
+      /** The app of the look with this button, unless the call names another one. */
+      app?: string | null;
+      /**
+       * Every button that this call may press, by the computer's own words. Missing
+       * when that is not certain: `label` can be what the bot wrote.
+       */
+      seen?: string[];
+    }
   | { action: "batch_multiple"; labels: string[]; kinds: StepKind[]; targetKey: string };
 
 const LOOK_TOOLS = new Set([
@@ -973,7 +985,7 @@ export function inspectScreenCall(
     if (!Array.isArray(args.steps) || args.steps.length === 0) {
       return { action: "unknown", reason: "run_steps_empty_or_invalid", targetKey: "run_steps:invalid" };
     }
-    const matches: Array<{ kinds: StepKind[]; label: string; targetKey: string }> = [];
+    const matches: Array<Extract<ScreenInspection, { action: "match" }>> = [];
     let sawUnknown = false;
     // Inherit defaults from run_steps and propagate app/window/pid/window_id across steps.
     let inheritedApp = asString(args.app);
@@ -1004,7 +1016,7 @@ export function inspectScreenCall(
       const stepLook = resolveLookForStep(stepArgs, look, allLooks);
       const res = inspectSingleScreenCall(parsed.tool, stepArgs, stepLook);
       if (res.action === "match") {
-        matches.push({ kinds: res.kinds, label: res.label, targetKey: res.targetKey });
+        matches.push(withLook(res, parsed.tool, stepArgs, stepLook));
       } else if (res.action === "batch_multiple") {
         return res;
       } else if (res.action === "unknown") {
@@ -1022,14 +1034,83 @@ export function inspectScreenCall(
       };
     }
     if (matches.length === 1) {
-      return { action: "match", ...matches[0]! };
+      return matches[0]!;
     }
     if (sawUnknown) {
       return { action: "unknown", reason: "run_steps_unknown_target", targetKey: "run_steps:unknown" };
     }
     return { action: "allow" };
   }
-  return inspectSingleScreenCall(tool, args, look);
+  const single = inspectSingleScreenCall(tool, args, look);
+  return single.action === "match" ? withLook(single, tool, args, look) : single;
+}
+
+type ScreenMatch = Extract<ScreenInspection, { action: "match" }>;
+
+/** Adds what only the computer knows: the app, and the real names of the buttons. */
+function withLook(
+  match: ScreenMatch,
+  tool: string,
+  args: Record<string, unknown>,
+  look: ParsedScreenLook | null,
+): ScreenMatch {
+  const seen = buttonsSeen(match.kinds, tool, args, look);
+  return { ...match, app: appOfLook(args, look), ...(seen ? { seen } : {}) };
+}
+
+/**
+ * The names of all buttons a call may press. `name: "Pay"` also finds "Pay Eve $50",
+ * because the driver looks for a part of the name, and Enter presses whichever
+ * button is the default. Null when the last look can not tell.
+ */
+function buttonsSeen(
+  kinds: readonly StepKind[],
+  tool: string,
+  args: Record<string, unknown>,
+  look: ParsedScreenLook | null,
+): string[] | null {
+  if (!look || tool === "invoke_menu" || tool === "browser_select") return null;
+  const window = asString(args.window);
+  const windowId = asNumber(args.window_id);
+  if (asString(args.app) && !appOfLook(args, look)) return null;
+  if (window && !normalizeLabel(look.windowTitle ?? "").includes(normalizeLabel(window))) return null;
+  if (windowId !== null && windowId !== look.windowId) return null;
+
+  const found = new Set<string>();
+  const add = (elements: readonly MatchedScreenElement[]): boolean => {
+    for (const element of elements) found.add(element.label);
+    return elements.length > 0;
+  };
+  const name = asString(args.name);
+  if (name) {
+    const needle = normalizeLabel(name);
+    const named = look.matched.filter((element) => normalizeLabel(element.label).includes(needle));
+    if (look.truncated || !add(named)) return null;
+  }
+  const token = asString(args.element_token ?? args.ref);
+  const byToken = token ? lookupMatchedElement(token, look).found : null;
+  if (token && (!byToken || !add([byToken]))) return null;
+  const index = asNumber(args.element_index);
+  const byIndex = index === null ? null : lookupByIndex(index, look).found;
+  if (index !== null && (!byIndex || !add([byIndex]))) return null;
+  const [x, y] = [asNumber(args.x), asNumber(args.y)];
+  if (x !== null && y !== null) {
+    if (!add(look.matched.filter((el) => el.frame && pointInFrame(x, y, el.frame)))) return null;
+  }
+  if (found.size === 0) {
+    // A key press without a target.
+    if (look.truncated || !add(look.matched.filter((el) => el.kinds.some((kind) => kinds.includes(kind))))) {
+      return null;
+    }
+  }
+  return [...found];
+}
+
+/** Only the computer names the app; what the bot writes in `app` can only rule it out. */
+function appOfLook(args: Record<string, unknown>, look: ParsedScreenLook | null): string | null {
+  const app = look?.appName ?? null;
+  const named = asString(args.app);
+  return named && named !== app ? null : app;
 }
 
 /**

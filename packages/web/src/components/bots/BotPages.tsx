@@ -25,6 +25,7 @@ import { ChromeIcon, type ChromeIconName } from "../Art";
 import { BotActor } from "../BotActor";
 import { MachineStatus } from "../BotBits";
 import { askingReadTools, ReadTools, ToolNotes } from "../ReadTools";
+import { StepRules } from "../StepRules";
 import { Icon } from "../Icon";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
@@ -634,6 +635,8 @@ function AccessPage({ bot }: { bot: Bot }) {
           })}
         </div>
       )}
+
+      <StepRules bot={bot} />
 
       <h3 className="botPageTitle">Connectors</h3>
       {connectors.length === 0 ? (

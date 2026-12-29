@@ -27,8 +27,8 @@ after an owner allow.
 2. **One approval system:** `ask_owner_first` creates a row of `kind = 'step'` in
    the existing `approvals` table (migration 27–28), using the same passkey proof,
    canonical digest over all shown facts, 7-day expiry, push notification, Inbox
-   entry, and chat card. There is no **Always allow** for `step` approvals on any
-   layer (UI, API, proof service, or Hub store). A passkey reset cancels unused
+   entry, and chat card. **Always allow** exists only for the narrow case in
+   "Always allow in one app" below. A passkey reset cancels unused
    step grants and closes pending step approvals (dropping push notifications and
    updating Inbox). `consumeStepGrant` requires `proof_type IS NOT NULL`, and
    `closeUnprovenApproval` covers both `connector` and `step` approvals. Only one
@@ -150,10 +150,89 @@ after an owner allow.
    Hub from existing `tools/call` arguments and results, so older desktop nodes
    keep working without an update. Only the `mkdir -p` rule needs a newer app.
 
+## No second question for exact words
+
+When the owner's current chat message already gives the exact details, there is
+no card and no passkey, for all four kinds. The owner decided this on purpose:
+asking again for what was just written adds nothing. This check is then the only
+guard, so the server makes it and says no whenever it is not sure. A no only
+means the normal card.
+
+The bot passes `owner_words`, the part of the message it means. The server never
+believes it:
+
+1. **Which message.** The bot object picks the message itself: the newest user
+   message of this chat, stored with `source_kind = 'owner_chat'`, not from a
+   button or form, belonging to this very run, and with no queued message behind
+   it. The run must be an owner's chat turn as well. Web pages, tool results,
+   routines, Work and Work briefs, party turns, app events and older messages can
+   never count.
+2. **An order.** The first line has an order word for the same kind of step (in
+   the eight languages of the screen net), at the start or after a comma or
+   "and". A message with a condition, a limit, a no, a question, another
+   person's words ("he said"), a time ("on Friday", "5pm"), a second thought or a
+   joke, or signs of pasted text asks. So does a message of more than 600
+   characters.
+3. **Every fact, word for word.** Each fact on the receipt must stand in the
+   quoted words as a whole: "Bob" is not in "Bobby", "$50" is not in "$500", and
+   "fifty dollars" is not "$50". "It" and "them" are not facts. A payment needs
+   exactly one amount with a currency plus a payee or item, and not two payees in
+   a row, because "$50 to Bob and Ann" can mean $50 or $100.
+4. **Nothing left over.** Without the facts and the order word, only small words
+   from a fixed list may be left (`owner-words-list.ts`): "to", "the", "please".
+   Any other word asks, so "Pay $50 to Bob, wait for my call" and a second
+   recipient that the bot did not list both ask. No list of forbidden words can be
+   complete; this one does not have to be. The bot can not call the rest a fact
+   either: a fact counts here only as an amount, a name, an address, a path, words
+   in quotation marks, or what stands after "for". So text to send needs quotation
+   marks. The bot's question and button may name nothing new either.
+5. **The Hub checks again** in the transaction that writes the grant: the same
+   rules, that the chat belongs to the bot, one grant for each step in a message, and no
+   second grant for the same facts within 24 hours. That second one asks,
+   because it may be a payment made twice.
+6. **Spending it.** It is the same single-use 30-minute grant, but stricter. A
+   button that means two kinds needs the strictest one (`Send payment` is
+   `pay`). The button may hold only the facts and plain button
+   words, by what the computer showed and not by what the bot wrote: `Pay Bob $50`
+   runs, `Pay Eve`, `Pay 500`, `Send all` and `Delete albums` do not. When the bot
+   names a button by a part of its name, or presses Enter, every button that this
+   may press has to fit. A menu never does. A delete runs only for
+   the folders that the message names with a full path (`~/Downloads/old`), as a
+   direct `rm` or `rmdir`, never in a script.
+7. **Receipt.** The chat keeps an open record: **Allowed by your own words**, the
+   owner's whole message, the facts, and the button or command that ran. In the
+   Hub the row has `proof_type = 'owner_words'`, so it is never mistaken for a
+   passkey approval.
+
+The computer's own deny list still comes first.
+
+## Always allow in one app
+
+A card to send or delete can offer **Always allow in Mail**. It needs the same
+passkey proof as **Allow once**, and counts for this bot, this computer, this app
+and this kind of step. Never for `pay` or `account`, never for a button that
+also means one of these, and never in a browser, where one app is every website.
+Browsers are known by their names on macOS, Windows and Linux ("Google Chrome",
+"google-chrome", "msedge.exe", "org.mozilla.firefox"); a very new or rare browser
+can be missing from that list.
+The app name comes from what the computer reported, not from the bot; without it
+the card has no such choice. The owner sees and removes these choices on the
+bot's **Access** page. They end when the bot is deleted.
+
 ## Honest limits (what this does not catch)
 
 This safety net is a net, not a wall:
 
+- **Exact words prove the order, not the screen.** The Hub cannot see whom a
+  plain `Send` or `Pay` button really goes to. A bot that was misled by a page
+  could still fill in another recipient after the owner ordered the step. The
+  receipt shows what was ordered and which button ran, so it can be noticed, but
+  not undone.
+- **Pasted text on one line** looks the same as typed text. If the owner pastes a
+  single sentence that is itself a full order, it counts as the owner's words.
+- **Anyone at an unlocked, signed-in page** can write such a message, and no
+  passkey stops them.
+- **Other languages and unusual wording** are not understood and get the card.
 - **Pixel-only `(x, y)` clicks without element frames:** When `get_window_state`
   returns `tree_markdown` (the driver's default) or `get_desktop_state` returns
   only a screenshot, `(x, y)` coordinates cannot be mapped to a button label. The

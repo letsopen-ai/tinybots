@@ -42,6 +42,11 @@ export interface CommandDeleteCheck {
   needsDeleteGrant: boolean;
   /** Human-readable command/target summary when a grant is needed. */
   target?: string;
+  /**
+   * Every folder it deletes. Only for a direct `rm` or `rmdir`: a script can hold
+   * more commands after the first one that needs a grant.
+   */
+  paths?: string[];
 }
 
 export interface CommandDeleteOptions {
@@ -551,7 +556,7 @@ function checkRm(
   }
   const blocked = targets.filter((target) => !isPathAllowedForDelete(target, cwd, options));
   if (blocked.length === 0) return { needsDeleteGrant: false };
-  return { needsDeleteGrant: true, target: `rm -r ${blocked.join(" ")}` };
+  return { needsDeleteGrant: true, target: `rm -r ${blocked.join(" ")}`, paths: blocked };
 }
 
 function checkFind(
@@ -1137,7 +1142,7 @@ function checkWindowsRmdir(
   if (targets.length === 0) return { needsDeleteGrant: true, target: "rmdir /s" };
   const blocked = targets.filter((t) => !isPathAllowedForDelete(t, cwd, options));
   if (blocked.length === 0) return { needsDeleteGrant: false };
-  return { needsDeleteGrant: true, target: `rmdir /s ${blocked.join(" ")}` };
+  return { needsDeleteGrant: true, target: `rmdir /s ${blocked.join(" ")}`, paths: blocked };
 }
 
 function checkPowerShellScript(
@@ -1202,7 +1207,11 @@ export function inspectCommandForRecursiveDelete(
   },
   options: CommandDeleteOptions = {},
 ): CommandDeleteCheck {
-  return inspectCommandInternal(input, options, 0, { remaining: MAX_SHELL_WORK });
+  const check = inspectCommandInternal(input, options, 0, { remaining: MAX_SHELL_WORK });
+  const base = basename(unwrapCommand(input.cmd, input.args).cmd);
+  if (base === "rm" || base === "rmdir" || base === "rd") return check;
+  const { paths: _paths, ...rest } = check;
+  return rest;
 }
 
 function inspectCommandInternal(
