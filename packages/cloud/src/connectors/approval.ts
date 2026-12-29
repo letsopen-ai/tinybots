@@ -8,7 +8,7 @@ import {
 } from "@tinybots/protocol";
 import type { ApprovalRecord } from "../hub/store";
 
-export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const APPROVAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const ApprovalSignal = defineSignal({
   name: "tinybot.approval",

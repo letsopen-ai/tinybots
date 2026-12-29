@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   STEP_GRANT_TTL_MS,
   approvalArgumentsDigest,
+  validateStepInput,
   approvalSignaturePayload,
   canonicalJson,
   parseFrameJson,
@@ -14,6 +15,7 @@ import {
 import { computeToolSetHash } from "../src/hub/capabilities";
 import { base64UrlEncode } from "../src/machines/crypto";
 import { storedArgumentsDigest } from "../src/approvals/proofs";
+import { APPROVAL_TTL_MS } from "../src/connectors/approval";
 import { HubError, type HubStore } from "../src/hub/store";
 import { handleConnectorApi } from "../src/connectors/api";
 import { initializeSchema } from "../src/hub/schema";
@@ -256,6 +258,27 @@ async function seedDeviceWithDelegation(hub: ReturnType<typeof hubStub>) {
     },
   };
 }
+
+describe("sizes of a step question", () => {
+  const step = (over: Record<string, unknown> = {}) =>
+    validateStepInput({ kind: "send", question: "Send it?", target: "Send", facts: [], ...over });
+
+  it("takes a full booking, and refuses longer text instead of cutting it", () => {
+    const facts = Array.from({ length: 20 }, () => ({ label: "l".repeat(80), value: "v".repeat(500) }));
+    const full = step({ question: "q".repeat(500), target: "t".repeat(300), facts });
+    expect(full).toMatchObject({ ok: true, question: "q".repeat(500), target: "t".repeat(300), facts });
+    expect(step({ question: "q".repeat(501) }).ok).toBe(false);
+    expect(step({ target: "t".repeat(301) }).ok).toBe(false);
+    expect(step({ facts: [...facts, facts[0]] }).ok).toBe(false);
+    expect(step({ facts: [{ label: "l".repeat(81), value: "v" }] }).ok).toBe(false);
+    expect(step({ facts: [{ label: "l", value: "v".repeat(501) }] }).ok).toBe(false);
+  });
+
+  it("keeps an allowed step for 30 minutes and a question for 7 days", () => {
+    expect(STEP_GRANT_TTL_MS).toBe(30 * 60_000);
+    expect(APPROVAL_TTL_MS).toBe(7 * 24 * 60 * 60_000);
+  });
+});
 
 describe("ask-first Hub grants, safety net, and attack matrix", () => {
   it("enforces full ask -> allow -> look -> act, double-spend, scope, expiry, parallel race, and always_allow refusal", async () => {
@@ -608,10 +631,30 @@ describe("ask-first Hub grants, safety net, and attack matrix", () => {
         mac.replyOk(frame, { content: [{ type: "text", text: "exit_code: 1\nstdout:\nstderr: File exists\n" }] });
         return;
       }
-      mac.replyOk(frame, { content: [{ type: "text", text: "exit_code: 0\nstdout:\nstderr:\n" }] });
+      const made = args.cmd === "mkdir" && Array.isArray(args.args) && args.args[0] === "-p";
+      mac.replyOk(frame, {
+        content: [{ type: "text", text: "exit_code: 0\nstdout:\nstderr:\n" }],
+        // `src` was there before, so only the part below it is new.
+        ...(made ? { createdDirs: ["/Users/alice/repo/src/new"] } : {}),
+      });
     });
 
     const runId = "run_hard";
+    const exec = (callId: string, cmd: string, args: string[]) =>
+      hub.callMachine({
+        machineId: mac.machineId,
+        botId: bot.id,
+        origin: "chat",
+        callId: `${runId}:${callId}`,
+        tool: "run_exec",
+        arguments: { cmd, args },
+        kind: "run",
+        runId,
+        sessionId: session.id,
+      });
+    await exec("mkdir_p", "mkdir", ["-p", "/Users/alice/repo/src/new/deep"]);
+    expect((await exec("rm_src", "rm", ["-rf", "/Users/alice/repo/src"])).ok).toBe(false);
+    expect((await exec("rm_new", "rm", ["-rf", "/Users/alice/repo/src/new"])).ok).toBe(true);
     // fs_write to ~/Documents/n.txt MUST NOT allow rm -rf ~/Documents!
     await hub.callMachine({
       machineId: mac.machineId,
@@ -732,7 +775,7 @@ describe("ask-first Hub grants, safety net, and attack matrix", () => {
     });
   });
 
-  it("tracks unused vs unknown grants honestly, expires after 10 min, ends on new ask or stop", async () => {
+  it("tracks unused vs unknown grants honestly, expires after 30 min, ends on new ask or stop", async () => {
     const hub = hubStub(`ask-lifecycle-${crypto.randomUUID()}`);
     const bot = await hub.createBot({ name: "Pip" });
     const session = await hub.createSession({ botId: bot.id, title: "Clean" });
@@ -822,7 +865,7 @@ describe("ask-first Hub grants, safety net, and attack matrix", () => {
     await hub.endStepGrantsForRun("run_unknown", "finished");
     expect((await hub.getApproval(unknownApr.id))?.stepGrantResult).toBe("unknown");
 
-    // 10 minutes passing (including pause) expires the grant!
+    // 30 minutes passing (including pause) expires the grant!
     const expiring = await makeApprovedStep("run_exp", "delete");
     await runInDurableObject(hub as never, async (instance: DurableObject, state: DurableObjectState) => {
       const store = (instance as unknown as { store: HubStore }).store;

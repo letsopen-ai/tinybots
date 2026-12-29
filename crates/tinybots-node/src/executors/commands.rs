@@ -284,6 +284,12 @@ async fn run_exec_with_timeout(
         max_output: MAX_OUTPUT_BYTES,
         keep_start: KEEP_START_BYTES,
     };
+    let (program, args, cwd) = (spec.program.clone(), spec.args.clone(), spec.cwd.clone());
+    let new_folders = tokio::task::spawn_blocking(move || {
+        let folders = missing_mkdir_folders(&program, &args, &cwd);
+        (folders, cwd)
+    })
+    .await;
     match run_process(spec, &request.cancel).await {
         Err(ProcessError::Spawn { source }) => {
             tool_error(request, format!("could not start '{cmd}': {source}"))
@@ -314,8 +320,64 @@ async fn run_exec_with_timeout(
                 }
                 text.push_str(&stopped_text(&stopped));
             }
-            respond(request, text, false)
+            let mut outcome = respond(request, text, false);
+            if let (Some(0), Ok((folders, cwd))) = (exit_code, new_folders) {
+                report_created_folders(&mut outcome, &cwd, folders);
+            }
+            outcome
         }
+    }
+}
+
+/// For a direct `mkdir`, the first part of each folder path that is not there
+/// yet, written the way the command wrote it. The Hub lets the bot delete what
+/// it made itself, and `mkdir -p` also succeeds for a folder that was there.
+fn missing_mkdir_folders(program: &Path, args: &[String], cwd: &Path) -> Vec<String> {
+    if program.file_stem().is_none_or(|name| name != "mkdir") {
+        return Vec::new();
+    }
+    let mut folders = Vec::new();
+    let mut only_paths = false;
+    for arg in args.iter().take(100) {
+        if !only_paths && arg.starts_with('-') {
+            only_paths = arg == "--";
+            continue;
+        }
+        let ends = arg
+            .char_indices()
+            .filter(|(at, letter)| *letter == '/' && *at > 0)
+            .map(|(at, _)| at)
+            .chain([arg.len()]);
+        for end in ends {
+            let part = &arg[..end];
+            match std::fs::symlink_metadata(cwd.join(part)) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    folders.push(part.to_string());
+                }
+                Err(_) => {}
+            }
+            break;
+        }
+    }
+    folders
+}
+
+fn report_created_folders(outcome: &mut ExecutionOutcome, cwd: &Path, folders: Vec<String>) {
+    let created: Vec<Value> = folders
+        .into_iter()
+        .filter(|folder| {
+            std::fs::symlink_metadata(cwd.join(folder)).is_ok_and(|found| found.is_dir())
+        })
+        .map(Value::String)
+        .collect();
+    let result = outcome
+        .mcp
+        .as_mut()
+        .and_then(|response| response.result.as_mut())
+        .and_then(Value::as_object_mut);
+    if let (false, Some(result)) = (created.is_empty(), result) {
+        result.insert("createdDirs".to_string(), Value::Array(created));
     }
 }
 

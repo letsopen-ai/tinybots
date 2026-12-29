@@ -3,9 +3,10 @@
  * `sh`/`bash`/`zsh`/`dash -c` pipelines (per review amendment).
  *
  * Allows temporary folders and folders genuinely created by this run (`mkdir`
- * without `-p` that exited 0 — never `fs_write`!), plus well-known regenerated
- * folders (`node_modules`, `dist`, etc.) when the path has no `..`, is not a
- * known symlink target, and is not at the top of home, disk, or a volume.
+ * that exited 0, and for `mkdir -p` only what the computer says is new — never
+ * `fs_write`!), plus well-known regenerated folders (`node_modules`, `dist`,
+ * etc.) when the path is not a known symlink target, and is not at the top of
+ * home, disk, or a volume. `..` is resolved first, then the same rules count.
  *
  * NOTE: The Hub cannot resolve symlinks on the computer itself. That limit is
  * documented honestly in `docs/decisions/ask-first.md`.
@@ -57,7 +58,7 @@ function basename(cmd: string): string {
 function normalizeAbsolute(
   rawPath: string,
   cwd: string | null,
-): { normalized: string; hasDotDot: boolean } {
+): { normalized: string; hasDotDot: boolean; unknown: boolean } {
   // Normalize Windows backslashes so `\..\` is caught as `..` too.
   const trimmed = rawPath.trim().replace(/\\/g, "/");
   const hasDotDot = trimmed.split("/").some((segment) => segment === "..");
@@ -76,10 +77,14 @@ function normalizeAbsolute(
   const body = drivePrefix ? full.slice(drivePrefix.length) : isHome ? full.slice(2) : full;
   const rawParts = body.split("/");
   const stack: string[] = [];
+  // Above home or above a relative folder, the Hub does not know where `..` ends.
+  const fromRoot = drivePrefix !== null || full.startsWith("/");
+  let unknown = false;
   for (const part of rawParts) {
     if (!part || part === ".") continue;
     if (part === "..") {
       if (stack.length > 0) stack.pop();
+      else if (!fromRoot) unknown = true;
       continue;
     }
     stack.push(part);
@@ -93,7 +98,7 @@ function normalizeAbsolute(
         ? `~/${stack.join("/")}`
         : "~"
       : `/${stack.join("/")}`;
-  return { normalized, hasDotDot };
+  return { normalized, hasDotDot, unknown };
 }
 
 function isTopOfHomeDiskOrVolume(normalized: string): boolean {
@@ -184,8 +189,8 @@ function isPathAllowedForDelete(
   options: CommandDeleteOptions,
 ): boolean {
   if (!rawPath || rawPath === "/" || rawPath === "~" || rawPath === ".") return false;
-  const { normalized, hasDotDot } = normalizeAbsolute(rawPath, cwd);
-  if (hasDotDot) return false;
+  const { normalized, unknown } = normalizeAbsolute(rawPath, cwd);
+  if (unknown) return false;
   if (normalized === "/" || normalized === "~") return false;
   if (
     options.knownSymlinks &&
@@ -692,8 +697,8 @@ function isSafeRegeneratedTrailingStar(
   if (!rawTarget.endsWith("/*")) return false;
   const parent = rawTarget.slice(0, -2);
   if (!parent || /[$`*?[\]]/.test(parent)) return false;
-  const { normalized, hasDotDot } = normalizeAbsolute(parent, cwd);
-  if (hasDotDot) return false;
+  const { normalized, unknown } = normalizeAbsolute(parent, cwd);
+  if (unknown) return false;
   if (
     options.knownSymlinks &&
     options.knownSymlinks.some((link) => {
@@ -1269,21 +1274,26 @@ function inspectCommandInternal(
   return { needsDeleteGrant: false };
 }
 
+/** What one `mkdir` call was asked to make. */
+export interface MkdirRequest {
+  dirs: string[];
+  /** `-p` also exits 0 for a folder that was there before, so `dirs` alone proves nothing. */
+  parents: boolean;
+  cwd: string | null;
+}
+
 /**
- * Extracts directory paths genuinely created by `mkdir` (NEVER `mkdir -p` and
- * NEVER `fs_write`!). Caller must also verify `exit_code: 0` on the result and
- * that the run is still active before storing them.
+ * Reads the folders of a direct `mkdir` call (NEVER `fs_write`!). Caller must
+ * also verify `exit_code: 0` on the result and that the run is still active.
  */
-export function extractCreatedDirsFromMkdir(
-  toolName: string,
-  args: Record<string, unknown>,
-): string[] {
-  if (toolName !== "run_exec" || typeof args.cmd !== "string") return [];
+export function readMkdir(toolName: string, args: Record<string, unknown>): MkdirRequest | null {
+  if (toolName !== "run_exec" || typeof args.cmd !== "string") return null;
   const rawArgs = Array.isArray(args.args)
     ? args.args.filter((entry): entry is string => typeof entry === "string")
     : [];
   const unwrapped = unwrapCommand(args.cmd, rawArgs);
-  if (basename(unwrapped.cmd) !== "mkdir") return [];
+  if (basename(unwrapped.cmd) !== "mkdir") return null;
+  let parents = false;
   const cwd = typeof args.cwd === "string" ? args.cwd : null;
   let endOfFlags = false;
   const targets: string[] = [];
@@ -1294,7 +1304,7 @@ export function extractCreatedDirsFromMkdir(
       continue;
     }
     if (!endOfFlags && arg.startsWith("--")) {
-      if (arg === "--parents") return [];
+      if (arg === "--parents") parents = true;
       if (arg === "--mode") {
         i += 1;
         continue;
@@ -1302,7 +1312,7 @@ export function extractCreatedDirsFromMkdir(
       continue;
     }
     if (!endOfFlags && arg.startsWith("-") && arg.length > 1) {
-      if (arg.slice(1).includes("p")) return [];
+      if (arg.slice(1).includes("p")) parents = true;
       // R2-5: `-m 755` takes a mode argument; do not treat `"755"` as a created directory.
       if (arg === "-m") {
         i += 1;
@@ -1312,12 +1322,35 @@ export function extractCreatedDirsFromMkdir(
     }
     targets.push(arg);
   }
-  const safe: string[] = [];
+  const dirs: string[] = [];
   for (const rawTarget of targets) {
+    // No shell runs here, so `~` is a folder with that name and not the home folder.
+    if (parents && rawTarget.startsWith("~")) continue;
     const { normalized, hasDotDot } = normalizeAbsolute(rawTarget, cwd);
     if (hasDotDot) continue;
     if (isTopOfHomeDiskOrVolume(normalized)) continue;
-    safe.push(normalized);
+    dirs.push(normalized);
   }
-  return safe;
+  return dirs.length > 0 ? { dirs, parents, cwd } : null;
+}
+
+/**
+ * The folders this `mkdir` really made. With `-p`, `reported` is what the
+ * computer says did not exist before; an older app reports nothing, and then
+ * nothing counts. A report is only taken for a folder that is on the way to one
+ * of the requested folders.
+ */
+export function createdByMkdir(request: MkdirRequest, reported: unknown): string[] {
+  if (!request.parents) return request.dirs;
+  if (!Array.isArray(reported)) return [];
+  const created: string[] = [];
+  for (const raw of reported.slice(0, 100)) {
+    if (typeof raw !== "string" || !raw || raw.startsWith("~")) continue;
+    const { normalized, hasDotDot } = normalizeAbsolute(raw, request.cwd);
+    if (hasDotDot || isTopOfHomeDiskOrVolume(normalized)) continue;
+    if (request.dirs.some((dir) => dir === normalized || dir.startsWith(`${normalized}/`))) {
+      created.push(normalized);
+    }
+  }
+  return created;
 }

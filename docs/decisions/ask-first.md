@@ -17,15 +17,16 @@ after an owner allow.
 ## How it works
 
 1. **Tool (`ask_owner_first`):** The bot calls `ask_owner_first` right before the
-   last step with `kind`, a one-line `question` (≤ 160 chars), up to 8 plain-text
-   `facts` (`label` ≤ 40, `value` ≤ 120), the computer, and the `target` button or
-   command name (≤ 120 chars). Everything supplied by the bot is shown as plain
+   last step with `kind`, a one-line `question` (≤ 500 chars), up to 20 plain-text
+   `facts` (`label` ≤ 80, `value` ≤ 500), the computer, and the `target` button or
+   command name (≤ 300 chars). Longer text is refused and never cut, because a cut
+   could hide an amount or a recipient. Everything supplied by the bot is shown as plain
    text and labeled **Bot's words**; the card's own headline (**Pay on MacBook Pro**)
    comes from the Hub's data so a misleading question cannot hide the step kind
    or computer.
 2. **One approval system:** `ask_owner_first` creates a row of `kind = 'step'` in
    the existing `approvals` table (migration 27–28), using the same passkey proof,
-   canonical digest over all shown facts, 24-hour expiry, push notification, Inbox
+   canonical digest over all shown facts, 7-day expiry, push notification, Inbox
    entry, and chat card. There is no **Always allow** for `step` approvals on any
    layer (UI, API, proof service, or Hub store). A passkey reset cancels unused
    step grants and closes pending step approvals (dropping push notifications and
@@ -41,14 +42,15 @@ after an owner allow.
    is emitted immediately so other devices close the card (even if paused or if
    `activateStepGrant` fails), and updated again once `grantExpiresAt` is set.
 3. **One-step grant:** Answering **Allow once** creates a single-use grant bound
-   to the exact bot, chat, run, computer, and kind. It lasts 10 minutes from when
+   to the exact bot, chat, run, computer, and kind. It lasts 30 minutes from when
    the bot really resumes (never while the run is paused), and resuming marks the
    screen as needing a fresh look (`needs_look = 1`) before any changing screen
    call is sent. The grant is spent atomically in the Hub transaction right before
    the call is dispatched, so two parallel calls cannot share one grant. A grant
    also ends when the bot asks a new question for the same computer, when the run
    stops, when the run ends, or on a passkey reset. If a pause lasts past the
-   10 minutes, the bot must ask again.
+   30 minutes, the bot must ask again. A chat or Work that waits for an answer does
+   not use one of the bot's run slots, so an old question never blocks other chats.
 4. **Screen safety net (Hub):** Before dispatching a changing screen call, the Hub
    checks the target against stored looks for that `(machine, run, window)`
    (keeping the 5 most recent windows per run so switching windows does not wipe
@@ -117,14 +119,18 @@ after an owner allow.
    (skipping `KEY=VAL`), `doas`, `exec`, `env` (applying `-C`/`--chdir` and
    parsing `-S`), `nice`, `timeout`, `nohup`, `command`, `time`, and `xargs`
    (recursive `rm` under `xargs` always asks, even with prefix paths). Backslash
-   path separators are normalized when checking `..`. If a recursive delete inside
+   path separators are normalized, and `..` is resolved before the rules below
+   count. A path that goes above home or above a folder the Hub does not know
+   asks. If a recursive delete inside
    `-c` uses quotes, variables, globs, or command substitutions that hide its
    target, it asks. Free without asking: temporary folders (`/tmp`, `/var/tmp`),
-   folders genuinely created by this run (`mkdir` without `-p` that exited with
-   `exit_code: 0` — never `fs_write`, never home/disk/volume tops), well-known
+   folders genuinely created by this run (`mkdir` that exited with `exit_code: 0`
+   — never `fs_write`, never home/disk/volume tops; for `mkdir -p`, only the
+   folders that the computer reports as new in `createdDirs`, so an older app
+   makes the bot ask), well-known
    regenerated folders (`node_modules`, `dist`, `build`, `target`, `.next`,
    `.turbo`, `.cache`, `coverage`, `__pycache__`, `.venv`) and anything inside
-   them (including a plain trailing `/*`) when the path has no `..`, is not a
+   them (including a plain trailing `/*`) when the path is not a
    known symlink target, and the regenerated ancestor is not at the top of home,
    `/root`, disk, or a volume (`/Volumes/<vol>/...`, `/mnt/<vol>/...`,
    `/media/<vol>/...`, `C:\Users\<user>\...`), and exact lock files
@@ -142,7 +148,7 @@ after an owner allow.
    went to that computer after the allow. Otherwise it shows **Allowed once**.
 8. **Older computers:** All parsing, matching, and grant enforcement happen at the
    Hub from existing `tools/call` arguments and results, so older desktop nodes
-   keep working without an update.
+   keep working without an update. Only the `mkdir -p` rule needs a newer app.
 
 ## Honest limits (what this does not catch)
 
@@ -158,8 +164,9 @@ This safety net is a net, not a wall:
   at 250 elements by default; elements outside the tree, custom canvas buttons, or
   labels outside the word lists are not caught.
 - **Symlinks on the computer:** The Hub cannot resolve symlinks on the remote
-  filesystem. Paths containing `..` require a delete grant, but a symlink inside
-  a seemingly safe path (or created before the run) cannot be resolved by the Hub.
+  filesystem. A symlink inside a seemingly safe path (or created before the run)
+  cannot be resolved by the Hub, and `..` after a symlink can end somewhere else
+  than the Hub thinks.
 - **Arbitrary scripts/programs:** `python -c ...`, `node -e ...`, complex shell
   scripts beyond plain pipelines (heredocs, functions, `eval`, command chains
   inside PowerShell beyond simple `Remove-Item -Recurse`), or custom binaries

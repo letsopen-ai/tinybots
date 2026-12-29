@@ -35,7 +35,9 @@ import {
   type ToolDescriptor,
 } from "@tinybots/protocol";
 import {
-  extractCreatedDirsFromMkdir,
+  createdByMkdir,
+  readMkdir,
+  type MkdirRequest,
   inspectCommandForRecursiveDelete,
 } from "./ask-first/command-net";
 import {
@@ -332,7 +334,7 @@ interface PendingCall {
   timer?: ReturnType<typeof setTimeout>;
   screenReadonly?: boolean;
   runId?: string;
-  createdDirs?: string[];
+  mkdir?: MkdirRequest;
   lookArgs?: Record<string, unknown>;
 }
 
@@ -4648,7 +4650,7 @@ export class HubDO extends DurableObject<Env> {
       }
     }
 
-    const createdDirs = effectiveRunId ? extractCreatedDirsFromMkdir(tool, args) : [];
+    const mkdir = effectiveRunId ? readMkdir(tool, args) : null;
     const lookArgs =
       isLookTool(tool) || tool === "run_steps"
         ? {
@@ -4724,7 +4726,7 @@ export class HubDO extends DurableObject<Env> {
       deadlineAt: pendingDeadlineAt,
       screenReadonly: screenInflight ? screenReadonly : undefined,
       runId: effectiveRunId ?? undefined,
-      createdDirs: createdDirs.length > 0 ? createdDirs : undefined,
+      mkdir: mkdir ?? undefined,
       lookArgs,
       resolve: resolveCall,
     };
@@ -5712,7 +5714,7 @@ export class HubDO extends DurableObject<Env> {
               truncated: merged.truncated,
             });
           }
-          if (pendingForResult.createdDirs && pendingForResult.createdDirs.length > 0) {
+          if (pendingForResult.mkdir) {
             const structuredExit =
               mcpObj?.result && typeof mcpObj.result === "object"
                 ? (mcpObj.result as Record<string, unknown>).exit_code
@@ -5728,7 +5730,8 @@ export class HubDO extends DurableObject<Env> {
                 : "";
             const exitOk = structuredExit === 0 || /^exit_code:\s*0\b/.test(contentTexts);
             if (exitOk) {
-              for (const dir of pendingForResult.createdDirs) {
+              const reported = (mcpObj?.result as Record<string, unknown> | undefined)?.createdDirs;
+              for (const dir of createdByMkdir(pendingForResult.mkdir, reported)) {
                 this.store.recordRunCreatedDir(pendingForResult.runId, boundMachineId, dir);
               }
             }

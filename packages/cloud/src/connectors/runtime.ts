@@ -300,7 +300,7 @@ function approvalErrorMessage(
   if (status === "cancelled") {
     return `Approval for connector tool '${toolName}' was cancelled. The tool was not run.`;
   }
-  return `Approval for connector tool '${toolName}' expired without an answer after 24 hours. The tool was not run.`;
+  return `Approval for connector tool '${toolName}' expired without an answer after 7 days. The tool was not run.`;
 }
 
 /**

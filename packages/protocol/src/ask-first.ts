@@ -15,14 +15,14 @@ export const STEP_KIND_LABELS: Record<StepKind, string> = {
   account: "Account change",
 };
 
-/** 10 minutes from when the bot resumes after the owner allows once. */
-export const STEP_GRANT_TTL_MS = 10 * 60 * 1000;
+/** 30 minutes from when the bot resumes after the owner allows once. */
+export const STEP_GRANT_TTL_MS = 30 * 60 * 1000;
 
-export const STEP_QUESTION_MAX_CHARS = 160;
-export const STEP_TARGET_MAX_CHARS = 120;
-export const STEP_MAX_FACTS = 8;
-export const STEP_FACT_LABEL_MAX_CHARS = 40;
-export const STEP_FACT_VALUE_MAX_CHARS = 120;
+export const STEP_QUESTION_MAX_CHARS = 500;
+export const STEP_TARGET_MAX_CHARS = 300;
+export const STEP_MAX_FACTS = 20;
+export const STEP_FACT_LABEL_MAX_CHARS = 80;
+export const STEP_FACT_VALUE_MAX_CHARS = 500;
 
 export type StepApprovalResult =
   | "used"

@@ -1105,7 +1105,7 @@ async fn a_background_script_may_end_and_leave_its_server_running() {
     write_script(
         &fixture.fake_bin.join("launch"),
         &format!(
-            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho launched\n",
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nsleep 0.3\necho launched\n",
             pid_file.display()
         ),
     );
@@ -2172,4 +2172,56 @@ async fn agent_usage_respects_hub_features_capability_and_reports_limit_signal()
 
         handle.shutdown().await;
     }
+}
+
+/// Which folders `mkdir -p` really made, so that the bot may delete those again.
+#[tokio::test]
+async fn mkdir_reports_only_the_folders_that_were_not_there() {
+    let fixture = Fixture::new("mkdirnew");
+    fixture.write_settings(&fixture.default_settings());
+    std::fs::create_dir_all(fixture.proj.join("src")).expect("existing folder");
+    let project_path = fixture.abs(&fixture.proj);
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local).await;
+
+    let absolute = format!("{project_path}/src/abs/deep");
+    for (id, args, created) in [
+        ("part", vec!["-p", "src/new/deep"], Some(vec!["src/new"])),
+        ("again", vec!["-p", "src/new/deep"], None),
+        (
+            "several",
+            vec!["-p", "-m", "755", "one", "src", "two/three"],
+            Some(vec!["one", "two"]),
+        ),
+        (
+            "absolute",
+            vec!["-p", absolute.as_str()],
+            Some(vec!["ABSOLUTE"]),
+        ),
+        ("failed", vec!["missing/child"], None),
+    ] {
+        let frame = call_tool(
+            &mut node,
+            &format!("c:{id}"),
+            "run_exec",
+            json!({"cmd": "mkdir", "args": args, "cwd": project_path.clone()}),
+        )
+        .await;
+        let Frame::Result { mcp: Some(mcp), .. } = &frame else {
+            panic!("{id}: {frame:?}");
+        };
+        let expected = created.map(|folders| {
+            json!(
+                folders
+                    .iter()
+                    .map(|folder| folder.replace("ABSOLUTE", &format!("{project_path}/src/abs")))
+                    .collect::<Vec<_>>()
+            )
+        });
+        let result = mcp.result.as_ref().expect("result");
+        assert_eq!(result.get("createdDirs"), expected.as_ref(), "{id}");
+    }
+    node.handle.shutdown().await;
 }

@@ -2,10 +2,10 @@
  * Native `ask_owner_first` tool.
  *
  * Creates a `kind: "step"` approval in the Hub's existing `approvals` table,
- * with the same passkey proof, digest over all shown facts, 24h expiry, push,
+ * with the same passkey proof, digest over all shown facts, 7-day expiry, push,
  * Inbox, and chat card. Allows only "Allow once" and "Don't allow".
  *
- * On "Allow once", resumes the run, activates a 10-minute single-use grant
+ * On "Allow once", resumes the run, activates a 30-minute single-use grant
  * scoped to (bot, chat, run, computer, kind), and marks the screen as needing
  * a fresh look before the next changing screen action.
  */
@@ -18,8 +18,13 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import {
+  STEP_FACT_LABEL_MAX_CHARS,
+  STEP_FACT_VALUE_MAX_CHARS,
   STEP_KINDS,
   STEP_KIND_LABELS,
+  STEP_MAX_FACTS,
+  STEP_QUESTION_MAX_CHARS,
+  STEP_TARGET_MAX_CHARS,
   canonicalJson,
   stepHeadline,
   validateStepInput,
@@ -94,15 +99,15 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
     parameters: obj({
       kind: oneOf(STEP_KINDS),
       question: str({
-        description: "One short question for the owner (max 160 chars).",
+        description: `One short question for the owner (max ${STEP_QUESTION_MAX_CHARS} chars).`,
       }),
       facts: opt(
         arr(
           obj({
-            label: str({ description: "Short fact label (max 40 chars)." }),
-            value: str({ description: "Short fact value (max 120 chars)." }),
+            label: str({ description: `Short fact label (max ${STEP_FACT_LABEL_MAX_CHARS} chars).` }),
+            value: str({ description: `Fact value (max ${STEP_FACT_VALUE_MAX_CHARS} chars).` }),
           }),
-          { description: "Up to 8 key facts such as amount, recipient, or item." },
+          { description: `Up to ${STEP_MAX_FACTS} key facts such as amount, recipient, or item.` },
         ),
       ),
       machine: opt(
@@ -111,7 +116,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
         }),
       ),
       target: str({
-        description: "Name of the button or command you will run next (max 120 chars).",
+        description: `Name of the button or command you will run next (max ${STEP_TARGET_MAX_CHARS} chars).`,
       }),
     }),
     execute: async (args, api, context): Promise<ToolExecutionResult | ToolPark> => {
@@ -165,7 +170,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
           stepDeps.forgetStepApproval(approvalId);
           deps.clearParkedTool(run.id, api.callId);
           stepDeps.appendApprovalEvent("resolved", toApiApproval(expired));
-          const msg = `The owner did not answer in time (expired after 24 hours). "${current.argsSummary}" was not allowed. Stop and report what was not done.`;
+          const msg = `The owner did not answer in time (expired after 7 days). "${current.argsSummary}" was not allowed. Stop and report what was not done.`;
           record("finished", msg);
           return { output: [{ type: "text", text: msg }] };
         }
@@ -176,7 +181,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
         }
 
         if (current.status === "approved" && current.decision === "allow_once") {
-          // Do not start the 10-minute grant clock while the run is paused (F13).
+          // Do not start the 30-minute grant clock while the run is paused (F13).
           if (run.paused || deps.isPaused(run.id)) {
             deps.parkTool({
               runId: run.id,
@@ -201,7 +206,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
           const kindLabel = current.stepKind ? STEP_KIND_LABELS[current.stepKind] : "step";
           if (activateError || !activated) {
             const msg =
-              `The owner allowed ${kindLabel} on ${machineName}, but the 10-minute grant window could not be started yet. ` +
+              `The owner allowed ${kindLabel} on ${machineName}, but the 30-minute grant window could not be started yet. ` +
               `Do not act yet. Retry or ask the owner again.`;
             record("error", msg);
             return { isError: true, output: [{ type: "text", text: msg }] };
@@ -212,7 +217,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
             activated.stepGrantResult === "expired" ||
             (activated.stepGrantExpiresAt !== null && activated.stepGrantExpiresAt <= now)
           ) {
-            const msg = `The 10-minute window for "${kindLabel}" on ${machineName} expired before continuing. Ask the owner again with ask_owner_first if you still need to do it.`;
+            const msg = `The 30-minute window for "${kindLabel}" on ${machineName} expired before continuing. Ask the owner again with ask_owner_first if you still need to do it.`;
             record("finished", msg);
             return { output: [{ type: "text", text: msg }] };
           }
@@ -229,7 +234,7 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
             return { isError: true, output: [{ type: "text", text: msg }] };
           }
           const msg =
-            `Allowed once for ${kindLabel} on ${machineName} (valid for 10 minutes from now, single use). ` +
+            `Allowed once for ${kindLabel} on ${machineName} (valid for 30 minutes from now, single use). ` +
             `If you are using the screen, take a fresh look first before clicking or pressing a key, because time has passed.`;
           record("finished", msg);
           return { output: [{ type: "text", text: msg }] };
