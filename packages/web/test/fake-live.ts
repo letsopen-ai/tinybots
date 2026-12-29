@@ -1,4 +1,5 @@
 import type {
+  ApiStepRule,
   ApiFormSubmitRequest,
   ApiInboxItem,
   ApiInboxCallDetails,
@@ -1265,6 +1266,18 @@ export class FakeLiveServer implements LiveTransport {
       item.id === "chatgpt_legacy" ? connection : item,
     );
     return { connection };
+  }
+
+  stepRules: ApiStepRule[] = [];
+
+  async listStepRules(): Promise<{ rules: ApiStepRule[] }> {
+    return { rules: structuredClone(this.stepRules) };
+  }
+
+  async removeStepRule(botId: string, rule: ApiStepRule): Promise<{ rules: ApiStepRule[] }> {
+    this.record("removeStepRule", botId, rule);
+    this.stepRules = this.stepRules.filter((entry) => JSON.stringify(entry) !== JSON.stringify(rule));
+    return this.listStepRules();
   }
 
   async saveModelWindow(

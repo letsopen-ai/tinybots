@@ -6,7 +6,7 @@ import { getHub } from "../auth/session";
 import { resolveWebAuthnConfig } from "../auth/webauthn";
 import { readOptionalJsonBody } from "../http/optional-json";
 import { HubError, type ApprovalRecord } from "../hub/store";
-import { isApprovalDecision, toApiApproval } from "./approval";
+import { isApprovalDecision, stepApprovalAllowsAlways, toApiApproval } from "./approval";
 
 interface ConnectorRouteContext {
   request: Request;
@@ -422,9 +422,12 @@ async function handleApprovalApi(
         return json(errorBody("passkey_unavailable", "passkeys do not work on this address"), 503);
       }
       const existingForChallenge = await hub.getApproval(approvalId);
-      if (existingForChallenge?.kind === "step" && decision === "always_allow") {
+      if (existingForChallenge?.kind === "step" &&
+        decision === "always_allow" &&
+        !stepApprovalAllowsAlways(existingForChallenge)
+      ) {
         return json(
-          errorBody("approval_invalid_decision", "step approvals only support allow_once or deny"),
+          errorBody("approval_invalid_decision", "this step only supports allow_once or deny"),
           400,
         );
       }
@@ -445,9 +448,9 @@ async function handleApprovalApi(
     if (!existing || existing.botId !== botId) {
       return json(errorBody("approval_not_found", `approval ${approvalId} does not exist`), 404);
     }
-    if (existing.kind === "step" && decision === "always_allow") {
+    if (existing.kind === "step" && decision === "always_allow" && !stepApprovalAllowsAlways(existing)) {
       return json(
-        errorBody("approval_invalid_decision", "step approvals only support allow_once or deny"),
+        errorBody("approval_invalid_decision", "this step only supports allow_once or deny"),
         400,
       );
     }

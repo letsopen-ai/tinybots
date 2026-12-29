@@ -114,6 +114,12 @@ it, check again**.
 
 - **Allow once** and **Always allow** need your passkey. Saying
   no never does.
+- If your message in the chat already says exactly what to pay, send, delete or
+  change ("Pay $50 to Bob"), the bot does it without a card and without a
+  passkey. The chat then keeps a receipt with your words and what ran. Anything
+  less exact, and anything from a web page, routine or older message, still asks.
+- For sending or deleting in one app that is not a browser, the card can offer
+  **Always allow in** that app. Take it back on the bot's **Access** page.
 - After one passkey check, this device can approve for five minutes without
   asking again. The card counts it down: **No passkey needed on this Mac for
   4:32**. Reloading the page ends it early.

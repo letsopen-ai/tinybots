@@ -18,8 +18,9 @@ import {
  * Bumped to 9 for one-time tasks and soul changes without approval; the prefix
  * also records which soul it was built from.
  * Bumped to 10 for `ask_owner_first` and the ask-first rule.
+ * Bumped to 11 for `owner_words`, so existing chats follow exact instructions.
  */
-export const CONVERSATION_PREFIX_VERSION = 10;
+export const CONVERSATION_PREFIX_VERSION = 11;
 
 /**
  * Persisted immutable prefix for one Hub session/conversation. Built on the

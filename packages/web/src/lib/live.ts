@@ -10,6 +10,7 @@ import {
   API_EVENT_STREAM_PING,
   API_EVENT_STREAM_PONG,
   type AgentUsageId,
+  type ApiStepRule,
   type ApiAppEvent,
   type ApiAppStreamSync,
   type ApiFormSubmitRequest,
@@ -284,6 +285,8 @@ export interface LiveTransport {
   getChatGptModels(): Promise<ApiCodexModelCatalog>;
   updateChatGptModel(modelId: string): Promise<{ connection: ApiConnection }>;
   putConnection(id: string, body: Record<string, unknown>): Promise<{ connection: ApiConnection }>;
+  listStepRules(botId: string): Promise<{ rules: ApiStepRule[] }>;
+  removeStepRule(botId: string, rule: ApiStepRule): Promise<{ rules: ApiStepRule[] }>;
   saveModelWindow(
     id: string,
     input: ApiModelWindowRequest,
@@ -810,6 +813,17 @@ export class LiveClient implements LiveTransport {
     return this.request(`/api/model/connections/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: this.jsonBody(body),
+    });
+  }
+
+  listStepRules(botId: string): Promise<{ rules: ApiStepRule[] }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/step-rules`);
+  }
+
+  removeStepRule(botId: string, rule: ApiStepRule): Promise<{ rules: ApiStepRule[] }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/step-rules`, {
+      method: "DELETE",
+      body: this.jsonBody(rule),
     });
   }
 

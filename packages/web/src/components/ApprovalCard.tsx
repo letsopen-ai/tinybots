@@ -1,11 +1,17 @@
 import { useState, type ReactNode } from "react";
-import { stepHeadline, type ApiApproval, type ApiApprovalDecision } from "@tinybots/protocol";
+import {
+  stepAllowsAlways,
+  stepHeadline,
+  type ApiApproval,
+  type ApiApprovalDecision,
+} from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { isWaitingApproval } from "@/lib/approvals";
 import { deviceNoun } from "@/lib/passkey-label";
 import { useApprovalWindow } from "@/lib/useApprovalWindow";
 import { formatCountdown } from "@/lib/clipboard";
+import { finishedLabel } from "@/lib/when";
 import { ChromeIcon } from "./Art";
 import { StateMascot } from "./BotBits";
 import { Icon } from "./Icon";
@@ -63,9 +69,14 @@ export function finalLabel(approval: ApiApproval, pending: boolean): string {
   if (approval.status === "approved") {
     if (soul) return "Soul updated";
     if (step) {
-      return approval.step?.result === "unused"
-        ? "Allowed once — didn’t use it"
-        : "Allowed once";
+      const unused = approval.step?.result === "unused";
+      if (approval.step?.ownerWords) {
+        return unused ? "Your own words allowed it — didn’t use it" : "Allowed by your own words";
+      }
+      if (approval.decision === "always_allow") {
+        return `Always allowed in ${approval.step?.app ?? "this app"}`;
+      }
+      return unused ? "Allowed once — didn’t use it" : "Allowed once";
     }
     return approval.decision === "always_allow" ? "Always allowed" : "Allowed once";
   }
@@ -117,6 +128,8 @@ export function ApprovalActions({
   }
 
   const step = approval.kind === "step";
+  const app = approval.step?.app;
+  const always = !step || stepAllowsAlways(approval.step?.kind, app);
   return (
     <>
       <div className="approvalActions">
@@ -127,11 +140,11 @@ export function ApprovalActions({
         >
           Allow once
         </Button>
-        {step ? null : (
+        {always ? (
           <Button className="pill" onPress={() => void decide("always_allow")} isDisabled={off}>
-            Always allow
+            {step ? `Always allow in ${app}` : "Always allow"}
           </Button>
-        )}
+        ) : null}
         <Button className="pill" onPress={() => void decide("deny")} isDisabled={off}>
           {step ? "Don’t allow" : "Deny"}
         </Button>
@@ -151,7 +164,8 @@ export function ApprovalCard({ approval }: { approval: ApiApproval }) {
   const state = useAppState();
   const bot = state.bots.find((candidate) => candidate.id === approval.botId);
   const [expanded, setExpanded] = useState(false);
-  const [open, setOpen] = useState(false);
+  // The receipt for the owner's own words shows them without a tap.
+  const [open, setOpen] = useState(approval.step?.ownerWords !== undefined);
   const text = prettyArguments(approval.arguments);
   const long = text.length > PREVIEW_CHARS;
   const shown = expanded || !long ? text : `${text.slice(0, PREVIEW_CHARS)}…`;
@@ -258,7 +272,14 @@ export function ApprovalCard({ approval }: { approval: ApiApproval }) {
       )}
       {step ? (
         <div className="approvalArgsWrap">
-          {pending ? null : (
+          {step.ownerWords ? (
+            <>
+              <small className="approvalBotTag">
+                You wrote · {finishedLabel(step.ownerWords.sentAt, Date.now())}
+              </small>
+              <blockquote className="approvalOwnerWords">{step.ownerWords.text}</blockquote>
+            </>
+          ) : pending ? null : (
             <>
               <p className="approvalStepQuestion">{step.question}</p>
               <small className="approvalBotTag">Bot’s words</small>
@@ -278,7 +299,15 @@ export function ApprovalCard({ approval }: { approval: ApiApproval }) {
             </dl>
           ) : null}
           <p className="approvalTarget">
-            Next step: <span>{step.target}</span>
+            {step.ownerWords?.ran ? (
+              <>
+                What ran: <span>{step.ownerWords.ran}</span>
+              </>
+            ) : (
+              <>
+                Next step: <span>{step.target}</span>
+              </>
+            )}
           </p>
         </div>
       ) : isStep ? (

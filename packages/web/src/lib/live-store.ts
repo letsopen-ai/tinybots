@@ -6000,6 +6000,24 @@ export function createLiveStore(
         });
     },
 
+    async loadStepRules(botId) {
+      try {
+        return (await transport.listStepRules(botId)).rules;
+      } catch (error) {
+        handleAuthError(error);
+        return null;
+      }
+    },
+
+    async removeStepRule(botId, rule) {
+      try {
+        return (await transport.removeStepRule(botId, rule)).rules;
+      } catch (error) {
+        if (!handleAuthError(error)) updateToast("Could not remove it. Try again.");
+        return null;
+      }
+    },
+
     saveModelWindow(id, input) {
       return transport
         .saveModelWindow(UI_TO_API[id], input)

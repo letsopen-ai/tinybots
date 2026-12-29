@@ -60,7 +60,14 @@ export interface ParsedScreenLook {
 export type ScreenInspection =
   | { action: "allow" }
   | { action: "unknown"; reason: string; targetKey: string }
-  | { action: "match"; kinds: StepKind[]; label: string; targetKey: string }
+  | {
+      action: "match";
+      kinds: StepKind[];
+      label: string;
+      targetKey: string;
+      /** The app of the look with this button, unless the call names another one. */
+      app?: string | null;
+    }
   | { action: "batch_multiple"; labels: string[]; kinds: StepKind[]; targetKey: string };
 
 const LOOK_TOOLS = new Set([
@@ -973,7 +980,7 @@ export function inspectScreenCall(
     if (!Array.isArray(args.steps) || args.steps.length === 0) {
       return { action: "unknown", reason: "run_steps_empty_or_invalid", targetKey: "run_steps:invalid" };
     }
-    const matches: Array<{ kinds: StepKind[]; label: string; targetKey: string }> = [];
+    const matches: Array<Extract<ScreenInspection, { action: "match" }>> = [];
     let sawUnknown = false;
     // Inherit defaults from run_steps and propagate app/window/pid/window_id across steps.
     let inheritedApp = asString(args.app);
@@ -1004,7 +1011,7 @@ export function inspectScreenCall(
       const stepLook = resolveLookForStep(stepArgs, look, allLooks);
       const res = inspectSingleScreenCall(parsed.tool, stepArgs, stepLook);
       if (res.action === "match") {
-        matches.push({ kinds: res.kinds, label: res.label, targetKey: res.targetKey });
+        matches.push({ ...res, app: appOfLook(stepArgs, stepLook) });
       } else if (res.action === "batch_multiple") {
         return res;
       } else if (res.action === "unknown") {
@@ -1022,14 +1029,22 @@ export function inspectScreenCall(
       };
     }
     if (matches.length === 1) {
-      return { action: "match", ...matches[0]! };
+      return matches[0]!;
     }
     if (sawUnknown) {
       return { action: "unknown", reason: "run_steps_unknown_target", targetKey: "run_steps:unknown" };
     }
     return { action: "allow" };
   }
-  return inspectSingleScreenCall(tool, args, look);
+  const single = inspectSingleScreenCall(tool, args, look);
+  return single.action === "match" ? { ...single, app: appOfLook(args, look) } : single;
+}
+
+/** Only the computer names the app; what the bot writes in `app` can only rule it out. */
+function appOfLook(args: Record<string, unknown>, look: ParsedScreenLook | null): string | null {
+  const app = look?.appName ?? null;
+  const named = asString(args.app);
+  return named && named !== app ? null : app;
 }
 
 /**

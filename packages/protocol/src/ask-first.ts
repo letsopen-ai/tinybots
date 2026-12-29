@@ -45,6 +45,19 @@ export interface StepApprovalArguments {
   machineId: string;
   machineName: string;
   target: string;
+  /** The app with the target button, as the computer named it. Never the bot's words. */
+  app?: string;
+  /** Set only by the server, when the owner's own message already ordered this step. */
+  ownerWords?: StepOwnerWords;
+}
+
+export interface StepOwnerWords {
+  /** The owner's whole message. */
+  text: string;
+  messageId: string;
+  sentAt: number;
+  /** The button or command this was used for, once it ran. */
+  ran?: string;
 }
 
 /** Step approval fields exposed to the web app (reusing `ApiApproval`). */
@@ -57,7 +70,25 @@ export interface ApiStepApproval {
   target: string;
   /** Deadline once the bot has resumed after "Allow once"; null before then. */
   grantExpiresAt: number | null;
+  app?: string;
+  ownerWords?: StepOwnerWords;
   result: StepApprovalResult | null;
+}
+
+/** One "Always allow", for one bot, computer, app and kind of step. */
+export interface ApiStepRule {
+  machineId: string;
+  app: string;
+  kind: StepKind;
+}
+
+/** Every website is the same app in a browser, so "in this app" would mean everywhere. */
+const BROWSER_APPS =
+  /^(?:safari|(?:google )?chrome|chromium|firefox|tor browser|microsoft edge|msedge|edge|brave|brave browser|opera|vivaldi|arc|dia|zen|zen browser|orion|librewolf|waterfox|duckduckgo|comet|chatgpt atlas|atlas)\b/i;
+
+/** Whether the owner can say "Always allow" for this step. Never to pay or change an account. */
+export function stepAllowsAlways(kind: StepKind | null | undefined, app: string | null | undefined): app is string {
+  return (kind === "send" || kind === "delete") && !!app && !BROWSER_APPS.test(app.trim());
 }
 
 export function isStepKind(value: unknown): value is StepKind {
@@ -179,7 +210,23 @@ export function parseStepApprovalArguments(
       if (label && value) facts.push({ label, value });
     }
   }
+  const app = typeof args.app === "string" ? sanitizeStepLine(args.app, STEP_TARGET_MAX_CHARS) : "";
+  const words =
+    args.ownerWords && typeof args.ownerWords === "object"
+      ? (args.ownerWords as Partial<StepOwnerWords>)
+      : null;
   return {
+    ...(app ? { app } : {}),
+    ...(words && typeof words.text === "string" && typeof words.sentAt === "number"
+      ? {
+          ownerWords: {
+            text: words.text,
+            messageId: String(words.messageId ?? ""),
+            sentAt: words.sentAt,
+            ...(typeof words.ran === "string" ? { ran: words.ran } : {}),
+          },
+        }
+      : {}),
     kind: args.kind,
     question: sanitizeStepLine(args.question, STEP_QUESTION_MAX_CHARS),
     facts,

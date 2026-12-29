@@ -3613,6 +3613,16 @@ ol.mdList {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+.approvalOwnerWords {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--secondary);
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .approvalTarget {
   margin: 0;
   font-size: 12px;

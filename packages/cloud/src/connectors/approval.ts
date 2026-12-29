@@ -3,6 +3,7 @@ import { obj, oneOf } from "@earendil-works/pi-schema";
 import {
   canonicalJson,
   parseStepApprovalArguments,
+  stepAllowsAlways,
   type ApiApproval,
   type ApiApprovalDecision,
 } from "@tinybots/protocol";
@@ -65,6 +66,11 @@ export function toApiApproval(record: ApprovalRecord): ApiApproval {
             target: stepArgs.target,
             grantExpiresAt: record.stepGrantExpiresAt,
             result: record.stepGrantResult,
+            ...(stepArgs.app ? { app: stepArgs.app } : {}),
+            // Only the kind of proof says so, and only the server's check writes that.
+            ...(record.proofType === "owner_words" && stepArgs.ownerWords
+              ? { ownerWords: stepArgs.ownerWords }
+              : {}),
           },
         }
       : {}),
@@ -73,12 +79,20 @@ export function toApiApproval(record: ApprovalRecord): ApiApproval {
           decidedBy: {
             deviceId: record.decisionDeviceId,
             label: record.decisionDeviceLabel ?? "a removed device",
-            proof: record.proofType,
+            proof: record.proofType === "owner_words" ? null : record.proofType,
           },
         }
       : {}),
     ...(record.closedReason ? { closedReason: record.closedReason } : {}),
   };
+}
+
+/** "Always allow" for a step: only to send or delete, and only in a known app. */
+export function stepApprovalAllowsAlways(record: ApprovalRecord): boolean {
+  return stepAllowsAlways(
+    record.stepKind,
+    parseStepApprovalArguments(parseApprovalArguments(record.argumentsJson))?.app,
+  );
 }
 
 export function isApprovalDecision(value: unknown): value is ApiApprovalDecision {

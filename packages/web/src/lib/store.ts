@@ -1,5 +1,6 @@
 import {
   generatePairingCode,
+  type ApiStepRule,
   type ApiChatGptDeviceLogin,
   type ApiCodexModelCatalog,
   type ApiCreateRoutineRequest,
@@ -315,6 +316,9 @@ export interface AppActions {
   saveCustomConnection(baseUrl: string, modelId: string): Promise<string> | string;
   /** The owner's own context and reply size for a connection. Resolves to what went wrong, or null. */
   saveModelWindow(id: CloudConnectionId, input: ApiModelWindowRequest): Promise<string | null>;
+  /** "Always allow in this app" for one bot. Null when they could not be read or changed. */
+  loadStepRules(botId: string): Promise<ApiStepRule[] | null>;
+  removeStepRule(botId: string, rule: ApiStepRule): Promise<ApiStepRule[] | null>;
   saveProviderConnection(
     id: "opencode" | "openrouter",
     input: { apiKey?: string; modelId?: string },
@@ -2111,6 +2115,9 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     saveCustomConnection() {
       return "";
     },
+
+    loadStepRules: () => Promise.resolve([]),
+    removeStepRule: () => Promise.resolve([]),
 
     saveModelWindow(id, input) {
       const problem = modelWindowProblem(input);

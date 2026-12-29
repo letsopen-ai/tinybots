@@ -19,7 +19,7 @@ import {
   credentialIdFromResponse,
   type WebAuthnConfig,
 } from "../auth/webauthn";
-import { parseApprovalArguments } from "../connectors/approval";
+import { parseApprovalArguments, stepApprovalAllowsAlways } from "../connectors/approval";
 import {
   HubError,
   type ApprovalDelegationRecord,
@@ -231,10 +231,13 @@ export class PasskeyProofService {
     site: WebAuthnConfig;
   }): Promise<RequestOptions> {
     const approval = this.#approval(input.approvalId, input.botId);
-    if (approval.kind === "step" && input.decision === "always_allow") {
+    if (approval.kind === "step" &&
+      input.decision === "always_allow" &&
+      !stepApprovalAllowsAlways(approval)
+    ) {
       throw new HubError(
         "approval_invalid_decision",
-        "step approvals only support allow_once or deny",
+        "this step only supports allow_once or deny",
       );
     }
     const digest = await storedArgumentsDigest(approval.argumentsJson);
@@ -263,10 +266,10 @@ export class PasskeyProofService {
   }): Promise<ApprovalRecord> {
     const approval = this.#approval(input.approvalId, input.botId);
     const { decision, deviceId } = input;
-    if (approval.kind === "step" && decision === "always_allow") {
+    if (approval.kind === "step" && decision === "always_allow" && !stepApprovalAllowsAlways(approval)) {
       throw new HubError(
         "approval_invalid_decision",
-        "step approvals only support allow_once or deny",
+        "this step only supports allow_once or deny",
       );
     }
     const expired = approval.expiresAt !== null && approval.expiresAt <= this.now();

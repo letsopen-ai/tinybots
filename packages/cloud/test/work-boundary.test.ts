@@ -734,7 +734,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
   });
 
   it("keeps prompt and boundary fingerprint identical when workEnabled=false, and adds guidance only when enabled", () => {
-    expect(CONVERSATION_PREFIX_VERSION).toBe(10);
+    expect(CONVERSATION_PREFIX_VERSION).toBe(11);
 
     const baseBoundary: PrefixBoundaryInput = {
       bot: {
