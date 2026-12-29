@@ -1,6 +1,7 @@
 //! Thin Tauri v2 shell: commands forward to `DesktopApp`, tray menu refreshes
 //! from the pure tray model, and window/quit events keep one process alive.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -545,6 +546,21 @@ pub fn should_hide_on_close(is_macos: bool, has_tray: bool) -> bool {
     is_macos || has_tray
 }
 
+/// Returns `true` when the CLI arguments ask for the app version (`--version`
+/// or `-V`), ignoring `argv[0]`.
+pub fn is_version_flag(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+}
+
+/// Returns `true` when either X11 (`DISPLAY`) or Wayland (`WAYLAND_DISPLAY`)
+/// is set to a non-empty value.
+pub fn has_linux_display(display: Option<&str>, wayland_display: Option<&str>) -> bool {
+    let is_non_empty = |value: Option<&str>| value.is_some_and(|v| !v.trim().is_empty());
+    is_non_empty(display) || is_non_empty(wayland_display)
+}
+
 /// Asks macOS for notification permission once, off the UI thread. This is one
 /// system prompt when the answer is still open; it adds no settings row and no
 /// step to the Full Disk Access guide, and no call ever waits for it.
@@ -600,6 +616,18 @@ fn spawn_pause_action(
 }
 
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    {
+        let display = std::env::var("DISPLAY").ok();
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        if !has_linux_display(display.as_deref(), wayland_display.as_deref()) {
+            eprintln!(
+                "tinybots: no display found (DISPLAY and WAYLAND_DISPLAY are unset). Start tinybots inside a desktop session, or run \"tinybots --self-check\" for headless diagnostics."
+            );
+            std::process::exit(1);
+        }
+    }
+
     let mut instance = match SingleInstance::acquire(default_instance_path()) {
         Ok(instance) => Some(instance),
         Err(err) => {
@@ -1094,5 +1122,38 @@ mod tests {
         assert!(should_hide_on_close(true, false));
         assert!(should_hide_on_close(false, true));
         assert!(!should_hide_on_close(false, false));
+    }
+
+    #[test]
+    fn version_flag_matches_long_and_short_forms() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!is_version_flag(&args(&[])));
+        assert!(!is_version_flag(&args(&["tinybots"])));
+        assert!(!is_version_flag(&args(&["--version"])));
+        assert!(!is_version_flag(&args(&["-V"])));
+        assert!(is_version_flag(&args(&["tinybots", "--version"])));
+        assert!(is_version_flag(&args(&["tinybots", "-V"])));
+        assert!(is_version_flag(&args(&[
+            "tinybots",
+            "--hidden",
+            "--version"
+        ])));
+        assert!(!is_version_flag(&args(&["tinybots", "--hidden"])));
+        assert!(!is_version_flag(&args(&["tinybots", "--self-check"])));
+        assert!(!is_version_flag(&args(&["tinybots", "-v"])));
+    }
+
+    #[test]
+    fn linux_display_check_requires_non_empty_x11_or_wayland_env() {
+        assert!(!has_linux_display(None, None));
+        assert!(!has_linux_display(Some(""), None));
+        assert!(!has_linux_display(None, Some("")));
+        assert!(!has_linux_display(Some(""), Some("")));
+        assert!(!has_linux_display(Some("   "), Some("\t")));
+        assert!(has_linux_display(Some(":0"), None));
+        assert!(has_linux_display(None, Some("wayland-0")));
+        assert!(has_linux_display(Some(":0"), Some("wayland-0")));
+        assert!(has_linux_display(Some(""), Some("wayland-0")));
+        assert!(has_linux_display(Some(":1"), Some("")));
     }
 }
