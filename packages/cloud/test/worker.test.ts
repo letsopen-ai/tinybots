@@ -15,7 +15,7 @@ describe("@tinybots/cloud Worker skeleton", () => {
     await expect(response.json()).resolves.toEqual({
       ok: true,
       service: "tinybots-cloud",
-      protocolFrames: 15,
+      protocolFrames: 16,
       passkeyReset: true,
     });
   });

@@ -16,6 +16,7 @@ import {
   type UpdateFrame,
   type MachineCallInput,
   NODE_CAP_AGENT_USAGE,
+  NODE_CAP_KEEP_CALLS,
   NODE_CAP_BOT_AVATAR,
   NODE_CAPS_HEADER,
   type MachineCallResult,
@@ -244,6 +245,22 @@ interface NodeWsAttachment {
   droppedTools?: number;
   /** The node advertises `agent-usage` and accepts `hub_features.agent_usage`. */
   agentUsage?: boolean;
+}
+
+/**
+ * How long a call waits for its computer to reconnect. Only a node that
+ * advertises `keep-calls` keeps running, and its connection id says so, because
+ * a Hub restart loses the socket but keeps `machine_calls.connection_id`.
+ * While a call waits, that column holds `waiting:<give up at>` instead.
+ */
+const MACHINE_CALL_RECONNECT_MS = 5 * 60_000;
+const KEEPS_CALLS_PREFIX = "keep:";
+const WAITING_PREFIX = "waiting:";
+
+function waitingUntil(connectionId: string): number | null {
+  return connectionId.startsWith(WAITING_PREFIX)
+    ? Number(connectionId.slice(WAITING_PREFIX.length))
+    : null;
 }
 
 /** Outcome of acquiring a screen lease, including machine/access checks. */
@@ -761,7 +778,7 @@ export class HubDO extends DurableObject<Env> {
       if (!notOpen && now - heardAt < MACHINE_ONLINE_WINDOW_MS) continue;
       this.setAttachment(ws, { ...att, stage: "expired" });
       expired.set(att.machineId, Math.max(expired.get(att.machineId) ?? heardAt, heardAt));
-      this.failPendingCallsForConnection(att.connectionId, "machine heartbeat lost");
+      this.holdOrFailCallsForConnection(att.connectionId, "machine heartbeat lost");
       if (notOpen) continue;
       try {
         ws.close(1001, "heartbeat_timeout");
@@ -804,7 +821,12 @@ export class HubDO extends DurableObject<Env> {
   private nextMachineCallDeadline(): number | null {
     const row = this.ctx.storage.sql
       .exec<{ at: number | null }>(
-        `SELECT MIN(COALESCE(deadline_at, created_at + ?)) AS at
+        `SELECT MIN(MIN(
+             COALESCE(deadline_at, created_at + ?),
+             CASE WHEN connection_id LIKE '${WAITING_PREFIX}%'
+               THEN CAST(substr(connection_id, ${WAITING_PREFIX.length + 1}) AS INTEGER)
+               ELSE 9e15 END
+           )) AS at
            FROM machine_calls WHERE status = 'dispatching'`,
         MACHINE_CALL_FALLBACK_DEADLINE_MS + this.machineDeadlineGraceMs,
       )
@@ -910,7 +932,7 @@ export class HubDO extends DurableObject<Env> {
         stage: "awaiting_hello",
         ...(caps.includes(NODE_CAP_BOT_AVATAR) ? { botAvatar: true } : {}),
         ...(caps.includes(NODE_CAP_AGENT_USAGE) ? { agentUsage: true } : {}),
-        connectionId: crypto.randomUUID(),
+        connectionId: `${caps.includes(NODE_CAP_KEEP_CALLS) ? KEEPS_CALLS_PREFIX : ""}${crypto.randomUUID()}`,
         connectedAt: now,
         lastHeartbeatAt: now,
       });
@@ -3850,12 +3872,11 @@ export class HubDO extends DurableObject<Env> {
         // Socket may be closing.
       }
     }
-    const result = this.finishFailedPending(
-      pending,
-      "timeout",
-      "call deadline exceeded",
-      "timeout",
-    );
+    const gaveUpAt = waitingUntil(pending.connectionId);
+    const result =
+      gaveUpAt !== null && gaveUpAt <= Date.now()
+        ? this.finishFailedPending(pending, "unknown", "machine did not reconnect in time")
+        : this.finishFailedPending(pending, "timeout", "call deadline exceeded", "timeout");
     this.completeScreenInflight(pending.callId, false);
     pending.resolve(result);
     void this.refreshAlarm().catch(() => undefined);
@@ -3881,7 +3902,7 @@ export class HubDO extends DurableObject<Env> {
   }
 
   private failStaleMachineRows(
-    column: "connection_id" | "machine_id",
+    column: "connection_id" | "machine_id" | "call_id",
     value: string,
     error: string,
     handled: ReadonlySet<string>,
@@ -3927,6 +3948,74 @@ export class HubDO extends DurableObject<Env> {
     this.failStaleMachineRows("connection_id", connectionId, error, handled);
   }
 
+  /**
+   * The connection dropped. Commands, file work and agents on a node that keeps
+   * them running wait for it to come back; every other call fails now.
+   */
+  private holdOrFailCallsForConnection(connectionId: string, error: string): void {
+    if (connectionId.startsWith(KEEPS_CALLS_PREFIX)) {
+      const rows = this.ctx.storage.sql
+        .exec<{ call_id: string; machine_id: string; tool_name: string; async: number }>(
+          `SELECT call_id, machine_id, tool_name, async FROM machine_calls
+           WHERE connection_id = ? AND status = 'dispatching'`,
+          connectionId,
+        )
+        .toArray();
+      for (const row of rows) {
+        const machine = this.store.getMachine(row.machine_id);
+        const meta = machine ? this.screenToolMeta(machine, row.tool_name) : null;
+        // After a Hub restart nobody waits for a plain call's answer any more.
+        const wanted = row.async === 1 || this.pendingCalls.has(row.call_id);
+        if (!meta?.known || meta.isScreen || !wanted) continue;
+        this.moveCall(row.call_id, `${WAITING_PREFIX}${Date.now() + MACHINE_CALL_RECONNECT_MS}`);
+      }
+    }
+    this.failPendingCallsForConnection(connectionId, error);
+  }
+
+  /** Ends one call whose outcome is not known. */
+  private failCall(callId: string, error: string): void {
+    const pending = this.pendingCalls.get(callId);
+    if (pending) {
+      if (pending.timer) clearTimeout(pending.timer);
+      this.pendingCalls.delete(callId);
+      pending.resolve(this.finishFailedPending(pending, "unknown", error));
+    }
+    this.failStaleMachineRows("call_id", callId, error, new Set());
+  }
+
+  private moveCall(callId: string, connectionId: string): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE machine_calls SET connection_id = ? WHERE call_id = ? AND status = 'dispatching'",
+      connectionId,
+      callId,
+    );
+    const pending = this.pendingCalls.get(callId);
+    if (pending) pending.connectionId = connectionId;
+  }
+
+  /** Gives waiting calls to the new connection and returns their ids. */
+  private resumeWaitingCalls(machineId: string, connectionId: string): string[] {
+    const ids = this.ctx.storage.sql
+      .exec<{ call_id: string }>(
+        `SELECT call_id FROM machine_calls
+         WHERE machine_id = ? AND status = 'dispatching' AND connection_id LIKE '${WAITING_PREFIX}%'
+         ORDER BY created_at ASC`,
+        machineId,
+      )
+      .toArray()
+      .map((row) => row.call_id);
+    for (const callId of ids) this.moveCall(callId, connectionId);
+    if (connectionId.startsWith(KEEPS_CALLS_PREFIX)) {
+      // Back to each call's own deadline.
+      if (ids.length > 0) this.restorePendingCalls();
+      return ids;
+    }
+    // This app stops its calls when the connection drops.
+    this.failPendingCallsForConnection(connectionId, "machine reconnected");
+    return [];
+  }
+
   private failPendingCallsForMachine(machineId: string, error: string): void {
     const handled = new Set<string>();
     for (const [callId, pending] of [...this.pendingCalls.entries()]) {
@@ -3949,6 +4038,7 @@ export class HubDO extends DurableObject<Env> {
    */
   private restorePendingCalls(): void {
     const now = Date.now();
+    this.holdCallsLeftByRestart();
     const rows = this.ctx.storage.sql
       .exec<{
         call_id: string;
@@ -3966,10 +4056,11 @@ export class HubDO extends DurableObject<Env> {
       .toArray();
     for (const row of rows) {
       const existing = this.pendingCalls.get(row.call_id);
-      const deadlineAt =
-        typeof row.deadline_at === "number"
-          ? row.deadline_at
-          : this.machineCallFallbackDeadline(row.created_at);
+      const waiting = waitingUntil(row.connection_id);
+      const deadlineAt = Math.min(
+        row.deadline_at ?? this.machineCallFallbackDeadline(row.created_at),
+        waiting ?? Infinity,
+      );
       const machine = this.store.getMachine(row.machine_id);
       const meta = machine
         ? this.screenToolMeta(machine, row.tool_name)
@@ -3982,6 +4073,7 @@ export class HubDO extends DurableObject<Env> {
         );
       }
       if (existing) {
+        existing.connectionId = row.connection_id;
         if (existing.deadlineAt !== deadlineAt) {
           existing.deadlineAt = deadlineAt;
           this.schedulePendingTimer(existing);
@@ -3993,7 +4085,7 @@ export class HubDO extends DurableObject<Env> {
         }
         continue;
       }
-      if (!this.hasSocketConnection(row.connection_id)) {
+      if (waiting === null && !this.hasSocketConnection(row.connection_id)) {
         const result = this.failureResult(
           row.machine_id,
           row.call_id,
@@ -4024,6 +4116,23 @@ export class HubDO extends DurableObject<Env> {
       this.pendingCalls.set(row.call_id, pending);
       if (now >= deadlineAt) this.expirePendingCall(pending);
       else this.schedulePendingTimer(pending);
+    }
+  }
+
+  /** A restarted Hub has the rows of a dropped connection, but never saw it close. */
+  private holdCallsLeftByRestart(): void {
+    const connections = this.ctx.storage.sql
+      .exec<{ connection_id: string }>(
+        `SELECT DISTINCT connection_id FROM machine_calls
+         WHERE status = 'dispatching' AND connection_id LIKE '${KEEPS_CALLS_PREFIX}%'`,
+      )
+      .toArray();
+    for (const { connection_id } of connections) {
+      if (this.hasSocketConnection(connection_id)) continue;
+      this.holdOrFailCallsForConnection(
+        connection_id,
+        "machine connection was lost while the call was in flight",
+      );
     }
   }
 
@@ -4553,14 +4662,20 @@ export class HubDO extends DurableObject<Env> {
 
   async cancelMachineCall(machineId: string, callId: string): Promise<MachineCancelResult> {
     const row = this.ctx.storage.sql
-      .exec<{ status: string }>(
-        "SELECT status FROM machine_calls WHERE call_id = ? AND machine_id = ?",
+      .exec<{ status: string; connection_id: string }>(
+        "SELECT status, connection_id FROM machine_calls WHERE call_id = ? AND machine_id = ?",
         callId,
         machineId,
       )
       .toArray()[0];
     if (!row || row.status !== "dispatching") {
       return { ok: false, code: "call_not_found", error: "call is not in flight" };
+    }
+    if (waitingUntil(row.connection_id) !== null) {
+      // The computer stops it when it reconnects, because the Hub no longer lists it.
+      this.failCall(callId, "call was cancelled while the machine was disconnected");
+      await this.refreshAlarm();
+      return { ok: true };
     }
     const socket = this.findOnlineSocket(machineId);
     if (!socket) {
@@ -5135,7 +5250,7 @@ export class HubDO extends DurableObject<Env> {
         }
         const otherAtt = this.getAttachment(other);
         if (otherAtt.stage === "authenticated" && otherAtt.machineId === machine.id) {
-          this.failPendingCallsForConnection(otherAtt.connectionId, "machine reconnected");
+          this.holdOrFailCallsForConnection(otherAtt.connectionId, "machine reconnected");
           this.setAttachment(other, { ...otherAtt, stage: "superseded" });
           try {
             other.close(1000, "superseded_by_reconnect");
@@ -5171,9 +5286,14 @@ export class HubDO extends DurableObject<Env> {
       this.scheduleScreenWakeups();
       // Older apps reject unknown `hub_features` fields, so `agent_usage` is
       // included ONLY when the node advertised `agent-usage` in `NODE_CAPS`.
-      const features: HubFeaturesFrame = att.agentUsage
-        ? { t: "hub_features", remote_update: true, agent_usage: true }
-        : { t: "hub_features", remote_update: true };
+      // The same holds for `open_calls` and `keep-calls`.
+      const openCalls = this.resumeWaitingCalls(machine.id, att.connectionId);
+      const features: HubFeaturesFrame = {
+        t: "hub_features",
+        remote_update: true,
+        ...(att.agentUsage ? { agent_usage: true } : {}),
+        ...(att.connectionId.startsWith(KEEPS_CALLS_PREFIX) ? { open_calls: openCalls } : {}),
+      };
       ws.send(serializeFrame(features));
       if (!wasOnline) {
         this.queueMachineStatus(machine.id, { online: true, lastSeen: now });
@@ -5408,6 +5528,20 @@ export class HubDO extends DurableObject<Env> {
         void this.refreshAlarm().catch(() => undefined);
         return;
       }
+      case "lost_calls": {
+        for (const callId of frame.ids) {
+          const row = this.ctx.storage.sql
+            .exec<{ connection_id: string }>(
+              "SELECT connection_id FROM machine_calls WHERE call_id = ?",
+              callId,
+            )
+            .toArray()[0];
+          if (row?.connection_id !== updatedAtt.connectionId) continue;
+          this.failCall(callId, "machine no longer has this call");
+        }
+        await this.refreshAlarm();
+        return;
+      }
       case "update_info": {
         this.updates.info(
           boundMachineId,
@@ -5466,7 +5600,7 @@ export class HubDO extends DurableObject<Env> {
     } catch {
       // Machine may have been removed.
     }
-    this.failPendingCallsForConnection(att.connectionId, callFailure);
+    this.holdOrFailCallsForConnection(att.connectionId, callFailure);
     try {
       const record = this.store.getMachine(machineId);
       if (record) {

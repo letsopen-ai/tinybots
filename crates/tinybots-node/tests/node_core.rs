@@ -31,6 +31,8 @@ use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 // ---- test policy ----
 
@@ -2446,6 +2448,7 @@ async fn a_newer_hub_gets_the_capability_request_progress_and_refused_work() {
         &Frame::HubFeatures {
             remote_update: true,
             agent_usage: None,
+            open_calls: None,
         },
     )
     .await;
@@ -2505,4 +2508,205 @@ async fn a_newer_hub_gets_the_capability_request_progress_and_refused_work() {
         }
     ));
     node.handle.shutdown().await;
+}
+
+// ---- calls that outlive a short disconnect ----
+
+fn command_tool() -> ToolDescriptor {
+    sample_tool("run_command", "Run a command", ToolKind::Run, false)
+}
+
+fn hub_waits_for(ids: &[&str]) -> Frame {
+    Frame::HubFeatures {
+        remote_update: false,
+        agent_usage: None,
+        open_calls: Some(ids.iter().map(|id| id.to_string()).collect()),
+    }
+}
+
+struct KeepNode {
+    listener: TcpListener,
+    identity: NodeIdentity,
+    executor: Arc<TestExecutor>,
+    handle: NodeHandle,
+    _dir: tempfile::TempDir,
+}
+
+impl KeepNode {
+    async fn start(tune: impl FnOnce(&mut NodeConfig)) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let port = listener.local_addr().expect("addr").port();
+        let identity = NodeIdentity::generate();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executor = Arc::new(TestExecutor::default());
+        let handle = spawn_test_node(
+            "m_self",
+            format!("ws://127.0.0.1:{port}/ws/node"),
+            identity.clone(),
+            TestPolicy::new(vec![command_tool(), click_tool()], 4),
+            executor.clone(),
+            Arc::new(MemoryKeyStore::new()),
+            thread_audit(&dir),
+            tune,
+        );
+        Self {
+            listener,
+            identity,
+            executor,
+            handle,
+            _dir: dir,
+        }
+    }
+
+    async fn accept(&self) -> WebSocketStream<TcpStream> {
+        accept_and_handshake(&self.listener, "m_self", "hub_main", &self.identity, "n")
+            .await
+            .0
+    }
+
+    /// Connects, starts `run:1` on `tool`, then drops the connection.
+    async fn start_call_and_drop(&self, first: Option<Frame>, tool: &str, sleep_ms: u64) {
+        let mut ws = self.accept().await;
+        if let Some(first) = first {
+            send_frame(&mut ws, &first).await;
+        }
+        let call = call_frame("m_self", "run:1", tool, json!({"sleep_ms": sleep_ms}));
+        send_frame(&mut ws, &call).await;
+        wait_until(|| self.executor.calls() == 1).await;
+        drop(ws);
+        wait_until(|| !self.handle.metrics.connected.load(Ordering::SeqCst)).await;
+    }
+}
+
+async fn expect_result(ws: &mut WebSocketStream<TcpStream>) -> (String, ResultStatus) {
+    match next_frame(ws, Duration::from_secs(2), true).await {
+        Some(Frame::Result { id, status, .. }) => (id, status),
+        other => panic!("expected a result, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_command_keeps_running_through_a_disconnect_and_answers_once() {
+    let node = KeepNode::start(|_| {}).await;
+    node.start_call_and_drop(Some(hub_waits_for(&[])), "run_command", 400)
+        .await;
+
+    let mut ws = node.accept().await;
+    send_frame(&mut ws, &hub_waits_for(&["run:1"])).await;
+    assert_eq!(
+        expect_result(&mut ws).await,
+        ("run:1".to_string(), ResultStatus::Ok)
+    );
+    // The same id is answered from the cache, never run again.
+    let call = call_frame("m_self", "run:1", "run_command", json!({"sleep_ms": 400}));
+    send_frame(&mut ws, &call).await;
+    assert_eq!(expect_result(&mut ws).await.1, ResultStatus::Ok);
+    assert_eq!(node.executor.calls(), 1);
+    assert_eq!(node.executor.cancelled(), 0);
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_result_finished_while_offline_is_sent_after_the_reconnect() {
+    let node = KeepNode::start(|cfg| {
+        cfg.reconnect_initial_backoff = Duration::from_millis(400);
+        cfg.reconnect_max_backoff = Duration::from_millis(400);
+    })
+    .await;
+    node.start_call_and_drop(Some(hub_waits_for(&[])), "run_command", 60)
+        .await;
+    wait_until(|| node.handle.metrics.calls_executed.load(Ordering::SeqCst) == 1).await;
+    assert!(!node.handle.metrics.connected.load(Ordering::SeqCst));
+
+    let mut ws = node.accept().await;
+    // The Hub also asks for a call this computer never saw.
+    send_frame(&mut ws, &hub_waits_for(&["run:1", "run:gone"])).await;
+    assert_eq!(
+        expect_result(&mut ws).await,
+        ("run:1".to_string(), ResultStatus::Ok)
+    );
+    assert_eq!(
+        next_frame(&mut ws, Duration::from_secs(2), true).await,
+        Some(Frame::LostCalls {
+            m: "m_self".into(),
+            ids: vec!["run:gone".into()],
+        })
+    );
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn screen_calls_and_calls_for_an_older_hub_stop_at_once() {
+    for (first, tool) in [(Some(hub_waits_for(&[])), "click"), (None, "run_command")] {
+        let node = KeepNode::start(|_| {}).await;
+        node.start_call_and_drop(first, tool, 5000).await;
+        wait_until(|| node.executor.cancelled() == 1).await;
+        node.handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_kept_call_stops_when_the_hub_no_longer_wants_it() {
+    let older_hub = Frame::HubFeatures {
+        remote_update: false,
+        agent_usage: None,
+        open_calls: None,
+    };
+    for second in [hub_waits_for(&[]), older_hub] {
+        let node = KeepNode::start(|_| {}).await;
+        node.start_call_and_drop(Some(hub_waits_for(&[])), "run_command", 5000)
+            .await;
+        let mut ws = node.accept().await;
+        assert_eq!(node.executor.cancelled(), 0);
+        send_frame(&mut ws, &second).await;
+        wait_until(|| node.executor.cancelled() == 1).await;
+        node.handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_kept_call_stops_after_the_limit_and_is_reported_lost() {
+    let node = KeepNode::start(|cfg| {
+        cfg.keep_calls_for = Duration::from_millis(150);
+        cfg.reconnect_initial_backoff = Duration::from_millis(600);
+        cfg.reconnect_max_backoff = Duration::from_millis(600);
+    })
+    .await;
+    node.start_call_and_drop(Some(hub_waits_for(&[])), "run_command", 5000)
+        .await;
+    wait_until(|| node.executor.cancelled() == 1).await;
+    assert!(!node.handle.metrics.connected.load(Ordering::SeqCst));
+    let mut ws = node.accept().await;
+    send_frame(&mut ws, &hub_waits_for(&["run:1"])).await;
+    assert!(matches!(
+        next_frame(&mut ws, Duration::from_secs(2), true).await,
+        Some(Frame::LostCalls { ids, .. }) if ids == ["run:1"]
+    ));
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn pausing_quitting_or_being_removed_while_offline_stops_a_kept_call() {
+    for how in ["pause", "quit", "removed"] {
+        let node = KeepNode::start(|_| {}).await;
+        node.start_call_and_drop(Some(hub_waits_for(&[])), "run_command", 5000)
+            .await;
+        match how {
+            "pause" => node.handle.set_paused(true),
+            "quit" => node.handle.shutdown().await,
+            _ => {
+                let (tcp, _) = node.listener.accept().await.expect("accept");
+                let mut ws = accept_async(tcp).await.expect("websocket accept");
+                let _hello = ws.next().await;
+                ws.close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "machine_not_active".into(),
+                }))
+                .await
+                .expect("close");
+            }
+        }
+        wait_until(|| node.executor.cancelled() == 1).await;
+        node.handle.shutdown().await;
+    }
 }
