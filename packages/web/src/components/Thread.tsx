@@ -183,6 +183,7 @@ function MessageEntry({
               />
             ) : message.rich !== undefined || message.richFallback !== undefined ? (
               <ReplyContent
+                botId={botId}
                 payload={message.rich}
                 prose={message.text}
                 fallback={message.richFallback}

@@ -28,57 +28,68 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
   };
 
   while (index < text.length) {
-    const rest = text.slice(index);
-    const codeMatch = /^`([^`\n]+)`/.exec(rest);
-    if (codeMatch) {
-      nodes.push(<code key={`${keyPrefix}-code-${key++}`}>{codeMatch[1]}</code>);
-      index += codeMatch[0].length;
-      continue;
-    }
-    const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/.exec(rest);
-    if (linkMatch) {
-      const label = linkMatch[1] ?? "";
-      const href = links ? safeHref(linkMatch[2] ?? "") : null;
-      if (href) {
-        nodes.push(
-          <a
-            key={`${keyPrefix}-link-${key++}`}
-            href={href}
-            target="_blank"
-            rel="noreferrer noopener"
-          >
-            {renderInline(label, `${keyPrefix}-l${key}`)}
-          </a>,
-        );
-      } else {
-        pushText(linkMatch[0]);
+    const ch = text[index];
+    if (ch === "`") {
+      const codeMatch = /^`([^`\n]{1,2000})`/.exec(text.slice(index, index + 2002));
+      if (codeMatch) {
+        nodes.push(<code key={`${keyPrefix}-code-${key++}`}>{codeMatch[1]}</code>);
+        index += codeMatch[0].length;
+        continue;
       }
-      index += linkMatch[0].length;
-      continue;
     }
-    const boldMatch = /^(\*\*|__)([^]+?)\1/.exec(rest);
-    if (boldMatch && boldMatch[2]) {
-      nodes.push(
-        <strong key={`${keyPrefix}-b-${key++}`}>
-          {renderInline(boldMatch[2], `${keyPrefix}-b${key}`, links)}
-        </strong>,
+    if (ch === "[") {
+      const linkMatch = /^\[([^\]\n]{1,1000})\]\(([^)\s]{1,2000})(?:\s+"[^"\n]{0,500}")?\)/.exec(
+        text.slice(index, index + 3600),
       );
-      index += boldMatch[0].length;
-      continue;
+      if (linkMatch) {
+        const label = linkMatch[1] ?? "";
+        const href = links ? safeHref(linkMatch[2] ?? "") : null;
+        if (href) {
+          nodes.push(
+            <a
+              key={`${keyPrefix}-link-${key++}`}
+              href={href}
+              target="_blank"
+              rel="noreferrer noopener"
+            >
+              {renderInline(label, `${keyPrefix}-l${key}`)}
+            </a>,
+          );
+        } else {
+          pushText(linkMatch[0]);
+        }
+        index += linkMatch[0].length;
+        continue;
+      }
     }
-    const italicMatch = /^(\*|_)([^*_\n]+)\1/.exec(rest);
-    if (italicMatch && italicMatch[2]) {
-      nodes.push(
-        <em key={`${keyPrefix}-i-${key++}`}>
-          {renderInline(italicMatch[2], `${keyPrefix}-i${key}`, links)}
-        </em>,
-      );
-      index += italicMatch[0].length;
-      continue;
+    if ((ch === "*" || ch === "_") && text[index + 1] === ch) {
+      const boldMatch = /^(\*\*|__)([^]{1,4000}?)\1/.exec(text.slice(index, index + 4004));
+      if (boldMatch && boldMatch[2]) {
+        nodes.push(
+          <strong key={`${keyPrefix}-b-${key++}`}>
+            {renderInline(boldMatch[2], `${keyPrefix}-b${key}`, links)}
+          </strong>,
+        );
+        index += boldMatch[0].length;
+        continue;
+      }
     }
+    if (ch === "*" || ch === "_") {
+      const italicMatch = /^(\*|_)([^*_\n]{1,2000})\1/.exec(text.slice(index, index + 2002));
+      if (italicMatch && italicMatch[2]) {
+        nodes.push(
+          <em key={`${keyPrefix}-i-${key++}`}>
+            {renderInline(italicMatch[2], `${keyPrefix}-i${key}`, links)}
+          </em>,
+        );
+        index += italicMatch[0].length;
+        continue;
+      }
+    }
+    const rest = text.slice(index);
     const nextSpecial = /[`[*_\n]/.exec(rest);
     if (!nextSpecial || nextSpecial.index === 0) {
-      pushText(rest[0] ?? "");
+      pushText(ch ?? "");
       index += 1;
     } else {
       const chunk = rest.slice(0, nextSpecial.index);

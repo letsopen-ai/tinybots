@@ -26,6 +26,8 @@ export interface ReplyContentProps {
   prose: string;
   /** Raw spec text kept when a ```spec block could not be rendered. */
   fallback?: { raw?: string; reason?: string; source?: "artifact" };
+  /** Bot owning this reply, for shared file relay routes. */
+  botId?: string;
   /** Receives a validated REPLY_ACTION message to send as the user. */
   onReplyAction?: (message: string) => void;
   /** Live path: receives the stored element id and its validated message. */
@@ -173,6 +175,7 @@ export function ReplyContent({
   payload,
   prose,
   fallback,
+  botId,
   onReplyAction,
   onReplyClick,
   forms,
@@ -277,6 +280,7 @@ export function ReplyContent({
       {lead ? <Markdown text={lead} /> : null}
       <ReplyActionContext.Provider
         value={{
+          ...(botId ? { botId } : {}),
           pressElement,
           elementId: findElementId,
           forms: formsContext,
@@ -359,6 +363,7 @@ export function ReplyBlocks({
           <ReplyContent
             key={block.id}
             allowPrimary={block.id === primaryBlock}
+            {...(artifactHost?.botId ? { botId: artifactHost.botId } : {})}
             {...(live ? { live } : {})}
             prose=""
             {...(block.type === "ui"

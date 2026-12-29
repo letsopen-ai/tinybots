@@ -207,6 +207,8 @@ are only named there; the bot reads their props with the `ui_help` tool.
 | `Form {title?, description?, submitLabel?, fields: [{name, label, kind: text\|textarea\|number\|select\|multiselect\|toggle\|slider\|date, placeholder?, required?: bool, options?: [string], min?: number, max?: number, step?: number, defaultValue?: string\|number\|bool\|[string], showWhen?: {field, equals: string\|number\|bool}}]}` | Several answers submitted at once. Never for passwords, keys or tokens. |
 | `List {items: [string]}` | Short bulleted list. |
 | `ConnectorSecret {provider: github}` | Secure token setup card for a supported provider. |
+| `Audio {fileId, title?, caption?, durationMs?: integer}` | Inline audio player for a file returned by `share_file` (same-origin `/api/bots/:botId/files/:fileId`). |
+| `File {fileId, name?, caption?, kind?: audio\|video\|image\|pdf\|html\|markdown\|text\|other, size?: integer, mime?}` | Preview and download card for a file returned by `share_file` (HTML uses an opaque-origin sandbox iframe). |
 
 ### Behind `ui_help`
 
@@ -227,7 +229,7 @@ are only named there; the bot reads their props with the `ui_help` tool.
 
 ## Choices and forms
 
-`Choices`, `Form`, `ActionButton` and `ConnectorSecret` are strict: they are
+`Choices`, `Form`, `ActionButton`, `ConnectorSecret`, `Audio` and `File` are strict: they are
 never repaired or degraded, and nothing in them works while a reply streams.
 
 `Choices` holds 1-8 options. A tap sends `message`, or the label without one; a
@@ -272,7 +274,10 @@ copy button. No `$state`, `watch` or expression language is exposed to models.
 - `Chart` is plain SVG with a fixed six-colour order validated against the dark
   bot surface. A donut uses the first series and folds past six slices into
   "Other".
-- There are no image components; nothing loads remote content.
+- `Audio` and `File` take only an opaque `fileId` returned by `share_file`
+  (never a remote URL or filesystem path) and stream from the same-origin
+  `/api/bots/:botId/files/:fileId` relay routes. Arbitrary remote images and
+  media URLs remain disallowed.
 - `ActionButton` needs `on.press = {action:"REPLY_ACTION", params:{message: string (1–1500)}}`.
   The click sends `message` as an ordinary user message.
 - `ConnectorSecret` saves a masked token straight to the Hub, never through
@@ -318,6 +323,7 @@ component and the common card combinations:
   `code_diff_quote`, `tabs_accordion`, `checklist_links`, `grid_nested` and
   `multi_primary`: the display components, a cardless root, nested-card
   flattening and primary-button demotion.
+- `audio_card` and `file_cards`: shared `Audio` player and `File` preview/download cards.
 
 `REPLY_SCENARIOS` in the same file adds whole replies: prose with a card, two
 cards, a broken card between Markdown prose, and a button whose message differs

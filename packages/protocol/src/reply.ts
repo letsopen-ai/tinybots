@@ -145,8 +145,15 @@ const MAX_PATCH_LINES = 160;
 const MAX_PATCH_LINE_CHARS = 32_768;
 const MAX_PATCH_PATH_CHARS = 256;
 const MAX_PATCH_TOTAL_CHARS = MAX_PATCH_LINES * (MAX_PATCH_LINE_CHARS + 2);
-/** Components that act or hold a credential field: never repaired or degraded. */
-const STRICT_COMPONENTS = new Set<string>(["ActionButton", "ConnectorSecret", "Choices", "Form"]);
+/** Components that act, hold a credential field, or bind opaque file handles: never repaired or degraded. */
+const STRICT_COMPONENTS = new Set<string>([
+  "ActionButton",
+  "ConnectorSecret",
+  "Choices",
+  "Form",
+  "Audio",
+  "File",
+]);
 /** A dropped prop with one of these names would be a misplaced action binding. */
 const ACTION_PROP_KEYS = new Set(["on", "action", "params"]);
 const MAX_APPENDED_BRACES = 3;
@@ -1642,6 +1649,14 @@ function elementText(element: UIElement): string[] {
       return [`[${(raw as Props<"ActionButton">).label}]`];
     case "ConnectorSecret":
       return ["Connector setup card"];
+    case "Audio": {
+      const props = raw as Props<"Audio">;
+      return [joined([`[Audio: ${props.title ?? props.fileId}]`, props.caption], " — ")];
+    }
+    case "File": {
+      const props = raw as Props<"File">;
+      return [joined([`[File: ${props.name ?? props.fileId}]`, props.caption], " — ")];
+    }
     case "Choices": {
       const props = raw as Props<"Choices">;
       return [
