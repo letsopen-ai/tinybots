@@ -282,6 +282,7 @@ import {
 } from "./models/connections";
 import {
   providerFailureText,
+  safeRunFailureReason,
   safeProviderCfMitigated,
   safeProviderContentType,
   safeProviderErrorCode,
@@ -291,6 +292,7 @@ import {
   safeProviderRequestId,
   type ProviderErrorDetails,
   type ProviderErrorEvent,
+  type ProviderErrorReason,
 } from "./models/provider-errors";
 
 /** Tools that carry another tool's arguments under `args`. */
@@ -8004,10 +8006,9 @@ export class BotDO extends DurableObject<Env> {
         } catch {
           const current = this.#runRow(run.id);
           if (current && !["done", "stopped", "failed"].includes(current.status)) {
-            const reason = failureText(
-              this.#runFailures.get(run.id) ?? message,
-              this.#providerErrors.get(run.id),
-            );
+            const failureRaw = this.#runFailures.get(run.id) ?? message;
+            const providerError = this.#providerErrors.get(run.id);
+            const reason = failureText(failureRaw, providerError);
             const finishedAt = this.#now();
             this.#markRunFailed(run.id, finishedAt);
             this.#deleteRunDeltas(run.id);
@@ -8027,7 +8028,12 @@ export class BotDO extends DurableObject<Env> {
                 finishedAt,
               );
             }
-            this.#logRunTiming(run.id, "failed", finishedAt);
+            this.#logRunTiming(
+              run.id,
+              "failed",
+              finishedAt,
+              safeRunFailureReason(failureRaw, providerError),
+            );
             await this.#reportRoutineOutcome(run, "failed", reason);
             await this.#notifyOutcomeForRun(run, "failed", reason);
           }
@@ -8233,7 +8239,12 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /** One structured line per finished run, to diagnose slow replies. */
-  #logRunTiming(runId: string, status: string, finishedAt: number): void {
+  #logRunTiming(
+    runId: string,
+    status: string,
+    finishedAt: number,
+    failureReason?: ProviderErrorReason | null,
+  ): void {
     const run = this.#runRow(runId);
     if (!run) return;
     const timing = this.#runTimings.get(runId);
@@ -8246,6 +8257,7 @@ export class BotDO extends DurableObject<Env> {
       runId: safeProviderIdentifier(run.id),
       sessionId: safeProviderIdentifier(run.session_id),
       status,
+      ...(failureReason ? { reason: failureReason } : {}),
       provider: safeProviderIdentifier(run.connection_kind),
       model: safeProviderIdentifier(run.model_id),
       // Null after an eviction: timings are only held in memory.
@@ -8361,15 +8373,12 @@ export class BotDO extends DurableObject<Env> {
               .catch(() => [])
           ).length > 0
         : false;
+    const failureRaw = this.#runFailures.get(runId) ?? result.reason;
+    const providerError = this.#providerErrors.get(runId);
     const reason = saveFailed
       ? "The reply could not be saved."
       : ceilingReason ??
-        (turnLimited
-          ? turnLimitMessage
-          : failureText(
-              this.#runFailures.get(runId) ?? result.reason,
-              this.#providerErrors.get(runId),
-            ));
+        (turnLimited ? turnLimitMessage : failureText(failureRaw, providerError));
     const before = parseUsageTotals(run.usage_before_json);
     const usageSnapshot = await this.#readUsageSnapshot(run, before, finishedAt);
 
@@ -8587,7 +8596,12 @@ export class BotDO extends DurableObject<Env> {
     });
     if (!committed) return;
     for (const event of newEvents) this.#publishEvent(event);
-    this.#logRunTiming(runId, status, finishedAt);
+    this.#logRunTiming(
+      runId,
+      status,
+      finishedAt,
+      status === "failed" ? safeRunFailureReason(failureRaw, providerError) : null,
+    );
     await this.#sendUsageRecord(runId);
 
     if (workStillOpen) return;

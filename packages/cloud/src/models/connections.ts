@@ -2,6 +2,7 @@ import {
   createAssistantMessageEventStream,
   createModels,
   createProvider,
+  getModelType,
   type AssistantMessageEventStream,
   type Model,
   type Models,
@@ -1340,15 +1341,39 @@ export function createModelRuntime(
     const modelId = effectiveModelId(config, options)!;
     const gatewayId = effectiveGatewayId(config, env);
     const ai = createAI({ binding: env.AI, id: gatewayId });
+    const model = ai(modelId);
+    // The SDK's provider lists only its bundled catalog. Register the runtime
+    // model built for this connection too, so models newer than the bundle
+    // still resolve through runtime.models.getModel().
+    const baseProvider = ai.provider;
+    const catalog = baseProvider.getAllModels?.() ?? baseProvider.getModels();
+    const provider = createProvider({
+      id: baseProvider.id,
+      name: baseProvider.name,
+      ...(baseProvider.baseUrl !== undefined ? { baseUrl: baseProvider.baseUrl } : {}),
+      ...(baseProvider.headers !== undefined ? { headers: baseProvider.headers } : {}),
+      auth: baseProvider.auth,
+      models: [
+        ...catalog.filter(
+          (entry) => !(getModelType(entry) === "chat" && entry.id === model.id),
+        ),
+        model,
+      ],
+      api: {
+        stream: (streamModel, context, streamOptions) =>
+          baseProvider.stream(streamModel, context, streamOptions),
+        streamSimple: (streamModel, context, streamOptions) =>
+          baseProvider.streamSimple(streamModel, context, streamOptions),
+      },
+    });
     const models = createModels();
     models.setProvider(
       wrapProviderErrors(
-        ai.provider,
+        provider,
         { connectionKind: record.kind, connectionId: record.id },
         options.onProviderError,
       ),
     );
-    const model = ai(modelId);
     return {
       models,
       model: { provider: model.provider, id: model.id },

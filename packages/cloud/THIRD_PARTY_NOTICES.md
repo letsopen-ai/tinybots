@@ -54,13 +54,13 @@ It lists the required production dependency graph for `packages/cloud` in `pnpm-
 - `@babel/traverse 8.1.8` — `MIT`
 - `@babel/types 8.1.8` — `MIT`
 - `@cfworker/json-schema 4.1.9` — `MIT`
-- `@earendil-works/chord 1.10.0` — `MIT`
-- `@earendil-works/pi-ai 1.10.0` — `MIT`
-- `@earendil-works/pi-codemode 1.10.0` — `MIT`
-- `@earendil-works/pi-durable 1.10.0` — `MIT`
+- `@earendil-works/chord 1.12.0` — `MIT`
+- `@earendil-works/pi-ai 1.12.0` — `MIT`
+- `@earendil-works/pi-codemode 1.12.0` — `MIT`
+- `@earendil-works/pi-durable 1.12.0` — `MIT`
 - `@earendil-works/pi-images 0.1.1` — `MIT`
-- `@earendil-works/pi-schema 1.10.0` — `MIT`
-- `@earendil-works/pi-telemetry 1.10.0` — `MIT`
+- `@earendil-works/pi-schema 1.12.0` — `MIT`
+- `@earendil-works/pi-telemetry 1.12.0` — `MIT`
 - `@google/genai 3.6.1` — `Apache-2.0`
 - `@hexagon/base64 1.1.28` — `MIT`
 - `@jridgewell/gen-mapping 0.4.0-beta.0` — `MIT`
@@ -218,12 +218,12 @@ The installed copies of the packages below contain no license file. Their texts 
 - `@aws-sdk/nested-clients 3.998.10` — https://github.com/aws/aws-sdk-js-v3/blob/b5db347ecd8ee77b023b18e2878ae4d7f1ca986c/LICENSE (commit b5db347ecd8ee77b023b18e2878ae4d7f1ca986c (nearest release tag v3.998.0))
   The package patch version has no matching repository tag; AWS tags only x.y.0 releases. The Apache-2.0 text is identical at v3.998.0, at the commit that published the 3.998.10 packages and at v3.999.0.
 - `@cfworker/json-schema 4.1.9` — https://github.com/cfworker/cfworker/blob/b9555653457eb36d68d417a78cacff6ff140eb17/LICENSE.md (tag @cfworker/json-schema@4.1.9 (commit b9555653457eb36d68d417a78cacff6ff140eb17))
-- `@earendil-works/chord 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
-- `@earendil-works/pi-ai 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
-- `@earendil-works/pi-codemode 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
-- `@earendil-works/pi-durable 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
-- `@earendil-works/pi-schema 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
-- `@earendil-works/pi-telemetry 1.10.0` — https://github.com/earendil-works/pi/blob/v1.10.0/LICENSE (tag v1.10.0)
+- `@earendil-works/chord 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
+- `@earendil-works/pi-ai 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
+- `@earendil-works/pi-codemode 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
+- `@earendil-works/pi-durable 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
+- `@earendil-works/pi-schema 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
+- `@earendil-works/pi-telemetry 1.12.0` — https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE (tag v1.12.0)
 - `data-uri-to-buffer 4.0.1` — https://github.com/TooTallNate/node-data-uri-to-buffer/blob/85cd8c854aefbf1bb636789d80364cfac8ea1583/README.md (tag 4.0.1 (commit 85cd8c854aefbf1bb636789d80364cfac8ea1583))
   The repository has no separate licence file; the MIT text is the License section of README.md.
 - `proxy-agent-negotiate 1.1.0` — https://github.com/TooTallNate/proxy-agents/blob/proxy-agent-negotiate@1.1.0/packages/proxy-agent/LICENSE (tag proxy-agent-negotiate@1.1.0)
@@ -1436,13 +1436,13 @@ SOFTWARE.
 ### License text 11
 
 Used by:
-- `@earendil-works/chord 1.10.0`
-- `@earendil-works/pi-ai 1.10.0`
-- `@earendil-works/pi-codemode 1.10.0`
-- `@earendil-works/pi-durable 1.10.0`
+- `@earendil-works/chord 1.12.0`
+- `@earendil-works/pi-ai 1.12.0`
+- `@earendil-works/pi-codemode 1.12.0`
+- `@earendil-works/pi-durable 1.12.0`
 - `@earendil-works/pi-images 0.1.1`
-- `@earendil-works/pi-schema 1.10.0`
-- `@earendil-works/pi-telemetry 1.10.0`
+- `@earendil-works/pi-schema 1.12.0`
+- `@earendil-works/pi-telemetry 1.12.0`
 
 ```text
 MIT License
