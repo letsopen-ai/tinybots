@@ -21,7 +21,7 @@ import {
 } from "@/lib/api";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import type { BotThemeToken } from "@/lib/theme";
-import { readLastBotId } from "@/lib/last-bot";
+import { pickRandomBotId, readLastBotId } from "@/lib/last-bot";
 import { deviceNoun } from "@/lib/passkey-label";
 import { BotActor } from "./BotActor";
 import { LineupBotPicker } from "./LineupBotPicker";
@@ -140,13 +140,15 @@ export function SignInPage() {
 export function BootScreen() {
   const state = useAppState();
   const store = useAppStore();
+  // Pick once per boot screen mount so re-renders and loading -> error transitions stay stable.
+  const [botId] = useState(() => pickRandomBotId());
   const failed = state.auth === "error";
   return (
     <div className="signInPage">
       <main className="signInCard bootCard">
         <Wordmark className="bootWord" />
         <BotActor
-          botId={readLastBotId()}
+          botId={botId}
           mode={failed ? "idle" : "working"}
           className="gateActor bootActor"
         />

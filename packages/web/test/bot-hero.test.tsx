@@ -1,7 +1,8 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { BOT_IDS } from "../../../crates/tinybots-node/ui/bot-actor.js";
 import App from "../src/App";
-import { readLastBotId } from "../src/lib/last-bot";
+import { pickRandomBotId, readLastBotId } from "../src/lib/last-bot";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 
@@ -9,6 +10,7 @@ const KEY = "tinybots.lastBotAvatar";
 const stores: AppStore[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const store of stores.splice(0)) store.destroy();
   localStorage.clear();
 });
@@ -56,21 +58,66 @@ describe("large bot character on gate and loading states", () => {
     expect(readLastBotId()).toBe("blossom");
   });
 
-  it("shows the last bot working while the app boots, then remembers the active bot", async () => {
+  it("picks uniformly across all six color ids and clamps invalid random values", () => {
+    const picked = BOT_IDS.map((_, index) => pickRandomBotId(() => (index + 0.5) / BOT_IDS.length));
+    expect(picked).toEqual(BOT_IDS);
+    expect(pickRandomBotId(() => 0)).toBe(BOT_IDS[0]);
+    expect(pickRandomBotId(() => 0.999999)).toBe(BOT_IDS[BOT_IDS.length - 1]);
+    expect(pickRandomBotId(() => 1)).toBe(BOT_IDS[BOT_IDS.length - 1]);
+    expect(pickRandomBotId(() => -0.5)).toBe(BOT_IDS[0]);
+    expect(pickRandomBotId(() => Number.NaN)).toBe("mint-deep");
+    expect(pickRandomBotId(() => Number.POSITIVE_INFINITY)).toBe("mint-deep");
+    for (let i = 0; i < 20; i += 1) {
+      expect(BOT_IDS).toContain(pickRandomBotId());
+    }
+  });
+
+  it("picks a random bot while the app boots instead of the remembered bot, then remembers the active bot", async () => {
     localStorage.setItem(KEY, "citron");
+    vi.spyOn(Math, "random").mockReturnValue(5.5 / BOT_IDS.length);
     const view = renderLive(serverWithBot());
     expect(screen.getByText("Loading tinybots…")).toBeTruthy();
-    expect(actor(view.container, ".bootActor")?.getAttribute("data-bot")).toBe("citron");
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-bot")).toBe("blossom");
     expect(actor(view.container, ".bootActor")?.getAttribute("data-mode")).toBe("working");
     await screen.findByRole("button", { name: "App settings" });
     expect(localStorage.getItem(KEY)).toBe("honey");
   });
 
+  it("keeps the randomly picked boot bot stable across re-renders and boot error", async () => {
+    vi.spyOn(Math, "random")
+      .mockReturnValueOnce(1.5 / BOT_IDS.length)
+      .mockReturnValue(4.5 / BOT_IDS.length);
+    let rejectBoot!: (error: Error) => void;
+    const server = new FakeLiveServer();
+    server.getBots = () =>
+      new Promise<never>((_, reject) => {
+        rejectBoot = reject;
+      });
+    const view = renderLive(server);
+    expect(screen.getByText("Loading tinybots…")).toBeTruthy();
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-bot")).toBe("obsidian");
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-mode")).toBe("working");
+
+    act(() => view.store.setToast("Checking connection…"));
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-bot")).toBe("obsidian");
+
+    act(() => rejectBoot(new Error("Offline")));
+    await screen.findByText("Can’t reach tinybots");
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-bot")).toBe("obsidian");
+    expect(actor(view.container, ".bootActor")?.getAttribute("data-mode")).toBe("idle");
+
+    view.unmount();
+    const secondView = renderLive(serverWithBot());
+    expect(actor(secondView.container, ".bootActor")?.getAttribute("data-bot")).toBe("honey");
+  });
+
   it("shows an idle character on the sign-in page", async () => {
+    localStorage.setItem(KEY, "citron");
     const server = new FakeLiveServer();
     server.config.auth401 = true;
     const view = renderLive(server);
     await screen.findByText("Sign in to tinybots");
+    expect(actor(view.container, ".signInActor")?.getAttribute("data-bot")).toBe("citron");
     expect(actor(view.container, ".signInActor")?.getAttribute("data-mode")).toBe("idle");
   });
 
