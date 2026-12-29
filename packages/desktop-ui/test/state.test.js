@@ -537,7 +537,7 @@ describe("tiles", () => {
         }),
         "agents"
       )
-    ).toBe("Antigravity · opencode");
+    ).toBe("Antigravity · OpenCode");
     expect(
       tileStatus(
         snapshot({
@@ -659,7 +659,7 @@ describe("activity wording", () => {
     expect(activityLabel("agent_codex")).toBe("Used Codex");
     expect(activityLabel("agent_claude")).toBe("Used Claude");
     expect(activityLabel("agent_antigravity")).toBe("Used Antigravity");
-    expect(activityLabel("agent_opencode")).toBe("Used opencode");
+    expect(activityLabel("agent_opencode")).toBe("Used OpenCode");
     expect(activityLabel("agent_pi")).toBe("Used Pi");
     expect(activityLabel("screenshot")).toBe("Used the screen");
     expect(activityLabel("browser_click")).toBe("Used the screen");

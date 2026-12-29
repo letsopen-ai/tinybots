@@ -166,7 +166,7 @@ const TOOL_WORDS = {
   agent_codex: { label: "Used Codex", icon: "model" },
   agent_claude: { label: "Used Claude", icon: "model" },
   agent_antigravity: { label: "Used Antigravity", icon: "model" },
-  agent_opencode: { label: "Used opencode", icon: "model" },
+  agent_opencode: { label: "Used OpenCode", icon: "model" },
   agent_pi: { label: "Used Pi", icon: "model" },
 };
 
@@ -217,7 +217,7 @@ export const LOCAL_AGENTS = [
   { key: "codex", label: "Codex", foundKey: "codex_found" },
   { key: "claude", label: "Claude", foundKey: "claude_found" },
   { key: "antigravity", label: "Antigravity", foundKey: "antigravity_found" },
-  { key: "opencode", label: "opencode", foundKey: "opencode_found" },
+  { key: "opencode", label: "OpenCode", foundKey: "opencode_found" },
   { key: "pi", label: "Pi", foundKey: "pi_found" },
 ];
 
