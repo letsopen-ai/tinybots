@@ -76,6 +76,8 @@ pub struct SharedFileRecord {
     pub kind: SharedFileKind,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 
 /// Cloud-safe metadata returned by `share_file`.
@@ -231,8 +233,25 @@ impl FileRegistry {
         size: u64,
         mtime_ms: u64,
     ) -> io::Result<SharedFileMeta> {
+        self.register_with_bot(canonical_path, name, mime, size, mtime_ms, None)
+    }
+
+    /// Registers a canonical local regular file and optionally records the
+    /// owning bot display name for local audit activity attribution.
+    pub fn register_with_bot(
+        &self,
+        canonical_path: PathBuf,
+        name: String,
+        mime: String,
+        size: u64,
+        mtime_ms: u64,
+        bot: Option<String>,
+    ) -> io::Result<SharedFileMeta> {
         let kind = SharedFileKind::from_mime(&mime);
         let safe_name = sanitize_display_name(&name, &canonical_path);
+        let clean_bot = bot
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
         let now_ms = unix_now_ms();
         let mut guard = self
             .state
@@ -254,6 +273,7 @@ impl FileRegistry {
             created_at: now_ms,
             kind,
             revoked: false,
+            bot: clean_bot,
         };
         let meta = SharedFileMeta::from(&record);
         guard.files.insert(file_id.clone(), record);

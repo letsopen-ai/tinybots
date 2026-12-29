@@ -951,6 +951,8 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     assert!(audit_text.contains(&meta.file_id));
     assert!(!audit_text.contains("secret_tok_full"));
     let mut saw_nonzero_cancelled_bytes = false;
+    let mut saw_ok_200 = false;
+    let mut saw_ok_206 = false;
     for line in audit_text.lines() {
         let rec: Value = serde_json::from_str(line).expect("audit json");
         if rec.get("tool") == Some(&Value::String("file_relay".to_string())) {
@@ -960,16 +962,32 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                     && !line.contains(&temp_file.to_string_lossy().to_string()),
                 "H1: entire file_relay audit line must never leak local path: {line}"
             );
+            assert_ne!(
+                rec.get("bot").and_then(Value::as_str),
+                Some("m_relay"),
+                "file_relay must not log raw machine_id as bot: {line}"
+            );
+            let summary: Value =
+                serde_json::from_str(rec["argument_summary"].as_str().unwrap_or("{}"))
+                    .expect("summary json");
+            if rec.get("result").and_then(Value::as_str) == Some("ok") {
+                assert_eq!(rec.get("bot").and_then(Value::as_str), Some("Tester"));
+                if summary["http_status"].as_u64() == Some(200) {
+                    saw_ok_200 = true;
+                }
+                if summary["http_status"].as_u64() == Some(206) {
+                    saw_ok_206 = true;
+                }
+            }
             if rec.get("call_id") == Some(&Value::String("req_slow".to_string())) {
-                let summary: Value =
-                    serde_json::from_str(rec["argument_summary"].as_str().unwrap_or("{}"))
-                        .expect("summary json");
                 if summary["bytes_sent"].as_u64().unwrap_or(0) > 0 {
                     saw_nonzero_cancelled_bytes = true;
                 }
             }
         }
     }
+    assert!(saw_ok_200, "expected normalized ok result with http_status 200");
+    assert!(saw_ok_206, "expected normalized ok result with http_status 206");
     assert!(
         saw_nonzero_cancelled_bytes,
         "R3: cancelled mid-stream upload must record bytes_sent > 0 in audit"

@@ -2202,10 +2202,15 @@ async fn recent_activity_reads_newest_200_and_skips_damaged_lines() {
     ));
     let activity = app.recent_activity().expect("read activity");
     assert_eq!(activity.len(), 200);
+    assert_eq!(activity[0].call_id, "run:204");
     assert_eq!(activity[0].timestamp_ms, 1000 + 204);
     assert_eq!(activity[0].bot, "bot_0");
+    assert_eq!(activity[0].origin, Origin::Chat);
     assert_eq!(activity[0].tool, "tool_204");
     assert_eq!(activity[0].result, "ok");
+    assert_eq!(activity[0].duration_ms, 204);
+    assert!(activity[0].detail.is_none());
+    assert!(activity[0].tools.is_empty());
     assert!(
         activity
             .windows(2)
@@ -2213,6 +2218,112 @@ async fn recent_activity_reads_newest_200_and_skips_damaged_lines() {
         "activity must be newest first"
     );
     assert_eq!(activity.last().expect("oldest kept").timestamp_ms, 1005);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn recent_activity_forwards_safe_details_duration_origin_and_merged_screen_tools() {
+    let (_temp, paths, home, _project, fake_bin, control_dir) = create_paths("activity-details");
+    let key_store = Arc::new(FileKeyStore::new(paths.config_dir.join("node.key")));
+    fs::create_dir_all(&paths.config_dir).expect("config dir");
+    let records = vec![
+        AuditRecord {
+            timestamp: 2000,
+            bot: "nauty".to_string(),
+            origin: Origin::Chat,
+            call_id: "call_read".to_string(),
+            tool: "fs_read".to_string(),
+            argument_summary: "{\"path\":\"/Users/cnie/notes.md\"}".to_string(),
+            local_decision: "allow".to_string(),
+            result: "ok".to_string(),
+            duration_ms: 7,
+            error: None,
+        },
+        AuditRecord {
+            timestamp: 2001,
+            bot: "nauty".to_string(),
+            origin: Origin::Routine,
+            call_id: "call_codex".to_string(),
+            tool: "agent_codex".to_string(),
+            argument_summary: "{\"cwd\":\"/Users/cnie/repo\",\"task_chars\":1200}".to_string(),
+            local_decision: "allow".to_string(),
+            result: "ok".to_string(),
+            duration_ms: 15_000,
+            error: None,
+        },
+        AuditRecord {
+            timestamp: 2002,
+            bot: "nauty".to_string(),
+            origin: Origin::Chat,
+            call_id: "call_launch".to_string(),
+            tool: "launch_app".to_string(),
+            argument_summary: "{\"bundle_id\":\"com.apple.Preview\"}".to_string(),
+            local_decision: "allow".to_string(),
+            result: "ok".to_string(),
+            duration_ms: 1200,
+            error: None,
+        },
+        AuditRecord {
+            timestamp: 2003,
+            bot: "nauty".to_string(),
+            origin: Origin::Chat,
+            call_id: "call_click".to_string(),
+            tool: "click".to_string(),
+            argument_summary: "{\"x\":10,\"y\":20}".to_string(),
+            local_decision: "allow".to_string(),
+            result: "ok".to_string(),
+            duration_ms: 50,
+            error: None,
+        },
+    ];
+    let body = records
+        .iter()
+        .map(|r| serde_json::to_string(r).expect("json"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&paths.audit_path, body).expect("write audit");
+
+    let app = DesktopApp::new(test_config(
+        paths,
+        key_store,
+        home,
+        FakeRequester::granted(),
+        FakeAutostart::new(),
+        FakePicker::new(),
+        Some(default_search_path(&fake_bin)),
+        ScreenHostConfig::new(None, "ai.letsopen.tinybots.test")
+            .with_isolated_home_dir(control_dir),
+    ));
+    let activity = app.recent_activity().expect("read activity");
+    assert_eq!(activity.len(), 3);
+
+    // Merged screen row
+    assert_eq!(activity[0].call_id, "call_click");
+    assert_eq!(activity[0].count, 2);
+    assert_eq!(activity[0].duration_ms, 1250);
+    assert_eq!(activity[0].tools, vec!["click", "launch_app"]);
+    assert_eq!(
+        activity[0].detail.as_ref().and_then(|d| d.bundle_id.as_deref()),
+        Some("com.apple.Preview")
+    );
+
+    // Agent row
+    assert_eq!(activity[1].call_id, "call_codex");
+    assert_eq!(activity[1].origin, Origin::Routine);
+    assert_eq!(activity[1].duration_ms, 15_000);
+    assert_eq!(
+        activity[1].detail.as_ref().and_then(|d| d.cwd.as_deref()),
+        Some("/Users/cnie/repo")
+    );
+    assert_eq!(activity[1].detail.as_ref().and_then(|d| d.task_chars), Some(1200));
+
+    // File read row
+    assert_eq!(activity[2].call_id, "call_read");
+    assert_eq!(
+        activity[2].detail.as_ref().and_then(|d| d.path.as_deref()),
+        Some("/Users/cnie/notes.md")
+    );
     app.shutdown().await;
 }
 
