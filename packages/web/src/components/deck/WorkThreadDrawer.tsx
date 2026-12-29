@@ -17,6 +17,7 @@ import {
   executorLabel,
   workDurationLabel,
   workNeedsInbox,
+  workRoundsText,
   workStallText,
   workStateLabel,
 } from "./work-format";
@@ -98,7 +99,11 @@ export function WorkThreadDrawer({
   const needsInbox = workNeedsInbox(work);
   const stall = work.stalled ? workStallText(work.stalled, now) : null;
   const canResume = work.state === "paused" || work.stalled?.reason === "no_run";
-  const canSwitch = work.state === "paused" || work.state === "stopped";
+  const canSwitch =
+    work.state === "queued" ||
+    work.state === "running" ||
+    work.state === "paused" ||
+    work.state === "stopped";
   const duration = stall ? null : workDurationLabel(work, now);
   const switchedFrom =
     work.switchedFrom ??
@@ -141,6 +146,8 @@ export function WorkThreadDrawer({
     setControlBusy(null);
     if (!result.ok) {
       setFeedback({ kind: "error", text: result.error ?? "Could not update Work." });
+    } else if (action === "resume" && result.work?.state === "queued") {
+      setFeedback({ kind: "info", text: "This Work is next in line. It goes on when a place is free." });
     }
   }
 
@@ -178,10 +185,8 @@ export function WorkThreadDrawer({
           {switchedFrom ? (
             <span className="wkSwitchNote">Switched from {executorLabel(switchedFrom)}</span>
           ) : null}
-          {work.toolRounds > 0 ? (
-            <span className="wkMetaStat">
-              {work.toolRounds} {work.toolRounds === 1 ? "round" : "rounds"}
-            </span>
+          {workRoundsText(work) ? (
+            <span className="wkMetaStat">{workRoundsText(work)}</span>
           ) : null}
           {duration ? <span className="wkMetaStat dkNum">{duration}</span> : null}
         </div>

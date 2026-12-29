@@ -2,7 +2,7 @@ import { filterMemoryText, type MachineCallResult } from "@tinybots/protocol";
 import { MAX_WORK_BRIEF_CHARS } from "./store";
 
 /** Longest text handed to the next agent. The brief alone may use 16,000 of it. */
-export const MAX_HANDOFF_CHARS = 24_000;
+export const MAX_HANDOFF_CHARS = 60_000;
 /** Longest stored copy of what one agent was asked, and of what it answered. */
 export const MAX_JOB_TASK_CHARS = 2_000;
 export const MAX_JOB_ANSWER_CHARS = 6_000;

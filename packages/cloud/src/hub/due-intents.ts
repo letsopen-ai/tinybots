@@ -5,7 +5,13 @@ import type { SqlDatabase } from "./schema";
  * never holds text. The kind is generic; only the kinds listed here run, so a
  * row this version does not know can not set the alarm.
  */
-export const DUE_INTENT_KINDS = ["work.question", "work.no_run", "memory.dream"] as const;
+export const DUE_INTENT_KINDS = [
+  "work.question",
+  "work.approval",
+  "work.secret",
+  "work.no_run",
+  "memory.dream",
+] as const;
 export type DueIntentKind = (typeof DUE_INTENT_KINDS)[number];
 
 /** Waits after the first, second and third failed try. After the fourth, park. */

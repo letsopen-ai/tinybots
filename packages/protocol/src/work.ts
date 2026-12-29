@@ -23,8 +23,8 @@ export type WorkState = (typeof WORK_STATES)[number];
 export const WORK_NEEDS = ["approval", "secret", "question"] as const;
 export type WorkNeeds = (typeof WORK_NEEDS)[number];
 
-/** Why a Work stopped moving: nobody answered its question, or its run is gone. */
-export const WORK_STALL_REASONS = ["question", "no_run"] as const;
+/** Why a Work stopped moving: it waits for the owner, or its run is gone. */
+export const WORK_STALL_REASONS = ["question", "approval", "secret", "no_run"] as const;
 export type WorkStallReason = (typeof WORK_STALL_REASONS)[number];
 
 export const WORK_EXECUTORS = [
@@ -121,6 +121,8 @@ export interface ApiWorkV2 {
   resultSummary: string | null;
   resultMessageId: string | null;
   toolRounds: number;
+  /** The last multiple of 500 tool rounds it reached since the owner last wrote. Only a note: nothing stops. */
+  roundsWithoutOwner?: number;
   chainDepth: number;
   reportedAt: number | null;
   createdAt: number;

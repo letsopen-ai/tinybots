@@ -4,8 +4,8 @@ import { useAppStore } from "@/lib/AppContext";
 import { useOffline } from "./parts";
 
 /**
- * What the owner can do about a stuck Work. A question has no Resume: only an
- * answer moves it on.
+ * What the owner can do about a stuck Work. Only a lost run has Resume: a Work
+ * that waits for the owner goes on with their answer, approval or secret.
  */
 export function StalledWorkActions({
   work,
@@ -22,6 +22,7 @@ export function StalledWorkActions({
   const stalled = work.stalled;
   if (!stalled) return null;
   const question = stalled.reason === "question";
+  const resumable = stalled.reason === "no_run";
 
   async function act(done: string, call: () => Promise<ApiWorkControlResult>): Promise<void> {
     if (busy || offline) return;
@@ -36,7 +37,7 @@ export function StalledWorkActions({
   return (
     <>
       <div className="wkCardActions">
-        {question ? null : (
+        {resumable ? (
           <button
             type="button"
             className="pill primary small"
@@ -48,10 +49,10 @@ export function StalledWorkActions({
           >
             Resume
           </button>
-        )}
+        ) : null}
         <button
           type="button"
-          className={question ? "pill primary small" : "pill small"}
+          className={resumable ? "pill small" : "pill primary small"}
           aria-label={`${question ? "Answer" : "Open"} ${work.title}`}
           onClick={() =>
             store.openWorkThread(work.botId, work.id, question ? { focusGuidance: true } : undefined)

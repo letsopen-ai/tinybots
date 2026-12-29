@@ -37,7 +37,7 @@ interface BotRpc {
   releaseHeldTool(runId: string): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -713,7 +713,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     expect(doneWork.resultSummary).toContain("Report published after approval.");
   });
 
-  it("removes old $2 / 250k / 20-turn caps on scheduled Works while enforcing runaway-loop guard and explicit manual bot limits", async () => {
+  it("removes old $2 / 250k / 20-turn caps on scheduled Works while only noting long runs and enforcing explicit manual bot limits", async () => {
     // 1. Scheduled Work runs past old $2 / 250k / 20-turn defaults cleanly.
     const s = await setupBot("sched-caps", { workEnabled: true, routineCaps: true });
     await s.hub.saveUsageSettings({
@@ -756,13 +756,13 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     expect(bigWork.state).toBe("done");
     expect(bigWork.toolRounds).toBe(22);
 
-    // 2. Runaway-loop safety guard (default 100 rounds; lowered via test hook for fast verification) still stops scheduled Works!
-    await s.stub.setWorkLimitsForTests({ maxToolRounds: 3 });
-    const loopRoutine = await s.hub.createRoutine({
-      id: nextId("rt_loop_guard"),
+    // 2. A long scheduled Work is only noted, never stopped.
+    await s.stub.setWorkLimitsForTests({ roundsNoteEvery: 3 });
+    const longRoutine = await s.hub.createRoutine({
+      id: nextId("rt_round_note"),
       botId: s.botId,
-      name: "Runaway check",
-      prompt: "Loop forever.",
+      name: "Long check",
+      prompt: "Take many steps.",
       schedule: { kind: "daily", time: "03:00" },
       timezone: "UTC",
     });
@@ -771,19 +771,20 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
         kind: "toolCall",
         name: "current_time",
         args: {},
-        id: `call_loop_${i}`,
+        id: `call_note_${i}`,
       })),
-      { kind: "text", text: "Should never reach here." },
+      { kind: "text", text: "All steps done." },
     ]);
-    const startedLoop = await s.hub.runRoutineNow(loopRoutine.id);
-    expect(startedLoop.started).toBe(true);
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, startedLoop.workId!);
-      return w?.state === "failed";
+    const startedLong = await s.hub.runRoutineNow(longRoutine.id);
+    expect(startedLong.started).toBe(true);
+    await waitUntil(
+      async () => (await s.stub.getWork(s.botId, startedLong.workId!))?.state === "done",
+    );
+    expect(await s.stub.getWork(s.botId, startedLong.workId!)).toMatchObject({
+      toolRounds: 6,
+      roundsWithoutOwner: 6,
+      resultSummary: "All steps done.",
     });
-    const loopWork = (await s.stub.getWork(s.botId, startedLoop.workId!))!;
-    expect(loopWork.state).toBe("failed");
-    expect(loopWork.resultSummary).toContain("runaway-loop safety limit (3 tool rounds)");
 
     // 3. Explicit manual bot limit (runTokenLimit) STILL applies to scheduled Works!
     const manualBot = await setupBot("sched-manual-limit", {

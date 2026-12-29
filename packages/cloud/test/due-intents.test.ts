@@ -360,7 +360,7 @@ describe("stuck Work", () => {
       await hub.alarm();
     });
 
-  it("W1 marks a question that nobody answered for 24 hours", async () => {
+  it("W1 marks a question that nobody answered for an hour", async () => {
     const s = await setup("question");
     await s.start(ask("q1"));
     await until(async () => (await hubRows()).length === 1);
@@ -370,7 +370,7 @@ describe("stuck Work", () => {
       kind: "work.question",
       bot_id: s.botId,
       subject_id: (await s.work()).id,
-      due_at: (watch!.since as number) + DAY,
+      due_at: (watch!.since as number) + 60 * 60_000,
     });
     expect(JSON.stringify(row)).not.toMatch(/secret city|trip/i);
     await inHub("hub", async (_hub, state) => {
@@ -512,7 +512,7 @@ describe("stuck Work", () => {
     });
   });
 
-  it("W9 watches only an open question, or a running Work without a live run", async () => {
+  it("W9 watches a Work that waits for the owner, or a running Work without a live run", async () => {
     const s = await setup("table");
     await s.sql((sql) => {
       const add = (state: string, needs: string | null, run: string | null) => {
@@ -548,7 +548,9 @@ describe("stuck Work", () => {
       const seen = () =>
         sql.exec<Row>("SELECT work_id, reason, since FROM bot_work_watch ORDER BY work_id").toArray();
       const expected = [
+        { work_id: "needs_you/approval/", reason: "approval", since: 5 },
         { work_id: "needs_you/question/", reason: "question", since: 5 },
+        { work_id: "needs_you/secret/", reason: "secret", since: 5 },
         { work_id: "running//", reason: "no_run", since: 5 },
         { work_id: "running//done", reason: "no_run", since: 5 },
         { work_id: "running//failed", reason: "no_run", since: 5 },
@@ -560,7 +562,7 @@ describe("stuck Work", () => {
       // From one reason straight to the other starts again.
       sql.exec("UPDATE bot_work SET state = 'running', needs = NULL WHERE id = 'needs_you/question/'");
       refreshWorkWatch(sql, 9, "needs_you/question/");
-      expect(seen()[0]).toEqual({ work_id: "needs_you/question/", reason: "no_run", since: 9 });
+      expect(seen()[1]).toEqual({ work_id: "needs_you/question/", reason: "no_run", since: 9 });
       sql.exec("DELETE FROM bot_work");
       sql.exec("DELETE FROM bot_runs");
       refreshWorkWatch(sql, 9, null);

@@ -178,7 +178,7 @@ describe("handoff text", () => {
     const text = buildHandoffText(
       packet({
         brief,
-        ownerGuidance: ["old owner note", `N${"n".repeat(15_000)}M`],
+        ownerGuidance: ["old owner note", `N${"n".repeat(50_000)}M`],
         attempts: [
           attempt({ agentId: "claude", finalAnswer: "older answer" }),
           attempt({ task: "t".repeat(MAX_JOB_TASK_CHARS), finalAnswer: `A${"a".repeat(5_998)}Z` }),

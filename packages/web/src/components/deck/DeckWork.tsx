@@ -19,6 +19,7 @@ import {
   executorLabel,
   workDurationLabel,
   workNeedsInbox,
+  workRoundsText,
   workStallText,
   workStateLabel,
 } from "./work-format";
@@ -86,7 +87,9 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
         action === "pause"
           ? `Paused ${item.title}`
           : action === "resume"
-            ? `Resumed ${item.title}`
+            ? result.work?.state === "queued"
+              ? `${item.title} goes on when a place is free`
+              : `Resumed ${item.title}`
             : `Stopping ${item.title}`,
       );
       if (action === "stop") focusNext("heading");
@@ -152,11 +155,7 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
             {item.switchedFrom ? (
               <span className="wkSwitchNote">Switched from {executorLabel(item.switchedFrom)}</span>
             ) : null}
-            {item.toolRounds > 0 ? (
-              <span>
-                {item.toolRounds} {item.toolRounds === 1 ? "round" : "rounds"}
-              </span>
-            ) : null}
+            {workRoundsText(item) ? <span>{workRoundsText(item)}</span> : null}
             {duration ? <span className="dkNum">{duration}</span> : null}
           </small>
         </button>

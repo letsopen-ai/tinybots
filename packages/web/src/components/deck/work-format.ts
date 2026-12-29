@@ -30,9 +30,27 @@ export function workStallText(
   now: number,
 ): { label: string; detail: string } {
   const when = agoLabel(stalled.since, now);
-  return stalled.reason === "question"
-    ? { label: "Needs answer", detail: `Waiting for your answer · ${when}` }
-    : { label: "Stalled", detail: `Stopped before it finished · ${when}` };
+  switch (stalled.reason) {
+    case "question":
+      return { label: "Needs answer", detail: `Waiting for your answer · ${when}` };
+    case "approval":
+      return { label: "Needs approval", detail: `Waiting for your approval · ${when}` };
+    case "secret":
+      return { label: "Needs secret", detail: `Waiting for a secret · ${when}` };
+    default:
+      return { label: "Stalled", detail: `Stopped before it finished · ${when}` };
+  }
+}
+
+/** Tool rounds of a Work, and how long it has gone on without the owner. */
+export function workRoundsText(
+  work: Pick<ApiWorkV2, "toolRounds" | "roundsWithoutOwner">,
+): string | null {
+  if (work.roundsWithoutOwner) {
+    return `${work.roundsWithoutOwner}+ rounds since you last wrote`;
+  }
+  if (work.toolRounds <= 0) return null;
+  return `${work.toolRounds} ${work.toolRounds === 1 ? "round" : "rounds"}`;
 }
 
 export function workNeedsInbox(work: Pick<ApiWorkV2, "state" | "needs">): boolean {

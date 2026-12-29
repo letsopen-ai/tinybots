@@ -342,7 +342,7 @@ interface BotRpc {
   listWorks(botId: string): Promise<ApiWorkV2[]>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
   }): Promise<void>;
 }
 

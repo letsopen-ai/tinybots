@@ -111,7 +111,7 @@ interface BotRpc {
   scriptTurns(turns: readonly unknown[]): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
     mainChatMaxExternalRounds?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): Promise<void>;

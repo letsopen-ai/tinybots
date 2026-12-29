@@ -96,7 +96,7 @@ interface BotRpc {
   releaseHeldTool(runId: string): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;

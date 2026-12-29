@@ -21,7 +21,6 @@ import {
   selectWorkExecutor,
   type LocalAgentCandidate,
 } from "../src/work/executor";
-import { DEFAULT_WORK_MAX_TOOL_ROUNDS } from "../src/work/store";
 import { setConnectorFetchForTests } from "../src/connectors/client";
 import { hubStub, realAccessProof } from "./helpers";
 import { envWithHost } from "./approval-helpers";
@@ -34,7 +33,7 @@ interface BotRpc {
   releaseHeldTool(runId: string): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -61,6 +60,7 @@ interface BotRpc {
     action: "pause" | "resume" | "stop",
   ): Promise<{ ok: boolean; work?: ApiWorkV2; error?: string }>;
   deleteWork(botId: string, workId: string): Promise<boolean>;
+  sendToWork(botId: string, workId: string, text: string): Promise<{ ok: boolean }>;
   deleteSession(botId: string, sessionId: string): Promise<void>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
   applySecretResolution(botId: string, requestId: string): Promise<void>;
@@ -515,7 +515,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]!.state === "stopped");
   });
 
-  it("enforces max 2 active Works, max 6 total runs with >=1 reserved for chat, and frees slot on pause", async () => {
+  it("enforces the active Work limit, max 6 total runs with >=1 reserved for chat, and frees slot on pause", async () => {
     const s = await setupBot("caps");
     const chat2 = await s.hub.createSession({ id: "sess_caps_2", botId: s.botId, title: "Chat 2" });
     const chat3 = await s.hub.createSession({ id: "sess_caps_3", botId: s.botId, title: "Chat 3" });
@@ -526,6 +526,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     await s.stub.ensureSession(s.botId, chat4.id, chat4.title);
     await s.stub.ensureSession(s.botId, chat5.id, chat5.title);
 
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 2 });
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
       {
@@ -547,6 +548,8 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c4" },
       // Work 3 calls held current_time once Work 1 pauses.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w3" },
+      // The paused Work goes on once it has a place again.
+      { kind: "text", text: "Went on after the pause." },
     ]);
 
     const kickoff = await sendChat(s, "Launch 3 works");
@@ -606,10 +609,27 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       );
     });
 
-    // Resuming paused Work 1 while 2 other Works are running is cleanly refused.
-    const resumeBlocked = await s.stub.controlWork(s.botId, work1.id, "resume");
-    expect(resumeBlocked.ok).toBe(false);
-    expect(resumeBlocked.error).toMatch(/already active/i);
+    // Resuming paused Work 1 while 2 other Works are running puts it in the queue...
+    const resumed = await s.stub.controlWork(s.botId, work1.id, "resume");
+    expect(resumed.ok).toBe(true);
+    expect(resumed.work?.state).toBe("queued");
+    const one = async () => (await s.stub.getWork(s.botId, work1.id))!;
+    const runId = (await one()).currentRunId;
+    expect(runId).not.toBeNull();
+    // ...from where it can still be paused again...
+    expect((await s.stub.controlWork(s.botId, work1.id, "pause")).work?.state).toBe("paused");
+    expect((await s.stub.controlWork(s.botId, work1.id, "resume")).work?.state).toBe("queued");
+    // ...and the same run goes on as soon as a place is free.
+    const other = (await s.stub.listWorks(s.botId)).find((w) => w.state === "running")!;
+    await s.stub.controlWork(s.botId, other.id, "stop");
+    await waitUntil(async () => (await one()).state === "done");
+    expect((await one()).resultSummary).toBe("Went on after the pause.");
+    const runs = await runInDurableObject(s.stub as never, (_instance, state) =>
+      state.storage.sql
+        .exec<{ id: string }>("SELECT id FROM bot_runs WHERE work_id = ?", work1.id)
+        .toArray(),
+    );
+    expect(runs).toEqual([{ id: runId }]);
 
     // Stop everything cleanly.
     await s.stub.stop(s.botId, s.sessionId);
@@ -617,8 +637,44 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       await s.stub.controlWork(s.botId, w.id, "stop");
     }
     await waitUntil(async () =>
-      (await s.stub.listWorks(s.botId)).every((w) => w.state === "stopped"),
+      (await s.stub.listWorks(s.botId)).every((w) => w.state === "stopped" || w.id === work1.id),
     );
+  });
+
+  it("starts any number of Works from one message, runs four at once and queues the rest", async () => {
+    const s = await setupBot("four-works");
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCalls",
+        calls: Array.from({ length: 6 }, (_, i) => ({
+          name: "start_work",
+          args: { title: `Job ${i}`, brief: `Task ${i}`, when_done: "card" },
+          id: `four_${i}`,
+        })),
+      },
+      { kind: "text", text: "Started six." },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        kind: "toolCall",
+        name: "current_time",
+        args: {},
+        id: `four_hold_${i}`,
+      })),
+    ]);
+    await sendChat(s, "Do these six jobs");
+    const count = async (state: string) =>
+      (await s.stub.listWorks(s.botId)).filter((w) => w.state === state).length;
+    await waitUntil(async () => (await count("running")) === 4 && (await count("queued")) === 2);
+    // Chat still has a place of its own.
+    expect((await sendChat(s, "Still there?")).accepted).toBe(true);
+    // The queued ones first, so that none of them takes a freed place.
+    for (const state of ["queued", "running"]) {
+      for (const w of await s.stub.listWorks(s.botId)) {
+        if (w.state === state) await s.stub.controlWork(s.botId, w.id, "stop");
+      }
+    }
+    await s.stub.stop(s.botId, s.sessionId);
+    await waitUntil(async () => (await count("stopped")) === 6);
   });
 
   it("always reserves at least 1 slot for normal chat when total run cap is tight", async () => {
@@ -693,9 +749,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     expect(work.resultSummary).toContain("Finished all steps.");
   });
 
-  it("has no $5/1M spending cap on Works, enforces runaway-loop round guard, and respects explicit bot limits", async () => {
-    expect(DEFAULT_WORK_MAX_TOOL_ROUNDS).toBe(100);
-
+  it("has no $5/1M spending cap on Works, never stops one for its rounds, and respects explicit bot limits", async () => {
     // 1. No spending cap: 2,000,000 tokens and $12.50 succeeds when bot has no explicit limit.
     const sNoCap = await setupBot("no-spend-cap");
     await sNoCap.stub.scriptTurns([
@@ -726,39 +780,41 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       "Finished big analysis",
     );
 
-    // 2. Runaway-loop round guard triggers at configured round limit (default 100, tested at 2).
-    const sLoop = await setupBot("loop-guard");
-    await sLoop.stub.setWorkLimitsForTests({ maxToolRounds: 2 });
+    // 2. Rounds are only noted, at each step of the counter, and nothing stops.
+    const sLoop = await setupBot("round-note");
+    await sLoop.stub.setWorkLimitsForTests({ roundsNoteEvery: 2 });
+    const rounds = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: "toolCall",
+        name: "current_time",
+        args: {},
+        id: `${prefix}_${i}`,
+      }));
     await sLoop.stub.scriptTurns([
       {
         kind: "toolCall",
         name: "start_work",
-        args: { title: "Runaway loop", brief: "Keep looping", when_done: "continue" },
+        args: { title: "Long job", brief: "Many steps", when_done: "card" },
         id: "call_loop",
       },
       { kind: "text", text: "Started." },
-      // Work thread tries 3 tool rounds (> limit 2).
-      { kind: "toolCall", name: "current_time", args: {}, id: "loop_t1" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "loop_t2" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "loop_t3" },
-      { kind: "text", text: "Should not reach here." },
+      ...rounds("note_a", 5),
+      { kind: "text", text: "All five steps done." },
     ]);
-    await sendChat(sLoop, "Start looping work");
-    await waitUntil(async () => {
-      const works = await sLoop.stub.listWorks(sLoop.botId);
-      return works.length === 1 && works[0]!.state === "failed";
+    await sendChat(sLoop, "Start a long job");
+    const loopWork = async () => (await sLoop.stub.listWorks(sLoop.botId))[0]!;
+    await waitUntil(async () => (await loopWork())?.state === "done");
+    expect(await loopWork()).toMatchObject({
+      toolRounds: 5,
+      roundsWithoutOwner: 4,
+      resultSummary: "All five steps done.",
     });
-    const failedWork = (await sLoop.stub.listWorks(sLoop.botId))[0]!;
-    expect(failedWork.resultSummary).toMatch(/runaway-loop safety limit \(2 tool rounds\)/i);
-    expect(failedWork.reportedAt).not.toBeNull();
-
-    // Failed Work must NEVER auto-retry or wake origin chat!
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const loopHistory = await sLoop.stub.getHistory(
-      sLoop.botId,
-      await sLoop.hub.getSession(sLoop.sessionId),
-    );
-    expect(loopHistory.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+    // The count starts again when the owner writes, and the total goes on.
+    await sLoop.stub.scriptTurns([...rounds("note_b", 1), { kind: "text", text: "One more done." }]);
+    await sLoop.stub.sendToWork(sLoop.botId, (await loopWork()).id, "One more, please");
+    await waitUntil(async () => (await loopWork()).resultSummary === "One more done.");
+    expect((await loopWork()).toolRounds).toBe(6);
+    expect((await loopWork()).roundsWithoutOwner).toBeUndefined();
 
     // 3. Explicit manual bot limit IS respected on Work runs.
     const sManual = await setupBot("manual-limit", { runTokenLimit: 500 });
@@ -1056,7 +1112,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     expect(await s.hub.listMemories({ scope: "bot", botId: s.botId })).toHaveLength(0);
   });
 
-  it("batches multiple completions into one wake, queues behind owner messages, and caps chain_depth at 3", async () => {
+  it("batches multiple completions into one wake, queues behind owner messages, and shows the result after ten follow-ups", async () => {
     // 1. Batching two completions while main chat is busy into ONE wake turn.
     const sBatch = await setupBot("batch-wake");
     await sBatch.stub.setHoldTool(null, true);
@@ -1116,45 +1172,28 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       "Batched wake handled both A and B.",
     ]);
 
-    // 2. Chain depth guardrail: stops auto-waking after chain_depth === 3.
+    // 2. After ten follow-ups in a row the chat shows the result, and nothing starts by itself.
     const sChain = await setupBot("chain-depth");
     await sChain.stub.scriptTurns([
-      // Depth 0 (owner turn) -> starts W1 (chain_depth=0)
-      { kind: "toolCall", name: "start_work", args: { title: "W1", brief: "Step 1" }, id: "ch_1" },
-      { kind: "text", text: "Ack 0" },
-      { kind: "text", text: "W1 done" },
-      // Wake 1 (chain_depth=1) -> starts W2 (chain_depth=1)
-      { kind: "toolCall", name: "start_work", args: { title: "W2", brief: "Step 2" }, id: "ch_2" },
-      { kind: "text", text: "Ack 1" },
-      { kind: "text", text: "W2 done" },
-      // Wake 2 (chain_depth=2) -> starts W3 (chain_depth=2)
-      { kind: "toolCall", name: "start_work", args: { title: "W3", brief: "Step 3" }, id: "ch_3" },
-      { kind: "text", text: "Ack 2" },
-      { kind: "text", text: "W3 done" },
-      // Wake 3 (chain_depth=3) -> starts W4 (chain_depth=3)
-      { kind: "toolCall", name: "start_work", args: { title: "W4", brief: "Step 4" }, id: "ch_4" },
-      { kind: "text", text: "Ack 3" },
-      { kind: "text", text: "W4 done" },
-      // MUST NOT trigger Wake 4!
-      { kind: "text", text: "Illegal wake 4!" },
+      ...Array.from({ length: 11 }, (_, i) => [
+        { kind: "toolCall", name: "start_work", args: { title: `W${i}`, brief: `Step ${i}` }, id: `ch_${i}` },
+        { kind: "text", text: `Ack ${i}` },
+        { kind: "text", text: `W${i} done` },
+      ]).flat(),
+      { kind: "text", text: "Illegal wake!" },
     ]);
-
     await sendChat(sChain, "Start chain");
-    await waitUntil(async () => {
-      const works = await sChain.stub.listWorks(sChain.botId);
-      return works.length === 4 && works.every((w) => w.state === "done");
-    });
+    const chainReplies = async () =>
+      (await sChain.stub.getHistory(sChain.botId, await sChain.hub.getSession(sChain.sessionId))).messages
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.text);
+    await waitUntil(async () => (await chainReplies()).length === 12, 15_000);
     await new Promise((resolve) => setTimeout(resolve, 120));
-
-    const chainHistory = await sChain.stub.getHistory(
-      sChain.botId,
-      await sChain.hub.getSession(sChain.sessionId),
-    );
-    const chainReplies = chainHistory.messages
-      .filter((m) => m.role === "assistant")
-      .map((m) => m.text);
-    expect(chainReplies).toEqual(["Ack 0", "Ack 1", "Ack 2", "Ack 3"]);
-    expect(chainReplies).not.toContain("Illegal wake 4!");
+    const replies = await chainReplies();
+    expect(replies.slice(0, 11)).toEqual(Array.from({ length: 11 }, (_, i) => `Ack ${i}`));
+    expect(replies.slice(11)).toEqual([
+      "Background Work finished: W10\n\nW10 done\n\nI stopped following up on my own after 10 follow-ups in a row. Send a message if I should go on.",
+    ]);
   });
 
   it("per-session #sendLock allows main chat send concurrently with another session interrupt", async () => {

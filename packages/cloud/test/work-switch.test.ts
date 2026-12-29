@@ -39,7 +39,7 @@ async function until(check: () => Promise<boolean>): Promise<void> {
 
 const NOTE = "The owner switched this Work from codex to claude on";
 const ALL = ["agent_codex", "agent_claude", "agent_opencode"];
-const PROBLEM = "Pause or stop this Work first.";
+const PROBLEM = "This Work can't change its agent now.";
 
 async function setup(name: string) {
   const hub = hubStub("hub");
@@ -238,9 +238,30 @@ describe("switching the agent of a Work", () => {
     expect(prompts.at(-1)).toContain(NOTE);
   });
 
-  it("A3 changes nothing unless the Work is paused or stopped", async () => {
+  it("A2b stops a running agent first, then the new one goes on", async () => {
+    const s = await setup("running");
+    await s.bot.setHoldTool(null, true);
+    await s.start([{ kind: "toolCall", id: "t1", name: "current_time", args: { timezone: "UTC" } }]);
+    await until(async () => (await s.bot.getDebugState(s.botId)).parkedTools.length === 1);
+    const old = (await s.work()).currentRunId!;
+    await s.made("running");
+
+    await s.bot.setHoldTool(null, false);
+    await s.bot.scriptTurns([{ kind: "text", text: "Planned by the other one." }]);
+    expect((await s.change("claude")).status).toBe(200);
+    await until(async () => (await s.work()).state === "done");
+    const runs = await s.sql((q) =>
+      q.exec<Row>("SELECT id, status FROM bot_runs WHERE work_id IS NOT NULL ORDER BY started_at, rowid").toArray(),
+    );
+    expect(runs).toHaveLength(2);
+    expect(runs[0]).toMatchObject({ id: old, status: "stopped" });
+    expect(await s.work()).toMatchObject({ executor: "claude", switchedFrom: "codex" });
+    expect((await s.prompts()).at(-1)).toContain(NOTE);
+  });
+
+  it("A3 changes nothing on a Work that waits for the owner or has finished", async () => {
     const s = await stopped("state");
-    for (const state of ["queued", "running", "needs_you", "done", "failed"]) {
+    for (const state of ["needs_you", "done", "failed"]) {
       await s.sql((q) => q.exec("UPDATE bot_work SET state = ?, current_run_id = 'run_x'", state));
       const before = await s.row();
       const res = await s.change("claude");
@@ -259,10 +280,10 @@ describe("switching the agent of a Work", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     const change = s.bot.switchWorkAgent(s.botId, s.id, "claude");
     await new Promise((resolve) => setTimeout(resolve, 50));
-    await s.sql((q) => q.exec("UPDATE bot_work SET state = 'running'"));
+    await s.sql((q) => q.exec("UPDATE bot_work SET state = 'done'"));
     await quiet;
     expect(await change).toEqual({ ok: false, error: PROBLEM });
-    expect(await s.row()).toMatchObject({ state: "running", executor: "codex" });
+    expect(await s.row()).toMatchObject({ state: "done", executor: "codex" });
   });
 
   it("A5 refuses bad requests and other bots' Work", async () => {
