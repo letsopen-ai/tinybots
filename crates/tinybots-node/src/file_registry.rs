@@ -272,11 +272,12 @@ impl FileRegistry {
         guard.files.get(file_id).cloned()
     }
 
-    /// Marks `file_id` revoked, persists atomically before committing in memory,
-    /// and notifies revoke listeners so active transfers stop immediately.
-    /// Returns `Ok(true)` if the entry existed, `Ok(false)` if unknown.
+    /// Marks `file_id` revoked in memory immediately (fail closed), notifies
+    /// revoke listeners so active transfers stop right away, and persists to
+    /// disk. Returns any disk persistence error without rolling back the
+    /// revocation. Returns `Ok(true)` if the entry existed, `Ok(false)` if unknown.
     pub fn revoke(&self, file_id: &str) -> io::Result<bool> {
-        {
+        let save_result = {
             let mut guard = self
                 .state
                 .lock()
@@ -284,33 +285,30 @@ impl FileRegistry {
             let Some(entry) = guard.files.get_mut(file_id) else {
                 return Ok(false);
             };
-            let prev = entry.revoked;
             entry.revoked = true;
-            if let Err(err) = self.save_locked(&guard) {
-                if let Some(entry) = guard.files.get_mut(file_id) {
-                    entry.revoked = prev;
-                }
-                return Err(err);
-            }
-        }
+            self.save_locked(&guard)
+        };
         self.notify_revoke(file_id);
+        save_result?;
         Ok(true)
     }
 
-    /// Removes all entries (e.g. on unpair or revocation), persists atomically
-    /// before clearing memory, and notifies clear listeners.
+    /// Removes all entries in memory immediately (fail closed), notifies clear
+    /// listeners so active transfers stop right away, and persists the empty
+    /// registry to disk. Returns any disk persistence error without restoring
+    /// cleared entries.
     pub fn clear(&self) -> io::Result<()> {
-        {
+        let save_result = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let empty = PersistedRegistry::default();
-            self.save_locked(&empty)?;
             *guard = empty;
-        }
+            self.save_locked(&guard)
+        };
         self.notify_clear();
-        Ok(())
+        save_result
     }
 
     pub fn list(&self) -> Vec<SharedFileRecord> {
@@ -639,7 +637,7 @@ mod tests {
         // Normal clear() removes entries and persists empty file.
         let ok_path = dir.path().join("shared_files.json");
         let ok_reg = FileRegistry::load(&ok_path);
-        ok_reg
+        let registered = ok_reg
             .register(
                 dir.path().join("b.mp3"),
                 "b.mp3".to_string(),
@@ -653,6 +651,30 @@ mod tests {
         assert!(ok_reg.list().is_empty());
         let reloaded = FileRegistry::load(&ok_path);
         assert!(reloaded.list().is_empty());
+
+        // R6: revoke/clear fail closed in memory and notify listeners even on disk error.
+        let fail_path = dir.path().join("revoke_fail");
+        let fail_reg = FileRegistry::load(&fail_path);
+        let m = fail_reg
+            .register(
+                dir.path().join("c.mp3"),
+                "c.mp3".to_string(),
+                "audio/mpeg".to_string(),
+                30,
+                300,
+            )
+            .expect("register before breaking path");
+        fs::remove_file(&fail_path).expect("remove file");
+        fs::create_dir_all(fail_path.join("block")).expect("replace with non-empty dir");
+        let notified_revoke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notified_clone = std::sync::Arc::clone(&notified_revoke);
+        let cb: std::sync::Arc<dyn Fn(&str) + Send + Sync> =
+            std::sync::Arc::new(move |_| notified_clone.store(true, std::sync::atomic::Ordering::SeqCst));
+        fail_reg.add_revoke_listener(std::sync::Arc::downgrade(&cb));
+        assert!(fail_reg.revoke(&m.file_id).is_err(), "disk error surfaces");
+        assert!(fail_reg.get(&m.file_id).expect("still present").revoked, "fails closed in memory");
+        assert!(notified_revoke.load(std::sync::atomic::Ordering::SeqCst), "listener still notified");
+        let _ = registered;
     }
 
     #[test]

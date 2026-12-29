@@ -22,6 +22,8 @@ use tinybots_node::file_relay::{
 };
 use tinybots_node::identity::{FileKeyStore, NodeIdentity};
 use tinybots_node::notify::{ActivityNotifier, NoopNotifier};
+use tinybots_node::permissions::folders::authorize_file_path;
+use tinybots_node::permissions::settings::Settings;
 use tinybots_node::permissions::{EngineOptions, PermissionEngine};
 use tinybots_node::policy::{Decision, LocalPolicy};
 use tinybots_node::proxy::ProxyMode;
@@ -891,8 +893,22 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
         .expect("slow pause upload started timeout")
         .expect("slow pause upload started");
     handle.set_paused(true);
-    let pause_status = recv_ws(&mut ws).await;
-    assert!(matches!(pause_status, Frame::Status { paused: true, .. }));
+    // R7: Pausing mid-stream emits both Status { paused: true } and FileError { forbidden }.
+    let mut saw_paused_status = false;
+    let mut saw_pause_file_error = false;
+    for _ in 0..2 {
+        match recv_ws(&mut ws).await {
+            Frame::Status { paused: true, .. } => saw_paused_status = true,
+            Frame::FileError {
+                ref req_id,
+                code: FileErrorCode::Forbidden,
+                ..
+            } if req_id == "req_slow_pause" => saw_pause_file_error = true,
+            other => panic!("expected paused status or pause file_error, got {other:?}"),
+        }
+    }
+    assert!(saw_paused_status, "expected Status {{ paused: true }}");
+    assert!(saw_pause_file_error, "R7: expected file_error(forbidden) for cancelled upload");
     tokio::time::timeout(Duration::from_secs(5), slow_release.notified())
         .await
         .expect("pause must abort active upload promptly");
@@ -920,11 +936,12 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
     handle.shutdown().await;
     server_task.abort();
 
-    // H1 & L2: Verify ENTIRE audit.jsonl line for file_relay NEVER leaks local path or token.
+    // H1 & L2 & R3: Verify audit.jsonl NEVER leaks path/token and records bytes_sent > 0 on cancel.
     let audit_text = fs::read_to_string(&audit_path).expect("read audit.jsonl");
     assert!(audit_text.contains("\"tool\":\"file_relay\""));
     assert!(audit_text.contains(&meta.file_id));
     assert!(!audit_text.contains("secret_tok_full"));
+    let mut saw_nonzero_cancelled_bytes = false;
     for line in audit_text.lines() {
         let rec: Value = serde_json::from_str(line).expect("audit json");
         if rec.get("tool") == Some(&Value::String("file_relay".to_string())) {
@@ -934,12 +951,24 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                     && !line.contains(&temp_file.to_string_lossy().to_string()),
                 "H1: entire file_relay audit line must never leak local path: {line}"
             );
+            if rec.get("call_id") == Some(&Value::String("req_slow".to_string())) {
+                let summary: Value =
+                    serde_json::from_str(rec["argument_summary"].as_str().unwrap_or("{}"))
+                        .expect("summary json");
+                if summary["bytes_sent"].as_u64().unwrap_or(0) > 0 {
+                    saw_nonzero_cancelled_bytes = true;
+                }
+            }
         }
     }
+    assert!(
+        saw_nonzero_cancelled_bytes,
+        "R3: cancelled mid-stream upload must record bytes_sent > 0 in audit"
+    );
 }
 
 #[tokio::test]
-async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
+async fn relay_connection_refused_socks_revoke_cancel_and_symlink_swap() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config_dir = temp.path().join("config");
     let home_dir = temp.path().join("home");
@@ -950,12 +979,22 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
 
     let file_path = home_dir.join("sample.bin");
     fs::write(&file_path, vec![0x42u8; 4096]).unwrap();
-    let canonical_file_path = fs::canonicalize(&file_path).expect("canonical");
+    // R2: Use authorize_file_path so Windows paths never carry verbatim `\\?\` prefix.
+    let auth_settings = Settings::default();
+    let normalized_file_path = authorize_file_path(
+        &auth_settings,
+        Some(&home_dir),
+        Some(&config_dir),
+        &file_path.to_string_lossy(),
+        true,
+        false,
+    )
+    .expect("authorize sample");
 
     let registry = Arc::new(FileRegistry::in_dir(&config_dir));
     let meta = registry
         .register(
-            canonical_file_path,
+            normalized_file_path,
             "sample.bin".to_string(),
             "application/octet-stream".to_string(),
             4096,
@@ -984,8 +1023,7 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
         dead_origin,
         &ProxyMode::Direct,
     )
-    .expect("cfg")
-    .with_stall_timeout(Duration::from_millis(200));
+    .expect("cfg");
     let transfers = FileRelayTransfers::new(cfg);
     let (tx, mut rx) = mpsc::unbounded_channel();
     transfers.spawn_fetch(
@@ -1014,53 +1052,49 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
     assert!(!audit_text.contains("q=xyz"), "L2: audit must not leak URL query string");
     assert_eq!(transfers.active_count(), 0);
 
-    // M3: No-progress stall timeout when server accepts TCP and never replies.
-    let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let stall_port = stall_listener.local_addr().expect("addr").port();
-    let stall_task = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = stall_listener.accept().await {
-            // Read request headers then hold socket open without responding.
-            let _ = read_http_head(&mut stream).await;
-            tokio::time::sleep(Duration::from_secs(10)).await;
+    // R5: Verify `socks5h://` proxy feature wiring connects to the fake SOCKS listener.
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
+    let socks_port = socks_listener.local_addr().expect("socks addr").port();
+    let (socks_tx, mut socks_rx) = mpsc::unbounded_channel::<u8>();
+    let socks_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = socks_listener.accept().await {
+            let mut greeting = [0u8; 3];
+            if stream.read_exact(&mut greeting).await.is_ok() {
+                let _ = socks_tx.send(greeting[0]);
+            }
         }
     });
-    let stall_origin = HubOrigin::from_hub_or_ws_url(&format!("http://127.0.0.1:{stall_port}"))
+    let socks_origin = HubOrigin::from_hub_or_ws_url("https://hub.example.test")
         .expect("origin");
-    let stall_cfg = FileRelayConfig::try_new(
+    let socks_cfg = FileRelayConfig::try_new(
         Arc::clone(&registry),
         Some(settings_path.clone()),
         Some(home_dir.clone()),
         Arc::clone(&audit),
         "m_test",
-        stall_origin,
-        &ProxyMode::Direct,
+        socks_origin,
+        &ProxyMode::Explicit(format!("socks5h://127.0.0.1:{socks_port}")),
     )
-    .expect("cfg")
-    .with_stall_timeout(Duration::from_millis(150));
-    let stall_transfers = FileRelayTransfers::new(stall_cfg);
-    let (stx, mut srx) = mpsc::unbounded_channel();
-    stall_transfers.spawn_fetch(
+    .expect("socks cfg");
+    let socks_transfers = FileRelayTransfers::new(socks_cfg);
+    let (sotx, mut sorx) = mpsc::unbounded_channel();
+    socks_transfers.spawn_fetch(
         FileFetchRequest {
-            req_id: "req_stall".to_string(),
+            req_id: "req_socks".to_string(),
             file_id: meta.file_id.clone(),
-            upload_url: format!("http://127.0.0.1:{stall_port}/upload/stall"),
-            token: "tok_stall".to_string(),
+            upload_url: "https://hub.example.test/upload/socks".to_string(),
+            token: "tok_socks".to_string(),
             range: None,
         },
-        stx,
+        sotx,
     );
-    let stall_frame = tokio::time::timeout(Duration::from_secs(5), srx.recv())
+    let socks_ver = tokio::time::timeout(Duration::from_secs(5), socks_rx.recv())
         .await
-        .expect("stall timeout")
-        .expect("stall frame");
-    assert!(matches!(
-        stall_frame,
-        Frame::FileError { ref req_id, code: FileErrorCode::IoError, ref message, .. }
-            if req_id == "req_stall" && message == ERR_MSG_UPLOAD_FAILED
-    ));
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(stall_transfers.active_count(), 0);
-    stall_task.abort();
+        .expect("socks listener should receive greeting")
+        .expect("socks version byte");
+    assert_eq!(socks_ver, 0x05, "R5: expected SOCKS5 greeting");
+    let _ = tokio::time::timeout(Duration::from_secs(5), sorx.recv()).await;
+    socks_task.abort();
 
     // L4: Replacing shared path with a symlink to a different allowed file is refused.
     #[cfg(unix)]
@@ -1069,10 +1103,18 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
         fs::write(&other_file, b"different").unwrap();
         let swap_path = home_dir.join("swap.bin");
         fs::write(&swap_path, b"original").unwrap();
-        let canonical_swap_path = fs::canonicalize(&swap_path).expect("canonical swap");
+        let normalized_swap_path = authorize_file_path(
+            &auth_settings,
+            Some(&home_dir),
+            Some(&config_dir),
+            &swap_path.to_string_lossy(),
+            true,
+            false,
+        )
+        .expect("authorize swap");
         let swap_meta = registry
             .register(
-                canonical_swap_path,
+                normalized_swap_path,
                 "swap.bin".to_string(),
                 "application/octet-stream".to_string(),
                 8,
@@ -1111,10 +1153,18 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
         let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
         let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo failed");
-        let canonical_fifo_path = fs::canonicalize(&fifo_path).expect("canonical fifo");
+        let normalized_fifo_path = authorize_file_path(
+            &auth_settings,
+            Some(&home_dir),
+            Some(&config_dir),
+            &fifo_path.to_string_lossy(),
+            true,
+            false,
+        )
+        .expect("authorize fifo");
         let fifo_meta = registry
             .register(
-                canonical_fifo_path,
+                normalized_fifo_path,
                 "pipe.fifo".to_string(),
                 "application/octet-stream".to_string(),
                 0,
@@ -1143,7 +1193,7 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
         ));
     }
 
-    // M5: registry.revoke(file_id) automatically cancels active transfer for that file_id.
+    // M5 + R7: registry.revoke(file_id) cancels active transfer and emits file_error(revoked).
     let revoke_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let revoke_port = revoke_listener.local_addr().expect("addr").port();
     let (rev_started_tx, mut rev_started_rx) = mpsc::unbounded_channel::<()>();
@@ -1184,7 +1234,7 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
     )
     .expect("cfg");
     let rev_transfers = FileRelayTransfers::new(rev_cfg);
-    let (rtx, _rrx) = mpsc::unbounded_channel();
+    let (rtx, mut rrx) = mpsc::unbounded_channel();
     rev_transfers.spawn_fetch(
         FileFetchRequest {
             req_id: "req_rev_live".to_string(),
@@ -1200,6 +1250,15 @@ async fn relay_connection_refused_stall_revoke_cancel_and_symlink_swap() {
         .expect("rev started");
     assert_eq!(rev_transfers.active_count(), 1);
     registry.revoke(&meta.file_id).expect("revoke live");
+    let rev_err = tokio::time::timeout(Duration::from_secs(5), rrx.recv())
+        .await
+        .expect("revoke file_error timeout")
+        .expect("revoke file_error");
+    assert!(matches!(
+        rev_err,
+        Frame::FileError { ref req_id, code: FileErrorCode::Revoked, .. }
+            if req_id == "req_rev_live"
+    ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rev_transfers.active_count(), 0);
     assert!(rev_aborted.load(Ordering::SeqCst));

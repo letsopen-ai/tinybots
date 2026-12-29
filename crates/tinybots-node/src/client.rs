@@ -545,7 +545,7 @@ async fn mind_calls_offline(
                     ctx.metrics.set_paused(paused);
                     if paused {
                         if let Some(relay) = &ctx.file_relay {
-                            relay.cancel_all();
+                            relay.cancel_all_paused();
                         }
                         stop_in_flight_paused(ctx, cache, &nowhere, &mut calls.in_flight);
                     }
@@ -1196,7 +1196,7 @@ async fn run_single_session(
                         ctx.metrics.set_paused(paused);
                         if paused {
                             if let Some(relay) = &ctx.file_relay {
-                                relay.cancel_all();
+                                relay.cancel_all_paused();
                             }
                             stop_in_flight_paused(ctx, cache, &out_tx, &mut calls.in_flight);
                         }
@@ -1205,7 +1205,7 @@ async fn run_single_session(
                             &ctx.config,
                             paused,
                             &snapshot,
-                            hub_takes_file_relay,
+                            hub_takes_file_relay && ctx.file_relay.is_some(),
                         ));
                     }
                 }
@@ -1262,7 +1262,7 @@ async fn run_single_session(
                                         &ctx.config,
                                         ctx.metrics.is_paused(),
                                         &snapshot,
-                                        hub_takes_file_relay,
+                                        hub_takes_file_relay && ctx.file_relay.is_some(),
                                     ));
                                 }
                             }
@@ -1358,7 +1358,7 @@ async fn run_single_session(
                                     origin,
                                     deadline_ms,
                                     mcp,
-                                    hub_takes_file_relay,
+                                    hub_takes_file_relay && ctx.file_relay.is_some(),
                                     &mut oldest_unanswered_ping,
                                     &mut last_ping_sent_at,
                                 );
@@ -1438,36 +1438,34 @@ async fn run_single_session(
                         if let Some(relay) = &ctx.file_relay
                             && relay.active_count() > 0
                         {
-                            let settings = match &ctx.config.settings_path {
-                                Some(path) => {
-                                    let path = path.clone();
-                                    match tokio::task::spawn_blocking(move || load_settings(&path))
-                                        .await
-                                    {
-                                        Ok(state) if state.valid => state.settings,
+                            let relay = Arc::clone(relay);
+                            let settings_path = ctx.config.settings_path.clone();
+                            let home_dir = ctx.config.home_dir.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let settings = match &settings_path {
+                                    Some(path) => match load_settings(path) {
+                                        state if state.valid => state.settings,
                                         _ => Settings::all_off(),
-                                    }
-                                }
-                                None => Settings::all_off(),
-                            };
-                            let config_dir = ctx
-                                .config
-                                .settings_path
-                                .as_deref()
-                                .and_then(|p| p.parent())
-                                .filter(|p| !p.as_os_str().is_empty());
-                            relay.cancel_denied_by_policy(
-                                &settings,
-                                ctx.config.home_dir.as_deref(),
-                                config_dir,
-                            );
+                                    },
+                                    None => Settings::all_off(),
+                                };
+                                let config_dir = settings_path
+                                    .as_deref()
+                                    .and_then(|p| p.parent())
+                                    .filter(|p| !p.as_os_str().is_empty());
+                                relay.cancel_denied_by_policy(
+                                    &settings,
+                                    home_dir.as_deref(),
+                                    config_dir,
+                                );
+                            });
                         }
                         let snapshot = ctx.policy.snapshot();
                         let _ = out_tx.send(build_status_frame(
                             &ctx.config,
                             ctx.metrics.is_paused(),
                             &snapshot,
-                            hub_takes_file_relay,
+                            hub_takes_file_relay && ctx.file_relay.is_some(),
                         ));
                     }
                     Err(_) => policy_watch_open = false,

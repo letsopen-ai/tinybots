@@ -37,8 +37,9 @@ use crate::proxy::{
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Connect timeout for outbound relay POSTs (no total transfer timeout).
 pub const UPLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Idle no-progress timeout between stream chunks / awaiting response headers.
-pub const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// TCP keepalive interval for outbound relay connections (no disk-read stall timer,
+/// since reading naturally pauses when socket buffers fill or viewers pause).
+pub const UPLOAD_TCP_KEEPALIVE: Duration = Duration::from_secs(45);
 
 pub const HEADER_FILE_SIZE: &str = "x-file-size";
 pub const HEADER_FILE_NAME: &str = "x-file-name";
@@ -238,7 +239,6 @@ pub struct FileRelayConfig {
     pub audit: Arc<AuditLog>,
     pub machine_id: String,
     pub allowed_origin: HubOrigin,
-    pub stall_timeout: Duration,
     http: reqwest::Client,
 }
 
@@ -246,10 +246,12 @@ fn build_relay_http_client(
     allowed_origin: &HubOrigin,
     proxy_mode: &ProxyMode,
     connect_timeout: Duration,
+    tcp_keepalive: Duration,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout);
+        .connect_timeout(connect_timeout)
+        .tcp_keepalive(tcp_keepalive);
 
     match proxy_mode {
         ProxyMode::Direct => {
@@ -293,7 +295,12 @@ impl FileRelayConfig {
         allowed_origin: HubOrigin,
         proxy_mode: &ProxyMode,
     ) -> Result<Self, String> {
-        let http = build_relay_http_client(&allowed_origin, proxy_mode, UPLOAD_CONNECT_TIMEOUT)?;
+        let http = build_relay_http_client(
+            &allowed_origin,
+            proxy_mode,
+            UPLOAD_CONNECT_TIMEOUT,
+            UPLOAD_TCP_KEEPALIVE,
+        )?;
         Ok(Self {
             registry,
             settings_path,
@@ -301,22 +308,48 @@ impl FileRelayConfig {
             audit,
             machine_id: machine_id.into(),
             allowed_origin,
-            stall_timeout: UPLOAD_STALL_TIMEOUT,
             http,
         })
     }
-
-    pub fn with_stall_timeout(mut self, timeout: Duration) -> Self {
-        self.stall_timeout = timeout;
-        self
-    }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelReason {
+    HubCancel,
+    Paused,
+    Revoked,
+    PolicyDenied,
+    Shutdown,
+}
+
+type CancelReasonSlot = Arc<StdMutex<Option<CancelReason>>>;
+
+#[derive(Default)]
+struct TransferMeta {
+    mime: Option<String>,
+    total_size: Option<u64>,
+}
+
+type TransferMetaSlot = Arc<StdMutex<TransferMeta>>;
 
 struct ActiveTransfer {
     seq: u64,
     file_id: String,
     path: Option<PathBuf>,
     cancel: CancelToken,
+    reason: CancelReasonSlot,
+}
+
+fn trigger_cancel(cancel: &CancelToken, reason_slot: &CancelReasonSlot, reason: CancelReason) {
+    {
+        let mut guard = reason_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason);
+        }
+    }
+    cancel.cancel();
 }
 
 type ActiveMap = Arc<StdMutex<HashMap<String, ActiveTransfer>>>;
@@ -366,23 +399,23 @@ impl FileRelayTransfers {
         let active: ActiveMap = Arc::new(StdMutex::new(HashMap::new()));
         let active_for_revoke = Arc::clone(&active);
         let revoke_hook: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |file_id: &str| {
-            let tokens: Vec<CancelToken> = {
+            let targets: Vec<(CancelToken, CancelReasonSlot)> = {
                 let guard = active_for_revoke
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard
                     .values()
                     .filter(|entry| entry.file_id == file_id)
-                    .map(|entry| entry.cancel.clone())
+                    .map(|entry| (entry.cancel.clone(), Arc::clone(&entry.reason)))
                     .collect()
             };
-            for token in tokens {
-                token.cancel();
+            for (token, reason) in targets {
+                trigger_cancel(&token, &reason, CancelReason::Revoked);
             }
         });
         let active_for_clear = Arc::clone(&active);
         let clear_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            cancel_all_in(&active_for_clear);
+            cancel_all_in(&active_for_clear, CancelReason::Revoked);
         });
         config
             .registry
@@ -419,6 +452,9 @@ impl FileRelayTransfers {
         let file_id = req.file_id.clone();
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let cancel = CancelToken::new();
+        let reason_slot: CancelReasonSlot = Arc::new(StdMutex::new(None));
+        let bytes_sent_counter = Arc::new(AtomicU64::new(0));
+        let meta_slot: TransferMetaSlot = Arc::new(StdMutex::new(TransferMeta::default()));
 
         {
             let mut guard = self
@@ -432,9 +468,10 @@ impl FileRelayTransfers {
                     file_id,
                     path: None,
                     cancel: cancel.clone(),
+                    reason: Arc::clone(&reason_slot),
                 },
             ) {
-                prev.cancel.cancel();
+                trigger_cancel(&prev.cancel, &prev.reason, CancelReason::HubCancel);
             }
         }
 
@@ -455,17 +492,75 @@ impl FileRelayTransfers {
             let started = Instant::now();
             let cancel_for_select = cancel.clone();
             let outcome = tokio::select! {
-                () = cancel_for_select.cancelled() => TransferOutcome {
-                    kind: TransferKind::Cancelled,
-                    decision: "allow",
-                    status_label: "cancelled".to_string(),
-                    mime: None,
-                    total_size: None,
-                    bytes_sent: 0,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    error: Some("cancelled".to_string()),
-                },
-                res = run_transfer(&config, &req, seq, &active, &cancel, &out_tx, started) => res,
+                () = cancel_for_select.cancelled() => {
+                    let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
+                    let (mime, total_size) = {
+                        let meta = meta_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        (meta.mime.clone(), meta.total_size)
+                    };
+                    let reason = reason_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .unwrap_or(CancelReason::HubCancel);
+                    let (status_label, err_text) = match reason {
+                        CancelReason::Paused => {
+                            send_file_error(
+                                &out_tx,
+                                &req.req_id,
+                                FileErrorCode::Forbidden,
+                                ERR_MSG_PAUSED,
+                                total_size,
+                            );
+                            ("cancelled_paused", "cancelled: paused")
+                        }
+                        CancelReason::Revoked => {
+                            send_file_error(
+                                &out_tx,
+                                &req.req_id,
+                                FileErrorCode::Revoked,
+                                ERR_MSG_REVOKED,
+                                total_size,
+                            );
+                            ("cancelled_revoked", "cancelled: revoked")
+                        }
+                        CancelReason::PolicyDenied => {
+                            send_file_error(
+                                &out_tx,
+                                &req.req_id,
+                                FileErrorCode::Forbidden,
+                                ERR_MSG_FORBIDDEN,
+                                total_size,
+                            );
+                            ("cancelled_policy", "cancelled: policy denied")
+                        }
+                        CancelReason::HubCancel | CancelReason::Shutdown => {
+                            ("cancelled", "cancelled")
+                        }
+                    };
+                    TransferOutcome {
+                        kind: TransferKind::Cancelled,
+                        decision: "allow",
+                        status_label: status_label.to_string(),
+                        mime,
+                        total_size,
+                        bytes_sent,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        error: Some(err_text.to_string()),
+                    }
+                }
+                res = run_transfer(
+                    &config,
+                    &req,
+                    seq,
+                    &active,
+                    &cancel,
+                    &bytes_sent_counter,
+                    &meta_slot,
+                    &out_tx,
+                    started,
+                ) => res,
             };
             drop(_guard);
 
@@ -485,26 +580,29 @@ impl FileRelayTransfers {
         });
     }
 
-    /// Cancels an active upload by `req_id`. Returns `true` if a transfer existed.
+    /// Cancels an active upload by `req_id` (Hub-initiated; stays silent).
+    /// Returns `true` if a transfer existed.
     pub fn cancel(&self, req_id: &str) -> bool {
-        let cancel = {
+        let target = {
             let guard = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.get(req_id).map(|entry| entry.cancel.clone())
+            guard
+                .get(req_id)
+                .map(|entry| (entry.cancel.clone(), Arc::clone(&entry.reason)))
         };
-        if let Some(token) = cancel {
-            token.cancel();
+        if let Some((token, reason)) = target {
+            trigger_cancel(&token, &reason, CancelReason::HubCancel);
             true
         } else {
             false
         }
     }
 
-    /// Cancels all active uploads for a given `file_id`.
+    /// Cancels all active uploads for a given `file_id` (emits `file_error(revoked)`).
     pub fn cancel_file(&self, file_id: &str) -> usize {
-        let tokens: Vec<CancelToken> = {
+        let targets: Vec<(CancelToken, CancelReasonSlot)> = {
             let guard = self
                 .active
                 .lock()
@@ -512,18 +610,19 @@ impl FileRelayTransfers {
             guard
                 .values()
                 .filter(|entry| entry.file_id == file_id)
-                .map(|entry| entry.cancel.clone())
+                .map(|entry| (entry.cancel.clone(), Arc::clone(&entry.reason)))
                 .collect()
         };
-        let count = tokens.len();
-        for token in tokens {
-            token.cancel();
+        let count = targets.len();
+        for (token, reason) in targets {
+            trigger_cancel(&token, &reason, CancelReason::Revoked);
         }
         count
     }
 
     /// Re-checks every active upload against updated `settings.toml` and cancels
-    /// any transfer whose group was turned off or whose path is now denied.
+    /// any transfer whose group was turned off or whose path is now denied
+    /// (emitting `file_error(forbidden)`).
     pub fn cancel_denied_by_policy(
         &self,
         settings: &Settings,
@@ -531,47 +630,60 @@ impl FileRelayTransfers {
         config_dir: Option<&Path>,
     ) -> usize {
         if !settings.files.enabled {
-            return cancel_all_in(&self.active);
+            return cancel_all_in(&self.active, CancelReason::PolicyDenied);
         }
-        let entries: Vec<(PathBuf, CancelToken)> = {
+        let entries: Vec<(PathBuf, CancelToken, CancelReasonSlot)> = {
             let guard = self
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .values()
-                .filter_map(|entry| entry.path.clone().map(|p| (p, entry.cancel.clone())))
+                .filter_map(|entry| {
+                    entry
+                        .path
+                        .clone()
+                        .map(|p| (p, entry.cancel.clone(), Arc::clone(&entry.reason)))
+                })
                 .collect()
         };
         let mut cancelled = 0usize;
-        for (path, token) in entries {
+        for (path, token, reason) in entries {
             let raw = path.to_string_lossy();
             let allowed = authorize_file_path(settings, home_dir, config_dir, &raw, true, false)
                 .is_ok_and(|resolved| paths_equal(&resolved, &path));
             if !allowed {
-                token.cancel();
+                trigger_cancel(&token, &reason, CancelReason::PolicyDenied);
                 cancelled += 1;
             }
         }
         cancelled
     }
 
-    /// Cancels all active uploads (called on pause, disconnect, revocation, or shutdown).
+    /// Cancels all active uploads because tinybots was paused (emits `file_error(forbidden)`).
+    pub fn cancel_all_paused(&self) {
+        cancel_all_in(&self.active, CancelReason::Paused);
+    }
+
+    /// Cancels all active uploads silently (called on disconnect, revocation, or shutdown).
     pub fn cancel_all(&self) {
-        cancel_all_in(&self.active);
+        cancel_all_in(&self.active, CancelReason::Shutdown);
     }
 }
 
-fn cancel_all_in(active: &ActiveMap) -> usize {
-    let tokens: Vec<CancelToken> = {
+fn cancel_all_in(active: &ActiveMap, reason: CancelReason) -> usize {
+    let targets: Vec<(CancelToken, CancelReasonSlot)> = {
         let guard = active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.values().map(|entry| entry.cancel.clone()).collect()
+        guard
+            .values()
+            .map(|entry| (entry.cancel.clone(), Arc::clone(&entry.reason)))
+            .collect()
     };
-    let count = tokens.len();
-    for token in tokens {
-        token.cancel();
+    let count = targets.len();
+    for (token, slot) in targets {
+        trigger_cancel(&token, &slot, reason);
     }
     count
 }
@@ -681,16 +793,17 @@ struct StreamState {
     remaining: u64,
     cancel: CancelToken,
     bytes_sent: Arc<AtomicU64>,
-    last_progress_ms: Arc<AtomicU64>,
-    started: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_transfer(
     config: &FileRelayConfig,
     req: &FileFetchRequest,
     seq: u64,
     active: &ActiveMap,
     cancel: &CancelToken,
+    bytes_sent_counter: &Arc<AtomicU64>,
+    meta_slot: &TransferMetaSlot,
     out_tx: &mpsc::UnboundedSender<Frame>,
     started: Instant,
 ) -> TransferOutcome {
@@ -909,6 +1022,13 @@ async fn run_transfer(
 
     let total_size = metadata.len();
     let mtime_ms = metadata_mtime_ms(&metadata);
+    {
+        let mut meta = meta_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        meta.mime = Some(mime.clone());
+        meta.total_size = Some(total_size);
+    }
 
     // 5. Resolve byte range against live file size (report live size on 416).
     let resolved_range = match resolve_range(total_size, req.range) {
@@ -977,15 +1097,11 @@ async fn run_transfer(
         headers.insert(HEADER_CONTENT_RANGE, v);
     }
 
-    let bytes_sent_counter = Arc::new(AtomicU64::new(0));
-    let last_progress_ms = Arc::new(AtomicU64::new(started.elapsed().as_millis() as u64));
     let state = StreamState {
         file,
         remaining: resolved_range.length,
         cancel: cancel.clone(),
-        bytes_sent: Arc::clone(&bytes_sent_counter),
-        last_progress_ms: Arc::clone(&last_progress_ms),
-        started,
+        bytes_sent: Arc::clone(bytes_sent_counter),
     };
     let body_stream = stream::unfold(state, |mut st| async move {
         if st.cancel.is_cancelled() {
@@ -1020,8 +1136,6 @@ async fn run_transfer(
                 buf.truncate(n);
                 st.remaining = st.remaining.saturating_sub(n as u64);
                 st.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
-                st.last_progress_ms
-                    .store(st.started.elapsed().as_millis() as u64, Ordering::Relaxed);
                 Some((Ok(buf), st))
             }
             Err(err) => Some((Err(err), st)),
@@ -1029,52 +1143,15 @@ async fn run_transfer(
     });
     let body = reqwest::Body::wrap_stream(body_stream);
 
-    // 7. Stream POST with no-progress stall timeout (no total transfer cap).
-    let stall_timeout = config.stall_timeout;
-    let poll_every = (stall_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(2));
-    let stall_progress = Arc::clone(&last_progress_ms);
-    let stall_fut = async move {
-        loop {
-            tokio::time::sleep(poll_every).await;
-            let now_ms = started.elapsed().as_millis() as u64;
-            let last_ms = stall_progress.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(last_ms) >= stall_timeout.as_millis() as u64 {
-                return;
-            }
-        }
-    };
-
-    let send_fut = config
+    // 7. Stream POST directly (no disk-read stall timer or total cap; dead Hubs
+    // are detected via WS heartbeat + TCP keepalive, departed viewers via file_cancel).
+    let result = config
         .http
         .post(upload_url)
         .headers(headers)
         .body(body)
-        .send();
-
-    let result = tokio::select! {
-        () = stall_fut => {
-            let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
-            send_file_error(
-                out_tx,
-                &req.req_id,
-                FileErrorCode::IoError,
-                ERR_MSG_UPLOAD_FAILED,
-                Some(total_size),
-            );
-            cancel.cancel();
-            return TransferOutcome {
-                kind: TransferKind::Failed,
-                decision: "allow",
-                status_label: "stalled".to_string(),
-                mime: Some(mime),
-                total_size: Some(total_size),
-                bytes_sent,
-                duration_ms: started.elapsed().as_millis() as u64,
-                error: Some("relay upload stalled".to_string()),
-            };
-        }
-        res = send_fut => res,
-    };
+        .send()
+        .await;
 
     let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
     let duration_ms = started.elapsed().as_millis() as u64;
