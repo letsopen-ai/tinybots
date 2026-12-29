@@ -1029,9 +1029,10 @@ export async function handleApi(
           routine: toApiRoutine(result.routine),
           ...(result.runId ? { runId: result.runId } : {}),
           ...(result.sessionId ? { sessionId: result.sessionId } : {}),
+          ...(result.waiting ? { waiting: true } : {}),
           ...(result.reason ? { reason: result.reason } : {}),
         };
-        return json(body, result.started ? 202 : 409);
+        return json(body, result.started || result.waiting ? 202 : 409);
       }
 
       // Cancel a one-time task, or bring it back while its time is still ahead.

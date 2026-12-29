@@ -2255,7 +2255,9 @@ export class HubDO extends DurableObject<Env> {
   }
 
   async runRoutineNow(routineId: string): Promise<ReturnType<RoutineScheduler["runNow"]>> {
-    return this.routines.runNow(routineId);
+    const result = await this.routines.runNow(routineId);
+    if (result.waiting) await this.refreshAlarm();
+    return result;
   }
 
   async applyRoutineCreate(

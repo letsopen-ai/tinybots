@@ -318,11 +318,20 @@ export function currentDateLine(now: Date, timeZone?: string): string {
   return `Current date: ${local.date} (${local.zone}).`;
 }
 
-export function routineContextLine(origin?: Origin, routineName?: string): string {
+export function routineContextLine(
+  origin?: Origin,
+  routineName?: string,
+  routineId?: string,
+): string {
   if (origin !== "routine") return "";
-  return routineName
-    ? `This is a scheduled routine run ("${routineName}"). Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.`
-    : "This is a scheduled routine run. Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.";
+  const stop = routineId
+    ? ` Only when the task says it should stop, or its goal is reached for good, pause it with routine_update (id "${routineId}", enabled false) or cancel it with routine_delete.`
+    : "";
+  return (
+    (routineName
+      ? `This is a scheduled routine run ("${routineName}"). Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.`
+      : "This is a scheduled routine run. Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.") + stop
+  );
 }
 
 export function formatNewMemoryContext(memories: readonly ApiMemory[]): string {

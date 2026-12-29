@@ -14,6 +14,8 @@ export interface RoutineToolRun {
   timeZone: string;
   origin: Origin;
   workId?: string | null;
+  /** The routine this run belongs to. */
+  routineId?: string | null;
 }
 
 export interface RoutineToolDeps {
@@ -83,6 +85,12 @@ export const ROUTINE_MUTATION_TOOL_NAMES: readonly RoutineToolName[] = [
   "routine_delete",
 ];
 
+/** What a routine run may use, and only to pause or cancel its own routine. */
+export const OWN_ROUTINE_TOOL_NAMES: readonly RoutineToolName[] = [
+  "routine_update",
+  "routine_delete",
+];
+
 const scheduleParameters = obj({
   kind: oneOf(["once", "daily", "weekdays", "monthly", "every"] as const),
   at: opt(
@@ -105,6 +113,8 @@ async function runTool(
   toolName: RoutineToolName,
   api: { callId: string; conversationId: string | number },
   mutating: boolean,
+  /** The routine this call would only pause or cancel, when that is all it does. */
+  stops: string | null,
   execute: (run: RoutineToolRun) => Promise<MemoryToolOutcome>,
 ): Promise<ToolOutcome> {
   const run = deps.currentRun(api.conversationId);
@@ -114,13 +124,15 @@ async function runTool(
     deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
     return { isError: true, output: [{ type: "text", text }] };
   }
-  if (run.workId) {
+  const stopsOwn = run.origin === "routine" && stops !== null && stops === run.routineId;
+  if (run.workId && !stopsOwn) {
     const text = "Routine tools are not available inside a Work thread.";
     deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
     return { isError: true, output: [{ type: "text", text }] };
   }
-  if (mutating && run.origin === "routine") {
-    const text = "Routines cannot be created or changed during a routine run.";
+  if (mutating && run.origin === "routine" && !stopsOwn) {
+    const text =
+      "Routines cannot be created or changed during a routine run. It may only pause its own routine (routine_update with enabled false and nothing else) or cancel it (routine_delete).";
     deps.recordToolCall({ runId, callId: api.callId, toolName, status: "error", output: text });
     return { isError: true, output: [{ type: "text", text }] };
   }
@@ -148,6 +160,19 @@ async function runTool(
     : { isError: true, output: [{ type: "text", text: outcome.text }] };
 }
 
+/** The routine to pause, or null when the call changes anything else. */
+function onlyPauses(args: {
+  id: string;
+  name?: string;
+  prompt?: string;
+  schedule?: unknown;
+  timeZone?: string;
+  enabled?: boolean;
+}): string | null {
+  const other = [args.name, args.prompt, args.schedule, args.timeZone];
+  return args.enabled === false && other.every((value) => value === undefined) ? args.id : null;
+}
+
 function cancelled(
   deps: RoutineToolDeps,
   toolName: RoutineToolName,
@@ -168,7 +193,7 @@ export function createRoutineTools(
   const routineCreate = defineTool({
     name: "routine_create",
     description:
-      "Schedule work for this bot. The bot runs the prompt at that time without the owner present. For something to do one time ('do this at 4 PM', 'remind me tomorrow') use kind once: it runs a single time and then leaves the schedule. Use the repeating kinds only when the owner asks for a repeat ('every morning'). For relative times like 'in 10 minutes', call current_time first to get the current time before computing the schedule. Schedule kinds: once {kind:'once',at:'YYYY-MM-DDTHH:MM'} in the routine's time zone or with an offset, daily {kind:'daily',time:'HH:MM'}, weekdays {kind:'weekdays',days:[0..6],time:'HH:MM'} (0=Sunday), monthly {kind:'monthly',day:1..31,time:'HH:MM'}, or every {kind:'every',minutes:>=15} (or hours). timeZone defaults to the owner's time zone.",
+      "Schedule work for this bot. The bot runs the prompt at that time without the owner present. For something to do one time ('do this at 4 PM', 'remind me tomorrow') use kind once: it runs a single time and then leaves the schedule. Use the repeating kinds only when the owner asks for a repeat ('every morning'). For relative times like 'in 10 minutes', call current_time first to get the current time before computing the schedule. Schedule kinds: once {kind:'once',at:'YYYY-MM-DDTHH:MM'} in the routine's time zone or with an offset, daily {kind:'daily',time:'HH:MM'}, weekdays {kind:'weekdays',days:[0..6],time:'HH:MM'} (0=Sunday), monthly {kind:'monthly',day:1..31,time:'HH:MM'}, or every {kind:'every',minutes:>=5} (or hours). timeZone defaults to the owner's time zone.",
     replay: "safe",
     parameters: obj({
       name: str(),
@@ -177,7 +202,7 @@ export function createRoutineTools(
       timeZone: opt(str()),
     }),
     execute: async (args, api): Promise<ToolOutcome> =>
-      runTool(deps, "routine_create", api, true, (run) =>
+      runTool(deps, "routine_create", api, true, null, (run) =>
         deps.createRoutineFromTool({
           callId: api.callId,
           runId: run.id,
@@ -199,7 +224,7 @@ export function createRoutineTools(
     replay: "safe",
     parameters: obj({}),
     execute: async (_args, api): Promise<ToolOutcome> =>
-      runTool(deps, "routine_list", api, false, (run) =>
+      runTool(deps, "routine_list", api, false, null, (run) =>
         deps.listRoutinesFromTool({
           callId: api.callId,
           runId: run.id,
@@ -224,7 +249,7 @@ export function createRoutineTools(
       enabled: opt(bool()),
     }),
     execute: async (args, api): Promise<ToolOutcome> =>
-      runTool(deps, "routine_update", api, true, (run) =>
+      runTool(deps, "routine_update", api, true, onlyPauses(args), (run) =>
         deps.updateRoutineFromTool({
           callId: api.callId,
           runId: run.id,
@@ -249,7 +274,7 @@ export function createRoutineTools(
       id: str(),
     }),
     execute: async (args, api): Promise<ToolOutcome> =>
-      runTool(deps, "routine_delete", api, true, (run) =>
+      runTool(deps, "routine_delete", api, true, args.id, (run) =>
         deps.deleteRoutineFromTool({
           callId: api.callId,
           runId: run.id,

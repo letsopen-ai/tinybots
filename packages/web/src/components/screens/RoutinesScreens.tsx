@@ -397,8 +397,8 @@ export function RoutineEditScreen({
         const amount = Number(form.everyAmount);
         if (!Number.isFinite(amount) || amount <= 0) return "Enter how often to run.";
         const minutes = form.everyUnit === "hours" ? amount * 60 : amount;
-        if (!Number.isInteger(minutes) || minutes < 15) {
-          return "The shortest interval is 15 minutes.";
+        if (!Number.isInteger(minutes) || minutes < 5) {
+          return "The shortest interval is 5 minutes.";
         }
         return { kind: "every", minutes };
       }
@@ -567,7 +567,7 @@ export function RoutineEditScreen({
             Repeat every
             <input
               type="number"
-              min={form.everyUnit === "hours" ? 1 : 15}
+              min={form.everyUnit === "hours" ? 1 : 5}
               step={1}
               aria-label="Repeat every"
               value={form.everyAmount}

@@ -455,6 +455,42 @@ describe("live routines screen", () => {
     await screen.findByText(/Last result: Finished/);
   });
 
+  it("says that Run now waits for a busy bot, without an error", async () => {
+    const { server } = serverWithBot();
+    server.routines = sampleRoutines();
+    server.config.runRoutineWaits = true;
+    const { user } = renderLive(server);
+    await waitReady();
+    const sheet = await openRoutines(user);
+    await user.click(await within(sheet).findByRole("button", { name: "Run Morning brief now" }));
+    await screen.findByText("This bot is busy. The routine starts when it has a free place.");
+    expect(within(sheet).queryByRole("alert")).toBeNull();
+  });
+
+  it("accepts an interval of 5 minutes and refuses a shorter one", async () => {
+    const { server } = serverWithBot();
+    server.routines = sampleRoutines();
+    const { user } = renderLive(server);
+    await waitReady();
+    const sheet = await openRoutines(user);
+    await user.click(await within(sheet).findByRole("button", { name: "Edit Morning brief" }));
+    const form = dialog("Edit routine");
+    await user.click(within(form).getByRole("button", { name: "Every N minutes or hours" }));
+    await user.click(within(form).getByRole("button", { name: "Minutes" }));
+    const amount = within(form).getByLabelText<HTMLInputElement>("Repeat every");
+    fireEvent.change(amount, { target: { value: "4" } });
+    await user.click(within(form).getByRole("button", { name: "Save routine" }));
+    expect(amount.validity.rangeUnderflow).toBe(true);
+    expect(server.calls.some((call) => call.method === "updateRoutine")).toBe(false);
+    fireEvent.change(amount, { target: { value: "5" } });
+    await user.click(within(form).getByRole("button", { name: "Save routine" }));
+    await waitFor(() =>
+      expect(server.calls.find((call) => call.method === "updateRoutine")?.args[1]).toMatchObject({
+        schedule: { kind: "every", minutes: 5 },
+      }),
+    );
+  });
+
   it("shows an error when Run now is busy or the request fails", async () => {
     const { server } = serverWithBot();
     server.routines = sampleRoutines();

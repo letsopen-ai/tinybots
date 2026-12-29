@@ -141,6 +141,7 @@ import {
   createToolRegistry,
   LEARNING_TOOL_NAMES,
   PauseSignal,
+  OWN_ROUTINE_TOOL_NAMES,
   ROUTINE_TOOL_NAMES,
   ScreenLeaseSignal,
   WORK_THREAD_TOOL_NAMES,
@@ -189,6 +190,9 @@ import {
 import {
   DEFAULT_MAX_ACTIVE_WORKS,
   formatBatchedWorkWakeMessage,
+  MAX_WAITING_ROUTINE_WORKS,
+  routineLateNote,
+  routineWorkBrief,
   workResultForChat,
   WORK_ROUNDS_NOTE_EVERY,
   formatLiveWorksContext,
@@ -2939,6 +2943,7 @@ export class BotDO extends DurableObject<Env> {
       timeZone: row.timezone,
       origin: row.origin === "routine" ? "routine" : "chat",
       workId: row.work_id ?? null,
+      routineId: row.routine_id ?? null,
     };
   }
 
@@ -3674,8 +3679,9 @@ export class BotDO extends DurableObject<Env> {
     origin: Origin,
     routineName: string | undefined,
     includeLiveWorks: boolean,
+    routineId?: string,
   ): string {
-    const routineLine = routineContextLine(origin, routineName);
+    const routineLine = routineContextLine(origin, routineName, routineId);
     const liveWorks = includeLiveWorks ? this.#formatLiveWorksNote() : "";
     const baseLines = [
       currentDateLine(now, timeZone),
@@ -6041,6 +6047,7 @@ export class BotDO extends DurableObject<Env> {
     origin: Origin = "chat",
     routineName?: string,
     workId?: string | null,
+    routineId?: string,
   ): Promise<{ modelToolNames: string[]; contextNote: string | null }> {
     const isWorkThread = Boolean(workId) || this.#isWorkSession(sessionId);
     const mainChatBoundary = bot.workEnabled && !isWorkThread && origin !== "routine";
@@ -6079,6 +6086,14 @@ export class BotDO extends DurableObject<Env> {
       prefix = null;
     }
     if (prefix && Boolean(prefix.broker.mainChatBoundary) !== mainChatBoundary) {
+      prefix = null;
+    }
+    const isRoutineWork = isWorkThread && origin === "routine";
+    if (
+      prefix &&
+      isRoutineWork &&
+      !OWN_ROUTINE_TOOL_NAMES.every((name) => prefix!.toolOrder.includes(name))
+    ) {
       prefix = null;
     }
 
@@ -6267,7 +6282,7 @@ export class BotDO extends DurableObject<Env> {
         isWorkThread,
       });
       const allowedBotNames = new Set<string>(
-        this.#allowedBotToolNames(bot, isWorkThread),
+        this.#allowedBotToolNames(bot, isWorkThread, isRoutineWork),
       );
       const machineAndConnectorNames = new Set([
         ...setup.modelToolNames,
@@ -6291,6 +6306,7 @@ export class BotDO extends DurableObject<Env> {
         origin,
         routineName,
         mainChatBoundary,
+        routineId,
       );
       const baseNote = composeRuntimeContextNote(baseBody, []);
       contextNote = [baseNote, memoryUpdateNote].filter(Boolean).join("\n\n") || null;
@@ -6369,6 +6385,7 @@ export class BotDO extends DurableObject<Env> {
         origin,
         routineName,
         mainChatBoundary,
+        routineId,
       );
       const baseChanged = baseBody !== prefix.lastBaseNote;
       if (baseChanged || newMemories.length > 0) {
@@ -6526,7 +6543,11 @@ export class BotDO extends DurableObject<Env> {
       const allowedTools = prefix
         ? [...prefix.toolOrder]
         : [
-            ...this.#allowedBotToolNames(bot, Boolean(run.work_id) || this.#isWorkSession(run.session_id)),
+            ...this.#allowedBotToolNames(
+              bot,
+              Boolean(run.work_id) || this.#isWorkSession(run.session_id),
+              run.origin === "routine",
+            ),
             ...this.#broker.toolNamesForRun(run.id),
             ...this.#connectors.toolNamesForRun(run.id),
           ];
@@ -6709,11 +6730,17 @@ export class BotDO extends DurableObject<Env> {
     }
   }
 
-  #allowedBotToolNames(bot: BotRecord | null, isWorkThread: boolean): string[] {
+  #allowedBotToolNames(
+    bot: BotRecord | null,
+    isWorkThread: boolean,
+    isRoutineRun = false,
+  ): string[] {
     return this.#tools.names.filter((name) => {
       if (isWorkThread) {
         if (LEARNING_TOOL_NAMES.includes(name)) return false;
-        if ((ROUTINE_TOOL_NAMES as readonly string[]).includes(name)) return false;
+        if ((ROUTINE_TOOL_NAMES as readonly string[]).includes(name)) {
+          return isRoutineRun && (OWN_ROUTINE_TOOL_NAMES as readonly string[]).includes(name);
+        }
         if ((WORK_TOOL_NAMES as readonly string[]).includes(name)) return false;
         return true;
       }
@@ -7096,9 +7123,12 @@ export class BotDO extends DurableObject<Env> {
         input.occurrenceKey,
       );
     }
-    // Legacy non-Work routines wait until no run is active so a routine never
-    // competes with the owner's live chat when `workEnabled` is off.
-    if (this.#activeRunRows().length > 0 || this.#pendingAdmissions.size > 0) {
+    // Another chat of this bot does not hold a routine up. Its own chat does, and
+    // one place always stays free for the owner.
+    if (
+      this.#activeRunRowForSession(input.sessionId) ||
+      this.#activeSlotCounts().totalExecRuns >= Math.max(1, this.#maxConcurrentRuns() - 1)
+    ) {
       return { status: "busy" };
     }
     const result = await this.#sendMessage(
@@ -7119,6 +7149,7 @@ export class BotDO extends DurableObject<Env> {
           scheduledFor: input.scheduledFor,
           promptAuthor: input.promptAuthor,
         },
+        ...(input.lateMs ? { lateMs: input.lateMs } : {}),
       },
     );
     if (result.accepted) {
@@ -7128,7 +7159,7 @@ export class BotDO extends DurableObject<Env> {
         sessionId: result.run.sessionId as string,
       };
     }
-    if (result.blocked?.reason === "bot_busy") {
+    if (result.blocked?.reason === "bot_busy" || result.blocked?.reason === "too_many_runs") {
       return { status: "busy" };
     }
     if (result.temporary) {
@@ -7152,9 +7183,10 @@ export class BotDO extends DurableObject<Env> {
   /**
    * Schedule → Work firing path when `bot.workEnabled` is true:
    * - Idempotent on `bot_work.occurrence_key UNIQUE` (retries never create two Works).
-   * - Skips overlapping firings when the same `routine_id` already has a Work in
-   *   `state = 'needs_you'` so daily schedules never stack approvals/questions/secrets.
-   * - Reuses the routine's existing `session_id` as `thread_session_id` (v1).
+   * - Runs again while earlier runs of the routine wait for the owner, up to
+   *   `MAX_WAITING_ROUTINE_WORKS` of them.
+   * - Uses the routine's own `session_id` as `thread_session_id`, or a thread of its
+   *   own while an earlier run still holds that one.
    * - Admits against Work slots (or queues in `bot_work`) instead of requiring the
    *   whole bot to be idle, so long-running chats/Works never cause missed routines.
    * - Routes via flat `resolveWorkExecutor('auto', 'schedule')` (Claude allowed).
@@ -7176,7 +7208,7 @@ export class BotDO extends DurableObject<Env> {
       return {
         status: "started",
         runId: existingWork.current_run_id ?? existingWork.id,
-        sessionId: existingWork.thread_session_id,
+        sessionId: input.sessionId,
         workId: existingWork.id,
         ...(existingWork.state === "queued" ? { queued: true } : {}),
       };
@@ -7204,38 +7236,21 @@ export class BotDO extends DurableObject<Env> {
       );
     }
 
-    // Never stack approvals/secrets/questions for the same schedule.
-    const waitingWork = this.ctx.storage.sql
-      .exec<WorkRow>(
-        `SELECT * FROM bot_work
-           WHERE routine_id = ? AND state = 'needs_you'
-           ORDER BY created_at DESC LIMIT 1`,
+    const openWorks = this.ctx.storage.sql
+      .exec<{ id: string; state: string }>(
+        "SELECT id, state FROM bot_work WHERE routine_id = ? AND state IN ('needs_you', 'paused')",
         input.routineId,
       )
-      .toArray()[0];
-    if (waitingWork) {
-      const waitingFor =
-        waitingWork.needs === "approval"
-          ? "your approval"
-          : waitingWork.needs === "secret"
-            ? "a secret"
-            : waitingWork.needs === "question"
-              ? "your answer"
-              : "you";
-      const reason = `Skipped: previous run is still waiting for ${waitingFor}.`;
-      if (waitingWork.needs !== "question") {
-        this.ctx.storage.sql.exec(
-          "UPDATE bot_work SET result_summary = ? WHERE id = ? AND state = 'needs_you'",
-          reason,
-          waitingWork.id,
-        );
-        this.#emitWorkV2(waitingWork.id);
-      }
-      return { status: "skipped", reason };
+      .toArray();
+    const waiting = openWorks.filter((work) => work.state === "needs_you").length;
+    if (waiting >= MAX_WAITING_ROUTINE_WORKS) {
+      return { status: "skipped", reason: `${waiting} earlier runs are waiting for you` };
     }
+    const needsOwnThread = openWorks.length > 0;
 
     const canStartImmediately =
-      this.#canAdmitWorkRun(true) && !this.#activeRunRowForSession(input.sessionId);
+      this.#canAdmitWorkRun(true) &&
+      (needsOwnThread || !this.#activeRunRowForSession(input.sessionId));
     if (!canStartImmediately) {
       const queuedCount =
         this.ctx.storage.sql
@@ -7251,9 +7266,23 @@ export class BotDO extends DurableObject<Env> {
       resolvedExecutor.executor === "needs_you" ? "cloud_pi" : resolvedExecutor.executor;
     const targetMachineId = resolvedExecutor.machineId;
 
+    const threadSessionId = needsOwnThread
+      ? (
+          await this.#hub().createSession({
+            botId: this.botId,
+            title: input.routineName,
+            kind: "work",
+          })
+        ).id
+      : input.sessionId;
+    const dropOwnThread = async () => {
+      await this.#hub().deleteSession(threadSessionId).catch(() => undefined);
+      await this.deleteSession(this.botId, threadSessionId).catch(() => undefined);
+    };
+
     const workId = `work_${crypto.randomUUID().replace(/-/g, "")}`;
     const title = input.routineName.trim().slice(0, MAX_WORK_TITLE_CHARS) || "Scheduled work";
-    const brief = input.prompt.trim().slice(0, MAX_WORK_BRIEF_CHARS) || title;
+    const brief = routineWorkBrief(input.prompt, input.lateMs ?? 0) || title;
     const timeZone = normalizedTimeZone(input.timeZone);
     const createdAt = this.#now();
 
@@ -7285,7 +7314,7 @@ export class BotDO extends DurableObject<Env> {
         brief,
         input.routineId,
         input.occurrenceKey,
-        input.sessionId,
+        threadSessionId,
         executor,
         targetMachineId,
         createdAt,
@@ -7298,12 +7327,13 @@ export class BotDO extends DurableObject<Env> {
     });
 
     if (duplicate) {
+      if (needsOwnThread) await dropOwnThread();
       const dup = duplicate as WorkRow;
       if (dup.state === "queued") this.#scheduleWorkDispatch();
       return {
         status: "started",
         runId: dup.current_run_id ?? dup.id,
-        sessionId: dup.thread_session_id,
+        sessionId: input.sessionId,
         workId: dup.id,
         ...(dup.state === "queued" ? { queued: true } : {}),
       };
@@ -7312,7 +7342,7 @@ export class BotDO extends DurableObject<Env> {
     if (workEvent) this.#publishEvent(workEvent);
 
     const shouldStartNow =
-      this.#canAdmitWorkRun(true) && !this.#activeRunRowForSession(input.sessionId);
+      this.#canAdmitWorkRun(true) && !this.#activeRunRowForSession(threadSessionId);
     if (!shouldStartNow) {
       this.#scheduleWorkDispatch();
       return {
@@ -7324,7 +7354,12 @@ export class BotDO extends DurableObject<Env> {
       };
     }
 
-    const outcome = await this.#startWorkRunLocked(created!, bot, { fromSchedule: true });
+    // This call holds the lock of the routine's own chat only.
+    const outcome = needsOwnThread
+      ? await this.#withSessionLock(threadSessionId, () =>
+          this.#startWorkRunLocked(created!, bot, { fromSchedule: true }),
+        )
+      : await this.#startWorkRunLocked(created!, bot, { fromSchedule: true });
     if (outcome.status === "started") {
       return {
         status: "started",
@@ -7354,6 +7389,7 @@ export class BotDO extends DurableObject<Env> {
         );
       });
       this.#lastWorkV2.delete(workId);
+      if (needsOwnThread) await dropOwnThread();
       return { status: "temporary", reason: outcome.reason };
     }
     if (outcome.status === "failed") {
@@ -7388,6 +7424,8 @@ export class BotDO extends DurableObject<Env> {
         scheduledFor: number;
         promptAuthor?: "bot" | "owner" | null | undefined;
       };
+      /** How long after its planned time a routine starts. */
+      lateMs?: number;
       /** Set when the text comes from tapping a button the bot wrote. */
       button?: { label: string };
       /** Set when the text summarises a submitted reply form. */
@@ -7617,6 +7655,7 @@ export class BotDO extends DurableObject<Env> {
         meta.origin,
         meta.routine?.name,
         meta.workId,
+        meta.routine?.id,
       );
       if (meta.routine) {
         this.ctx.storage.sql.exec(
@@ -7751,6 +7790,7 @@ export class BotDO extends DurableObject<Env> {
         const notes = this.#pendingSecretNotes(input.sessionId);
         const submitText = [
           meta.continuation && !meta.workNoteIds ? null : text,
+          meta.lateMs ? routineLateNote(meta.lateMs) : null,
           meta.button ? formatButtonNote(meta.button.label) : null,
           meta.form ? formatFormNote(meta.form.title) : null,
           ...notes.map((note) => note.note),
@@ -11562,7 +11602,10 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     const row = this.#workRow(workId);
     if (!row) return false;
-    const isScheduled = row.source === "schedule";
+    // A thread that a scheduled Work got for itself goes with it, like any other.
+    const isScheduled =
+      row.source === "schedule" &&
+      (await this.#hub().getSession(row.thread_session_id).catch(() => null))?.kind !== "work";
     await this.#withSessionLock(row.thread_session_id, async () => {
       if (isScheduled) {
         const ownRun = row.current_run_id ? this.#runRow(row.current_run_id) : null;

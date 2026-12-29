@@ -486,6 +486,7 @@ export class FakeLiveServer implements LiveTransport {
     connectorOAuth: null as null | "sign_in" | "reauth" | "unsupported",
     connectorSignInUrl: "https://auth.example.test/authorize",
     failRunRoutine: null as string | null,
+    runRoutineWaits: false,
     unreachableAnswers: 0,
     /** The bot can no longer find the exact call of an unknown result. */
     callsAreGone: false,
@@ -2790,6 +2791,9 @@ export class FakeLiveServer implements LiveTransport {
     }
     const routine = this.routines.find((item) => item.id === id);
     if (!routine) throw new LiveApiError(404, "routine_not_found", "routine not found");
+    if (this.config.runRoutineWaits) {
+      return { started: false, routine: { ...routine }, reason: "bot_busy", waiting: true };
+    }
     if (this.activeRunsForBot(routine.botId).length > 0) {
       return { started: false, routine: { ...routine }, reason: "bot_busy" };
     }

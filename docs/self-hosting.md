@@ -592,7 +592,7 @@ or from **Settings → Routines**. If you have more than one bot, choose its tab
 2. Enter **Routine name** and **Prompt**.
 3. Choose a schedule: **Once**, **Every day**, **Chosen weekdays**, **Day of
    month**, or **Every N minutes or hours**. Fill in the date/time, weekday
-   buttons or interval. The shortest interval is 15 minutes.
+   buttons or interval. The shortest interval is 5 minutes.
 4. **Time zone** defaults to this browser's time zone. Keep it or enter an IANA
    name such as `Europe/Berlin`.
 5. Click **Create routine**. Use **Edit** and **Save routine** to change it.
@@ -605,16 +605,22 @@ chat stays in the Hub).
 
 Limits and behaviour:
 
-- A bot can have up to 50 routines. A one-off time must be in the future.
-- A routine runs without you present. If the Hub was down, an occurrence less
-  than an hour late runs once; an older one is skipped and shown with a reason.
-- If the bot is busy, the occurrence retries about every 30 seconds for up to
-  30 minutes, then is skipped.
-- Routine runs cannot create or change routines, and they refuse connector
+- A bot can have up to 200 routines. A one-off time must be in the future.
+- A routine runs without you present. If its time was missed, for
+  example because the Hub was down, it runs late, once, and says how late. Only
+  when a newer run is due already is the older one skipped.
+- If the bot is busy, the routine tries again after 30 seconds and then every
+  5 minutes, until its next planned run. A one-off keeps trying.
+- With background Work on, a routine runs again while up to two earlier runs
+  wait for you. With three waiting, the next one is skipped.
+- Every skipped run sends a notification with the reason, when **Routine and
+  long-chat alerts** are on.
+- Routine runs cannot create or change routines. A run may only pause or cancel
+  its own routine. Routine runs also refuse connector
   tools that are set to **Ask**.
 
-If **Run now** finds the bot busy, the app says **This bot is busy, so the
-routine did not run. Try again when the bot is free.**
+If **Run now** finds the bot busy, the app says **This bot is busy. The routine
+starts when it has a free place.** It then starts by itself.
 
 ## 10. Add a connector
 
@@ -868,10 +874,10 @@ named in the message first.
 
 **Routines and connectors**
 
-- **The shortest interval is 15 minutes.** or **every schedule must be at
-  least 15 minutes**. Choose an interval of 15 minutes or more.
+- **The shortest interval is 5 minutes.** or **every schedule must be at
+  least 5 minutes**. Choose an interval of 5 minutes or more.
 - **once schedule must be in the future**. Pick a later date and time.
-- **bot already has 50 routines**. Delete or finish an active routine first.
+- **bot already has 200 routines**. Delete or finish an active routine first.
   Finished one-off routines do not count.
 - **This service is not supported yet.** The service asks for sign-in but
   offers neither the current client metadata method nor dynamic client

@@ -21,7 +21,9 @@ import { buildSystemPrompt } from "../src/bot/system-prompt";
 import { RoutineScheduler } from "../src/routines/scheduler";
 import { handleMachinePublic } from "../src/machines";
 import {
+  describeDelay,
   describeRoutineSchedule,
+  latestDueRoutineRun,
   nextRoutineRun,
   nextRoutineRunAfterOccurrence,
   normalizeRoutineSchedule,
@@ -75,6 +77,16 @@ async function api(path: string, init: RequestInit = {}): Promise<Response> {
 
 async function json<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
+}
+
+async function piText(s: { raw: unknown }): Promise<string> {
+  return runInDurableObject(s.raw as never, async (bot: BotDO, state) => {
+    const rows = state.storage.sql
+      .exec<{ pi_id: string }>("SELECT pi_id FROM bot_sessions")
+      .toArray();
+    const all = await Promise.all(rows.map((row) => bot.pi.session(row.pi_id).messages()));
+    return JSON.stringify(all);
+  });
 }
 
 async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 10_000): Promise<void> {
@@ -340,9 +352,10 @@ describe("routine schedule calculation", () => {
     );
   });
 
-  it("enforces the 15 minute minimum and normalizes aliases", () => {
-    expect(() => normalizeRoutineSchedule({ kind: "every", minutes: 14 })).toThrow(/at least 15/);
-    expect(() => normalizeRoutineSchedule({ kind: "every", hours: 0.1 })).toThrow(/at least 15/);
+  it("enforces the 5 minute minimum and normalizes aliases", () => {
+    expect(() => normalizeRoutineSchedule({ kind: "every", minutes: 4 })).toThrow(/at least 5/);
+    expect(() => normalizeRoutineSchedule({ kind: "every", hours: 0.05 })).toThrow(/at least 5/);
+    expect(normalizeRoutineSchedule({ kind: "every", minutes: 5 })).toEqual({ kind: "every", minutes: 5 });
     expect(normalizeRoutineSchedule({ kind: "every", hours: 2 })).toEqual({
       kind: "every",
       minutes: 120,
@@ -477,6 +490,38 @@ describe("routine schedule calculation", () => {
         Date.parse("2026-02-28T10:00:00Z"),
       ),
     ).toBe(Date.parse("2026-03-28T09:00:00Z"));
+  });
+
+  it("finds the newest run that is due, and says a delay in words", () => {
+    const at = (text: string) => Date.parse(text);
+    const daily = { kind: "daily", time: "08:00" } as const;
+    const first = at("2026-12-18T08:00:00Z");
+    expect(latestDueRoutineRun(daily, "UTC", first, first)).toBe(first);
+    expect(latestDueRoutineRun(daily, "UTC", first, at("2026-12-19T07:59:59Z"))).toBe(first);
+    expect(latestDueRoutineRun(daily, "UTC", first, at("2026-12-21T09:00:00Z"))).toBe(
+      at("2026-12-21T08:00:00Z"),
+    );
+    // Also after more than a year away.
+    expect(latestDueRoutineRun(daily, "UTC", first, at("2028-03-01T09:00:00Z"))).toBe(
+      at("2028-03-01T08:00:00Z"),
+    );
+    const monthly = { kind: "monthly", day: 31, time: "08:00" } as const;
+    expect(
+      latestDueRoutineRun(monthly, "UTC", at("2026-12-31T08:00:00Z"), at("2027-03-30T09:00:00Z")),
+    ).toBe(at("2027-01-31T08:00:00Z"));
+    const every = { kind: "every", minutes: 5 } as const;
+    expect(latestDueRoutineRun(every, "UTC", first, first + 12 * 60_000)).toBe(first + 10 * 60_000);
+    const once = { kind: "once", at: first } as const;
+    expect(latestDueRoutineRun(once, "UTC", first, first + 900 * 86_400_000)).toBe(first);
+    const minute = 60_000;
+    expect([1, 12, 60, 150, 27 * 60, 48 * 60].map((n) => describeDelay(n * minute))).toEqual([
+      "1 minute",
+      "12 minutes",
+      "1 hour",
+      "2 hours",
+      "1 day 3 hours",
+      "2 days",
+    ]);
   });
 
   it("adds the routine system prompt line", () => {
@@ -710,50 +755,66 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect(history.messages).toHaveLength(2);
   });
 
-  it("runs a missed occurrence once when under an hour late, otherwise skips it without backlog", async () => {
+  it("runs a missed occurrence late, once, and only the newest one", async () => {
     const s = await setupBot("missed");
     const due = Date.parse("2026-12-18T08:00:00Z");
+    const pushes: Array<Record<string, unknown>> = [];
+    await runInDurableObject(s.hub as never, (hub: object) => {
+      const push = (hub as { push: { scheduleRunOutcome(input: never): void } }).push;
+      push.scheduleRunOutcome = (input: Record<string, unknown>) => void pushes.push(input);
+    });
+    const texts = async (id: string) =>
+      (
+        await s.stub.getHistory(
+          s.botId,
+          (await s.hub.getSession((await s.hub.getRoutine(id))!.sessionId!))!,
+        )
+      ).messages.map((message) => message.text);
     await s.hub.setTestNow(T0);
-    const under = await createRoutine(s.hub, s.botId, {
+    const one = await createRoutine(s.hub, s.botId, {
       id: "rt_under",
-      name: "Under hour",
+      name: "Five hours",
       prompt: "Do the task.",
     });
     await s.stub.scriptTurns([{ kind: "text", text: "Late but done." }]);
-    await s.hub.setTestNow(due + 30 * 60_000);
+    await s.hub.setTestNow(due + 5 * 3_600_000);
     await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, under.id, "finished");
-    const underAfter = (await s.hub.getRoutine(under.id))!;
-    expect(underAfter.nextRunAt).toBe(Date.parse("2026-12-19T08:00:00Z"));
-    const history = await s.stub.getHistory(
-      s.botId,
-      (await s.hub.getSession(underAfter.sessionId!))!,
-    );
-    expect(history.messages).toHaveLength(2);
+    await waitForRoutineOutcome(s.hub, one.id, "finished");
+    const after = (await s.hub.getRoutine(one.id))!;
+    expect(after.nextRunAt).toBe(Date.parse("2026-12-19T08:00:00Z"));
+    expect(after.lastReason).toBe("started 5 hours late");
+    // The chat keeps the owner's own prompt; only the bot is told of the delay.
+    expect(await texts(one.id)).toEqual(["Do the task.", "Late but done."]);
+    expect(await piText(s)).toContain("this routine starts 5 hours later than planned");
+    expect(pushes.filter((push) => push.outcome === "skipped")).toEqual([]);
+    await s.hub.deleteRoutine(one.id);
 
-    // Over an hour late: skip, record the reason, advance to the future, and do
-    // not catch up a backlog.
-    await s.hub.deleteRoutine(under.id);
+    // Three days away: one run now for the newest time, and one word about the rest.
     await s.hub.setTestNow(T0);
-    const over = await createRoutine(s.hub, s.botId, {
+    const days = await createRoutine(s.hub, s.botId, {
       id: "rt_over",
-      name: "Over hour",
-      prompt: "Too late.",
+      name: "Three days",
+      prompt: "Do it once.",
     });
-    await s.hub.setTestNow(due + 2 * 60 * 60_000);
+    await s.stub.scriptTurns([{ kind: "text", text: "Done once." }]);
+    await s.hub.setTestNow(due + 3 * 86_400_000 + 60_000);
     await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, over.id, "skipped");
-    const overAfter = (await s.hub.getRoutine(over.id))!;
-    expect(overAfter.lastReason).toMatch(/more than an hour/);
-    expect(overAfter.sessionId).toBeNull();
-    expect(overAfter.nextRunAt).toBe(Date.parse("2026-12-19T08:00:00Z"));
+    await waitForRoutineOutcome(s.hub, days.id, "finished");
     await fireAlarm(s.hub);
     await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(
-      (await s.stub.listEvents(s.botId, 0)).filter(
-        (event) => event.type === "run.started" && event.sessionId === overAfter.sessionId,
-      ),
-    ).toHaveLength(0);
+    expect(await texts(days.id)).toEqual(["Do it once.", "Done once."]);
+    const daysAfter = (await s.hub.getRoutine(days.id))!;
+    expect(daysAfter.nextRunAt).toBe(due + 4 * 86_400_000);
+    // One minute late needs no word.
+    expect(daysAfter.lastReason).toBeNull();
+    expect(pushes.filter((push) => push.outcome === "skipped")).toEqual([
+      expect.objectContaining({
+        botId: s.botId,
+        routineId: days.id,
+        origin: "routine",
+        reason: "it was missed, and a newer run is due",
+      }),
+    ]);
   });
 
   describe("one-time tasks", () => {
@@ -828,21 +889,20 @@ describe("routines in workerd with the fake model and controlled time", () => {
       expect((await s.hub.getRoutine(routine.id))!.enabled).toBe(true);
     });
 
-    it("keeps a missed task listed with the reason", async () => {
+    it("runs a missed task however late it is", async () => {
       const s = await setupBot("once-missed");
       const task = await oneTime(s, "rt_once_missed");
-      await s.hub.setTestNow(due + 2 * 3_600_000);
+      await s.stub.scriptTurns([{ kind: "text", text: "Better late." }]);
+      await s.hub.setTestNow(due + 40 * 86_400_000);
       await fireAlarm(s.hub);
-      const listed = await s.hub.listRoutines(s.botId);
-      expect(listed).toMatchObject([
-        {
-          id: task.id,
-          missedAt: due + 2 * 3_600_000,
-          lastReason: "missed by more than an hour",
-          nextRunAt: null,
-        },
-      ]);
-      expect(await runs(s)).toBe(0);
+      await waitForRoutineOutcome(s.hub, task.id, "finished");
+      await fireAlarm(s.hub);
+      expect(await runs(s)).toBe(1);
+      expect(await s.hub.getRoutine(task.id)).toMatchObject({
+        missedAt: null,
+        nextRunAt: null,
+        lastReason: "started 40 days late",
+      });
     });
 
     it("run now uses up the one occurrence", async () => {
@@ -858,65 +918,107 @@ describe("routines in workerd with the fake model and controlled time", () => {
     });
   });
 
-  it("waits for a busy bot, retries, and runs once free", async () => {
-    const s = await setupBot("busy");
-    const session = await s.hub.createSession({ botId: s.botId, title: "Chat" });
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_busy_1" },
-      { kind: "text", text: "Chat done." },
-    ]);
+  /** Fills the bot with chats that hold a tool, so that no routine may start. */
+  async function makeBusy(s: Awaited<ReturnType<typeof setupBot>>, chats = 1): Promise<() => Promise<void>> {
     await runInDurableObject(s.raw as never, async (bot: BotDO) => {
+      bot.setWorkLimitsForTests({ maxConcurrentRuns: chats + 1 });
       await bot.setHoldTool(null, true);
     });
-    const chat = await s.stub.sendMessage({
-      botId: s.botId,
-      sessionId: session.id,
-      sessionTitle: session.title,
-      text: "Keep busy",
-    });
-    expect(chat.accepted).toBe(true);
-    await waitUntil(async () => {
-      const raw = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
-        bot.getDebugState(s.botId),
+    const ids: string[] = [];
+    for (let i = 0; i < chats; i += 1) {
+      const session = await s.hub.createSession({ botId: s.botId, title: `Chat ${i}` });
+      ids.push(session.id);
+      await s.stub.scriptTurns([
+        { kind: "toolCall", name: "current_time", args: {}, id: `call_busy_${i}` },
+        { kind: "text", text: "Chat done." },
+      ]);
+      const sent = await s.stub.sendMessage({
+        botId: s.botId,
+        sessionId: session.id,
+        sessionTitle: session.title,
+        text: "Keep busy",
+      });
+      expect(sent.accepted).toBe(true);
+      await waitUntil(async () => {
+        const raw = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
+          bot.getDebugState(s.botId),
+        );
+        return raw.parkedTools.length > i;
+      });
+    }
+    return async () => {
+      for (const id of ids) await s.stub.stop(s.botId, id);
+      await waitUntil(
+        async () =>
+          (await s.stub.listEvents(s.botId, 0)).filter(
+            (event) => event.type === "run.finished" && event.status === "stopped",
+          ).length === chats,
       );
-      return raw.parkedTools.length > 0;
+      await runInDurableObject(s.raw as never, async (bot: BotDO) => bot.setHoldTool(null, false));
+    };
+  }
+  const nextTry = (s: Awaited<ReturnType<typeof setupBot>>, key: string) =>
+    runInDurableObject(s.hub as never, async (hub, state) => {
+      void hub;
+      return {
+        retryAt: state.storage.sql
+          .exec<{ retry_at: number | null }>(
+            "SELECT retry_at FROM routine_occurrences WHERE occurrence_key = ?",
+            key,
+          )
+          .one().retry_at,
+        alarm: await state.storage.getAlarm(),
+      };
     });
 
+  it("runs beside another chat of the bot", async () => {
+    const s = await setupBot("beside");
+    const free = await makeBusy(s, 1);
+    await runInDurableObject(s.raw as never, (bot: BotDO) =>
+      bot.setWorkLimitsForTests({ maxConcurrentRuns: null }),
+    );
+    const due = Date.parse("2026-12-18T08:00:00Z");
+    await s.hub.setTestNow(T0);
+    const routine = await createRoutine(s.hub, s.botId, { prompt: "Do not wait." });
+    await s.stub.scriptTurns([{ kind: "text", text: "Did not wait." }]);
+    await s.hub.setTestNow(due);
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    await free();
+  });
+
+  it("waits for a busy bot, retries after 30 seconds and then every 5 minutes", async () => {
+    const s = await setupBot("busy");
+    const free = await makeBusy(s);
     const due = Date.parse("2026-12-18T08:00:00Z");
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, {
       name: "Busy retry",
       prompt: "Run after chat.",
     });
-    await s.stub.scriptTurns([{ kind: "text", text: "Routine reply." }]);
+    const key = `${routine.id}:${due}`;
     await s.hub.setTestNow(due);
     await fireAlarm(s.hub);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect((await s.stub.listEvents(s.botId, 0)).some((e) => e.type === "routine.fired")).toBe(
-      false,
-    );
-    expect((await s.hub.getRoutine(routine.id))?.lastOutcome).toBeNull();
-
-    // Still busy after 30 seconds: waits again.
+    expect(await nextTry(s, key)).toMatchObject({ retryAt: due + 30_000 });
     await s.hub.setTestNow(due + 30_000);
     await fireAlarm(s.hub);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await nextTry(s, key)).toMatchObject({ retryAt: due + 30_000 + 5 * 60_000 });
+    // Hours later it still waits, and nothing was skipped.
+    await s.hub.setTestNow(due + 3 * 3_600_000);
+    await fireAlarm(s.hub);
+    expect(await nextTry(s, key)).toMatchObject({ retryAt: due + 3 * 3_600_000 + 5 * 60_000 });
+    expect((await s.hub.getRoutine(routine.id))?.lastOutcome).toBeNull();
     expect((await s.stub.listEvents(s.botId, 0)).some((e) => e.type === "routine.fired")).toBe(
       false,
     );
 
-    // Free the bot, then the next retry starts the routine.
-    await s.stub.stop(s.botId, session.id);
-    await waitUntil(async () =>
-      (await s.stub.listEvents(s.botId, 0)).some(
-        (event) => event.type === "run.finished" && event.status === "stopped",
-      ),
-    );
-    await s.hub.setTestNow(due + 60_000);
+    await free();
+    await s.stub.scriptTurns([{ kind: "text", text: "Routine reply." }]);
+    await s.hub.setTestNow(due + 4 * 3_600_000);
     await fireAlarm(s.hub);
     await waitForRoutineOutcome(s.hub, routine.id, "finished");
     const after = (await s.hub.getRoutine(routine.id))!;
-    expect(after.sessionId).not.toBeNull();
+    expect(after.lastReason).toBe("started 4 hours late");
     const history = await s.stub.getHistory(
       s.botId,
       (await s.hub.getSession(after.sessionId!))!,
@@ -924,43 +1026,84 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect(history.messages[1]?.text).toBe("Routine reply.");
   });
 
-  it("skips a routine after the bot stays busy for about 30 minutes", async () => {
+  it("skips a busy routine only when its next run is due, which then has its own turn", async () => {
     const s = await setupBot("busy-skip");
-    const session = await s.hub.createSession({ botId: s.botId, title: "Chat" });
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_busy_2" },
-      { kind: "text", text: "Chat done." },
-    ]);
-    await runInDurableObject(s.raw as never, async (bot: BotDO) => {
-      await bot.setHoldTool(null, true);
-    });
-    await s.stub.sendMessage({
-      botId: s.botId,
-      sessionId: session.id,
-      sessionTitle: session.title,
-      text: "Keep busy",
-    });
-    await waitUntil(async () => {
-      const raw = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
-        bot.getDebugState(s.botId),
-      );
-      return raw.parkedTools.length > 0;
-    });
-    const due = Date.parse("2026-12-18T08:00:00Z");
+    const free = await makeBusy(s);
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, {
-      name: "Busy skip",
-      prompt: "Never runs.",
+      name: "Often",
+      schedule: { kind: "every", minutes: 5 },
     });
-    await s.hub.setTestNow(due);
+    const due = routine.nextRunAt!;
+    expect(due).toBe(T0 + 5 * 60_000);
+    for (const at of [due, due + 30_000]) {
+      await s.hub.setTestNow(at);
+      await fireAlarm(s.hub);
+    }
+    // The next try is never later than the next planned run.
+    expect((await nextTry(s, `${routine.id}:${due}`)).retryAt).toBe(due + 5 * 60_000);
+    await s.hub.setTestNow(due + 5 * 60_000);
     await fireAlarm(s.hub);
-    await s.hub.setTestNow(due + 30 * 60_000 + 1_000);
+    expect(await s.hub.getRoutine(routine.id)).toMatchObject({
+      lastOutcome: "skipped",
+      lastReason: "the bot was busy until the next run",
+      nextRunAt: due + 5 * 60_000,
+    });
+    await free();
+    await s.stub.scriptTurns([{ kind: "text", text: "Second one ran." }]);
+    await s.hub.setTestNow(due + 6 * 60_000);
     await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, routine.id, "skipped");
-    const after = (await s.hub.getRoutine(routine.id))!;
-    expect(after.lastReason).toMatch(/busy/);
-    expect(after.nextRunAt).toBe(Date.parse("2026-12-19T08:00:00Z"));
-    await s.stub.stop(s.botId, session.id);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+  });
+
+  it("keeps a Run now for a busy bot and starts it once when there is a place", async () => {
+    const s = await setupBot("now-waits");
+    const free = await makeBusy(s);
+    await s.hub.setTestNow(T0);
+    const routine = await createRoutine(s.hub, s.botId, { id: "rt_now_waits" });
+    const run = () => api(`/api/routines/${routine.id}/run`, { method: "POST" });
+    for (let i = 0; i < 2; i += 1) {
+      const response = await run();
+      expect(response.status).toBe(202);
+      expect(await response.json()).toMatchObject({ started: false, waiting: true });
+    }
+    const alarm = () =>
+      runInDurableObject(s.hub as never, async (_hub, state) => state.storage.getAlarm());
+    expect(await alarm()).not.toBeNull();
+    // A pause of its schedule does not take back what the owner asked for.
+    await s.hub.updateRoutine(routine.id, { enabled: false, nextRunAt: null });
+    await free();
+    await s.stub.scriptTurns([{ kind: "text", text: "Ran after the wait." }]);
+    await s.hub.setTestNow(T0 + 31_000);
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    await s.hub.setTestNow(T0 + 120_000);
+    await fireAlarm(s.hub);
+    const runs = (await s.stub.listEvents(s.botId, 0)).filter(
+      (event) => event.type === "routine.fired" && event.status === "started",
+    );
+    expect(runs).toHaveLength(1);
+    const waiting = await runInDurableObject(s.hub as never, (hub) =>
+      (hub as unknown as { store: HubStore }).store.getSetting("routine_run_now_waiting"),
+    );
+    expect(waiting).toEqual([]);
+  });
+
+  it("records one start when Run now is asked for twice at the same moment", async () => {
+    const s = await setupBot("now-twice");
+    await s.hub.setTestNow(T0);
+    const routine = await createRoutine(s.hub, s.botId, { id: "rt_now_twice" });
+    await s.stub.scriptTurns([{ kind: "text", text: "Ran once." }]);
+    const results = await runInDurableObject(s.hub as never, (hub: HubDO) =>
+      Promise.all([hub.runRoutineNow(routine.id), hub.runRoutineNow(routine.id)]),
+    );
+    expect(results.map((result) => result.started)).toEqual([true, true]);
+    expect(results[0]!.runId).toBe(results[1]!.runId);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    const runs = (await s.stub.listEvents(s.botId, 0)).filter(
+      (event) => event.type === "routine.fired" && event.status === "started",
+    );
+    expect(runs).toHaveLength(1);
   });
 
   it("retries temporary start failures a few times, then records the failure", async () => {
@@ -1078,10 +1221,10 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect(await other.hub.listRoutines(other.botId)).toEqual([]);
   });
 
-  it("enforces the limit of 50 routines per bot, including parallel tool calls", async () => {
+  it("enforces the limit of 200 routines per bot, including parallel tool calls", async () => {
     const s = await setupBot("limit");
     await s.hub.setTestNow(T0);
-    for (let i = 0; i < 48; i += 1) {
+    for (let i = 0; i < 198; i += 1) {
       await createRoutine(s.hub, s.botId, {
         id: `rt_limit_${i}`,
         name: `Routine ${i}`,
@@ -1117,32 +1260,32 @@ describe("routines in workerd with the fake model and controlled time", () => {
         (event) => event.type === "run.finished" && event.status === "done",
       ),
     );
-    expect((await s.hub.listRoutines(s.botId)).length).toBe(50);
+    expect((await s.hub.listRoutines(s.botId)).length).toBe(200);
     const calls = (await s.stub.getToolCalls(s.botId)).filter(
       (call) => call.tool_name === "routine_create",
     );
     expect(calls.filter((call) => call.status === "finished")).toHaveLength(2);
     expect(calls.filter((call) => call.status === "error")).toHaveLength(3);
-    expect(calls.some((call) => (call.output ?? "").includes("already has 50 routines"))).toBe(
+    expect(calls.some((call) => (call.output ?? "").includes("already has 200 routines"))).toBe(
       true,
     );
     await runInDurableObject(s.hub as never, async (instance) => {
       await expect(
         (instance as HubDO).createRoutine({
           botId: s.botId,
-          name: "51st",
+          name: "201st",
           prompt: "Too many",
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
         }),
-      ).rejects.toThrow(/50 routines/);
+      ).rejects.toThrow(/200 routines/);
     });
   });
 
-  it("counts only active or paused routines toward the 50-routine limit", async () => {
+  it("counts only active or paused routines toward the 200-routine limit", async () => {
     const s = await setupBot("limit-counted");
     await s.hub.setTestNow(T0);
-    for (let i = 0; i < 49; i += 1) {
+    for (let i = 0; i < 199; i += 1) {
       await createRoutine(s.hub, s.botId, {
         id: `rt_counted_${i}`,
         name: `Counted ${i}`,
@@ -1169,7 +1312,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
       prompt: "New routine.",
       schedule: { kind: "daily", time: "09:00" },
     });
-    expect((await s.hub.listRoutines(s.botId)).length).toBe(51);
+    expect((await s.hub.listRoutines(s.botId)).length).toBe(201);
     await runInDurableObject(s.hub as never, async (instance) => {
       await expect(
         (instance as HubDO).createRoutine({
@@ -1179,7 +1322,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
         }),
-      ).rejects.toThrow(/50 routines/);
+      ).rejects.toThrow(/200 routines/);
     });
 
     // A paused routine still counts toward the limit.
@@ -1193,7 +1336,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
         }),
-      ).rejects.toThrow(/50 routines/);
+      ).rejects.toThrow(/200 routines/);
     });
   });
 
@@ -1555,46 +1698,69 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect((await s.hub.listRoutines(s.botId)).length).toBe(1);
   });
 
-  it("does not let a routine run create or change routines", async () => {
-    const s = await setupBot("no-self-edit");
-    await s.hub.setTestNow(T0);
-    const due = Date.parse("2026-12-18T08:00:00Z");
-    const existing = await createRoutine(s.hub, s.botId, {
-      id: "rt_guard",
-      name: "Guarded",
-      prompt: "Try to multiply.",
+  for (const workEnabled of [false, true]) {
+    it(`lets a routine run pause or cancel only its own routine (Work ${workEnabled ? "on" : "off"})`, async () => {
+      const s = await setupBot(`self-edit-${workEnabled}`);
+      await s.hub.updateBot(s.botId, { workEnabled });
+      await s.hub.setTestNow(T0);
+      const own = await createRoutine(s.hub, s.botId, { id: `rt_own_${workEnabled}`, name: "Own" });
+      const other = await createRoutine(s.hub, s.botId, {
+        id: `rt_other_${workEnabled}`,
+        name: "Other",
+        schedule: { kind: "daily", time: "20:00" },
+      });
+      const call = (id: string, name: string, args: unknown) => ({ kind: "toolCall", id, name, args });
+      await s.stub.scriptTurns([
+        // With Work on, a run does not even have the tool to create one.
+        ...(workEnabled
+          ? []
+          : [
+              call("x_create", "routine_create", {
+                name: "Child",
+                prompt: "Another.",
+                schedule: { kind: "daily", time: "09:00" },
+              }),
+            ]),
+        call("x_other_pause", "routine_update", { id: other.id, enabled: false }),
+        call("x_other_delete", "routine_delete", { id: other.id }),
+        call("x_rename", "routine_update", { id: own.id, enabled: false, name: "New" }),
+        call("x_resume", "routine_update", { id: own.id, enabled: true }),
+        call("ok_pause", "routine_update", { id: own.id, enabled: false }),
+        { kind: "text", text: "Goal reached." },
+      ]);
+      await s.hub.setTestNow(Date.parse("2026-12-18T08:00:00Z"));
+      await fireAlarm(s.hub);
+      await waitForRoutineOutcome(s.hub, own.id, "finished");
+      const status = async () =>
+        Object.fromEntries(
+          (await s.stub.getToolCalls(s.botId)).map((row) => [row.call_id, row.status]),
+        );
+      expect(await status()).toEqual({
+        ...(workEnabled ? {} : { x_create: "error" }),
+        x_other_pause: "error",
+        x_other_delete: "error",
+        x_rename: "error",
+        x_resume: "error",
+        ok_pause: "finished",
+      });
+      expect(await s.hub.getRoutine(own.id)).toMatchObject({
+        name: "Own",
+        enabled: false,
+        nextRunAt: null,
+      });
+      expect(await s.hub.getRoutine(other.id)).toMatchObject({ enabled: true });
+
+      await s.stub.scriptTurns([
+        call("ok_delete", "routine_delete", { id: own.id }),
+        { kind: "text", text: "Cancelled." },
+      ]);
+      await s.hub.setTestNow(Date.parse("2026-12-18T09:00:00Z"));
+      expect((await s.hub.runRoutineNow(own.id)).started).toBe(true);
+      await waitUntil(async () => (await s.hub.getRoutine(own.id))?.cancelledAt !== null);
+      expect((await status()).ok_delete).toBe("finished");
+      expect((await s.hub.listRoutines(s.botId)).map((item) => item.id)).toEqual([other.id]);
     });
-    await s.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        name: "routine_create",
-        args: {
-          name: "Child",
-          prompt: "Another.",
-          schedule: { kind: "daily", time: "09:00" },
-        },
-        id: "call_self_create",
-      },
-      {
-        kind: "toolCall",
-        name: "routine_delete",
-        args: { id: existing.id },
-        id: "call_self_delete",
-      },
-      { kind: "text", text: "Finished the task." },
-    ]);
-    await s.hub.setTestNow(due);
-    await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, existing.id, "finished");
-    expect((await s.hub.listRoutines(s.botId)).map((r) => r.id)).toEqual([existing.id]);
-    const calls = await s.stub.getToolCalls(s.botId);
-    const createCall = calls.filter((call) => call.call_id === "call_self_create").at(-1)!;
-    const deleteCall = calls.filter((call) => call.call_id === "call_self_delete").at(-1)!;
-    expect(createCall.status).toBe("error");
-    expect(createCall.output).toMatch(/cannot be created or changed/i);
-    expect(deleteCall.status).toBe("error");
-    expect(deleteCall.output).toMatch(/cannot be created or changed/i);
-  });
+  }
 
   it("purges routine occurrences and tool calls older than 30 days on Hub startup", async () => {
     const stub = hubStub("store-routine-purge");

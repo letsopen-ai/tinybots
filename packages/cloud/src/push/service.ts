@@ -142,9 +142,22 @@ export function runOutcomePushPayload(
     sessionId: string;
     runId: string;
     origin: "chat" | "routine";
-    outcome: "finished" | "failed" | "ceiling";
+    outcome: "finished" | "failed" | "ceiling" | "skipped";
+    /** Why a routine was skipped: always a text of the app itself. */
+    reason?: string | null;
+    routineId?: string;
   },
 ): Record<string, unknown> {
+  if (input.outcome === "skipped") {
+    const reason = input.reason?.trim() || "It could not start";
+    return {
+      title: `${bot.name} skipped a routine`,
+      body: `${reason.charAt(0).toUpperCase()}${reason.slice(1).replace(/\.$/, "")}. Tap to open the chat.`,
+      // A newer skip of the same routine takes the place of the older one.
+      tag: `routine-skip-${input.routineId ?? input.runId}`,
+      data: { type: "run", botId: bot.id, sessionId: input.sessionId },
+    };
+  }
   const routine = input.origin === "routine";
   const title =
     input.outcome === "finished"
@@ -436,7 +449,9 @@ export class PushService {
     sessionId: string;
     runId: string;
     origin: "chat" | "routine";
-    outcome: "finished" | "failed" | "ceiling";
+    outcome: "finished" | "failed" | "ceiling" | "skipped";
+    reason?: string | null;
+    routineId?: string;
   }): void {
     if (!this.runNotificationsEnabled()) return;
     try {
@@ -444,7 +459,9 @@ export class PushService {
       if (subscriptions.length === 0) return;
       const bot = this.deps.store.getBot(input.botId);
       if (!bot) return;
-      if (!this.deps.store.claimRunOutcomeNotification(input.runId, input.outcome, this.deps.now())) {
+      // The table knows no "skipped"; the id of a skip is its own, so it can not clash.
+      const claim = input.outcome === "skipped" ? "failed" : input.outcome;
+      if (!this.deps.store.claimRunOutcomeNotification(input.runId, claim, this.deps.now())) {
         return;
       }
       const payload = JSON.stringify(runOutcomePushPayload(bot, input));

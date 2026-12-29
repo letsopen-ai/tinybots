@@ -7,7 +7,7 @@ export class RoutineScheduleError extends Error {
   }
 }
 
-export const MIN_EVERY_MINUTES = 15;
+export const MIN_EVERY_MINUTES = 5;
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -429,6 +429,41 @@ export function nextRoutineRunAfterOccurrence(
     return next;
   }
   return nextRoutineRun(schedule, timeZone, Math.max(nowMs, occurrenceAt));
+}
+
+/** Longer than any gap between two runs of one schedule. */
+const LONGEST_GAP_MS = 70 * 24 * 60 * 60_000;
+
+/** The newest run of this schedule that is due by now, or `occurrenceAt` when no later one is. */
+export function latestDueRoutineRun(
+  schedule: ApiRoutineSchedule,
+  timeZone: string,
+  occurrenceAt: number,
+  nowMs: number,
+): number {
+  if (schedule.kind === "once" || nowMs <= occurrenceAt) return occurrenceAt;
+  if (schedule.kind === "every") {
+    const step = schedule.minutes * 60_000;
+    return occurrenceAt + Math.floor((nowMs - occurrenceAt) / step) * step;
+  }
+  let latest = occurrenceAt;
+  let next = nextRoutineRun(schedule, timeZone, Math.max(occurrenceAt, nowMs - LONGEST_GAP_MS));
+  while (next !== null && next <= nowMs) {
+    latest = next;
+    next = nextRoutineRun(schedule, timeZone, next);
+  }
+  return latest;
+}
+
+/** "2 hours", "1 day 3 hours" or "12 minutes". */
+export function describeDelay(ms: number): string {
+  const unit = (count: number, name: string) => `${count} ${name}${count === 1 ? "" : "s"}`;
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 60) return unit(minutes, "minute");
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return unit(hours, "hour");
+  const rest = hours % 24;
+  return `${unit(Math.floor(hours / 24), "day")}${rest > 0 ? ` ${unit(rest, "hour")}` : ""}`;
 }
 
 export function formatLocalDateTime(ms: number, timeZone: string): string {

@@ -606,7 +606,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
   });
 
-  it("pops a 24h connector approval card for scheduled Works, skips overlapping firings while waiting, and resumes when approved", async () => {
+  it("pops a 24h connector approval card for scheduled Works, runs again meanwhile, skips after three waiting runs, and resumes when approved", async () => {
     const server = new FakeMcpServer();
     server.tools = [{ name: "deploy_report", description: "Publish daily report" }];
     setConnectorFetchForTests(server.fetch);
@@ -678,23 +678,51 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
       ),
     ).toBe(true);
 
-    // Fire Day 2 at 08:00 while Day 1 is STILL waiting for approval -> MUST skip instead of stacking a 2nd Work/approval!
-    await s.hub.setTestNow(Date.parse("2026-12-21T08:00:00Z"));
-    await fireAlarm(s.hub);
+    // Days 2 and 3 run although the earlier ones still wait, each in a thread of its own.
+    const routineSession = (await s.hub.getRoutine(routine.id))!.sessionId!;
+    expect(work1.threadSessionId).toBe(routineSession);
+    for (const day of [2, 3]) {
+      await s.stub.scriptTurns([
+        {
+          kind: "toolCall",
+          name: "deploy_report",
+          args: { channel: "daily" },
+          id: `call_sched_approval_${day}`,
+        },
+        { kind: "text", text: `Report ${day} published.` },
+      ]);
+      await s.hub.setTestNow(Date.parse(`2026-12-${19 + day}T08:00:00Z`));
+      await fireAlarm(s.hub);
+      await waitUntil(async () => {
+        const works = await s.stub.listWorks(s.botId);
+        return works.length === day && works.every((w) => w.state === "needs_you");
+      });
+    }
+    const threads = (await s.stub.listWorks(s.botId)).map((w) => w.threadSessionId);
+    expect(new Set(threads).size).toBe(3);
+    expect((await s.hub.getRoutine(routine.id))!.sessionId).toBe(routineSession);
 
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(1);
-    expect(await s.hub.listApprovals({ botId: s.botId, status: "pending" })).toHaveLength(1);
+    // With three waiting, day 4 is skipped with the reason, and the waiting ones stay as they are.
+    const before = await s.stub.getWork(s.botId, work1.id);
+    await s.hub.setTestNow(Date.parse("2026-12-23T08:00:00Z"));
+    await fireAlarm(s.hub);
+    expect(await s.stub.listWorks(s.botId)).toHaveLength(3);
     const routineAfterSkip = (await s.hub.getRoutine(routine.id))!;
     expect(routineAfterSkip.lastStatus).toBe("skipped");
     expect(routineAfterSkip.lastOutcome).toBe("skipped");
-    expect(routineAfterSkip.lastReason).toMatch(/waiting for your approval/i);
-    expect(routineAfterSkip.nextRunAt).toBe(Date.parse("2026-12-22T08:00:00Z"));
+    expect(routineAfterSkip.lastReason).toBe("3 earlier runs are waiting for you");
+    expect(routineAfterSkip.nextRunAt).toBe(Date.parse("2026-12-24T08:00:00Z"));
+    expect(await s.stub.getWork(s.botId, work1.id)).toEqual(before);
 
-    const waitingWorkAfterSkip = (await s.stub.getWork(s.botId, work1.id))!;
-    expect(waitingWorkAfterSkip.state).toBe("needs_you");
-    expect(waitingWorkAfterSkip.needs).toBe("approval");
-    expect(waitingWorkAfterSkip.resultSummary).toMatch(/waiting for your approval/i);
+    // Deleting a Work with its own thread removes that thread, and nothing of the routine.
+    const extra = (await s.stub.listWorks(s.botId)).filter((w) => w.id !== work1.id);
+    for (const work of extra) {
+      expect(await s.stub.deleteWork(s.botId, work.id)).toBe(true);
+      expect(await s.hub.getSession(work.threadSessionId)).toBeNull();
+    }
+    expect(await s.hub.getSession(routineSession)).not.toBeNull();
 
+    await s.stub.scriptTurns([{ kind: "text", text: "Report published after approval." }]);
     // Owner approves the pending approval via Passkey -> Work resumes, calls connector, and finishes!
     const decision = await decideWithPasskey(api, owner, s.botId, approval.id, "allow_once");
     expect(decision.status).toBe(200);
@@ -880,7 +908,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     const s = await setupBot("legacy-off", { workEnabled: false });
     await createAndEnableConnector(server, s.botId);
 
-    // 1. Legacy busy admission: while chat is running, routine start returns busy and creates no Work.
+    // 1. Legacy busy admission: with no free place, a routine start waits and creates no Work.
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "current_time", args: {}, id: "call_legacy_chat" },
@@ -906,8 +934,12 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
       schedule: { kind: "daily", time: "10:00" },
       timezone: "UTC",
     });
+    await runInDurableObject(s.stub as never, (_bot, state) => {
+      state.storage.sql.exec("INSERT INTO bot_kv (k, v) VALUES ('test_max_concurrent_runs', '2')");
+    });
     const busyAttempt = await s.hub.runRoutineNow(routine.id);
     expect(busyAttempt.started).toBe(false);
+    expect(busyAttempt.waiting).toBe(true);
     expect(busyAttempt.reason).toBe("bot_busy");
     expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
 
@@ -938,7 +970,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     ).toBe(true);
   });
 
-  it("releases the Work slot while a scheduled Work waits on approval, and skips overlapping firings for needs_you (question)", async () => {
+  it("releases the Work slot while a scheduled Work waits on approval, and runs again beside a waiting question", async () => {
     const server = new FakeMcpServer();
     server.tools = [{ name: "notify_team", description: "Notify team" }];
     setConnectorFetchForTests(server.fetch);
@@ -1029,14 +1061,43 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     const qWorkBefore = (await s.stub.listWorks(s.botId)).find((w) => w.routineId === r3.id)!;
     expect(qWorkBefore.resultSummary).toBe("Deploy to staging or production?");
 
-    // Next day's firing skips cleanly and preserves the pending question on the Work.
+    // Next day's firing runs in its own thread, and the question stays open.
+    await s.stub.scriptTurns([{ kind: "text", text: "Nothing to deploy today." }]);
     await s.hub.setTestNow(Date.parse("2026-12-21T09:00:00Z"));
     await fireAlarm(s.hub);
-    const qWorksAfter = (await s.stub.listWorks(s.botId)).filter((w) => w.routineId === r3.id);
-    expect(qWorksAfter).toHaveLength(1);
-    expect(qWorksAfter[0]!.resultSummary).toBe("Deploy to staging or production?");
-    const r3After = (await s.hub.getRoutine(r3.id))!;
-    expect(r3After.lastStatus).toBe("skipped");
-    expect(r3After.lastReason).toMatch(/waiting for your answer/i);
+    await waitUntil(async () => (await s.hub.getRoutine(r3.id))!.lastOutcome === "finished");
+    const works = (await s.stub.listWorks(s.botId)).filter((w) => w.routineId === r3.id);
+    expect(works).toHaveLength(2);
+    expect(works.find((w) => w.id === qWorkBefore.id)).toMatchObject({
+      state: "needs_you",
+      needs: "question",
+      resultSummary: "Deploy to staging or production?",
+    });
+    expect(works.find((w) => w.id !== qWorkBefore.id)).toMatchObject({
+      state: "done",
+      resultSummary: "Nothing to deploy today.",
+    });
+  });
+
+  it("says in the Work when a routine's prompt was cut or started late", async () => {
+    const s = await setupBot("sched-cut", { workEnabled: true });
+    await s.hub.setTestNow(T0);
+    const routine = await s.hub.createRoutine({
+      id: nextId("rt_cut"),
+      botId: s.botId,
+      name: "Long prompt",
+      prompt: `Start ${"x".repeat(20_000)}`,
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+    });
+    await s.stub.scriptTurns([{ kind: "text", text: "Done." }]);
+    await s.hub.setTestNow(Date.parse("2026-12-20T10:00:00Z"));
+    await fireAlarm(s.hub);
+    await waitUntil(async () => (await s.hub.getRoutine(routine.id))!.lastOutcome === "finished");
+    const { brief } = (await s.stub.listWorks(s.botId))[0]!;
+    expect(brief.length).toBeLessThanOrEqual(16_000);
+    expect(brief).toContain("the routine's prompt was cut here. A run can use at most 16,000 characters.");
+    expect(brief).toMatch(/starts 2 hours later than planned\.\]$/);
+    expect((await s.hub.getRoutine(routine.id))!.lastReason).toBe("started 2 hours late");
   });
 });
