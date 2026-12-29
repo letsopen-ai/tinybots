@@ -214,24 +214,16 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   asyncJobGraceMs?: () => number;
   /** Returns a plain ceiling message and stops the run if the per-run cap was hit. */
   checkCeiling(runId: string): Promise<string | null>;
-  /**
-   * Pre-dispatch step/time budget gate for external (`computer` / `connector`)
-   * calls on main chat when `workEnabled` is on. Returns an error message to
-   * refuse the call before dispatch without aborting the run, or null to allow.
-   */
-  checkExternalToolBudget?(input: {
-    runId: string;
-    callId: string;
-    toolName: string;
-    source: "computer" | "connector";
-    resuming?: boolean;
-  }): Promise<string | null>;
-  /** Stops the external-work clock for one admitted call when it finishes or parks. */
-  finishExternalToolBudget?(input: {
+  /** Counts external (`computer` / `connector`) work of one call. Never refuses it. */
+  startExternalTool?(input: { runId: string; callId: string }): Promise<void>;
+  /** Stops the external-work clock for one call when it finishes or parks. */
+  finishExternalTool?(input: {
     runId: string;
     callId: string;
     fallbackDurationMs?: number;
   }): void;
+  /** One hint per run, added to a tool result, that `start_work` may fit better. */
+  externalToolHint?(runId: string, callId: string): string | null;
   recordToolCall(input: {
     runId: string | null;
     callId: string;
@@ -284,7 +276,7 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   /** Records a capped full tool output in memory for this run. */
   registerRunArtifact(input: RegisterRunArtifactInput): RegisterRunArtifactResult;
   getRunArtifact(runId: string, id: string, sessionId: string): CachedRunArtifact | null;
-  historyHygieneOptions?(): Partial<HistoryHygieneOptions> | undefined;
+  historyHygieneOptions?(runId: string): Partial<HistoryHygieneOptions> | undefined;
   clearedToolResultIds?(sessionId: string): readonly string[] | undefined;
   markToolResultsCleared?(sessionId: string, toolCallIds: readonly string[]): void;
   /** Stores one cached image as part of this run's reply. Idempotent by call id. */

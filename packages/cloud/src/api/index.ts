@@ -132,6 +132,7 @@ interface BotRpc {
   ensureSession(botId: string, sessionId: string, title: string): Promise<void>;
   getHistory(botId: string, session: SessionRecord): Promise<ApiHistory>;
   renameSession(botId: string, sessionId: string, title: string): Promise<void>;
+  stopAndWait(botId: string, sessionId: string): Promise<boolean>;
   deleteSession(botId: string, sessionId: string): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -1403,9 +1404,8 @@ export async function handleApi(
         return json({ session: toApiSession(updated) });
       }
       if (method === "DELETE") {
-        const activeRuns = await stub.getActiveRuns(botId);
-        if (activeRuns.some((activeRun) => activeRun.sessionId === sessionId)) {
-          return json(errorBody("session_busy", "cannot delete a session with an active run"), 409);
+        if (!(await stub.stopAndWait(botId, sessionId))) {
+          return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
         }
         await hub.deleteSession(sessionId);
         await stub.deleteSession(botId, sessionId);

@@ -512,6 +512,33 @@ describe("BotDO interrupt & queue modes", () => {
     await s.stub.clearQueuedMessages(s.botId, s.sessionId);
   });
 
+  it("holds 100 queued messages, and stops earlier only when they are very long together", async () => {
+    const s = await setup("queue-room");
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "call_room" },
+      { kind: "text", text: "Done." },
+    ]);
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setHoldTool(null, true);
+    });
+    expect((await send(s, "Start")).accepted).toBe(true);
+    const queue = (text: string) => send(s, text, { mode: "queue" });
+    const long = "x".repeat(100_000);
+    for (let index = 0; index < 9; index += 1) {
+      expect((await queue(long)).accepted).toBe(true);
+    }
+    expect((await queue(`${long}x`)).accepted).toBe(false);
+    for (let index = 9; index < 100; index += 1) {
+      expect((await queue(`Short ${index}`)).accepted).toBe(true);
+    }
+    const refused = await queue("One more");
+    expect(refused).toMatchObject({
+      accepted: false,
+      blocked: { message: expect.stringContaining("limit 100") },
+    });
+    await s.stub.stop(s.botId, s.sessionId);
+  });
+
   it("exposes HTTP endpoints for queue, remove, clear, and interrupt-dispatch", async () => {
     await api("/api/model/connections/ai_gateway", {
       method: "PUT",

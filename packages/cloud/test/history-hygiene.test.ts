@@ -13,6 +13,7 @@ import {
 } from "../src/bot/artifacts";
 import {
   DEFAULT_HISTORY_HYGIENE_OPTIONS,
+  historyHighWaterTokens,
   clearOldToolResults,
   estimateHistoryTokens,
   renderImagesForRequest,
@@ -498,6 +499,13 @@ describe("cache-aware batch history clearing", () => {
     expect(DEFAULT_HISTORY_HYGIENE_OPTIONS.minClearTokens).toBeLessThanOrEqual(8_000);
     expect(DEFAULT_HISTORY_HYGIENE_OPTIONS.keepRecentToolPairs).toBeGreaterThanOrEqual(4);
     expect(DEFAULT_HISTORY_HYGIENE_OPTIONS.keepRecentToolPairs).toBeLessThanOrEqual(6);
+  });
+
+  it("starts clearing at 40% of the model's window, never below 60,000 tokens", () => {
+    expect(historyHighWaterTokens(undefined)).toBe(60_000);
+    expect(historyHighWaterTokens(128_000)).toBe(60_000);
+    expect(historyHighWaterTokens(272_000)).toBe(108_800);
+    expect(historyHighWaterTokens(1_000_000)).toBe(400_000);
   });
 });
 

@@ -68,6 +68,7 @@ import type {
   WorkState,
   WorkWhenDone,
 } from "@tinybots/protocol";
+import { MAX_MESSAGE_CHARS } from "@tinybots/protocol";
 import {
   extractStreamingSpec,
   memoryBatchText,
@@ -108,7 +109,7 @@ import {
 } from "./bot/prefix";
 import { RunArtifactCache } from "./bot/artifacts";
 import type { RegisterRunArtifactInput } from "./bot/artifacts";
-import type { HistoryHygieneOptions } from "./bot/history";
+import { historyHighWaterTokens, type HistoryHygieneOptions } from "./bot/history";
 import {
   decodeImageBase64,
   MAX_IMAGES_PER_BOT_BYTES,
@@ -168,11 +169,14 @@ import {
   workStall,
 } from "./work/watch";
 import {
-  admitMainChatExternalCall,
   createMainChatBudgetState,
   DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
   DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
+  currentExternalWorkMs,
   finishMainChatExternalCall,
+  MAIN_CHAT_EXTERNAL_HINT,
+  shouldHintStartWork,
+  startMainChatExternalCall,
   type MainChatBudgetState,
 } from "./work/budget";
 import {
@@ -184,7 +188,6 @@ import {
 } from "./work/executor";
 import {
   DEFAULT_MAX_ACTIVE_WORKS,
-  DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK,
   DEFAULT_WORK_MAX_TOOL_ROUNDS,
   formatBatchedWorkWakeMessage,
   formatLiveWorksContext,
@@ -196,7 +199,6 @@ import {
   MAX_QUEUED_WORKS,
   MAX_WORK_BRIEF_CHARS,
   MAX_WORK_CHAIN_DEPTH,
-  MAX_WORK_MESSAGE_CHARS,
   MAX_WORK_QUESTION_CHARS,
   MAX_WORK_TITLE_CHARS,
   MAX_WORKS_PER_TURN,
@@ -249,6 +251,7 @@ import {
   type DreamState,
 } from "./memory/dream";
 import { MAX_BOT_SOUL_CHARS } from "./bot/soul";
+import { utf8ByteLength } from "./hub/capabilities";
 import {
   MachineBroker,
   brokerExtensionName,
@@ -310,10 +313,14 @@ function isActiveRunStatus(status: string): boolean {
   return status === "running" || status === "paused" || status === "stopping";
 }
 
-export const DEFAULT_CHAT_MAX_TURNS = 50;
-/** How many chats of one bot may have a run in flight at once. */
-export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
-export const MAX_QUEUED_MESSAGES_PER_SESSION = 20;
+export const DEFAULT_CHAT_MAX_TURNS = 200;
+/** How many runs of one bot may be in flight at once. Works always leave one for chat. */
+export const DEFAULT_MAX_CONCURRENT_RUNS = 6;
+export const MAX_QUEUED_MESSAGES_PER_SESSION = 100;
+/** One event lists all queued text of a chat, and one stored row holds at most 2 MB. */
+export const MAX_QUEUED_BYTES_PER_SESSION = 1_000_000;
+/** Longest wait for a run to stop before its chat is deleted. */
+const DELETE_STOP_WAIT_MS = 15_000;
 export const LONG_CHAT_NOTIFY_MS = 30_000;
 const VIEWER_TTL_MS = 60_000;
 const WORK_WAKE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -951,18 +958,30 @@ export class BotDO extends DurableObject<Env> {
         return Number.isFinite(value) && value >= 0 ? value : 15_000;
       },
       checkCeiling: (runId: string) => this.#checkRunCeiling(runId),
-      checkExternalToolBudget: (input: {
-        runId: string;
-        callId: string;
-        toolName: string;
-        source: "computer" | "connector";
-        resuming?: boolean;
-      }) => this.#checkExternalToolBudget(input),
-      finishExternalToolBudget: (input: {
+      startExternalTool: (input: { runId: string; callId: string }) =>
+        this.#startExternalTool(input),
+      finishExternalTool: (input: {
         runId: string;
         callId: string;
         fallbackDurationMs?: number;
-      }) => this.#finishExternalToolBudget(input),
+      }) => this.#finishExternalTool(input),
+      externalToolHint: (runId: string, callId: string) => {
+        const state = this.#mainChatBudgets.get(runId);
+        // A call that is still open, for example one waiting for the owner, has no result yet.
+        if (!state || state.inFlight.has(callId)) return null;
+        const hint = shouldHintStartWork(state, this.#now(), {
+          maxRounds: this.#mainChatMaxExternalRounds(),
+          maxExternalMs: this.#mainChatMaxExternalMs(),
+        });
+        if (!hint) return null;
+        console.log({
+          event: "chat_external_work_hint",
+          runId,
+          rounds: state.externalRounds.size,
+          externalMs: currentExternalWorkMs(state, this.#now()),
+        });
+        return MAIN_CHAT_EXTERNAL_HINT;
+      },
       recordToolCall: (input: {
         runId: string | null;
         callId: string;
@@ -1130,7 +1149,7 @@ export class BotDO extends DurableObject<Env> {
         this.#runArtifacts.add(input),
       getRunArtifact: (runId: string, id: string, sessionId: string) =>
         this.#runArtifacts.get(runId, id, sessionId),
-      historyHygieneOptions: () => this.#historyHygieneOptions(),
+      historyHygieneOptions: (runId: string) => this.#historyHygieneOptions(runId),
       clearedToolResultIds: (sessionId: string) =>
         this.#readPrefix(sessionId)?.clearedToolResultIds ?? [],
       markToolResultsCleared: (sessionId: string, toolCallIds: readonly string[]) => {
@@ -1761,8 +1780,12 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #historyHygieneOptions(): Partial<HistoryHygieneOptions> {
-    const options: Partial<HistoryHygieneOptions> = {};
+  #historyHygieneOptions(runId: string): Partial<HistoryHygieneOptions> {
+    const modelId = this.#runRow(runId)?.model_id;
+    const model = this.#models.getModels().find((entry) => entry.id === modelId);
+    const options: Partial<HistoryHygieneOptions> = {
+      highWaterTokens: historyHighWaterTokens(model?.contextWindow),
+    };
     const readNumber = (key: string): number | undefined => {
       const raw = this.#getKv(key);
       if (raw === undefined) return undefined;
@@ -2253,6 +2276,25 @@ export class BotDO extends DurableObject<Env> {
     if (run) this.#emitWork(run.id);
   }
 
+  /** Stops the chat's run and waits for it. False when it is still stopping. */
+  async stopAndWait(botId: string, sessionId: string): Promise<boolean> {
+    void botId;
+    await this.#ensureReady();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.#stopAndWaitForSession(sessionId).then(
+          () => this.#activeRunRowForSession(sessionId) === null,
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), DELETE_STOP_WAIT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async deleteSession(botId: string, sessionId: string): Promise<void> {
     void botId;
     await this.#ensureReady();
@@ -2728,13 +2770,13 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #maxConcurrentRuns(workEnabled = false): number {
+  #maxConcurrentRuns(): number {
     const raw = this.#getKv("test_max_concurrent_runs");
     const value = raw ? Number(raw) : NaN;
     if (Number.isFinite(value) && value >= 1) {
       return Math.floor(value);
     }
-    return workEnabled ? DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK : DEFAULT_MAX_CONCURRENT_RUNS;
+    return DEFAULT_MAX_CONCURRENT_RUNS;
   }
 
   #maxActiveWorks(): number {
@@ -3333,11 +3375,10 @@ export class BotDO extends DurableObject<Env> {
       const work = this.#workRow(workId);
       const maxRounds = this.#workMaxToolRounds();
       const remainingRounds = Math.max(1, maxRounds - (work?.tool_rounds ?? 0));
-      const workMaxTurns = remainingRounds + 1;
       return {
-        // No per-Work spending cap ($5/1M): keep runaway-loop round guard only,
-        // while still respecting explicit manual bot limits if the owner set one.
-        maxTurns: bot.maxTurns !== null ? Math.min(bot.maxTurns, workMaxTurns) : workMaxTurns,
+        // The bot's turn limit is for chats. A Work has its own round guard, and
+        // the owner's token and cost limits still apply to it.
+        maxTurns: remainingRounds + 1,
         tokenLimit: bot.runTokenLimit ?? null,
         moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
         connectionKind,
@@ -3512,20 +3553,14 @@ export class BotDO extends DurableObject<Env> {
     return `call:${callId}`;
   }
 
-  async #checkExternalToolBudget(input: {
-    runId: string;
-    callId: string;
-    toolName: string;
-    source: "computer" | "connector";
-    resuming?: boolean;
-  }): Promise<string | null> {
+  async #startExternalTool(input: { runId: string; callId: string }): Promise<void> {
     const run = this.#runRow(input.runId);
-    if (!run) return null;
+    if (!run) return;
     if (run.work_id || this.#isWorkSession(run.session_id) || run.origin === "routine") {
-      return null;
+      return;
     }
     const bot = await this.#hub().getBot(this.botId).catch(() => null);
-    if (!bot || !bot.workEnabled) return null;
+    if (!bot || !bot.workEnabled) return;
 
     const piSession = this.#piSession(run.session_id);
     const entries = piSession ? await piSession.messages().catch(() => []) : [];
@@ -3546,25 +3581,15 @@ export class BotDO extends DurableObject<Env> {
         priorRounds.push(this.#findAssistantTurnKey(entries, run.started_at, row.call_id));
       }
       state = createMainChatBudgetState(priorRounds);
+      // After a restart: the hint was given when the limit was passed.
+      state.hinted = state.externalRounds.size >= this.#mainChatMaxExternalRounds();
       this.#mainChatBudgets.set(run.id, state);
     }
 
-    return admitMainChatExternalCall(
-      state,
-      {
-        callId: input.callId,
-        roundKey,
-        nowMs: this.#now(),
-        resuming: input.resuming,
-      },
-      {
-        maxRounds: this.#mainChatMaxExternalRounds(),
-        maxExternalMs: this.#mainChatMaxExternalMs(),
-      },
-    );
+    startMainChatExternalCall(state, { callId: input.callId, roundKey, nowMs: this.#now() });
   }
 
-  #finishExternalToolBudget(input: {
+  #finishExternalTool(input: {
     runId: string;
     callId: string;
     fallbackDurationMs?: number;
@@ -4585,8 +4610,7 @@ export class BotDO extends DurableObject<Env> {
         ) {
           return;
         }
-        const bot = await this.#hub().getBot(this.botId).catch(() => null);
-        if (!this.#canAdmitChatRun(bot?.workEnabled === true)) return;
+        if (!this.#canAdmitChatRun()) return;
         await this.#sendMessage(
           {
             botId: this.botId,
@@ -5267,11 +5291,10 @@ export class BotDO extends DurableObject<Env> {
         .at(-1);
       const asked = saved ? this.#runRow(saved.run_id) : null;
       if (!saved || !asked || asked.origin === "routine" || asked.status !== "done") return;
-      const bot = await this.#hub().getBot(this.botId).catch(() => null);
       if (
         this.#activeRunRowForSession(sessionId) ||
         this.#queuedCountForSession(sessionId) > 0 ||
-        !this.#canAdmitChatRun(bot?.workEnabled === true)
+        !this.#canAdmitChatRun()
       ) {
         return;
       }
@@ -6335,8 +6358,7 @@ export class BotDO extends DurableObject<Env> {
     const maxTurns = workRow
       ? (() => {
           const remainingRounds = Math.max(1, this.#workMaxToolRounds() - workRow.tool_rounds);
-          const workMaxTurns = remainingRounds + 1;
-          return bot.maxTurns !== null ? Math.min(bot.maxTurns, workMaxTurns) : workMaxTurns;
+          return remainingRounds + 1;
         })()
       : (bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS);
     const selectedExtensions = [
@@ -6714,14 +6736,14 @@ export class BotDO extends DurableObject<Env> {
     };
   }
 
-  #canAdmitChatRun(workEnabled: boolean): boolean {
+  #canAdmitChatRun(): boolean {
     const { totalExecRuns } = this.#activeSlotCounts();
-    return totalExecRuns < this.#maxConcurrentRuns(workEnabled);
+    return totalExecRuns < this.#maxConcurrentRuns();
   }
 
   #canAdmitWorkRun(workEnabled: boolean): boolean {
     if (!workEnabled) return false;
-    const totalLimit = this.#maxConcurrentRuns(true);
+    const totalLimit = this.#maxConcurrentRuns();
     const workLimit = this.#maxActiveWorks();
     const { activeChatRuns, activeWorkRuns, totalExecRuns } = this.#activeSlotCounts();
     if (activeWorkRuns >= workLimit) return false;
@@ -6737,7 +6759,7 @@ export class BotDO extends DurableObject<Env> {
   ): boolean {
     const allowed = input.isWork
       ? this.#canAdmitWorkRun(input.workEnabled)
-      : this.#canAdmitChatRun(input.workEnabled);
+      : this.#canAdmitChatRun();
     if (!allowed) return false;
     this.#pendingAdmissions.set(runId, { isWork: input.isWork, workId: input.workId });
     return true;
@@ -6852,8 +6874,7 @@ export class BotDO extends DurableObject<Env> {
     if (this.#queuedCountForSession(sessionId) === 0) return;
     await this.#withSessionLock(sessionId, async () => {
       if (this.#activeRunRowForSession(sessionId)) return;
-      const bot = await this.#hub().getBot(this.botId).catch(() => null);
-      if (!this.#canAdmitChatRun(bot?.workEnabled === true)) return;
+      if (!this.#canAdmitChatRun()) return;
       const next = this.ctx.storage.sql
         .exec<QueuedMessageRow>(
           "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC LIMIT 1",
@@ -7406,12 +7427,23 @@ export class BotDO extends DurableObject<Env> {
       if (!session || session.botId !== input.botId) {
         return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
       }
-      if (this.#queuedCountForSession(input.sessionId) >= MAX_QUEUED_MESSAGES_PER_SESSION) {
+      const queued = this.#listQueuedMessages(input.sessionId);
+      const queuedBytes = queued.reduce(
+        (sum, message) => sum + utf8ByteLength(message.text),
+        utf8ByteLength(text),
+      );
+      if (
+        queued.length >= MAX_QUEUED_MESSAGES_PER_SESSION ||
+        queuedBytes > MAX_QUEUED_BYTES_PER_SESSION
+      ) {
         return {
           accepted: false,
           blocked: {
             ...blockedResult("invalid_request"),
-            message: `Too many queued messages in this chat (limit ${MAX_QUEUED_MESSAGES_PER_SESSION}). Wait or remove one first.`,
+            message:
+              queued.length >= MAX_QUEUED_MESSAGES_PER_SESSION
+                ? `Too many queued messages in this chat (limit ${MAX_QUEUED_MESSAGES_PER_SESSION}). Wait or remove one first.`
+                : "The queued messages in this chat are too long together. Wait or remove one first.",
             recovery: "",
           },
           draft: input.text,
@@ -9707,10 +9739,10 @@ export class BotDO extends DurableObject<Env> {
       return { ok: false, error: "Work runtime is not enabled for this bot." };
     }
     const text = rawText.trim();
-    if (text.length === 0 || [...text].length > MAX_WORK_MESSAGE_CHARS) {
+    if (text.length === 0 || [...text].length > MAX_MESSAGE_CHARS) {
       return {
         ok: false,
-        error: `message must be 1-${MAX_WORK_MESSAGE_CHARS} characters.`,
+        error: `message must be 1-${MAX_MESSAGE_CHARS} characters.`,
       };
     }
     if (mode !== "next_step" && mode !== "now") {
@@ -10558,7 +10590,7 @@ export class BotDO extends DurableObject<Env> {
         );
         return true;
       }
-      if (!this.#canAdmitChatRun(true)) return true;
+      if (!this.#canAdmitChatRun()) return true;
       const nextChainDepth = Math.max(...wakeNotes.map((note) => note.chain_depth ?? 0)) + 1;
       if (nextChainDepth > MAX_WORK_CHAIN_DEPTH) {
         this.ctx.storage.sql.exec(

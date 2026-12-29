@@ -1,20 +1,19 @@
+import type { ToolExecutionResult } from "@earendil-works/pi-durable";
+
 /**
- * Main-chat external tool step/time budget for bots with `workEnabled = true`.
+ * Notices when one main-chat turn of a bot with `workEnabled = true` does a lot
+ * of external (computer or connector) work.
  *
- * After 4 external tool rounds OR 20 seconds of external (computer/connector)
- * work in a single main-chat turn, the next external tool call is refused
- * pre-dispatch so the model delegates via `start_work` and chat stays responsive.
- *
- * Internal bot tools (`start_work`, `send_to_work`, `read_work`, `control_work`,
- * `request_secret`, `ask_owner_first`, memory, soul, routines, etc.) are never
- * routed through this tracker and are never blocked.
+ * Nothing is ever refused. After 4 external tool rounds or 20 seconds of
+ * external work, one tool result of the run gets a hint that `start_work`
+ * would keep the chat free.
  */
 
 export const DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS = 4;
 export const DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS = 20_000;
 
-export const MAIN_CHAT_EXTERNAL_BUDGET_ERROR =
-  "This chat turn has used 4 tool rounds (or 20s) of external work. Use start_work to run the rest in a background Work thread so this chat stays responsive.";
+export const MAIN_CHAT_EXTERNAL_HINT =
+  "Hint: this chat turn has already done a lot of computer or connector work. If much is left, consider start_work so this chat stays free. If you are almost done, just finish here.";
 
 export interface MainChatBudgetLimits {
   maxRounds: number;
@@ -30,6 +29,8 @@ export interface MainChatBudgetState {
   inFlight: Map<string, number>;
   /** Start of the current contiguous active external-work span, or null when idle. */
   activeSpanStartedAt: number | null;
+  /** The run gets the hint only once. */
+  hinted: boolean;
 }
 
 export function createMainChatBudgetState(
@@ -40,6 +41,7 @@ export function createMainChatBudgetState(
     completedExternalMs: 0,
     inFlight: new Map(),
     activeSpanStartedAt: null,
+    hinted: false,
   };
 }
 
@@ -54,49 +56,35 @@ export function currentExternalWorkMs(state: MainChatBudgetState, nowMs: number)
   return state.completedExternalMs + activeMs;
 }
 
-/**
- * Pre-dispatch gate for one external (`computer` / `connector`) call on main chat.
- *
- * Returns `null` and admits the call (recording its round & starting its clock),
- * or returns `MAIN_CHAT_EXTERNAL_BUDGET_ERROR` without modifying admitted rounds
- * so nothing is dispatched.
- */
-export function admitMainChatExternalCall(
+/** Counts the round of one external (`computer` / `connector`) call and starts its clock. */
+export function startMainChatExternalCall(
   state: MainChatBudgetState,
-  input: {
-    callId: string;
-    roundKey: string;
-    nowMs: number;
-    resuming?: boolean;
-  },
+  input: { callId: string; roundKey: string; nowMs: number },
+): void {
+  state.externalRounds.add(input.roundKey);
+  if (state.inFlight.has(input.callId)) return;
+  state.inFlight.set(input.callId, input.nowMs);
+  if (state.activeSpanStartedAt === null) state.activeSpanStartedAt = input.nowMs;
+}
+
+/** True once per run, when its external work passes a limit. */
+export function shouldHintStartWork(
+  state: MainChatBudgetState,
+  nowMs: number,
   limits: MainChatBudgetLimits = {
     maxRounds: DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
     maxExternalMs: DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
   },
-): string | null {
-  const isSameRound = state.externalRounds.has(input.roundKey);
-  if (!input.resuming) {
-    const elapsedMs = currentExternalWorkMs(state, input.nowMs);
-    if (elapsedMs >= limits.maxExternalMs) {
-      return MAIN_CHAT_EXTERNAL_BUDGET_ERROR;
-    }
-    if (!isSameRound && state.externalRounds.size >= limits.maxRounds) {
-      return MAIN_CHAT_EXTERNAL_BUDGET_ERROR;
-    }
-  }
-
-  state.externalRounds.add(input.roundKey);
-  if (!state.inFlight.has(input.callId)) {
-    state.inFlight.set(input.callId, input.nowMs);
-    if (state.activeSpanStartedAt === null) {
-      state.activeSpanStartedAt = input.nowMs;
-    }
-  }
-  return null;
+): boolean {
+  if (state.hinted) return false;
+  state.hinted =
+    state.externalRounds.size >= limits.maxRounds ||
+    currentExternalWorkMs(state, nowMs) >= limits.maxExternalMs;
+  return state.hinted;
 }
 
 /**
- * Marks an admitted external call finished (or parked on an owner wait) so
+ * Marks an external call finished (or parked on an owner wait) so
  * wall-clock external work stops accruing when no external calls remain in flight.
  *
  * `fallbackDurationMs` is used when a persisted async job finishes after a DO
@@ -125,4 +113,17 @@ export function finishMainChatExternalCall(
   ) {
     state.completedExternalMs += input.fallbackDurationMs;
   }
+}
+
+/** Adds the run's one hint after a tool result. `undefined` leaves the result as it is. */
+export function withExternalToolHint(
+  deps: { externalToolHint?(runId: string, callId: string): string | null },
+  runId: string,
+  callId: string,
+  result: ToolExecutionResult,
+): ToolExecutionResult | undefined {
+  const hint = deps.externalToolHint?.(runId, callId);
+  return hint
+    ? { ...result, output: [...(result.output ?? []), { type: "text", text: hint }] }
+    : undefined;
 }

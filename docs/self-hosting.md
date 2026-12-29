@@ -326,7 +326,7 @@ Use **Refresh token** to refresh it, **Replace token** to enter a new one, or
 1. Open your bot's chat. The message box says **Message \<bot\>…**.
 2. Type a short request, such as `Say hello in one short sentence.` and press
    Enter, or click the round send button (its label is **Send message**).
-   Shift+Enter adds a new line. A message can be up to 20,000 characters.
+   Shift+Enter adds a new line. A message can be up to 100,000 characters.
 3. While the bot works you see **Working**, with **Pause** and **Stop** buttons.
    If a message cannot run, a **Nothing ran** notice explains why and keeps
    your text; its button takes you to the place to fix it.

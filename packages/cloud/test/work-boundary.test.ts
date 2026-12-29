@@ -29,8 +29,9 @@ import { setModelFetchForTests } from "../src/models/connections";
 import {
   DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
   DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
-  MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
-  admitMainChatExternalCall,
+  MAIN_CHAT_EXTERNAL_HINT,
+  shouldHintStartWork,
+  startMainChatExternalCall,
   createMainChatBudgetState,
   currentExternalWorkMs,
   finishMainChatExternalCall,
@@ -677,60 +678,35 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("Main-chat external budget, live Work list, flat routing, and prompt/prefix helpers", () => {
-  it("tracks external rounds (merging parallel calls) and 20s wall time without double-counting", () => {
+  it("counts external rounds and wall time, and hints once after 4 rounds or 20 s", () => {
     expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS).toBe(4);
     expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS).toBe(20_000);
 
     const state = createMainChatBudgetState();
-
-    // Round 1: two parallel calls taking 3s concurrently -> 1 round, 3_000ms total (NOT 6_000ms).
-    expect(
-      admitMainChatExternalCall(state, { callId: "c1a", roundKey: "turn:1", nowMs: 1_000 }),
-    ).toBeNull();
-    expect(
-      admitMainChatExternalCall(state, { callId: "c1b", roundKey: "turn:1", nowMs: 1_100 }),
-    ).toBeNull();
+    // Two parallel calls are one round, and their overlap counts once.
+    startMainChatExternalCall(state, { callId: "c1a", roundKey: "turn:1", nowMs: 1_000 });
+    startMainChatExternalCall(state, { callId: "c1b", roundKey: "turn:1", nowMs: 1_100 });
     finishMainChatExternalCall(state, { callId: "c1a", nowMs: 3_500 });
     expect(currentExternalWorkMs(state, 3_500)).toBe(2_500);
     finishMainChatExternalCall(state, { callId: "c1b", nowMs: 4_000 });
     expect(currentExternalWorkMs(state, 4_000)).toBe(3_000);
     expect(state.externalRounds.size).toBe(1);
 
-    // Rounds 2, 3, 4 succeed.
-    for (const r of [2, 3, 4]) {
-      const start = r * 1_000 + 5_000;
-      expect(
-        admitMainChatExternalCall(state, { callId: `c${r}`, roundKey: `turn:${r}`, nowMs: start }),
-      ).toBeNull();
-      finishMainChatExternalCall(state, { callId: `c${r}`, nowMs: start + 100 });
+    const hints: boolean[] = [];
+    for (const round of [2, 3, 4, 5]) {
+      const nowMs = round * 1_000 + 5_000;
+      startMainChatExternalCall(state, { callId: `c${round}`, roundKey: `turn:${round}`, nowMs });
+      finishMainChatExternalCall(state, { callId: `c${round}`, nowMs: nowMs + 100 });
+      hints.push(shouldHintStartWork(state, nowMs + 100));
     }
-    expect(state.externalRounds.size).toBe(4);
+    expect(hints).toEqual([false, false, true, false]);
 
-    // Round 5 is refused pre-dispatch.
-    expect(
-      admitMainChatExternalCall(state, { callId: "c5", roundKey: "turn:5", nowMs: 12_000 }),
-    ).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
-    expect(state.externalRounds.size).toBe(4);
-
-    // Time budget: after 20_000ms in a single round, Round 2 is refused pre-dispatch.
-    const slowState = createMainChatBudgetState();
-    expect(
-      admitMainChatExternalCall(slowState, { callId: "s1", roundKey: "turn:1", nowMs: 0 }),
-    ).toBeNull();
-    finishMainChatExternalCall(slowState, { callId: "s1", nowMs: 20_000 });
-    expect(
-      admitMainChatExternalCall(slowState, { callId: "s2", roundKey: "turn:2", nowMs: 20_050 }),
-    ).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
-
-    // Resuming an already-admitted parked call is not rejected.
-    expect(
-      admitMainChatExternalCall(slowState, {
-        callId: "s1",
-        roundKey: "turn:1",
-        nowMs: 25_000,
-        resuming: true,
-      }),
-    ).toBeNull();
+    const slow = createMainChatBudgetState();
+    startMainChatExternalCall(slow, { callId: "s1", roundKey: "turn:1", nowMs: 0 });
+    expect(shouldHintStartWork(slow, 19_999)).toBe(false);
+    finishMainChatExternalCall(slow, { callId: "s1", nowMs: 20_000 });
+    expect(shouldHintStartWork(slow, 20_000)).toBe(true);
+    expect(shouldHintStartWork(slow, 30_000)).toBe(false);
   });
 
   it("formats live Work list concisely and omits it completely when 0 Works exist", () => {
@@ -1155,11 +1131,11 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. Main-chat step/time budget enforcement (pre-dispatch)
+// 3. Main-chat external work: a hint, never a refusal
 // ---------------------------------------------------------------------------
 
-describe("Main-chat external tool step and time budget (workEnabled = true)", () => {
-  it("refuses the 5th external round pre-dispatch without executing it, while never blocking Work or internal tools", async () => {
+describe("Main-chat external work is never refused (workEnabled = true)", () => {
+  it("runs the 5th external round like any other, and Work and internal tools too", async () => {
     const s = await setupBot("budget-rounds", { workEnabled: true });
     const paired = await pairAndConnectNode("mac-budget-r.local", [
       makeTool("fs_read", "fs", true, "Read a file."),
@@ -1176,13 +1152,13 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
       },
       // Internal bot tool round -> does NOT consume an external round!
       { kind: "toolCall", name: "current_time", args: {}, id: "br_int_1" },
-      // Rounds 2, 3, 4: external calls -> all admitted.
+      // Rounds 2, 3, 4: external calls.
       { kind: "toolCall", name: "fs_read", args: { path: "/c" }, id: "br_2" },
       { kind: "toolCall", name: "fs_read", args: { path: "/d" }, id: "br_3" },
       { kind: "toolCall", name: "fs_read", args: { path: "/e" }, id: "br_4" },
-      // Round 5: external call -> MUST BE REFUSED PRE-DISPATCH!
-      { kind: "toolCall", name: "fs_read", args: { path: "/f" }, id: "br_5_refused" },
-      // Model immediately calls all 4 Work tools (must NOT be blocked by the external budget!).
+      // Round 5: runs as well.
+      { kind: "toolCall", name: "fs_read", args: { path: "/f" }, id: "br_5" },
+      // The model may still move the rest to a Work.
       {
         kind: "toolCall",
         name: "start_work",
@@ -1209,28 +1185,22 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
       );
     });
 
-    // FakeNode received ONLY 5 tool calls from rounds 1-4 (2 parallel + 1 + 1 + 1), NEVER br_5_refused!
-    expect(paired.node.calls()).toHaveLength(5);
-    expect(paired.node.calls().some((c) => JSON.stringify(c).includes("/f"))).toBe(false);
+    expect(paired.node.calls()).toHaveLength(6);
+    expect(paired.node.calls().some((c) => JSON.stringify(c).includes("/f"))).toBe(true);
 
-    // Tool call audit proves br_5_refused failed pre-dispatch with the exact budget error,
-    // and start_work / read_work succeeded right after!
     const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
-    const refused = calls.find((c) => c.call_id === "br_5_refused");
-    expect(refused?.status).toBe("error");
-    expect(refused?.output).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+    expect(calls.find((c) => c.call_id === "br_5" && c.status === "finished")).toBeDefined();
 
     const startCall = calls.find((c) => c.call_id === "br_sw" && c.status === "finished");
     expect(startCall).toBeDefined();
     const readCall = calls.find((c) => c.call_id === "br_rw" && c.status === "finished");
     expect(readCall).toBeDefined();
 
-    // Verify send_to_work and control_work are also never blocked even after budget is hit on another turn.
     const workId = (await s.stub.listWorks(s.botId))[0]!.id;
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalRounds: 1 });
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "fs_read", args: { path: "/one" }, id: "br2_1" },
-      { kind: "toolCall", name: "fs_read", args: { path: "/two" }, id: "br2_2_refused" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/two" }, id: "br2_2" },
       {
         kind: "toolCall",
         name: "send_to_work",
@@ -1257,14 +1227,12 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
     });
 
     const calls2 = await s.stub.getToolCalls(s.botId, sent2.run.id);
-    expect(calls2.find((c) => c.call_id === "br2_2_refused")?.output).toBe(
-      MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
-    );
+    expect(calls2.find((c) => c.call_id === "br2_2" && c.status === "finished")).toBeDefined();
     expect(calls2.find((c) => c.call_id === "br2_send" && c.status === "finished")).toBeDefined();
     expect(calls2.find((c) => c.call_id === "br2_ctrl" && c.status === "finished")).toBeDefined();
   });
 
-  it("refuses external connector calls pre-dispatch once the main-chat budget is exhausted", async () => {
+  it("runs every connector call of a long chat turn", async () => {
     const s = await setupBot("budget-connector", { workEnabled: true });
     let mcpCalls = 0;
     await addConnectorForTest(s.botId, "Docs", "search_docs", (count) => {
@@ -1281,8 +1249,8 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
       { kind: "toolCall", name: "search_docs", args: { q: "2" }, id: "bc_2" },
       { kind: "toolCall", name: "search_docs", args: { q: "3" }, id: "bc_3" },
       { kind: "toolCall", name: "search_docs", args: { q: "4" }, id: "bc_4" },
-      { kind: "toolCall", name: "search_docs", args: { q: "5" }, id: "bc_5_refused" },
-      { kind: "text", text: "Stopping after 4 connector calls." },
+      { kind: "toolCall", name: "search_docs", args: { q: "5" }, id: "bc_5" },
+      { kind: "text", text: "Read all five." },
     ]);
 
     const sent = await sendChat(s, "Search docs 5 times");
@@ -1294,15 +1262,12 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
       return events.some((e) => e.type === "run.finished" && e.runId === sent.run.id);
     });
 
-    // Only 4 MCP calls reached the connector; 5th was refused pre-dispatch!
-    expect(mcpCalls).toBe(4);
+    expect(mcpCalls).toBe(5);
     const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
-    const refused = calls.find((c) => c.call_id === "bc_5_refused");
-    expect(refused?.status).toBe("error");
-    expect(refused?.output).toBe(MAIN_CHAT_EXTERNAL_BUDGET_ERROR);
+    expect(calls.find((c) => c.call_id === "bc_5" && c.status === "finished")).toBeDefined();
   });
 
-  it("refuses the next external call pre-dispatch after the elapsed external work time budget is exceeded", async () => {
+  it("runs the next external call after a slow one", async () => {
     const s = await setupBot("budget-time", { workEnabled: true });
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60 });
     const paired = await pairAndConnectNode(
@@ -1316,7 +1281,7 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
 
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "fs_read", args: { path: "/slow" }, id: "bt_1" },
-      { kind: "toolCall", name: "fs_read", args: { path: "/second" }, id: "bt_2_refused" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/second" }, id: "bt_2" },
       {
         kind: "toolCall",
         name: "start_work",
@@ -1341,13 +1306,40 @@ describe("Main-chat external tool step and time budget (workEnabled = true)", ()
       );
     });
 
-    // Only the first call reached FakeNode; second was refused pre-dispatch due to elapsed external time!
-    expect(paired.node.calls()).toHaveLength(1);
+    expect(paired.node.calls()).toHaveLength(2);
     const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
-    expect(calls.find((c) => c.call_id === "bt_2_refused")?.output).toBe(
-      MAIN_CHAT_EXTERNAL_BUDGET_ERROR,
-    );
+    expect(calls.find((c) => c.call_id === "bt_2" && c.status === "finished")).toBeDefined();
     expect(calls.find((c) => c.call_id === "bt_sw" && c.status === "finished")).toBeDefined();
+  });
+
+  it("adds the hint to one tool result per run", async () => {
+    const requests: string[] = [];
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input.clone() : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests.push(await request.text());
+      const turn = requests.length;
+      return turn <= 6
+        ? sseToolCalls([
+            { id: `hint_${turn}`, name: "fs_read", args: JSON.stringify({ path: `/f${turn}` }) },
+          ])
+        : sseText("Read all six.");
+    }) as typeof fetch);
+    const s = await setupBot("hint-once", { workEnabled: true, customOpenAi: true });
+    const paired = await pairAndConnectNode("mac-hint.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+    const sent = await sendChat(s, "Read six files");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === sent.run.id);
+    });
+    expect(paired.node.calls()).toHaveLength(6);
+    // Request n + 1 carries the results of the first n calls.
+    const hints = requests.map((body) => body.split(MAIN_CHAT_EXTERNAL_HINT).length - 1);
+    expect(hints).toEqual([0, 0, 0, 0, 1, 1, 1]);
   });
 
   it("does NOT apply the main-chat 4-round budget inside a Work thread", async () => {

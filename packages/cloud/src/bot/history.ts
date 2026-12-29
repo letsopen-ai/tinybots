@@ -27,6 +27,14 @@ export const DEFAULT_HISTORY_HYGIENE_OPTIONS: HistoryHygieneOptions = {
   bulkyResultMinBytes: 1024,
 };
 
+/** Old tool output stays until the history fills 40% of the model's window. */
+export function historyHighWaterTokens(contextWindow: number | undefined): number {
+  return Math.max(
+    DEFAULT_HISTORY_HYGIENE_OPTIONS.highWaterTokens,
+    Math.floor((contextWindow ?? 0) * 0.4),
+  );
+}
+
 export interface HistoryHygieneResult {
   messages: readonly Message[];
   changed: boolean;

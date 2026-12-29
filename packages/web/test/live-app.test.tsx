@@ -900,14 +900,14 @@ describe("live app: memory, model, devices and computers", () => {
     expect(screen.getByText("B chunk")).toBeTruthy();
   });
 
-  it("uses a growing textarea with lines, IME-safe Enter, 20k limit and typing allowed during a run", async () => {
+  it("uses a growing textarea with lines, IME-safe Enter, 100k limit and typing allowed during a run", async () => {
     const { server } = serverWithBot();
     server.config.autoReply = false;
     const { user, store } = renderLive(server);
     await waitReady();
     const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
     expect(input.tagName).toBe("TEXTAREA");
-    expect(input.maxLength).toBe(20_000);
+    expect(input.maxLength).toBe(100_000);
 
     await user.click(input);
     await user.paste("line one\nline two");
@@ -941,8 +941,8 @@ describe("live app: memory, model, devices and computers", () => {
       mode: "queue",
     });
 
-    fireEvent.change(input, { target: { value: "x".repeat(20_000) } });
-    expect(store.getState().sessions[0]?.draft).toHaveLength(20_000);
+    fireEvent.change(input, { target: { value: "x".repeat(100_000) } });
+    expect(store.getState().sessions[0]?.draft).toHaveLength(100_000);
   });
 
   it("clears the composer and adds the bubble in the same render, before the Hub answers", async () => {

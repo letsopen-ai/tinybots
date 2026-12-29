@@ -444,7 +444,7 @@ describe("authenticated /api surface", () => {
     });
   });
 
-  it("refuses to delete a session with the active run", async () => {
+  it("stops the active run of a chat before it deletes the chat", async () => {
     const botId = await createBot("api-delete-active");
     const created = await json<{ session: { id: string } }>(
       await api(`/api/bots/${botId}/sessions`, {
@@ -471,12 +471,23 @@ describe("authenticated /api surface", () => {
       const bot = await json<{ bot: { activeRuns: unknown[] } }>(await api(`/api/bots/${botId}`));
       return bot.bot.activeRuns.length > 0;
     });
-    const refused = await api(`/api/bots/${botId}/sessions/${created.session.id}`, {
+    const deleted = await api(`/api/bots/${botId}/sessions/${created.session.id}`, {
       method: "DELETE",
     });
-    expect(refused.status).toBe(409);
-    expect((await json<{ error: { code: string } }>(refused)).error.code).toBe("session_busy");
-    await api(`/api/bots/${botId}/sessions/${created.session.id}/stop`, { method: "POST" });
+    expect(deleted.status).toBe(200);
+    const bot = await json<{ bot: { activeRuns: unknown[] } }>(await api(`/api/bots/${botId}`));
+    expect(bot.bot.activeRuns).toEqual([]);
+    expect((await api(`/api/bots/${botId}/sessions/${created.session.id}`, { method: "DELETE" })).status).toBe(404);
+    // The run's late writes must not bring any of the chat back.
+    await runInDurableObject(botRpc(botId) as never, (_bot: unknown, state: DurableObjectState) => {
+      for (const table of ["bot_messages", "bot_queued_messages"]) {
+        expect(
+          state.storage.sql
+            .exec(`SELECT * FROM ${table} WHERE session_id = ?`, created.session.id)
+            .toArray(),
+        ).toEqual([]);
+      }
+    });
   });
 
   it("runs two chats of one bot concurrently and stops only the requested chat", async () => {

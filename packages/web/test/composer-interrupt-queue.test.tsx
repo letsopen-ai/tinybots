@@ -210,3 +210,25 @@ describe("Composer Interrupt & Queue modes", () => {
     expect(screen.queryByRole("region", { name: "Queued messages" })).toBeNull();
   });
 });
+
+describe("A long paste", () => {
+  it("says when part of it was left out, until the text is shorter again", () => {
+    const store = createAppStore();
+    stores.push(store);
+    render(<App store={store} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    const paste = (text: string) => {
+      fireEvent.paste(box, { clipboardData: { getData: () => text } });
+      // What the browser does at `maxLength`.
+      fireEvent.change(box, { target: { value: text.slice(0, box.maxLength) } });
+    };
+    expect(box.maxLength).toBe(100_000);
+    paste("a".repeat(100_000));
+    expect(screen.queryByText(/part of it was left out/)).toBeNull();
+    fireEvent.change(box, { target: { value: "" } });
+    paste("a".repeat(100_001));
+    expect(screen.getByText(/part of it was left out/)).toBeTruthy();
+    fireEvent.change(box, { target: { value: "short" } });
+    expect(screen.queryByText(/part of it was left out/)).toBeNull();
+  });
+});
