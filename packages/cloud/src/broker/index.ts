@@ -9,6 +9,7 @@ import {
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import type { TextContent, ImageContent } from "@earendil-works/pi-ai";
+import { MAX_MACHINE_NOTE_CHARS } from "@tinybots/protocol";
 import type {
   ApiScreenLeaseHolder,
   ApiUnknownReason,
@@ -179,8 +180,8 @@ export const MAX_ACTIVE_RPC_CALLS = 16;
 /** Permits reserved exclusively for interactive chat so background Works/routines never starve it. */
 export const RESERVED_CHAT_RPC_PERMITS = 2;
 const MAX_HISTORY_OUTPUT_CHARS = 2000;
-const MAX_PROMPT_NOTE_CHARS = 1500;
-const MAX_NOTE_LINE_CHARS = 240;
+/** Room for a few notes of the longest size. A note that does not fit is left out whole. */
+const MAX_PROMPT_NOTE_CHARS = 8_000;
 const BUSY_MAX_WAIT_MS = 30_000;
 const BUSY_INITIAL_DELAY_MS = 150;
 const BUSY_MAX_DELAY_MS = 750;
@@ -1321,7 +1322,7 @@ export class MachineBroker {
               },
               text: {
                 type: "string",
-                description: "Note text to store (up to 2000 characters).",
+                description: `Note text to store (up to ${MAX_MACHINE_NOTE_CHARS} characters).`,
               },
             },
             required: ["machine", "text"],
@@ -1532,10 +1533,7 @@ export class MachineBroker {
       }
       for (const note of notes) {
         const author = botNames.get(note.authorBotId) ?? note.authorBotId;
-        let text = note.text.replace(/\s+/g, " ").trim();
-        if (text.length > MAX_NOTE_LINE_CHARS) {
-          text = `${text.slice(0, MAX_NOTE_LINE_CHARS - 1)}…`;
-        }
+        const text = note.text.replace(/\s+/g, " ").trim();
         const line = `- ${machine.name} [${author}]: ${text}`;
         if (noteChars + line.length + 1 > MAX_PROMPT_NOTE_CHARS) {
           omitted += 1;

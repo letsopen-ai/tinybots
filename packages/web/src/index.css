@@ -5950,6 +5950,18 @@ html:where([data-scheme="dark"]),
   list-style: none;
   overflow-wrap: anywhere;
 }
+.memoryUndoNote,
+.memoryUse {
+  display: block;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.memoryNotice .memoryUndoNote {
+  text-align: center;
+}
+.memoryUse {
+  margin-top: 4px;
+}
 .memoryNotice .memoryChanges {
   max-width: 560px;
   margin-inline: auto;

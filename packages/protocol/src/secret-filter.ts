@@ -9,6 +9,8 @@
 export interface MemoryFilterResult {
   allowed: boolean;
   reason?: string;
+  /** True when nothing has a known shape and the text only looks random. */
+  onlyRandom?: boolean;
 }
 
 interface Rule {
@@ -175,7 +177,7 @@ export function filterMemoryText(text: string): MemoryFilterResult {
     if (rule.pattern.test(text)) return { allowed: false, reason: rule.reason };
   }
   if (containsHighEntropyString(text)) {
-    return { allowed: false, reason: "it contains a long high-entropy string" };
+    return { allowed: false, reason: "it contains a long high-entropy string", onlyRandom: true };
   }
   return { allowed: true };
 }

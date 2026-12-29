@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ApiDreamStatus } from "@tinybots/protocol";
 import App from "../src/App";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
 const stores: AppStore[] = [];
+const RANDOM = "Badge Zk3Qp9Xw7Lm2Vt8Rb5Nc4Hd6Jf";
 
 afterEach(() => {
   for (const store of stores.splice(0)) store.destroy();
@@ -206,4 +208,91 @@ describe("Milestone 1 Shared memory", () => {
     act(() => store.openBots("shared"));
     expect(within(panel).queryByText("Coffee order is flat white.")).toBeNull();
   });
+
+  it("asks before it saves random text, and never offers that for a key", async () => {
+    const server = serverWithBot();
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: "App settings" });
+    act(() => store.openBots("bot", "bot_2", "memory"));
+    const panel = screen.getByRole("dialog");
+    const field = within(panel).getByLabelText("New memory") as HTMLTextAreaElement;
+    expect(field.maxLength).toBe(1_000);
+    const save = () => user.click(within(panel).getByRole("button", { name: "Save memory" }));
+    const anyway = () => within(panel).queryByRole("button", { name: "Save anyway" });
+
+    await user.type(field, "Use sk-" + "abcdefghij0123456789");
+    await save();
+    await within(panel).findByText(/looks like an API key/);
+    expect(anyway()).toBeNull();
+
+    await user.clear(field);
+    await user.type(field, RANDOM);
+    await save();
+    await within(panel).findByText(/looks like a random code/);
+    expect(server.memories).toHaveLength(0);
+    // Other text is a new question.
+    await user.type(field, " x");
+    expect(anyway()).toBeNull();
+    await save();
+    await waitFor(() => expect(anyway()).toBeTruthy());
+    await user.click(anyway()!);
+    const own = await within(panel).findByRole("list", { name: "Memories for Pip" });
+    await within(own).findByText(`${RANDOM} x`);
+
+    await user.click(within(own).getByRole("button", { name: "Edit" }));
+    await user.type(within(own).getByLabelText("Memory text"), "y");
+    await user.click(within(own).getByRole("button", { name: "Save" }));
+    await user.click(await within(own).findByRole("button", { name: "Save anyway" }));
+    await within(own).findByText(`${RANDOM} xy`);
+  });
+
+  it("says why the last Dream failed, paused or left something out", async () => {
+    const server = serverWithBot();
+    const { store } = renderLive(server);
+    await screen.findByRole("button", { name: "App settings" });
+    const read = async (status: ApiDreamStatus) => {
+      server.dreamStatus = status;
+      act(() => store.openBots("bot", "bot_1", "memory"));
+      act(() => store.openBots("bot", "bot_2", "memory"));
+      return within(screen.getByRole("dialog"));
+    };
+    const at = Date.now();
+    let page = await read({ failure: { at, reason: "model_failed", nextAt: null }, refused: null });
+    await page.findByText(/^Last Dream failed \(.+ at .+\): the model did not answer\. It tries again after your next message\.$/);
+    expect(page.getByText(/Earlier ones are not read\./)).toBeTruthy();
+    page = await read({ failure: { at, reason: "daily_limit", nextAt: at + 3_600_000 }, refused: null });
+    await page.findByText(/^Dream is paused: the daily usage limit was reached \(.+\)\. Next try: .+\.$/);
+    page = await read({ failure: null, refused: { at, reasons: { duplicate: 1, quote: 2 } } });
+    await page.findByText(/left out 3 changes: 2 without your exact words, 1 already saved\.$/);
+    page = await read({ failure: null, refused: null });
+    await waitFor(() => expect(page.queryByText(/Dream/)).toBeNull());
+  });
+
+  it("says when a list is full, and how many memories a reply could see", async () => {
+    const server = serverWithBot();
+    server.memories = Array.from({ length: 1_000 }, (_, i) => ({
+      id: `mem_${i}`, botId: null, scope: "global" as const, kind: "fact" as const, text: `Fact ${i}`,
+      sourceSessionId: null, createdAt: i, updatedAt: i,
+    }));
+    server.messages.set("sess_1", [
+      { id: "m_1", sessionId: "sess_1", role: "user", text: "Hello", createdAt: 1 },
+      { id: "m_2", sessionId: "sess_1", role: "assistant", text: "Hi there", runId: "run_1", createdAt: 2 },
+      { id: "m_3", sessionId: "sess_1", role: "user", text: "Again", createdAt: 3 },
+    ]);
+    server.memoryUses.set("sess_1", [{ runId: "run_1", used: 80, total: 1_000 }]);
+    const { store } = renderLive(server);
+    const note = await screen.findByText("Used 80 of 1000 memories");
+    expect(note.closest(".entry")!.textContent).toContain("Hi there");
+    // The next run says it live, on its own reply.
+    act(() => {
+      void server.emit("bot_1", { type: "run.memory", sessionId: "sess_1", runId: "run_2", used: 81, total: 1_000 });
+      void server.emit("bot_1", {
+        type: "session.message", sessionId: "sess_1",
+        message: { id: "m_4", sessionId: "sess_1", role: "assistant", text: "Yes?", runId: "run_2", createdAt: 4 },
+      });
+    });
+    await screen.findByText("Used 81 of 1000 memories");
+    act(() => store.openBots("shared"));
+    await screen.findByText(/This list is full \(1000 memories\)/);
+  }, 20_000);
 });

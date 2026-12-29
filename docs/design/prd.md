@@ -148,7 +148,7 @@ Show last seen for a required offline computer. Fail immediately without queuing
 
 ## Automatic memory
 
-Memory starts on for each bot. The model may save a stable preference, fact or convention during a turn. Store one sentence of up to 300 characters, normally scoped to that bot. Global memories apply to all bots.
+Memory starts on for each bot. The model may save a stable preference, fact or convention during a turn. Store one sentence, never more than 1,000 characters, normally scoped to that bot. Global memories apply to all bots.
 
 ### Save and undo
 

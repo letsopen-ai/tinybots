@@ -19,7 +19,7 @@ import { ChromeIcon, type ChromeIconName } from "../Art";
 import { ComputerGraphic } from "../ComputerGraphic";
 import { MachineStatus, MascotMoment, Stamp, UsageMarks } from "../BotBits";
 import { Icon } from "../Icon";
-import { buildPairingLink, formatPairingCode } from "@tinybots/protocol";
+import { MAX_MACHINE_NOTE_CHARS, buildPairingLink, formatPairingCode } from "@tinybots/protocol";
 import { PasskeyLine } from "../ApprovalCard";
 import { CopyButton } from "../CopyButton";
 import { MachineUpdateLine, MachineUpdateSection } from "../MachineUpdate";
@@ -431,7 +431,7 @@ export function MachineNotesScreen({ machineId }: { machineId: string }) {
         New note as {bot.name}
         <textarea
           id="note"
-          maxLength={300}
+          maxLength={MAX_MACHINE_NOTE_CHARS}
           placeholder="What’s on this computer?"
           value={text}
           onChange={(event) => setText(event.target.value)}

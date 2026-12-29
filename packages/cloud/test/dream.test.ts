@@ -1,5 +1,5 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
-import type { ApiMemoryBatch, ApiMemoryBatchUndo } from "@tinybots/protocol";
+import type { ApiDreamStatus, ApiMemoryBatch, ApiMemoryBatchUndo } from "@tinybots/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import type { HubDO } from "../src/hub-do";
 import type { HubStore, MemoryRecord } from "../src/hub/store";
@@ -18,6 +18,7 @@ import {
   pendingDream,
   readDreamDraft,
   type DreamEvidence,
+  type DreamForgotten,
   type DreamMessage,
   type DreamOp,
   type DreamState,
@@ -243,8 +244,8 @@ describe("what a dream reads", () => {
         );
       }
     });
-  const gather = (s: Setup, cursor = { at: 0, id: "" }, forgottenAt = 0) =>
-    inBot(s.raw, (_bot, state) => gatherDream(state.storage.sql, cursor, forgottenAt));
+  const gather = (s: Setup, cursor = { at: 0, id: "" }, forgotten: Partial<DreamForgotten> = {}) =>
+    inBot(s.raw, (_bot, state) => gatherDream(state.storage.sql, cursor, { messages: [], runs: [], ...forgotten }));
 
   it("G1 takes at most 24 messages, oldest first, and says when more are left", async () => {
     const s = await setupBot("dream_g1");
@@ -258,27 +259,38 @@ describe("what a dream reads", () => {
     expect(await gather(s, rest.through)).toBeNull();
   });
 
-  it("G2 stays under 8,000 tokens and skips a message that can never fit", async () => {
+  it("G2 stays under 8,000 tokens and reads the first part of a message that can never fit", async () => {
     const s = await setupBot("dream_g2");
     const long = "word ".repeat(4_000).trim();
     await fill(s, [["a", 1, long], ["b", 2, "word ".repeat(40_000)], ["c", 3, long], ["d", 4, "Short"]]);
     const first = (await gather(s))!;
     expect(first.messages.map((item) => item.id)).toEqual(["a"]);
-    expect(first).toMatchObject({ through: { id: "b" }, more: true });
-    expect((await gather(s, first.through))!.messages.map((item) => item.id)).toEqual(["c", "d"]);
+    expect(first).toMatchObject({ through: { id: "a" }, more: true });
+    const second = (await gather(s, first.through))!;
+    expect(second.messages.map((item) => item.id)).toEqual(["b"]);
+    expect(second.messages[0]!.text).toHaveLength(32_000);
+    expect(second).toMatchObject({ through: { id: "b" }, more: true });
+    expect((await gather(s, second.through))!.messages.map((item) => item.id)).toEqual(["c", "d"]);
+    // Text without spaces costs a token for each character.
+    await fill(s, [["han", 1, "\u5b57".repeat(20_000)]]);
+    const [han] = (await gather(s))!.messages;
+    expect(han!.text.length).toBeGreaterThan(7_000);
+    expect(han!.text.length).toBeLessThanOrEqual(8_000);
   });
 
-  it("G3 reads only the owner's words of a form, and nothing from before a forget", async () => {
+  it("G3 reads only the owner's words of a form, and not the messages behind a forgotten memory", async () => {
     const s = await setupBot("dream_g3");
     await fill(s, [
       ["a", 1, "Forget that I live in Oslo"],
       ["b", 2, "Answers: Oslo label, my typed words", ["my typed words"]],
       ["c", 3, "Answers: only a choice", []],
     ]);
-    const input = (await gather(s, undefined, 1))!;
+    const input = (await gather(s, undefined, { messages: ["a"] }))!;
     expect(input.messages.map((item) => [item.id, item.text])).toEqual([["b", "my typed words"]]);
     expect(input).toMatchObject({ through: { id: "c" }, more: false });
-    expect((await gather(s, undefined, 9))!.messages).toEqual([]);
+    await inBot(s.raw, (_bot, state) => void state.storage.sql.exec("UPDATE bot_messages SET run_id = 'run_b' WHERE id = 'b'"));
+    // Older unread messages stay readable.
+    expect((await gather(s, undefined, { runs: ["run_b"] }))!.messages.map((item) => item.id)).toEqual(["a"]);
   });
 
   it("G4 shows the day in the owner's time zone, and no ids or other fields", () => {
@@ -336,7 +348,7 @@ describe("what a dream may change", () => {
       ["unknown kind", { ...ok, kind: "soul" }],
       ["unknown action", { ...ok, op: "global" }],
       ["empty text", { ...ok, text: " " }],
-      ["long text", { ...ok, text: "x".repeat(301) }],
+      ["long text", { ...ok, text: "x".repeat(1_001) }],
       ["secret", { ...ok, text: "The password is hunter14secret", evidence: [{ message: "m1", quote: "tomorrow at 14:30" }] }],
       ["owner's memory", { ...ok, op: "update", memory: "k2" }],
       ["memory of unknown author", { ...ok, op: "remove", memory: "k3" }],
@@ -361,7 +373,9 @@ describe("what a dream may change", () => {
     const many = Array.from({ length: 12 }, (_, i) => ({
       op: "add", kind: "fact", text: `Fact ${"abcdefghijkl"[i]}`, evidence: one.evidence,
     }));
-    expect(readDreamDraft(JSON.stringify({ changes: many }), messages, memories)).toHaveLength(8);
+    const refused = {};
+    expect(readDreamDraft(JSON.stringify({ changes: many }), messages, memories, refused)).toHaveLength(8);
+    expect(refused).toEqual({ too_many: 4 });
     for (const answer of ["", "No changes.", "[]", '{"changes":"none"}', '{"changes":[']) {
       expect(readDreamDraft(answer, messages, memories), answer).toBeNull();
     }
@@ -450,7 +464,7 @@ describe("a whole dream", () => {
     const stored = JSON.stringify(await hubRows("SELECT * FROM memory_batches")) + JSON.stringify(await hubRows("SELECT * FROM memory_batch_ops"));
     expect(stored).not.toMatch(/Oslo|sister/i);
 
-    // The next one waits a day, also when the owner is quiet much earlier.
+    // The next one waits six hours, also when the owner is quiet much earlier.
     const before = Date.now();
     await say(s, "One more thing I like is tea.");
     expect(Number((await intents(s))[0]!.due_at)).toBeGreaterThan(before + DREAM_REST_MS - MIN);
@@ -531,7 +545,7 @@ describe("a whole dream", () => {
     expect((await dreamState(s)).cursor.id).toBe(id);
   });
 
-  it("E6 comes back within the hour when messages were left, and after a day otherwise", async () => {
+  it("E6 comes back within the hour when messages were left, and after six hours otherwise", async () => {
     const s = await setupBot("dream_e6");
     await say(s, "The first of many.");
     await inBot(s.raw, (_bot, state) => {
@@ -554,26 +568,101 @@ describe("a whole dream", () => {
   });
 });
 
+describe("what the owner hears about it", () => {
+  const status = (s: Setup) => get<ApiDreamStatus>(`/api/bots/${s.botId}/dream`);
+  const settle = async (s: Setup) =>
+    waitUntil(() => inBot(s.raw, (_bot, state) =>
+      state.storage.sql.exec("SELECT v FROM bot_kv WHERE k = 'dream_report'").toArray().length === 1));
+
+  it("S1 says when and why it failed, when it tries again, and forgets that after a good one", async () => {
+    const s = await setupBot("dream_s1");
+    expect(await status(s)).toEqual({ failure: null, refused: null });
+    await say(s, "I moved to Oslo.");
+    await inBot(s.raw, (bot) => bot.scriptTurns([{ kind: "error", message: "provider down" }]));
+    const before = Date.now();
+    await wake(s, String((await intents(s))[0]!.revision));
+    await settle(s);
+    const { failure } = await status(s);
+    expect(failure).toMatchObject({ reason: "model_failed", at: expect.any(Number), nextAt: expect.any(Number) });
+    expect(failure!.at).toBeGreaterThanOrEqual(before);
+    expect(failure!.nextAt).toBeGreaterThanOrEqual(before + DREAM_RETRY_MS[0]);
+    expect(JSON.stringify(failure)).not.toMatch(/provider down|Oslo/);
+    await dream(s, [add("Lives in Oslo", "moved to Oslo")]);
+    await waitUntil(async () => (await status(s)).failure === null);
+    expect(await status(s)).toEqual({ failure: null, refused: null });
+    expect((await api(`/api/bots/${s.botId}/dream`, {})).status).toBe(405);
+    expect((await api("/api/bots/missing/dream")).status).toBe(404);
+  });
+
+  it("S2 says that the daily limit paused it, and nothing after the switch was turned", async () => {
+    const s = await setupBot("dream_s2");
+    await say(s, "I moved to Oslo.");
+    await s.hub.saveUsageSettings({ dailyLimit: { kind: "tokens", amount: 1 }, hardStop: true });
+    await s.hub.recordUsage({ dayUtc: new Date().toISOString().slice(0, 10), botId: s.botId, connectionKind: "ai_gateway", modelId: "fake-model", inputTokens: 5 });
+    try {
+      await wake(s, String((await intents(s))[0]!.revision));
+      await settle(s);
+    } finally {
+      await s.hub.saveUsageSettings({ dailyLimit: null, hardStop: false });
+    }
+    expect((await status(s)).failure).toMatchObject({ reason: "daily_limit", nextAt: expect.any(Number) });
+    await s.hub.updateBot(s.botId, { autoMemory: false });
+    await waitUntil(async () => (await status(s)).failure === null);
+  });
+
+  it("S3 counts what was left out by reason, from the bot and from the Hub", async () => {
+    const s = await setupBot("dream_s3");
+    await save(s, "Likes tea");
+    await say(s, "I moved to Oslo and I like tea.");
+    await dream(s, [
+      add("Lives in Bergen", "moved to Bergen"),
+      add("Lives in Turku", "moved to Turku"),
+      add("Has 3 cats", "moved to Oslo"),
+      add("Likes tea", "I like tea"),
+      add("Lives in Oslo", "moved to Oslo"),
+    ]);
+    await settle(s);
+    expect((await status(s)).refused).toEqual({
+      at: expect.any(Number), reasons: { quote: 2, date: 1, duplicate: 1 },
+    });
+    expect(await texts(s)).toEqual(["Likes tea", "Lives in Oslo"]);
+  });
+
+  it("S4 reports a try that a restart cut off", async () => {
+    const s = await setupBot("dream_s4");
+    await say(s, "I moved to Oslo.");
+    const at = Date.now() - HOUR;
+    await inBot(s.raw, (_bot, state) => {
+      const kv = state.storage.sql.exec<{ v: string }>("SELECT v FROM bot_kv WHERE k = 'dream_state'").one().v;
+      state.storage.sql.exec("UPDATE bot_kv SET v = ? WHERE k = 'dream_state'", JSON.stringify({ ...JSON.parse(kv), tries: 1, triedLast: "x", triedAt: at }));
+    });
+    expect((await status(s)).failure).toMatchObject({ at, reason: "other" });
+  });
+});
+
 describe("the commit", () => {
   const change = (memoryId: string, text: string): DreamOp => ({ op: "update", memoryId, kind: "fact", text, evidence: cite() });
   const drop = (memoryId: string): DreamOp => ({ op: "remove", memoryId, evidence: cite() });
   const fact = (text: string, at?: number): DreamOp => ({ op: "add", kind: "fact", text, evidence: cite(at) });
 
-  it("C1 changes at most a quarter of the bot's memories and raises the epoch once", async () => {
+  it("C1 may change every memory of the bot, and raises the epoch once", async () => {
     const s = await setupBot("dream_c1");
     const saved = [];
     for (let i = 0; i < 8; i += 1) saved.push(await save(s, `Fact number ${i}`));
     const epoch = await s.hub.getMemoryEpoch(s.botId);
     const batch = await committed(s, [change(saved[0]!.id, "Changed zero"), drop(saved[1]!.id), drop(saved[2]!.id), fact("Brand new")]);
-    expect(batch.changes.map((item) => item.action)).toEqual(["updated", "removed", "added"]);
+    expect(batch.changes.map((item) => item.action)).toEqual(["updated", "removed", "removed", "added"]);
     expect(batch.changes[0]).toMatchObject({ memory: { text: "Changed zero" }, previous: { text: "Fact number 0" } });
-    expect(await texts(s)).toEqual(["Brand new", "Changed zero", ...[2, 3, 4, 5, 6, 7].map((i) => `Fact number ${i}`)]);
+    expect(await texts(s)).toEqual(["Brand new", "Changed zero", ...[3, 4, 5, 6, 7].map((i) => `Fact number ${i}`)]);
     expect(await s.hub.getMemoryEpoch(s.botId)).toBe(epoch + 1);
 
     const small = await setupBot("dream_c1b");
     const ids = [];
     for (let i = 0; i < 3; i += 1) ids.push((await save(small, `Small ${i}`)).id);
-    expect(await commit(small, [drop(ids[0]!)])).toEqual({ status: "empty" });
+    const all = await committed(small, ids.map(drop));
+    expect(await texts(small)).toEqual([]);
+    expect(await undo(small, all.id)).toMatchObject({ kept: 0 });
+    expect(await texts(small)).toEqual(["Small 0", "Small 1", "Small 2"]);
   });
 
   it("C2 never touches the owner's, shared or another bot's memories, and a memory change leaves the soul alone", async () => {
@@ -586,7 +675,7 @@ describe("the commit", () => {
     const bot = await s.hub.getBot(s.botId);
     expect(await commit(s, [
       drop(owners.id), change(shared.id, "Changed"), drop(theirs.id), drop("mem_missing"), fact("shared dream  FACT."),
-    ])).toEqual({ status: "empty" });
+    ])).toEqual({ status: "empty", refused: { protected: 4, duplicate: 1 } });
     for (const id of [owners.id, shared.id, theirs.id]) expect((await s.hub.getMemory(id))!.deletedAt).toBeNull();
     expect(await s.hub.getBot(s.botId)).toEqual(bot);
     await s.hub.deleteMemory(shared.id);
@@ -614,22 +703,48 @@ describe("the commit", () => {
 
   it("C4 keeps forgotten things forgotten", async () => {
     const s = await setupBot("dream_c4");
-    const gone = await save(s, "Lives in Oslo");
-    await s.hub.deleteMemory(gone.id);
-    const { forgottenAt } = (await s.hub.readDreamBase(s.botId))!;
-    expect(forgottenAt).toBeGreaterThan(0);
-    // The same text is refused even from a new message; other words from an old one too.
+    const { changes: [learned] } = await committed(s, [
+      { ...fact("Lives in Oslo"), evidence: cite(1, { messageId: "source" }) },
+    ]);
+    expect((await s.hub.readDreamBase(s.botId))!.forgotten).toEqual({ messages: [], runs: [] });
+    await s.hub.deleteMemory(learned!.memory!.id);
+    expect((await s.hub.readDreamBase(s.botId))!.forgotten).toEqual({ messages: ["source"], runs: [] });
+    // The same text is refused from any message; other words only from the message behind it.
     expect(await commit(s, [
-      fact("lives in  oslo!", forgottenAt + 5), fact("Home is Oslo", forgottenAt),
-      { ...fact("Is a Norwegian resident"), evidence: [...cite(forgottenAt + 5), ...cite(forgottenAt - 5)] },
+      fact("lives in  oslo!"), { ...fact("Home is Oslo"), evidence: cite(1, { messageId: "source" }) },
+      { ...fact("Is a Norwegian resident"), evidence: [...cite(), ...cite(1, { messageId: "source" })] },
       { ...fact("Has no source"), evidence: [] },
-    ])).toEqual({ status: "empty" });
-    expect((await commit(s, [fact("Likes tea", forgottenAt + 5)])).status).toBe("committed");
+    ])).toEqual({ status: "empty", refused: { forgotten: 3, quote: 1 } });
+    // Another old message is still good.
+    expect((await commit(s, [fact("Likes tea", 1)])).status).toBe("committed");
     // A forget between reading and saving counts as well.
     const base = (await s.hub.readDreamBase(s.botId))!;
     const shared = await s.hub.createMemory({ scope: "global", kind: "fact", text: "Shared to forget", author: "bot" });
     await s.hub.deleteMemory(shared.id);
     expect((await s.hub.readDreamBase(s.botId))!.version).not.toBe(base.version);
+  });
+
+  it("C7 finds the messages and chats behind a forgotten memory, also through a replaced one", async () => {
+    const s = await setupBot("dream_c7");
+    const call = (runId: string, text: string, replaces?: string) =>
+      s.hub.applyMemorySave({
+        callId: `call_${runId}`, runId, botId: s.botId, sessionId: s.ids.main!, scope: "bot", kind: "fact", text,
+        ...(replaces ? { replaces } : {}),
+      });
+    const sources = async () => (await s.hub.readDreamBase(s.botId))!.forgotten;
+    const { memory: first } = await call("run_first", "Lives in Oslo");
+    const { memory: second } = await call("run_second", "Lives in the old town of Oslo", first.id);
+    const { memory: other } = await call("run_other", "Likes tea");
+    // Replacing is not forgetting.
+    expect(await sources()).toEqual({ messages: [], runs: [] });
+    await s.hub.applyMemoryForget({ callId: "call_f", runId: "run_forget", botId: s.botId, sessionId: s.ids.main!, id: second.id });
+    const { messages, runs } = await sources();
+    expect(messages).toEqual([]);
+    expect(runs.toSorted()).toEqual(["run_first", "run_forget", "run_second"]);
+    // Bringing it back makes its words readable again.
+    await s.hub.restoreMemory(second.id);
+    expect(await sources()).toEqual({ messages: [], runs: [] });
+    expect((await s.hub.getMemory(other.id))!.deletedAt).toBeNull();
   });
 
   it("C5 leaves out a refused change alone, and keeps the old memory", async () => {
@@ -693,7 +808,7 @@ describe("undo", () => {
     expect(await commit(s, [
       { op: "add", kind: "fact", text: "brand new.", evidence: cite(later) },
       { op: "add", kind: "fact", text: "Changed zero", evidence: cite(later) },
-    ])).toEqual({ status: "empty" });
+    ])).toEqual({ status: "empty", refused: { forgotten: 2 } });
   });
 
   it("U2 leaves alone what changed again after the dream", async () => {

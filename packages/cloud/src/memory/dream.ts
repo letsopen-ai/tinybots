@@ -1,4 +1,11 @@
-import type { ApiMemoryEvidence, ApiMemoryKind } from "@tinybots/protocol";
+import {
+  MAX_MEMORY_CHARS,
+  type ApiDreamFailure,
+  type ApiDreamRefusal,
+  type ApiDreamRefusals,
+  type ApiMemoryEvidence,
+  type ApiMemoryKind,
+} from "@tinybots/protocol";
 import { ownerWords } from "../bot/provenance";
 import type { DueIntentInput } from "../hub/due-intents";
 import { soulView, withNewSoulLine, withSoulLine } from "../deck/soul";
@@ -25,7 +32,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const DREAM_QUIET_MS = 20 * MINUTE;
 export const DREAM_LONGEST_WAIT_MS = 24 * HOUR;
-export const DREAM_REST_MS = 24 * HOUR;
+export const DREAM_REST_MS = 6 * HOUR;
 /** The rest after a full batch, so a busy day does not leave messages behind. */
 export const DREAM_MORE_REST_MS = HOUR;
 /** Waits after each failed try. After the last, wait for a new owner message. */
@@ -46,6 +53,34 @@ export type DreamOp =
       evidence: DreamEvidence[];
     }
   | { op: "remove"; memoryId: string; evidence: DreamEvidence[] };
+
+/** A Dream that did not finish, with a reason the owner can read about. */
+export class DreamFailure extends Error {
+  constructor(
+    readonly reason: ApiDreamFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** How the last Dream went, for the memory page. Kept by the bot. */
+export interface DreamReport {
+  at: number;
+  /** Null when it finished. */
+  failed: ApiDreamFailure | null;
+  refused: ApiDreamRefusals;
+}
+
+export function countRefusal(refused: ApiDreamRefusals, reason: ApiDreamRefusal): void {
+  refused[reason] = (refused[reason] ?? 0) + 1;
+}
+
+/** Where forgotten memories came from, and where the owner asked to forget them. */
+export interface DreamForgotten {
+  messages: string[];
+  runs: string[];
+}
 
 /** The soul a Dream starts from. */
 export interface DreamSoul {
@@ -167,11 +202,22 @@ export interface DreamInput {
   more: boolean;
 }
 
-/** Gather: the oldest unread owner messages that fit. Skips those from before the last forget. */
+/** The first part of a text that fits. Evidence positions stay right. */
+function firstTokens(text: string, max: number): string {
+  if (estimateMemoryTokens(text) <= max) return text;
+  // A token is at least one and at most four characters.
+  let end = max * 4;
+  while (estimateMemoryTokens(text.slice(0, end)) > max) end = Math.floor(end * 0.9);
+  // Never half of a surrogate pair.
+  if (/[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
+  return text.slice(0, end);
+}
+
+/** Gather: the oldest unread owner messages that fit, without those behind a forgotten memory. */
 export function gatherDream(
   sql: SqlStorage,
   cursor: DreamCursor,
-  forgottenAt: number,
+  forgotten: DreamForgotten,
 ): DreamInput | null {
   const rows = sql
     .exec<{
@@ -181,9 +227,10 @@ export function gatherDream(
       text: string;
       source: string;
       own: string | null;
+      run_id: string | null;
       timezone: string | null;
     }>(
-      `SELECT m.id, m.session_id, m.created_at AS at, m.text, m.source_kind AS source,
+      `SELECT m.id, m.session_id, m.run_id, m.created_at AS at, m.text, m.source_kind AS source,
               m.own_words_json AS own, r.timezone
          FROM bot_messages m LEFT JOIN bot_runs r ON r.id = m.run_id
         WHERE m.role = 'user' AND m.source_kind IN ('owner_chat', 'owner_form_value')
@@ -192,15 +239,16 @@ export function gatherDream(
       cursor.at,
       cursor.id,
     );
+  const gone = new Set([...forgotten.messages, ...forgotten.runs]);
   const messages: DreamMessage[] = [];
   let through: DreamCursor | null = null;
   let tokens = 0;
   for (const row of rows) {
-    if (row.at > forgottenAt) {
-      const text = dreamText(row);
+    if (!gone.has(row.id) && !(row.run_id !== null && gone.has(row.run_id))) {
+      // Of a message that can never fit, such as a pasted document, the first part is read.
+      const text = firstTokens(dreamText(row), DREAM_MAX_MESSAGE_TOKENS);
       const cost = estimateMemoryTokens(text);
-      // A message that can never fit, such as a pasted document, is skipped.
-      if (text && cost <= DREAM_MAX_MESSAGE_TOKENS) {
+      if (text) {
         if (messages.length === DREAM_MAX_MESSAGES || tokens + cost > DREAM_MAX_MESSAGE_TOKENS) {
           return { messages, through: through!, more: true };
         }
@@ -263,7 +311,7 @@ Rules for "changes":
 - update when the owner's words replace a memory. remove only when their words say it is over or wrong. Never change a memory marked "fixed".
 - Every change needs a quote copied exactly, letter by letter, from one message. The quote alone must support the change.
 - Never store passwords, keys, codes, or card or ID numbers.
-- Write each text as one short sentence in the owner's language, at most 300 characters.
+- Write each text as one short sentence in the owner's language. Never more than ${MAX_MEMORY_CHARS} characters.
 - Write dates as YYYY-MM-DD, worked out from the day the message was sent. Never write words like "today" or "next week". If the date is not clear, leave the change out.
 - At most ${DREAM_MAX_OPS} changes. {"changes":[],"soul":null} is a good answer.
 
@@ -337,29 +385,48 @@ function datesAndNumbersHold(
 
 /**
  * Consolidate and prune: turns the model's answer into changes. Null when it is
- * not the JSON that was asked for. A change that breaks a rule is left out.
+ * not the JSON that was asked for. A change that breaks a rule is left out and
+ * counted in `refused`.
  */
 export function readDreamDraft(
   answer: string,
   messages: readonly DreamMessage[],
   memories: readonly MemoryRecord[],
+  refused: ApiDreamRefusals = {},
 ): DreamOp[] | null {
   const changes = parseJsonObject(answer)?.changes;
   if (!Array.isArray(changes)) return null;
   const ops: DreamOp[] = [];
   const used = new Set<string>();
+  const refuse = (reason: ApiDreamRefusal) => countRefusal(refused, reason);
   for (const raw of changes as unknown[]) {
-    if (ops.length === DREAM_MAX_OPS) break;
-    if (typeof raw !== "object" || raw === null) continue;
+    if (ops.length === DREAM_MAX_OPS) {
+      refuse("too_many");
+      continue;
+    }
+    if (typeof raw !== "object" || raw === null) {
+      refuse("format");
+      continue;
+    }
     const change = raw as Record<string, unknown>;
     const cited = readEvidence(change.evidence, messages);
-    if (!cited) continue;
+    if (!cited) {
+      refuse("quote");
+      continue;
+    }
     const evidence = cited.map((item) => item.ref);
 
     let memoryId: string | null = null;
     if (change.op !== "add") {
       const memory = memories[refIndex(change.memory, "k")];
-      if (!memory || memory.author !== "bot" || used.has(memory.id)) continue;
+      if (!memory || used.has(memory.id)) {
+        refuse("format");
+        continue;
+      }
+      if (memory.author !== "bot") {
+        refuse("protected");
+        continue;
+      }
       memoryId = memory.id;
     }
     if (change.op === "remove") {
@@ -367,12 +434,28 @@ export function readDreamDraft(
       ops.push({ op: "remove", memoryId: memoryId!, evidence });
       continue;
     }
-    if (change.op !== "add" && change.op !== "update") continue;
-    const { kind } = change;
-    if (kind !== "preference" && kind !== "fact" && kind !== "convention") continue;
+    const { op, kind } = change;
     const text = typeof change.text === "string" ? change.text.replace(/\s+/g, " ").trim() : "";
-    if (!text || [...text].length > 300 || !filterMemoryText(text).allowed) continue;
-    if (!datesAndNumbersHold(text, cited)) continue;
+    if (
+      (op !== "add" && op !== "update") ||
+      (kind !== "preference" && kind !== "fact" && kind !== "convention") ||
+      !text
+    ) {
+      refuse("format");
+      continue;
+    }
+    if ([...text].length > MAX_MEMORY_CHARS) {
+      refuse("too_long");
+      continue;
+    }
+    if (!filterMemoryText(text).allowed) {
+      refuse("secret");
+      continue;
+    }
+    if (!datesAndNumbersHold(text, cited)) {
+      refuse("date");
+      continue;
+    }
     if (memoryId === null) {
       ops.push({ op: "add", kind, text, evidence });
     } else {

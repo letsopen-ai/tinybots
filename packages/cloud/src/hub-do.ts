@@ -1973,6 +1973,7 @@ export class HubDO extends DurableObject<Env> {
     sourceMsgId?: string | null;
     author?: "bot" | "owner" | null;
     createdAt?: number;
+    allowRandom?: boolean;
   }): Promise<MemoryRecord> {
     return this.store.createMemory(input);
   }
@@ -2105,6 +2106,10 @@ export class HubDO extends DurableObject<Env> {
     filter: Parameters<HubStore["searchMemories"]>[1] = {},
   ): Promise<MemoryRecord[]> {
     return this.store.searchMemories(query, filter);
+  }
+
+  async countPromptMemories(botId: string): Promise<number> {
+    return this.store.countPromptMemories(botId);
   }
 
   async selectPromptMemories(input: {

@@ -10,6 +10,7 @@ import {
   type ApiOutputItem,
   type ApiRoutine,
   type ApiMemoryBatchReceipt,
+  type ApiMemoryUse,
   type ApiSoulReceipt,
   type ApiWorkItem,
   type ApiWorkJob,
@@ -105,6 +106,14 @@ export function putMemoryBatch(session: Session, receipt: ApiMemoryBatchReceipt)
   const index = batches.findIndex((item) => item.batchId === receipt.batchId);
   if (index === -1) batches.push(receipt);
   else batches[index] = { ...receipt, undone: receipt.undone || batches[index]!.undone };
+}
+
+/** Notes once that a run saw only some of the memories. */
+export function putMemoryUse(session: Session, use: ApiMemoryUse): void {
+  const uses = (session.memoryUses ??= []);
+  if (!uses.some((item) => item.runId === use.runId)) {
+    uses.push({ runId: use.runId, used: use.used, total: use.total });
+  }
 }
 
 /** Marks a batch undone in every chat, and takes it off the Learned list. */

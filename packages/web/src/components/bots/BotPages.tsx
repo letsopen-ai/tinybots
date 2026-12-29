@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { MAX_BOT_PERSONALITY_CHARS } from "@tinybots/protocol";
+import { MAX_BOT_PERSONALITY_CHARS, MAX_MEMORY_CHARS } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { usePasskeyPromptOpen } from "@/lib/passkey-prompt";
@@ -27,9 +27,16 @@ import { MachineStatus } from "../BotBits";
 import { Icon } from "../Icon";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
+import { DreamStatus } from "./DreamStatus";
 import { SoulEditor } from "./SoulEditor";
 import { SoulHistory } from "./SoulHistory";
-import { MemoryRow, isGlobalMemory } from "./SharedMemoryScreen";
+import {
+  MemoryFull,
+  MemoryRow,
+  isGlobalMemory,
+  useNewMemory,
+  type MemoryKind,
+} from "./SharedMemoryScreen";
 
 export const BOT_SETTINGS_PAGES: ReadonlyArray<{
   page: BotSettingsPage;
@@ -48,7 +55,6 @@ export function botSettingsPageLabel(page: BotSettingsPage): string {
   return BOT_SETTINGS_PAGES.find((item) => item.page === page)?.label ?? "Identity";
 }
 
-type MemoryKind = "preference" | "fact" | "convention";
 const MEMORY_KINDS: readonly MemoryKind[] = ["preference", "fact", "convention"];
 const POLICIES: ReadonlyArray<{ value: string; label: string }> = [
   { value: "off", label: "Off" },
@@ -361,10 +367,7 @@ function ModelPage({ bot }: { bot: Bot }) {
 function BotMemoryPage({ bot }: { bot: Bot }) {
   const state = useAppState();
   const store = useAppStore();
-  const [text, setText] = useState("");
-  const [kind, setKind] = useState<MemoryKind>("fact");
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
+  const draft = useNewMemory({ scope: "bot", botId: bot.id });
 
   useEffect(() => {
     store.loadMemories(bot.id);
@@ -381,21 +384,6 @@ function BotMemoryPage({ bot }: { bot: Bot }) {
     .filter((memory) => isGlobalMemory(memory) && !memory.deleted)
     .slice()
     .sort((a, b) => a.createdAt - b.createdAt);
-
-  async function add(): Promise<void> {
-    if (!text.trim()) return;
-    setBusy(true);
-    const failure = await Promise.resolve(
-      store.addMemory({ text, kind, scope: "bot", botId: bot.id }),
-    );
-    setBusy(false);
-    if (failure) {
-      setMessage(failure);
-      return;
-    }
-    setText("");
-    setMessage("Memory saved.");
-  }
 
   if (state.memoriesAvailable === false) {
     return (
@@ -418,9 +406,11 @@ function BotMemoryPage({ bot }: { bot: Bot }) {
         <span className="grow">
           <b>Automatic memory</b>
           <small>Save useful details for {bot.name}.</small>
+          <small>Turning this on starts with new messages. Earlier ones are not read.</small>
         </span>
         <span className="switch" aria-hidden="true" />
       </button>
+      <DreamStatus bot={bot} />
 
       <div className="botPageCard">
         <label className="botPageField">
@@ -428,10 +418,10 @@ function BotMemoryPage({ bot }: { bot: Bot }) {
           <textarea
             aria-label="New memory"
             rows={2}
-            maxLength={300}
+            maxLength={MAX_MEMORY_CHARS}
             placeholder="One short sentence"
-            value={text}
-            onChange={(event) => setText(event.target.value)}
+            value={draft.text}
+            onChange={(event) => draft.write(event.target.value)}
           />
         </label>
         <div className="botPageCardRow">
@@ -440,9 +430,9 @@ function BotMemoryPage({ bot }: { bot: Bot }) {
               <button
                 type="button"
                 key={option}
-                className={`pill${kind === option ? " primary" : ""}`}
-                aria-pressed={kind === option}
-                onClick={() => setKind(option)}
+                className={`pill${draft.kind === option ? " primary" : ""}`}
+                aria-pressed={draft.kind === option}
+                onClick={() => draft.setKind(option)}
               >
                 {option}
               </button>
@@ -451,18 +441,29 @@ function BotMemoryPage({ bot }: { bot: Bot }) {
           <span className="botPageChip">Only {bot.name}</span>
           <Button
             className="pill primary small"
-            onPress={() => void add()}
-            isDisabled={busy || !text.trim()}
+            onPress={() => void draft.add("Memory saved.")}
+            isDisabled={draft.busy || !draft.text.trim()}
           >
             Save memory
           </Button>
+          {draft.looksRandom ? (
+            <Button
+              className="pill small"
+              onPress={() => void draft.add("Memory saved.", true)}
+              isDisabled={draft.busy}
+            >
+              Save anyway
+            </Button>
+          ) : null}
         </div>
-        {message ? (
+        {draft.message ? (
           <p className="botPageStatus" role="status">
-            {message}
+            {draft.message}
           </p>
         ) : null}
       </div>
+
+      <MemoryFull count={own.filter((memory) => !memory.deleted).length} />
 
       <h3 className="botPageTitle">
         Memories for {bot.name} <small>{own.filter((memory) => !memory.deleted).length}</small>
