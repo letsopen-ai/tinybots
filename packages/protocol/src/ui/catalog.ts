@@ -5,6 +5,7 @@
  * cannot drift apart.
  */
 import { z } from "zod";
+import { SHARED_FILE_KINDS } from "../machines";
 import { mcpSetupProviderSchema } from "../mcp-setup";
 import {
   FORM_FIELD_KINDS,
@@ -17,6 +18,15 @@ import { linkDestination } from "./links";
 
 const str = (max: number) => z.string().max(max);
 const list = <T extends z.ZodType>(item: T, max: number) => z.array(item).max(max);
+const OPAQUE_FILE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const opaqueFileId = z
+  .string()
+  .min(1)
+  .max(80)
+  .refine(
+    (id) => OPAQUE_FILE_ID_PATTERN.test(id) && !id.includes(".."),
+    "opaque file id only",
+  );
 
 export const REPLY_TONES = ["neutral", "ok", "warn", "error"] as const;
 const tone = z.enum(REPLY_TONES).optional();
@@ -155,6 +165,20 @@ export const REPLY_COMPONENT_SCHEMAS = {
     variant: z.enum(["primary", "subtle"]).optional(),
   }),
   ConnectorSecret: z.strictObject({ provider: mcpSetupProviderSchema }),
+  Audio: z.strictObject({
+    fileId: opaqueFileId,
+    title: str(120).optional(),
+    caption: str(300).optional(),
+    durationMs: z.number().int().min(0).optional(),
+  }),
+  File: z.strictObject({
+    fileId: opaqueFileId,
+    name: str(160).optional(),
+    caption: str(300).optional(),
+    kind: z.enum(SHARED_FILE_KINDS).optional(),
+    size: z.number().int().min(0).optional(),
+    mime: str(120).optional(),
+  }),
   Choices: z.strictObject({
     title: str(120).optional(),
     options: list(
@@ -293,6 +317,21 @@ export const REPLY_COMPONENT_INFO: Record<ReplyComponentName, ComponentInfo> = {
     tier: "core",
     description: "Secure token setup card for a supported provider.",
     example: { provider: "github" },
+  },
+  Audio: {
+    tier: "core",
+    description: "Inline audio player for a file returned by share_file.",
+    example: { fileId: "fl_0123456789abcdef", title: "Voice memo", durationMs: 42_000 },
+  },
+  File: {
+    tier: "core",
+    description: "Preview and download card for a file returned by share_file.",
+    example: {
+      fileId: "fl_0123456789abcdef",
+      name: "report.html",
+      kind: "html",
+      size: 24_576,
+    },
   },
   Section: {
     tier: "more",

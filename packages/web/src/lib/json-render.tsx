@@ -41,6 +41,7 @@ import {
   ReplyQuote,
   type ReplyProps,
 } from "@/components/reply-ui/text";
+import { ReplyAudio, ReplyFile } from "@/components/reply-ui/media";
 
 /**
  * Restricted presentational catalog for Vercel json-render reply blocks.
@@ -168,6 +169,8 @@ const { registry: baseReplyRegistry } = defineRegistry(tinybotsReplyCatalog, {
     Choices: () => null,
     Form: () => null,
     ConnectorSecret: ({ props }) => <ReplySecretSetup provider={props.provider} />,
+    Audio: ({ props }) => <ReplyAudio {...props} />,
+    File: ({ props }) => <ReplyFile {...props} />,
   },
   actions: {
     REPLY_ACTION: async () => {

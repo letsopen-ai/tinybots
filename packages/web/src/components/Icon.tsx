@@ -33,6 +33,13 @@ const paths = {
   copy: "M9 9h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2ZM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
   zap: "M13 2 4 14h7l-1 8 9-12h-7l1-8z",
   queue: "M4 6h16M4 12h10M4 18h10M18 11v8M14 15h8",
+  download: "M12 4v11m0 0-4-4m4 4 4-4M5 19h14",
+  audio: "M4 10h3l5-4v12l-5-4H4zM16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12",
+  video: "M3 6h13a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2ZM18 10l5-3v10l-5-3",
+  image: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM8.5 10.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM21 15l-5-5-8 8",
+  file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h4",
+  code: "M9 8l-4 4 4 4M15 8l4 4-4 4M13.5 6l-3 12",
+  external: "M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4",
 } as const;
 
 export type IconName = keyof typeof paths;

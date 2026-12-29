@@ -57,6 +57,8 @@ const FIXTURES = [
   "choices_card",
   "form_card",
   "form_answered",
+  "audio_card",
+  "file_cards",
 ];
 /** Local interactions applied before the snapshot, so their states are checked too. */
 const INTERACTIONS = {

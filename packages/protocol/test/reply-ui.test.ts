@@ -204,8 +204,52 @@ describe("plain text", () => {
     const text = (type: string, value: unknown) =>
       replyBlocksToText(parseReplyText(single(type, value)).blocks);
     expect(text("Table", { columns: ["A", "B"], rows: [["x", 1]] })).toBe("A | B\nx | 1");
-    expect(
-      text("Chart", { kind: "line", unit: "h", labels: ["Mon"], series: [{ name: "s", values: [2] }] }),
-    ).toBe("Mon: 2 h");
+    expect(text("Chart", { kind: "line", unit: "h", labels: ["Mon"], series: [{ name: "s", values: [2] }] })).toBe("Mon: 2 h");
+  });
+
+  it("projects Audio and File cards to plain text", () => {
+    const text = (type: string, value: unknown) =>
+      replyBlocksToText(parseReplyText(single(type, value)).blocks);
+    expect(text("Audio", { fileId: "fl_abc123", title: "Demo clip", caption: "Take 2" })).toBe(
+      "[Audio: Demo clip] — Take 2",
+    );
+    expect(text("File", { fileId: "fl_def456", name: "report.html" })).toBe("[File: report.html]");
+    expect(text("File", { fileId: "fl_def456" })).toBe("[File: fl_def456]");
+  });
+});
+
+describe("Audio and File strict validation", () => {
+  it.each([
+    "https://evil.example/a.mp3",
+    "file:///etc/passwd",
+    "../secret.mp3",
+    "dir/file.mp3",
+    "fl_abc?x=1",
+    "fl_abc#frag",
+    "",
+    "a".repeat(81),
+  ])("rejects invalid fileId %j", (badId) => {
+    expect(parseReplyText(single("Audio", { fileId: badId })).valid).toBe(false);
+    expect(parseReplyText(single("File", { fileId: badId })).valid).toBe(false);
+  });
+
+  it("rejects unknown url/path props and invalid numeric hints", () => {
+    expect(parseReplyText(single("Audio", { fileId: "fl_abc123", url: "https://x.test" })).valid).toBe(false);
+    expect(parseReplyText(single("File", { fileId: "fl_abc123", path: "/tmp/a.pdf" })).valid).toBe(false);
+    expect(parseReplyText(single("Audio", { fileId: "fl_abc123", durationMs: -1 })).valid).toBe(false);
+    expect(parseReplyText(single("Audio", { fileId: "fl_abc123", durationMs: 1.5 })).valid).toBe(false);
+    expect(parseReplyText(single("File", { fileId: "fl_abc123", size: -10 })).valid).toBe(false);
+    expect(parseReplyText(single("File", { fileId: "fl_abc123", kind: "exe" })).valid).toBe(false);
+  });
+
+  it("accepts opaque node file ids", () => {
+    const audio = parseReplyText(
+      single("Audio", { fileId: "fl_0123456789abcdef", title: "Clip", durationMs: 0 }),
+    );
+    expect(audio.valid).toBe(true);
+    const file = parseReplyText(
+      single("File", { fileId: "fl_0123456789abcdef", name: "notes.md", kind: "markdown", size: 1200 }),
+    );
+    expect(file.valid).toBe(true);
   });
 });

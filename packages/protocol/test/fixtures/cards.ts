@@ -693,5 +693,49 @@ function displayFixtures(): CardFixture[] {
       },
       ["Trip details", "Destination", "Travellers", "Seat", "Interests", "Need a hotel", "Hotel nights", "Budget", "Departure", "Plan my trip"],
     ),
+    fixture(
+      "audio_card",
+      {
+        root: "card",
+        elements: {
+          card: box("Card", { title: "Shared audio" }, ["clip"]),
+          clip: leaf("Audio", {
+            fileId: "fl_0123456789abcdef",
+            title: "Morning voice memo",
+            caption: "Recorded in the studio.",
+            durationMs: 125_000,
+          }),
+        },
+      },
+      ["Shared audio", "Morning voice memo", "Recorded in the studio."],
+    ),
+    fixture(
+      "file_cards",
+      stack({
+        report: leaf("File", {
+          fileId: "fl_html000000000001",
+          name: "q4-report.html",
+          caption: "Interactive quarterly summary.",
+          kind: "html",
+          size: 48_120,
+          mime: "text/html",
+        }),
+        notes: leaf("File", {
+          fileId: "fl_md00000000000002",
+          name: "launch-notes.md",
+          kind: "markdown",
+          size: 6_400,
+          mime: "text/markdown",
+        }),
+        deck: leaf("File", {
+          fileId: "fl_pdf0000000000003",
+          name: "architecture.pdf",
+          kind: "pdf",
+          size: 2_450_000,
+          mime: "application/pdf",
+        }),
+      }),
+      ["q4-report.html", "Interactive quarterly summary.", "launch-notes.md", "architecture.pdf"],
+    ),
   ];
 }
