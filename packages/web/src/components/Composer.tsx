@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
+import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import { Icon } from "./Icon";
 
 /** The message box, shared by a chat and the Deck. */
@@ -32,6 +33,7 @@ export function ComposerBox({
   const composingRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
+  const { pasteCut, pasteProps } = usePasteLimit(value);
 
   useLayoutEffect(() => {
     const element = textareaRef.current;
@@ -64,6 +66,11 @@ export function ComposerBox({
           secure card instead.
         </p>
       ) : null}
+      {pasteCut ? (
+        <p className="composerWarning" role="status">
+          {PASTE_CUT_NOTE}
+        </p>
+      ) : null}
       <form
         id="composer"
         className={working ? "working" : undefined}
@@ -76,7 +83,7 @@ export function ComposerBox({
           ref={textareaRef}
           id="message"
           rows={1}
-          maxLength={20_000}
+          {...pasteProps}
           aria-label={label}
           autoComplete="off"
           value={value}

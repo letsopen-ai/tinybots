@@ -317,7 +317,7 @@ export function SessionScreen() {
     try {
       const ok = await store.deleteSession(session.id);
       if (!ok) {
-        setError("Could not delete this chat. Stop its active task first.");
+        setError("Could not delete this chat.");
         return;
       }
       store.closeModal();
@@ -352,7 +352,7 @@ export function SessionScreen() {
       <Button className="pill wide danger" onPress={() => void remove()} isDisabled={busy}>
         Delete chat
       </Button>
-      <p>Delete removes the chat and its messages from the Hub. An active task blocks deletion.</p>
+      <p>Delete stops a running task, then removes the chat and its messages from the Hub.</p>
     </>
   );
 }

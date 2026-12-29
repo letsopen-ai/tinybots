@@ -85,7 +85,7 @@ describe("per-bot limits and retry state", () => {
     // Limits are off unless the owner sets one; the old routine switch is gone.
     expect(within(sheet).queryByText(/per routine run/)).toBeNull();
     expect(within(sheet).queryByRole("switch", { name: "Default caps for routines" })).toBeNull();
-    expect(within(sheet).getByLabelText("Turn limit").getAttribute("placeholder")).toBe("50");
+    expect(within(sheet).getByLabelText("Turn limit").getAttribute("placeholder")).toBe("200");
     expect(within(sheet).getByLabelText("Per-run token cap").getAttribute("placeholder")).toBe(
       "No cap",
     );

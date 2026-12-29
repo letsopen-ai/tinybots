@@ -675,6 +675,9 @@ export type ApiEvent =
       text: string;
     });
 
+/** Longest message the owner can send to a chat or a Work. */
+export const MAX_MESSAGE_CHARS = 100_000;
+
 /** Body for `POST /api/bots/:botId/sessions/:sessionId/messages`. */
 export interface ApiSendRequest {
   text: string;

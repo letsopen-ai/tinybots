@@ -62,6 +62,7 @@ import {
   renderImagesForRequest,
   type HistoryHygieneOptions,
 } from "../bot/history";
+import { withExternalToolHint } from "../work/budget";
 import type {
   CachedRunArtifact,
   RegisterRunArtifactInput,
@@ -104,18 +105,16 @@ export interface ConnectorRuntimeDeps {
   shouldHoldTool(runId: string): boolean;
   verifyRunToken(runId: string, toolName?: string): Promise<boolean>;
   checkCeiling?(runId: string): Promise<string | null>;
-  checkExternalToolBudget?(input: {
-    runId: string;
-    callId: string;
-    toolName: string;
-    source: "computer" | "connector";
-    resuming?: boolean;
-  }): Promise<string | null>;
-  finishExternalToolBudget?(input: {
+  /** Counts external (`computer` / `connector`) work of one call. Never refuses it. */
+  startExternalTool?(input: { runId: string; callId: string }): Promise<void>;
+  /** Stops the external-work clock for one call when it finishes or parks. */
+  finishExternalTool?(input: {
     runId: string;
     callId: string;
     fallbackDurationMs?: number;
   }): void;
+  /** One hint per run, added to a tool result, that `start_work` may fit better. */
+  externalToolHint?(runId: string, callId: string): string | null;
   parkTool(input: { runId: string; taskId: number; callId: string; toolName: string }): void;
   clearParkedTool(runId: string, callId: string): void;
   /** Called when a run parks for an approval so held screen leases release. */
@@ -135,7 +134,7 @@ export interface ConnectorRuntimeDeps {
   getRunImage(runId: string, id: string): CachedRunImage | null;
   registerRunArtifact(input: RegisterRunArtifactInput): RegisterRunArtifactResult;
   getRunArtifact(runId: string, id: string, sessionId: string): CachedRunArtifact | null;
-  historyHygieneOptions?(): Partial<HistoryHygieneOptions> | undefined;
+  historyHygieneOptions?(runId: string): Partial<HistoryHygieneOptions> | undefined;
   clearedToolResultIds?(sessionId: string): readonly string[] | undefined;
   markToolResultsCleared?(sessionId: string, toolCallIds: readonly string[]): void;
   appendApprovalEvent(kind: "requested" | "resolved", approval: ApiApproval): void;
@@ -516,7 +515,7 @@ export class ConnectorRuntime {
         hook(GenerationTask, {
           beforeRequest: ({ messages }) => {
             const cleared = clearOldToolResults(messages, {
-              ...(this.deps.historyHygieneOptions?.() ?? {}),
+              ...(this.deps.historyHygieneOptions?.(prepared.runId) ?? {}),
               clearedToolResultIds: this.deps.clearedToolResultIds?.(prepared.sessionId),
             });
             if (cleared.newlyClearedToolCallIds.length > 0) {
@@ -549,7 +548,7 @@ export class ConnectorRuntime {
             const interrupted = result.diagnostics?.some(
               (diagnostic) => diagnostic.code === "interrupted",
             );
-            if (!interrupted) return undefined;
+            if (!interrupted) return withExternalToolHint(this.deps, prepared.runId, call.id, result);
             const audit = connectorAuditTarget(spec);
             const text = `Result: outcome unknown. The bot restarted during the call to connector tool '${audit.toolName}' on '${spec.connectorName}'; the action may or may not have run and was not repeated automatically.`;
             this.deps.recordToolCall({
@@ -729,25 +728,7 @@ export class ConnectorRuntime {
       });
       return { isError: true, output: [{ type: "text", text: ceiling }] };
     }
-    const checkpoint = api.checkpoint as { stage?: string } | undefined;
-    const budgetError = await this.deps.checkExternalToolBudget?.({
-      runId: run.id,
-      callId: api.callId,
-      toolName: audit.toolName,
-      source: "connector",
-      resuming: checkpoint?.stage === "approval",
-    });
-    if (budgetError) {
-      this.deps.recordToolCall({
-        runId: run.id,
-        callId: api.callId,
-        toolName: audit.toolName,
-        status: "error",
-        output: budgetError,
-        machineName: audit.machineName,
-      });
-      return { isError: true, output: [{ type: "text", text: budgetError }] };
-    }
+    await this.deps.startExternalTool?.({ runId: run.id, callId: api.callId });
 
     const args =
       rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
@@ -756,7 +737,7 @@ export class ConnectorRuntime {
     try {
       return await this.#executeInner(prepared, spec, args, api, context, run, mode);
     } finally {
-      this.deps.finishExternalToolBudget?.({ runId: run.id, callId: api.callId });
+      this.deps.finishExternalTool?.({ runId: run.id, callId: api.callId });
     }
   }
 

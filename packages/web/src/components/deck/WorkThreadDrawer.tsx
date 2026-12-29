@@ -6,6 +6,7 @@ import {
 } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { selectWorksV2, serverNow } from "@/lib/deck";
+import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import { agoLabel } from "@/lib/when";
 import { cn } from "@/lib/utils";
 import { Icon } from "../Icon";
@@ -45,6 +46,7 @@ export function WorkThreadDrawer({
   const now = serverNow(state, useNow(1000));
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState("");
+  const { pasteCut, pasteProps } = usePasteLimit(draft);
   const [sendingMode, setSendingMode] = useState<WorkMessageMode | null>(null);
   const [controlBusy, setControlBusy] = useState<ApiWorkControlAction | "delete" | null>(null);
   const [feedback, setFeedback] = useState<GuidanceFeedback | null>(null);
@@ -341,6 +343,7 @@ export function WorkThreadDrawer({
           id={`wk-guidance-${work.id}`}
           ref={inputRef}
           rows={2}
+          {...pasteProps}
           value={draft}
           disabled={offline || sendingMode !== null}
           placeholder={
@@ -358,6 +361,11 @@ export function WorkThreadDrawer({
             }
           }}
         />
+        {pasteCut ? (
+          <p className="wkFeedback isWaiting" role="status">
+            {PASTE_CUT_NOTE}
+          </p>
+        ) : null}
         <div className="wkGuidanceFoot">
           <small className="wkPasskeyWarn">
             Guidance is text only — never a Passkey approval.

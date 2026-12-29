@@ -830,7 +830,7 @@ function LimitsPage({ bot }: { bot: Bot }) {
           step={1}
           inputMode="numeric"
           aria-label="Turn limit"
-          placeholder="50"
+          placeholder="200"
           value={maxTurns}
           onChange={(event) => setMaxTurns(event.target.value)}
         />

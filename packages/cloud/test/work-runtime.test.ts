@@ -103,6 +103,7 @@ async function setupBot(
     workEnabled?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
+    maxTurns?: number;
   } = {},
 ): Promise<Setup> {
   const hub = hubStub("hub");
@@ -121,6 +122,7 @@ async function setupBot(
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
     workEnabled: options.workEnabled ?? true,
+    ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -513,12 +515,16 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]!.state === "stopped");
   });
 
-  it("enforces max 2 active Works, max 4 total runs with >=1 reserved for chat, and frees slot on pause", async () => {
+  it("enforces max 2 active Works, max 6 total runs with >=1 reserved for chat, and frees slot on pause", async () => {
     const s = await setupBot("caps");
     const chat2 = await s.hub.createSession({ id: "sess_caps_2", botId: s.botId, title: "Chat 2" });
     const chat3 = await s.hub.createSession({ id: "sess_caps_3", botId: s.botId, title: "Chat 3" });
     await s.stub.ensureSession(s.botId, chat2.id, chat2.title);
     await s.stub.ensureSession(s.botId, chat3.id, chat3.title);
+    const chat4 = await s.hub.createSession({ id: "sess_caps_4", botId: s.botId, title: "Chat 4" });
+    const chat5 = await s.hub.createSession({ id: "sess_caps_5", botId: s.botId, title: "Chat 5" });
+    await s.stub.ensureSession(s.botId, chat4.id, chat4.title);
+    await s.stub.ensureSession(s.botId, chat5.id, chat5.title);
 
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
@@ -534,9 +540,11 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       // Work 1 and Work 2 each call held current_time.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w1" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w2" },
-      // Chat 1 and Chat 2 call held current_time (total 4 concurrent runs!).
+      // Four chats call held current_time (total 6 concurrent runs).
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c1" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c2" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c3" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c4" },
       // Work 3 calls held current_time once Work 1 pauses.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w3" },
     ]);
@@ -553,7 +561,7 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       return running.length === 2 && queued.length === 1 && debug.parkedTools.length === 2;
     });
 
-    // While 2 Works are running, 2 normal chats can also start (total 4 runs!).
+    // While 2 Works are running, 4 normal chats can also start (total 6 runs).
     const c1 = await sendChat(s, "Chat 1 busy", s.sessionId);
     expect(c1.accepted).toBe(true);
     await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 3);
@@ -562,16 +570,24 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     expect(c2.accepted).toBe(true);
     await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 4);
 
-    // 5th concurrent run (Chat 3) is refused with too_many_runs.
-    const c3 = await sendChat(s, "Chat 3 over cap", chat3.id);
-    expect(c3.accepted).toBe(false);
-    if (!c3.accepted) {
-      expect(c3.blocked.reason).toBe("too_many_runs");
+    const c3 = await sendChat(s, "Chat 3 busy", chat3.id);
+    expect(c3.accepted).toBe(true);
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 5);
+
+    const c4 = await sendChat(s, "Chat 4 busy", chat4.id);
+    expect(c4.accepted).toBe(true);
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 6);
+
+    // 7th concurrent run (Chat 5) is refused with too_many_runs.
+    const c5 = await sendChat(s, "Chat 5 over cap", chat5.id);
+    expect(c5.accepted).toBe(false);
+    if (!c5.accepted) {
+      expect(c5.blocked.reason).toBe("too_many_runs");
     }
 
-    // Stop Chat 2 so total active drops to 3 (2 Works + 1 Chat), then pause Work 1:
+    // Stop Chats 2 to 4 so total active drops to 3 (2 Works + 1 Chat), then pause Work 1:
     // pausing Work 1 releases its active Work slot -> Work 3 automatically starts!
-    await s.stub.stop(s.botId, chat2.id);
+    for (const chat of [chat2, chat3, chat4]) await s.stub.stop(s.botId, chat.id);
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 3);
 
     const worksBeforePause = await s.stub.listWorks(s.botId);
@@ -650,6 +666,31 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     for (const w of await s.stub.listWorks(s.botId)) {
       await s.stub.controlWork(s.botId, w.id, "stop");
     }
+  });
+
+  it("does not stop a Work at the bot's chat turn limit", async () => {
+    const s = await setupBot("chat-turns", { maxTurns: 2 });
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Long job", brief: "Take several steps", when_done: "card" },
+        id: "ct_start",
+      },
+      { kind: "text", text: "Started." },
+      { kind: "toolCall", name: "current_time", args: {}, id: "ct_1" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "ct_2" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "ct_3" },
+      { kind: "text", text: "Finished all steps." },
+    ]);
+    await sendChat(s, "Start a long job");
+    await waitUntil(async () => {
+      const work = (await s.stub.listWorks(s.botId))[0];
+      return work?.state === "done" || work?.state === "failed";
+    });
+    const work = (await s.stub.listWorks(s.botId))[0]!;
+    expect(work.state).toBe("done");
+    expect(work.resultSummary).toContain("Finished all steps.");
   });
 
   it("has no $5/1M spending cap on Works, enforces runaway-loop round guard, and respects explicit bot limits", async () => {

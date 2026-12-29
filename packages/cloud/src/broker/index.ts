@@ -19,6 +19,7 @@ import type {
   MachineDispatchResult,
   MachineJsonRpcResponse,
 } from "@tinybots/protocol";
+import { withExternalToolHint } from "../work/budget";
 import type { HubAcquireScreenLeaseResult, RpcMachineInfo } from "../hub-do";
 import { SCREEN_LEASE_WAIT_TIMEOUT_MS, type ScreenWaitStatus } from "../hub/screen-lease";
 import type {
@@ -1341,7 +1342,7 @@ export class MachineBroker {
         hook(GenerationTask, {
           beforeRequest: ({ messages }) => {
             const cleared = clearOldToolResults(messages, {
-              ...(this.#deps.historyHygieneOptions?.() ?? {}),
+              ...(this.#deps.historyHygieneOptions?.(prepared.runId) ?? {}),
               clearedToolResultIds: this.#deps.clearedToolResultIds?.(prepared.sessionId),
             });
             if (cleared.newlyClearedToolCallIds.length > 0) {
@@ -1381,7 +1382,7 @@ export class MachineBroker {
             const interrupted = result.diagnostics?.some(
               (diagnostic) => diagnostic.code === "interrupted",
             );
-            if (!interrupted) return undefined;
+            if (!interrupted) return withExternalToolHint(this.#deps, prepared.runId, call.id, result);
             const text = screenDispatch
               ? `Result: outcome unknown. The bot restarted during '${targetSpec.name}'; the action may or may not have run and was not repeated automatically.`
               : "Result: outcome unknown. The bot restarted during the call; the action may or may not have run and was not repeated automatically.";
@@ -2229,24 +2230,7 @@ export class MachineBroker {
       });
       return { isError: true, output: [{ type: "text", text: ceiling }] };
     }
-    const budgetError = await this.#deps.checkExternalToolBudget?.({
-      runId,
-      callId: api.callId,
-      toolName,
-      source: "computer",
-      resuming: checkpoint?.stage === "screen_wait" || checkpoint?.stage === "folder_wait",
-    });
-    if (budgetError) {
-      await this.#clearScreenWaitOnEarlyExit(prepared, runId, api, context);
-      this.#deps.recordToolCall({
-        runId,
-        callId: api.callId,
-        toolName,
-        status: "error",
-        output: budgetError,
-      });
-      return { isError: true, output: [{ type: "text", text: budgetError }] };
-    }
+    await this.#deps.startExternalTool?.({ runId, callId: api.callId });
     let keepBudgetOpen = false;
     try {
       if (run && !(await this.#deps.verifyRunToken(run.id, authToolName))) {
@@ -2773,7 +2757,7 @@ export class MachineBroker {
     }
     } finally {
       if (!keepBudgetOpen) {
-        this.#deps.finishExternalToolBudget?.({ runId, callId: api.callId });
+        this.#deps.finishExternalTool?.({ runId, callId: api.callId });
       }
     }
   }
@@ -2835,7 +2819,7 @@ export class MachineBroker {
           );
           this.#deps.clearAsyncJob(callId);
           await this.#hub.ackMachineCallResult(callId).catch(() => undefined);
-          this.#deps.finishExternalToolBudget?.({ runId, callId: api.callId });
+          this.#deps.finishExternalTool?.({ runId, callId: api.callId });
           return { isError: true, output: [{ type: "text", text }] };
         }
         return await this.#completeAsyncJob(
@@ -3914,7 +3898,7 @@ export class MachineBroker {
     );
     this.#completedAsyncJobs.set(callId, runId);
     this.#releaseAsyncReservation(callId);
-    this.#deps.finishExternalToolBudget?.({
+    this.#deps.finishExternalTool?.({
       runId,
       callId: toolCallId,
       fallbackDurationMs: result.ok && typeof result.ms === "number" ? result.ms : undefined,

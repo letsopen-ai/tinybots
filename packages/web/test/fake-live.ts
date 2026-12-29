@@ -757,10 +757,7 @@ export class FakeLiveServer implements LiveTransport {
   async deleteSession(botId: string, sessionId: string): Promise<{ deleted: boolean }> {
     this.record("deleteSession", botId, sessionId);
     this.requireAuth();
-    const active = this.activeRuns.get(sessionId);
-    if (active && active.botId === botId) {
-      throw new LiveApiError(409, "session_busy", "cannot delete a session with an active run");
-    }
+    this.activeRuns.delete(sessionId);
     this.sessions.set(
       botId,
       (this.sessions.get(botId) ?? []).filter((item) => item.id !== sessionId),

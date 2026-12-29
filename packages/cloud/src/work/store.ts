@@ -18,8 +18,6 @@ import { resultLine } from "../deck/result";
 
 /** Active Work execution cap per bot (proven safe under DO 128 MB RSS limit). */
 export const DEFAULT_MAX_ACTIVE_WORKS = 2;
-/** Total concurrent runs per bot when `work_enabled` is on (>= 1 reserved for chat). */
-export const DEFAULT_MAX_CONCURRENT_RUNS_WITH_WORK = 4;
 /** Maximum queued Works per bot. */
 export const MAX_QUEUED_WORKS = 10;
 /** Maximum Works a single chat turn may create. */
@@ -30,7 +28,6 @@ export const DEFAULT_WORK_MAX_TOOL_ROUNDS = 100;
 export const MAX_WORK_CHAIN_DEPTH = 3;
 export const MAX_WORK_TITLE_CHARS = 120;
 export const MAX_WORK_BRIEF_CHARS = 16_000;
-export const MAX_WORK_MESSAGE_CHARS = 16_000;
 export const MAX_WORK_QUESTION_CHARS = 4_000;
 
 export interface WorkRow extends Record<string, SqlStorageValue> {
