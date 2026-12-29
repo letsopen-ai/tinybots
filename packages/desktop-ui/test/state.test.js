@@ -7,6 +7,9 @@ import {
   activityItemKey,
   activityView,
   canStartWindowDrag,
+  computerNoun,
+  computerNounCapitalized,
+  credentialStoreName,
   activityIcon,
   activityLabel,
   activityReason,
@@ -14,11 +17,13 @@ import {
   dayLabel,
   formatBytes,
   formatDuration,
+  isMacos,
   joinNames,
   localDayKey,
   localDayStarts,
   missingScreenPermissions,
   panelState,
+  platformOf,
   settingValue,
   shortPath,
   tileStatus,
@@ -679,24 +684,48 @@ describe("activity wording", () => {
   });
 
   it("explains why an action did not run", () => {
-    expect(activityReason({ result: "ok" })).toBe("");
-    expect(activityReason({ result: "rejected_local" })).toBe(
+    const mac = snapshot();
+    const win = snapshot({ platform: "windows", is_macos: false });
+    const linux = snapshot({ platform: "linux", is_macos: false });
+
+    expect(activityReason({ result: "ok" }, mac)).toBe("");
+    expect(activityReason({ result: "rejected_local" }, mac)).toBe(
       "Not allowed by this Mac's settings"
     );
-    expect(activityReason({ result: "paused" })).toBe("Stopped by you");
-    expect(activityReason({ result: "busy" })).toBe("This Mac was busy");
-    expect(activityReason({ result: "too_large" })).toBe("The result was too large");
-    expect(activityReason({ result: "cancelled" })).toBe("Stopped while it ran");
-    expect(activityReason({ result: "stopped" })).toBe("Stopped while it ran");
-    expect(activityReason({ result: "timeout" })).toBe("Took too long");
-    expect(activityReason({ result: "odd_result" })).toBe("odd result");
-    expect(activityBotLine({ bot: "Atlas", result: "ok" })).toBe("Atlas");
-    expect(activityBotLine({ bot: "Nova", result: "paused" })).toBe(
+    expect(activityReason({ result: "rejected_local" }, win)).toBe(
+      "Not allowed by this PC's settings"
+    );
+    expect(activityReason({ result: "rejected_local" }, linux)).toBe(
+      "Not allowed by this computer's settings"
+    );
+    expect(activityReason({ result: "rejected_local" })).toBe(
+      "Not allowed by this computer's settings"
+    );
+    expect(activityReason({ result: "paused" }, mac)).toBe("Stopped by you");
+    expect(activityReason({ result: "busy" }, mac)).toBe("This Mac was busy");
+    expect(activityReason({ result: "busy" }, win)).toBe("This PC was busy");
+    expect(activityReason({ result: "busy" }, linux)).toBe("This computer was busy");
+    expect(activityReason({ result: "too_large" }, mac)).toBe("The result was too large");
+    expect(activityReason({ result: "cancelled" }, mac)).toBe("Stopped while it ran");
+    expect(activityReason({ result: "stopped" }, mac)).toBe("Stopped while it ran");
+    expect(activityReason({ result: "timeout" }, mac)).toBe("Took too long");
+    expect(activityReason({ result: "odd_result" }, mac)).toBe("odd result");
+    expect(activityBotLine({ bot: "Atlas", result: "ok" }, mac)).toBe("Atlas");
+    expect(activityBotLine({ bot: "Nova", result: "paused" }, mac)).toBe(
       "Nova, stopped by you"
     );
-    expect(activityBotLine({ bot: "Nova", result: "rejected_local" })).toBe(
+    expect(activityBotLine({ bot: "Nova", result: "rejected_local" }, mac)).toBe(
       "Nova, not allowed by this Mac's settings"
     );
+    expect(activityBotLine({ bot: "Nova", result: "rejected_local" }, win)).toBe(
+      "Nova, not allowed by this PC's settings"
+    );
+    expect(activityBotLine({ bot: "Nova", result: "busy" }, linux)).toBe(
+      "Nova, this computer was busy"
+    );
+    expect(activityLabel("", mac)).toBe("Used this Mac");
+    expect(activityLabel("", win)).toBe("Used this PC");
+    expect(activityLabel("", linux)).toBe("Used this computer");
   });
 
   it("keeps screen repeats separate across local midnight", () => {
@@ -927,5 +956,85 @@ describe("activity wording", () => {
 
     expect(activityHasDetails({ tool: "screenshot", result: "ok" })).toBe(false);
     expect(activityHasDetails({ tool: "fs_read", result: "ok", detail: { path: "~/a.txt" } })).toBe(true);
+  });
+});
+
+describe("cross-OS platform copy", () => {
+  const macLeak = /\bMac\b|macOS|keychain/i;
+
+  it("identifies macOS, Windows, Linux, and neutral loading states cleanly", () => {
+    expect(platformOf(null)).toBe("");
+    expect(computerNoun(null)).toBe("this computer");
+    expect(computerNounCapitalized(null)).toBe("This computer");
+    expect(credentialStoreName(null)).toBe("your credential store");
+    expect(panelState(null).body).toBe("Getting this computer ready.");
+
+    const mac = snapshot({ platform: "macos", is_macos: true });
+    const win = snapshot({ platform: "windows", is_macos: false });
+    const linux = snapshot({ platform: "linux", is_macos: false });
+
+    expect(isMacos(mac)).toBe(true);
+    expect(isMacos(win)).toBe(false);
+    expect(isMacos(linux)).toBe(false);
+    expect(computerNoun(mac)).toBe("this Mac");
+    expect(computerNoun(win)).toBe("this PC");
+    expect(computerNoun(linux)).toBe("this computer");
+    expect(credentialStoreName(mac)).toBe("macOS Keychain");
+    expect(credentialStoreName(win)).toBe("Windows Credential Manager");
+    expect(credentialStoreName(linux)).toBe("Secret Service");
+  });
+
+  it.each([
+    ["windows", "this PC", "This PC", "Windows Credential Manager"],
+    ["linux", "this computer", "This computer", "Secret Service"],
+  ])("never mentions Mac, macOS, or Keychain on %s", (platform, noun, Noun, store) => {
+    const base = { platform, is_macos: false, hostname: "Workstation" };
+    const cases = [
+      panelState(snapshot({ ...base, paired: false })),
+      panelState(snapshot({ ...base, key_status: "unavailable" })),
+      panelState(snapshot({ ...base, key_status: "pending" })),
+      panelState(snapshot({ ...base, paused: true })),
+      panelState(snapshot({ ...base, settings_broken: true })),
+      panelState(snapshot({ ...base, connected: false })),
+      panelState(snapshot({ ...base, working_bots: ["Atlas"] })),
+      panelState(snapshot({ ...base, working_bots: ["Atlas", "Nova"] })),
+      panelState(snapshot({ ...base })),
+      panelState(
+        snapshot({
+          ...base,
+          settings: settings({ screen: { enabled: true } }),
+          screen: { state: "unavailable", reason: "Wayland session.", driver_problem: null },
+        })
+      ),
+      panelState(
+        snapshot({
+          ...base,
+          settings: settings({ screen: { enabled: true } }),
+          screen: { state: "needs_permission", reason: "Session locked.", driver_problem: null },
+        })
+      ),
+      panelState(
+        snapshot({
+          ...base,
+          settings: settings({ screen: { enabled: true } }),
+          screen: { state: "failed", reason: "driver exited", driver_problem: "exit 1" },
+        })
+      ),
+    ];
+
+    for (const panel of cases) {
+      expect(panel.headline).not.toMatch(macLeak);
+      expect(panel.body).not.toMatch(macLeak);
+    }
+
+    expect(cases[0].headline).toBe(`Connect ${noun}.`);
+    expect(cases[1].headline).toBe(`${Noun} can’t use its key.`);
+    expect(cases[1].body).toContain(store);
+    expect(cases[2].body).toContain(store);
+    expect(cases[4].body).toContain(noun);
+    expect(cases[5].body).toContain(noun);
+    expect(cases[6].headline).toBe(`Atlas is using ${noun}.`);
+    expect(cases[7].headline).toBe(`2 bots are using ${noun}.`);
+    expect(cases[8].headline).toBe(`Bots can use ${noun}.`);
   });
 });

@@ -536,6 +536,15 @@ pub fn should_show_window_on_start(args: &[String], paired: bool) -> bool {
     !hidden || !paired
 }
 
+/// Whether closing the main window should hide it in the background instead of
+/// quitting the app. macOS can always reopen from the Dock, and any platform
+/// with a live tray icon can reopen or quit from the tray. On a non-macOS
+/// desktop without a tray host, hiding would strand a background process with
+/// no UI way to reopen or quit.
+pub fn should_hide_on_close(is_macos: bool, has_tray: bool) -> bool {
+    is_macos || has_tray
+}
+
 /// Asks macOS for notification permission once, off the UI thread. This is one
 /// system prompt when the answer is still open; it adds no settings row and no
 /// step to the Full Disk Access guide, and no call ever waits for it.
@@ -654,13 +663,18 @@ pub fn run() {
         updates: Arc::clone(&updates),
     };
 
+    let has_tray = Arc::new(AtomicBool::new(cfg!(target_os = "macos")));
     let setup_core = Arc::clone(&core);
     let setup_runtime = runtime_handle.clone();
     let setup_quitting = Arc::clone(&quitting);
     let setup_notice = Arc::clone(&pending_notice);
     let setup_instance = Arc::clone(&instance_state);
     let setup_updates = Arc::clone(&updates);
+    let setup_has_tray = Arc::clone(&has_tray);
+    let window_core = Arc::clone(&core);
+    let window_runtime = runtime_handle.clone();
     let window_quitting = Arc::clone(&quitting);
+    let window_has_tray = Arc::clone(&has_tray);
     let event_core = Arc::clone(&core);
     let event_runtime = runtime_handle.clone();
     let event_quitting = Arc::clone(&quitting);
@@ -801,6 +815,13 @@ pub fn run() {
                     None
                 }
             };
+            let tray_available = tray.is_some();
+            setup_has_tray.store(tray_available, Ordering::SeqCst);
+            if !show_window_on_start
+                && !should_hide_on_close(cfg!(target_os = "macos"), tray_available)
+            {
+                show_settings_window(app.handle());
+            }
 
             let poll_core = Arc::clone(&setup_core);
             let poll_quitting = Arc::clone(&setup_quitting);
@@ -931,8 +952,16 @@ pub fn run() {
                 && let WindowEvent::CloseRequested { api, .. } = event
                 && !window_quitting.load(Ordering::SeqCst)
             {
-                api.prevent_close();
-                let _ = window.hide();
+                if should_hide_on_close(
+                    cfg!(target_os = "macos"),
+                    window_has_tray.load(Ordering::SeqCst),
+                ) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    shutdown_now(&window_core, &window_runtime, &window_quitting);
+                    window.app_handle().exit(0);
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1057,5 +1086,13 @@ mod tests {
         let normal = vec!["tinybots-node".to_string()];
         assert!(should_show_window_on_start(&normal, true));
         assert!(should_show_window_on_start(&normal, false));
+    }
+
+    #[test]
+    fn close_hides_on_macos_or_with_tray_and_quits_when_trayless_off_macos() {
+        assert!(should_hide_on_close(true, true));
+        assert!(should_hide_on_close(true, false));
+        assert!(should_hide_on_close(false, true));
+        assert!(!should_hide_on_close(false, false));
     }
 }

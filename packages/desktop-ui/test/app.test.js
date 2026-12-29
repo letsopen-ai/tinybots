@@ -83,11 +83,29 @@ function setup(initialState, initialActivity = [], options = {}) {
       case "dismiss_full_disk_access_step":
         state = { ...state, show_full_disk_access_step: false };
         return state;
+      case "stop":
+        state = { ...state, paused: true };
+        return state;
+      case "resume":
+        state = { ...state, paused: false };
+        return state;
       case "unpair":
-        state = snapshot({ paired: false, hub_address: null, machine_id: null });
+        state = snapshot({
+          platform: state.platform,
+          is_macos: state.is_macos,
+          hostname: state.hostname,
+          paired: false,
+          hub_address: null,
+          machine_id: null,
+        });
         return state;
       case "pair":
-        state = snapshot({ hub_address: args.hubAddress });
+        state = snapshot({
+          platform: state.platform,
+          is_macos: state.is_macos,
+          hostname: state.hostname,
+          hub_address: args.hubAddress,
+        });
         return state;
       default:
         return state;
@@ -1047,4 +1065,206 @@ describe("the character off the mint pane", () => {
     expect(document.getElementById("panelHeadline").textContent).toBe("Starting…");
     expect(actor().dataset.mode).toBe("working");
   });
+});
+
+describe("cross-OS rendered UI", () => {
+  const macLeak = /\bMac\b|macOS|keychain|tinybot\.example\.com/i;
+
+  function visibleText(root = document.body) {
+    const chunks = [];
+    const walk = (node) => {
+      if (node.nodeType === 3) {
+        const text = node.textContent.trim();
+        if (text) chunks.push(text);
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (node.hidden) return;
+      if (node.tagName === "DIALOG" && !node.open) return;
+      for (const attr of ["placeholder", "aria-label"]) {
+        const value = node.getAttribute(attr);
+        if (value) chunks.push(value);
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return chunks.join("\n");
+  }
+
+  it("uses platform-neutral static HTML before state loads so Linux and Windows never flash Mac", () => {
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    expect(parsed.getElementById("panelBody").textContent).toBe("Getting this computer ready.");
+    expect(parsed.getElementById("activityNote").textContent).toBe(
+      "Kept on this computer and never uploaded."
+    );
+    expect(parsed.getElementById("pairTitle").textContent).toBe("Pair this computer");
+    expect(parsed.getElementById("pairBtn").textContent).toBe("Pair this computer");
+    expect(parsed.getElementById("pairingLink").getAttribute("placeholder")).toBe(
+      "https://tinybots.example.com/#pair=XXXX-XXXX-XXXX"
+    );
+    expect(parsed.getElementById("hubAddress").getAttribute("placeholder")).toBe(
+      "https://tinybots.example.com"
+    );
+    // Everything outside the hidden macOS-only Full Disk Access screen is Mac-free.
+    parsed.getElementById("fdaView").remove();
+    expect(parsed.body.textContent).not.toMatch(macLeak);
+  });
+
+  it.each([
+    ["linux", "this computer", "This computer", "Secret Service"],
+    ["windows", "this PC", "This PC", "Windows Credential Manager"],
+  ])(
+    "renders zero Mac, macOS, or Keychain strings across every view on %s",
+    async (platform, noun, Noun, store) => {
+      const base = {
+        platform,
+        is_macos: false,
+        hostname: null,
+        permissions: { accessibility: false, screen_recording: false, full_disk_access: false },
+      };
+
+      // 1. Pairing screen.
+      const pairing = setup(snapshot({ ...base, paired: false }));
+      await tick();
+      expect(document.documentElement.classList.contains("mac")).toBe(false);
+      expect(document.getElementById("pairView").hidden).toBe(false);
+      expect(document.getElementById("fdaView").hidden).toBe(true);
+      expect(document.getElementById("panelHeadline").textContent).toBe(`Connect ${noun}.`);
+      expect(document.getElementById("pairTitle").textContent).toBe(`Pair ${noun}`);
+      expect(document.getElementById("pairBtn").textContent).toBe(`Pair ${noun}`);
+      expect(visibleText()).not.toMatch(macLeak);
+      pairing.app.stop();
+
+      // 2. Main view with activity reasons, key states, and all 4 detail views + settings.
+      const now = Date.now();
+      const activities = [
+        {
+          call_id: "c1",
+          timestamp_ms: now,
+          bot: "Nova",
+          tool: "fs_read",
+          result: "rejected_local",
+          error: "Blocked by local rule.",
+        },
+        {
+          call_id: "c2",
+          timestamp_ms: now - 1000,
+          bot: "Atlas",
+          tool: "run_exec",
+          result: "busy",
+          error: null,
+        },
+        {
+          call_id: "c3",
+          timestamp_ms: now - 2000,
+          bot: "Orbit",
+          tool: "",
+          result: "ok",
+          error: null,
+        },
+      ];
+      const ctx = setup(snapshot({ ...base }), activities);
+      await tick();
+      expect(document.getElementById("panelHeadline").textContent).toBe(`Bots can use ${noun}.`);
+      expect(document.getElementById("activityNote").textContent).toBe(
+        `Kept on ${noun} and never uploaded.`
+      );
+      expect(document.getElementById("activity").textContent).toContain(
+        `not allowed by ${noun}'s settings`
+      );
+      expect(document.getElementById("activity").textContent).toContain(`${noun} was busy`);
+      expect(document.getElementById("activity").textContent).toContain(`Used ${noun}`);
+      expect(visibleText()).not.toMatch(macLeak);
+
+      // Keystore unavailable & pending states.
+      ctx.setState(snapshot({ ...base, key_status: "unavailable" }));
+      await ctx.app.refresh();
+      expect(document.getElementById("panelHeadline").textContent).toBe(
+        `${Noun} can’t use its key.`
+      );
+      expect(document.getElementById("panelBody").textContent).toContain(store);
+      expect(visibleText()).not.toMatch(macLeak);
+
+      ctx.setState(snapshot({ ...base, key_status: "pending" }));
+      await ctx.app.refresh();
+      expect(document.getElementById("panelBody").textContent).toContain(store);
+      expect(visibleText()).not.toMatch(macLeak);
+
+      // Restore online and visit every detail view.
+      ctx.setState(
+        snapshot({
+          ...base,
+          settings: settings({ screen: { enabled: true } }),
+          screen: {
+            state: "needs_permission",
+            reason: "Screen control is unavailable in this session.",
+            driver_problem: null,
+          },
+          codex_found: true,
+          claude_found: false,
+        })
+      );
+      await ctx.app.refresh();
+
+      for (const view of ["screen", "files", "commands", "agents"]) {
+        ctx.app.openDetail(view);
+        await tick();
+        const text = visibleText();
+        expect(text, `leaked Mac copy in ${platform} ${view} detail`).not.toMatch(macLeak);
+        if (view === "screen") {
+          expect(text).toContain(`anything on ${noun} that you can`);
+        }
+        if (view === "agents") {
+          expect(text).toContain(`Found on ${noun}`);
+          expect(text).toContain(`Not found on ${noun}`);
+          expect(text).toContain(`local coding CLIs on ${noun}`);
+        }
+      }
+
+      // Settings view + unpair dialog + stop/resume status toasts.
+      ctx.setState(snapshot({ ...base }));
+      await ctx.app.refresh();
+      ctx.app.openSettings();
+      await tick();
+      expect(document.getElementById("settingsComputer").textContent).toBe(Noun);
+      expect(document.getElementById("settingsNote").textContent).toContain(
+        `stops tinybots on ${noun}`
+      );
+      expect(visibleText()).not.toMatch(macLeak);
+
+      // Stop and Resume toasts.
+      document.querySelector('[data-action="stop"]').click();
+      await tick();
+      await tick();
+      expect(document.getElementById("statusMessageText").textContent).toContain(
+        `paused on ${noun}`
+      );
+      expect(visibleText()).not.toMatch(macLeak);
+
+      document.querySelector('[data-action="resume"]').click();
+      await tick();
+      await tick();
+      expect(document.getElementById("statusMessageText").textContent).toContain(
+        `Resumed. ${Noun} can accept calls again.`
+      );
+      expect(visibleText()).not.toMatch(macLeak);
+
+      // Unpair dialog + status message.
+      document.getElementById("unpairBtn").click();
+      await tick();
+      expect(document.getElementById("confirmTitle").textContent).toBe(`Unpair ${noun}?`);
+      expect(document.getElementById("confirmMessage").textContent).toContain(
+        `stops tinybots on ${noun}`
+      );
+      expect(visibleText()).not.toMatch(macLeak);
+
+      document.getElementById("confirmOkBtn").click();
+      await tick();
+      await tick();
+      expect(document.getElementById("statusMessageText").textContent).toContain(
+        `${Noun} is unpaired.`
+      );
+      expect(visibleText()).not.toMatch(macLeak);
+    }
+  );
 });

@@ -142,7 +142,10 @@ impl fmt::Display for KeyStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(err) => write!(f, "keystore I/O error: {err}"),
+            #[cfg(target_os = "macos")]
             Self::Keychain(msg) => write!(f, "OS keychain error: {msg}"),
+            #[cfg(not(target_os = "macos"))]
+            Self::Keychain(msg) => write!(f, "credential store error: {msg}"),
             Self::InvalidKeyLength(len) => write!(f, "invalid private key length {len}"),
             Self::Unsupported(msg) => write!(f, "keystore unsupported: {msg}"),
         }

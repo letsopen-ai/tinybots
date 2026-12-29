@@ -46,6 +46,11 @@ export function snapshot(overrides = {}) {
     notice: null,
   };
   const next = { ...base, ...overrides };
+  if (overrides.platform && overrides.platform !== "macos" && overrides.is_macos === undefined) {
+    next.is_macos = false;
+  } else if (overrides.is_macos === false && overrides.platform === undefined) {
+    next.platform = "linux";
+  }
   if (overrides.settings) next.settings = overrides.settings;
   if (overrides.permissions) next.permissions = overrides.permissions;
   if (overrides.screen) next.screen = overrides.screen;

@@ -16,10 +16,14 @@ import {
   backgroundDetail,
   actorScene,
   canStartWindowDrag,
+  computerNoun,
+  computerNounCapitalized,
   denyList,
+  isMacos,
   localDayKey,
   localDayStarts,
   panelState,
+  platformOf,
   settingGroupAndField,
   settingValue,
   tileName,
@@ -348,6 +352,7 @@ export function createApp(options = {}) {
   function applyState(next) {
     if (!next) return;
     state = next;
+    doc.documentElement.classList.toggle("mac", isMacos(next));
     for (const kind of [...permissionsSentToSettings]) {
       if (!permissionStillOff(kind)) {
         permissionsSentToSettings.delete(kind);
@@ -562,6 +567,7 @@ export function createApp(options = {}) {
     } else {
       $("brokenReason").textContent = "";
     }
+    setText($("activityNote"), `Kept on ${computerNoun(state)} and never uploaded.`);
   }
 
   function formatTime(timestampMs) {
@@ -595,7 +601,7 @@ export function createApp(options = {}) {
     const list = Array.isArray(items) ? items : [];
     const now = Date.now();
     const dayKey = localDayKey(now);
-    const signature = JSON.stringify(list);
+    const signature = JSON.stringify({ platform: platformOf(state), list });
     if (signature === activitySignature && dayKey === activityDay) return;
     activitySignature = signature;
     activityDay = dayKey;
@@ -622,8 +628,8 @@ export function createApp(options = {}) {
           const icon = make("span", "actIcon");
           icon.appendChild(createIcon(doc, activityIcon(item.tool), 16));
           const main = make("span", "actMain");
-          main.appendChild(make("b", "actTitle", activityRowTitle(item)));
-          main.appendChild(make("small", "actBot", activityBotLine(item)));
+          main.appendChild(make("b", "actTitle", activityRowTitle(item, state)));
+          main.appendChild(make("small", "actBot", activityBotLine(item, state)));
           const detailEntries = activityDetails(item);
           const hasError = Boolean(item && item.error);
           if (detailEntries.length > 0 || hasError) {
@@ -679,6 +685,7 @@ export function createApp(options = {}) {
       settings: state.settings,
       screen: state.screen,
       permissions: state.permissions,
+      platform: platformOf(state),
       is_macos: state.is_macos,
       paused: state.paused,
       codex_found: state.codex_found,
@@ -764,8 +771,9 @@ export function createApp(options = {}) {
   }
 
   function renderScreenDetail(body) {
+    const macos = isMacos(state);
     body.appendChild(
-      make("p", "lead", "When this is on, a bot can do anything on this Mac that you can.")
+      make("p", "lead", `When this is on, a bot can do anything on ${computerNoun(state)} that you can.`)
     );
     const screen = (state && state.screen) || {};
     let line = "Screen is off.";
@@ -778,10 +786,10 @@ export function createApp(options = {}) {
           line = "Screen is starting…";
           break;
         case "needs_permission":
-          line = "Screen needs macOS permission.";
+          line = macos ? "Screen needs macOS permission." : "Screen isn’t available right now.";
           break;
         case "unavailable":
-          line = "Screen isn’t available on this computer.";
+          line = `Screen isn’t available on ${computerNoun(state)}.`;
           break;
         case "failed":
           line = "Screen couldn’t start.";
@@ -796,14 +804,14 @@ export function createApp(options = {}) {
       }
     }
     body.appendChild(make("p", "stateLine", line));
-    if (screen.state === "unavailable" && screen.reason) {
+    if ((screen.state === "unavailable" || (!macos && screen.state === "needs_permission")) && screen.reason) {
       body.appendChild(make("p", "hint", screen.reason));
     }
     const problem = screen.driver_problem || "";
     if (problem) {
       body.appendChild(make("p", "problemText", problem));
     }
-    if (state && state.is_macos) {
+    if (macos) {
       const permissions = state.permissions || {};
       const granted = [];
       if (permissions.accessibility) granted.push(["Accessibility", "Allowed"]);
@@ -845,7 +853,7 @@ export function createApp(options = {}) {
     body.appendChild(
       make("p", "lead", "Bots can open any file, except in these places.")
     );
-    if (state && state.is_macos) {
+    if (isMacos(state)) {
       const fda = Boolean(state.permissions && state.permissions.full_disk_access);
       if (fda) {
         body.appendChild(permissionPlainRow("Full Disk Access", "Allowed"));
@@ -1083,11 +1091,12 @@ export function createApp(options = {}) {
   }
 
   function agentRow(name, key, found) {
+    const noun = computerNoun(state);
     const dl = make("dl", "rows agentRows");
     const row = doc.createElement("div");
     row.appendChild(make("dt", "", name));
     const dd = make("dd");
-    dd.appendChild(make("span", "", found ? "Found on this Mac" : "Not found on this Mac"));
+    dd.appendChild(make("span", "", found ? `Found on ${noun}` : `Not found on ${noun}`));
     dd.appendChild(createSwitch(key, name));
     row.appendChild(dd);
     dl.appendChild(row);
@@ -1099,7 +1108,7 @@ export function createApp(options = {}) {
       make(
         "p",
         "lead",
-        "Bots can hand work to local coding CLIs on this Mac. Each agent uses your own subscription and quota; tinybots never reads or stores your login. Agents run in any folder that isn’t denied and can still read files you can read."
+        `Bots can hand work to local coding CLIs on ${computerNoun(state)}. Each agent uses your own subscription and quota; tinybots never reads or stores your login. Agents run in any folder that isn’t denied and can still read files you can read.`
       )
     );
     for (const agent of LOCAL_AGENTS) {
@@ -1385,10 +1394,15 @@ export function createApp(options = {}) {
 
   function renderSettings() {
     if (!state) return;
+    const noun = computerNoun(state);
     setText($("settingsHub"), state.hub_address || "Not connected");
-    setText($("settingsComputer"), state.hostname || "This Mac");
+    setText($("settingsComputer"), state.hostname || computerNounCapitalized(state));
     setText($("settingsMachine"), state.machine_id || "—");
     setText($("settingsVersion"), state.version || "Unavailable");
+    setText(
+      $("settingsNote"),
+      `Unpairing stops tinybots on ${noun} and removes its local credentials. Also remove ${noun} in the tinybots web app. Only ${noun} can resume a pause.`
+    );
     $("autostartSwitch").setAttribute("aria-checked", state.autostart_enabled ? "true" : "false");
     const problem = $("keyProblem");
     if (state.key_status === "unavailable" && state.key_error) {
@@ -1408,6 +1422,9 @@ export function createApp(options = {}) {
 
   function renderPair() {
     const pairing = Boolean(state && !state.paired);
+    const label = `Pair ${computerNoun(state)}`;
+    setText($("pairTitle"), label);
+    setText($("pairBtn"), label);
     $("pairBtn").disabled = busy || !pairing;
   }
 
@@ -1496,7 +1513,7 @@ export function createApp(options = {}) {
         const updated = await call("stop");
         applyState(updated);
         showStatusMessage(
-          "Stopped. Everything is paused on this Mac. Press Resume to allow calls again."
+          `Stopped. Everything is paused on ${computerNoun(updated || state)}. Press Resume to allow calls again.`
         );
       } catch (err) {
         try {
@@ -1515,7 +1532,9 @@ export function createApp(options = {}) {
       try {
         const updated = await call("resume");
         applyState(updated);
-        showStatusMessage("Resumed. This Mac can accept calls again.");
+        showStatusMessage(
+          `Resumed. ${computerNounCapitalized(updated || state)} can accept calls again.`
+        );
       } catch (err) {
         try {
           applyState(await call("get_state"));
@@ -1737,10 +1756,12 @@ export function createApp(options = {}) {
     $("unpairBtn").addEventListener("click", () => {
       if (busy) return;
       void (async () => {
+        const noun = computerNoun(state);
+        const Noun = computerNounCapitalized(state);
         const confirmed = await confirmAction({
-          title: "Unpair this Mac?",
+          title: `Unpair ${noun}?`,
           message:
-            "This stops tinybots on this Mac and removes its local credentials. Also remove this Mac in the tinybots web app; otherwise it will stay listed there.",
+            `This stops tinybots on ${noun} and removes its local credentials. Also remove ${noun} in the tinybots web app; otherwise it will stay listed there.`,
           confirmLabel: "Unpair",
           danger: true,
         });
@@ -1748,7 +1769,7 @@ export function createApp(options = {}) {
         await withBusy(async () => {
           const updated = await call("unpair");
           applyState(updated);
-          showStatusMessage("This Mac is unpaired. Remove it in the tinybots web app too.");
+          showStatusMessage(`${Noun} is unpaired. Remove it in the tinybots web app too.`);
         });
       })();
     });
