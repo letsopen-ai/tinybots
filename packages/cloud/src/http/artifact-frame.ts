@@ -45,7 +45,7 @@ export function buildArtifactCsp(kind: ArtifactKind, nonce: string): string {
   ].join("; ");
 }
 
-const PERMISSIONS_POLICY = [
+export const PERMISSIONS_POLICY = [
   "accelerometer",
   "autoplay",
   "camera",

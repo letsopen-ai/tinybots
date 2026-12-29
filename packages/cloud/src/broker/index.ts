@@ -3575,31 +3575,33 @@ export class MachineBroker {
         const parsed = parseMcpResult(result.mcp);
         let text = parsed.text;
         let isError = parsed.isError;
-        if (wireToolName === "share_file" && !isError && text.length > 0) {
-          const metadata = parseSharedFileMetadata(text);
-          if (metadata && this.#deps.saveSharedFile) {
-            const saved = this.#deps.saveSharedFile({
-              chatId: prepared.sessionId,
-              runId: prepared.runId,
-              machineId: target.id,
-              metadata,
-            });
-            if (saved) {
-              const hint =
-                saved.kind === "audio"
-                  ? "Ready to play or download. Call show_audio with this file_id to surface it for playback."
-                  : "Ready to display or download using this file_id.";
-              return {
-                output: [
-                  {
-                    type: "text",
-                    text: `Shared file registered from '${target.name}': file_id=${saved.fileId}, name=${saved.name}, mime=${saved.mime}, size=${saved.size}, kind=${saved.kind}. ${hint}`,
-                  },
-                ],
-                isError: false,
-              };
-            }
+        if (wireToolName === "share_file" && !isError) {
+          const metadata = text.length > 0 ? parseSharedFileMetadata(text) : null;
+          if (!metadata || !this.#deps.saveSharedFile) {
+            return fail("Computer returned invalid shared file metadata.");
           }
+          const saved = this.#deps.saveSharedFile({
+            chatId: prepared.sessionId,
+            runId: prepared.runId,
+            machineId: target.id,
+            metadata,
+          });
+          if (!saved) {
+            return fail("Shared file could not be registered for this bot.");
+          }
+          const hint =
+            saved.kind === "audio"
+              ? "Ready to play or download. Call show_audio with this file_id to surface it for playback."
+              : "Ready to display or download using this file_id.";
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Shared file registered from '${target.name}': file_id=${saved.fileId}, name=${saved.name}, mime=${saved.mime}, size=${saved.size}, kind=${saved.kind}. ${hint}`,
+              },
+            ],
+            isError: false,
+          };
         }
         if (text.length === 0 && parsed.images.length === 0) {
           if (result.error) {

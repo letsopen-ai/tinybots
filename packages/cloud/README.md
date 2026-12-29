@@ -403,7 +403,7 @@ To run the app with the fake model and no AI binding, create a temporary entry
 file `packages/cloud/dev-entry.ts` (ignored by git; do not commit it):
 
 ```ts
-import worker, { BotDO as BaseBotDO, HubDO, type Env } from "./src/index";
+import worker, { BotDO as BaseBotDO, FileRelayDO, HubDO, type Env } from "./src/index";
 
 export class BotDO extends BaseBotDO {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -416,7 +416,7 @@ export class BotDO extends BaseBotDO {
   }
 }
 
-export { HubDO };
+export { FileRelayDO, HubDO };
 export default worker;
 ```
 

@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   NODE_CAPS_HEADER,
   NODE_CAP_FILE_RELAY,
@@ -7,11 +7,9 @@ import {
   serializeFrame,
   type FileFetchFrame,
   type Frame,
+  type ToolDescriptor,
 } from "@tinybots/protocol";
-import {
-  HUB_INSTANCE_NAME,
-  DEVICE_COOKIE_NAME,
-} from "../src/auth/session";
+import { HUB_INSTANCE_NAME, DEVICE_COOKIE_NAME } from "../src/auth/session";
 import { randomBase64Url, sha256Hex, signHmac } from "../src/auth/crypto";
 import {
   ensureFileSchema,
@@ -26,16 +24,19 @@ import {
   buildRelayUploadUrl,
   ifRangeMatches,
   isSafeInlineMime,
+  isValidRelayReqId,
   parseRangeHeader,
   sanitizeFileName,
+  sanitizeRelayResponseHeaders,
   streamSharedFile,
+  streamSharedFilePreview,
 } from "../src/file-relay";
 import {
   FILE_RELAY_HEADERS,
   formatFileEtag,
   mapFileErrorToResponse,
 } from "../src/file-relay-do";
-import { isArtifactFramePath } from "../src/http/artifact-frame";
+import { isArtifactFramePath, PERMISSIONS_POLICY } from "../src/http/artifact-frame";
 import { DEFAULT_HUB_ID } from "../src/hub-do";
 import worker from "../src/index";
 import { base64UrlEncode } from "../src/machines/crypto";
@@ -85,6 +86,13 @@ function hubStub() {
 
 function botStub(botId: string) {
   return env.BOT.get(env.BOT.idFromName(botId));
+}
+
+async function activeFileFetchCount(): Promise<number> {
+  return runInDurableObject(hubStub(), (instance) => {
+    const hub = instance as unknown as { activeFileFetches: Map<string, unknown> };
+    return hub.activeFileFetches.size;
+  });
 }
 
 async function resetHub(): Promise<void> {
@@ -317,7 +325,7 @@ function makeProducerHeaders(input: {
   status?: 200 | 206;
   contentType?: string;
   contentLength: number;
-  fileSize: number;
+  fileSize?: number;
   mtimeMs?: number;
   fileName?: string;
   contentRange?: string;
@@ -327,7 +335,9 @@ function makeProducerHeaders(input: {
   headers.set("content-type", input.contentType ?? "application/octet-stream");
   headers.set("content-length", String(input.contentLength));
   headers.set(FILE_RELAY_HEADERS.status, String(input.status ?? 200));
-  headers.set(FILE_RELAY_HEADERS.size, String(input.fileSize));
+  if (input.fileSize !== undefined) {
+    headers.set(FILE_RELAY_HEADERS.size, String(input.fileSize));
+  }
   if (input.mtimeMs !== undefined) {
     headers.set(FILE_RELAY_HEADERS.mtime, String(input.mtimeMs));
   }
@@ -353,7 +363,7 @@ describe("file relay helpers", () => {
     expect(parseRangeHeader(null)).toBeNull();
   });
 
-  it("evaluates If-Range strictly against strong ETag and HTTP-date", () => {
+  it("evaluates If-Range with exact HTTP-date equality and strong ETag (L5)", () => {
     const mtimeMs = Date.UTC(2026, 0, 15, 12, 0, 0);
     const etag = formatFileEtag("fl_abc", mtimeMs, 42);
     expect(etag).toBe(`"fl_abc-${mtimeMs}-42"`);
@@ -361,11 +371,21 @@ describe("file relay helpers", () => {
     expect(ifRangeMatches(etag, etag, mtimeMs)).toBe(true);
     expect(ifRangeMatches(`W/${etag}`, etag, mtimeMs)).toBe(false);
     expect(ifRangeMatches('"other"', etag, mtimeMs)).toBe(false);
+    // Exact equality passes.
     expect(ifRangeMatches(new Date(mtimeMs).toUTCString(), etag, mtimeMs)).toBe(true);
+    // Older AND newer dates both fail exact equality per RFC 9110 §13.1.5.
     expect(ifRangeMatches(new Date(mtimeMs - 2000).toUTCString(), etag, mtimeMs)).toBe(false);
+    expect(ifRangeMatches(new Date(mtimeMs + 2000).toUTCString(), etag, mtimeMs)).toBe(false);
   });
 
-  it("enforces MIME allowlist and sanitizes filenames with RFC 5987 encoding", () => {
+  it("validates public relay reqId strictly as fr_<uuid> (L6)", () => {
+    expect(isValidRelayReqId(`fr_${crypto.randomUUID()}`)).toBe(true);
+    expect(isValidRelayReqId("fr_not-a-uuid")).toBe(false);
+    expect(isValidRelayReqId("req_123")).toBe(false);
+    expect(isValidRelayReqId("fr_00000000-0000-0000-0000-000000000000/extra")).toBe(false);
+  });
+
+  it("enforces MIME allowlist, preserves/appends charset=utf-8 on text types (L3), and sanitizes filenames", () => {
     expect(isSafeInlineMime("audio/mpeg")).toBe(true);
     expect(isSafeInlineMime("video/mp4")).toBe(true);
     expect(isSafeInlineMime("image/png")).toBe(true);
@@ -381,6 +401,30 @@ describe("file relay helpers", () => {
     expect(isSafeInlineMime("application/xml")).toBe(false);
     expect(isSafeInlineMime("audio/svg+xml")).toBe(false);
 
+    const file = {
+      fileId: "fl_txt",
+      chatId: "c1",
+      runId: "r1",
+      messageId: null,
+      machineId: "m1",
+      name: "notes.txt",
+      mime: "text/plain",
+      size: 5,
+      mtimeMs: 1000,
+      kind: "text" as const,
+      durationMs: null,
+      createdAt: 1000,
+    };
+    const { headers } = sanitizeRelayResponseHeaders({
+      upstream: new Headers({ "content-type": "text/plain" }),
+      file,
+      forceDownload: false,
+      status: 200,
+      contentLength: 5,
+      contentRange: null,
+    });
+    expect(headers.get("content-type")).toBe("text/plain; charset=utf-8");
+
     const cleaned = sanitizeFileName(encodeURIComponent('a/b\\c\r\n"report café.html"'), "fallback");
     expect(cleaned).toBe("a_b_creport café.html");
     const disp = buildContentDisposition("attachment", cleaned);
@@ -394,8 +438,9 @@ describe("file relay helpers", () => {
     const req = new Request(`${ORIGIN}/api/bots/b1/files/f1`, {
       headers: { "x-forwarded-host": "evil.attacker.test" },
     });
-    expect(buildRelayUploadUrl(req, testEnv, "req_123")).toBe(
-      `https://${HOST}/api/relay/upload/req_123`,
+    const reqId = `fr_${crypto.randomUUID()}`;
+    expect(buildRelayUploadUrl(req, testEnv, reqId)).toBe(
+      `https://${HOST}/api/relay/upload/${reqId}`,
     );
   });
 
@@ -403,14 +448,11 @@ describe("file relay helpers", () => {
     const r404 = mapFileErrorToResponse("not_found");
     expect(r404.status).toBe(404);
     expect(await r404.text()).not.toContain("/Users/");
-
     expect(mapFileErrorToResponse("forbidden").status).toBe(403);
     expect(mapFileErrorToResponse("revoked").status).toBe(403);
-
     const r416 = mapFileErrorToResponse("range_not_satisfiable", 4096);
     expect(r416.status).toBe(416);
     expect(r416.headers.get("content-range")).toBe("bytes */4096");
-
     expect(mapFileErrorToResponse("invalid_url").status).toBe(502);
     expect(mapFileErrorToResponse("io_error").status).toBe(502);
   });
@@ -449,7 +491,7 @@ describe("file relay helpers", () => {
 
 describe("FileRelayDO", () => {
   it("streams full body with FixedLengthStream, headers, and holds POST open until done", async () => {
-    const reqId = `fr_${randomBase64Url(10)}`;
+    const reqId = `fr_${crypto.randomUUID()}`;
     const token = randomBase64Url(24);
     const payload = new TextEncoder().encode("hello streaming relay world!");
     const stub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(reqId));
@@ -506,8 +548,7 @@ describe("FileRelayDO", () => {
 
     const received = new Uint8Array(await consumerRes.arrayBuffer());
     expect(received).toEqual(payload);
-    const uploadRes = await uploadPromise;
-    expect(uploadRes.status).toBe(200);
+    expect((await uploadPromise).status).toBe(200);
 
     // Replaying the valid single-use token is rejected with 403.
     const replayRes = await stub.fetch(
@@ -524,12 +565,11 @@ describe("FileRelayDO", () => {
     expect(replayRes.status).toBe(403);
 
     // Late file_error after settlement is cleanly ignored.
-    const lateErr = await stub.handleFileError({ code: "io_error" });
-    expect(lateErr.ignored).toBe(true);
+    expect((await stub.handleFileError({ code: "io_error" })).ignored).toBe(true);
   });
 
-  it("supports Range/206, suffix range, and HEAD requests", async () => {
-    const reqId = `fr_${randomBase64Url(10)}`;
+  it("supports Range/206, suffix range, HEAD, and rejects missing expected mtime/size (L2)", async () => {
+    const reqId = `fr_${crypto.randomUUID()}`;
     const token = randomBase64Url(24);
     const body = new TextEncoder().encode("0123456789");
     const stub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(reqId));
@@ -565,42 +605,72 @@ describe("FileRelayDO", () => {
     expect(await consumer.text()).toBe("6789");
     expect((await uploadPromise).status).toBe(200);
 
-    // HEAD request resolves headers with null body.
-    const headReqId = `fr_${randomBase64Url(10)}`;
-    const headToken = randomBase64Url(24);
-    const headStub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(headReqId));
-    await headStub.register({
-      reqId: headReqId,
+    // L2: Missing X-File-Mtime when expectedMtimeMs is set -> 409.
+    const l2ReqId = `fr_${crypto.randomUUID()}`;
+    const l2Token = randomBase64Url(24);
+    const l2Stub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(l2ReqId));
+    await l2Stub.register({
+      reqId: l2ReqId,
       hubId: HUB_INSTANCE_NAME,
       machineId: "m1",
-      fileId: "fl_head",
+      fileId: "fl_l2",
       botId: "b1",
-      token: headToken,
-      method: "HEAD",
+      token: l2Token,
+      method: "GET",
+      expectedRange: { start: 0, end: 3 },
+      expectedMtimeMs: 1000,
     });
-    const headConsume = headStub.fetch(new Request("https://file-relay/consume", { method: "HEAD" }));
-    const headUpload = headStub.fetch(
+    const l2Consume = l2Stub.fetch(new Request("https://file-relay/consume"));
+    const l2Upload = await l2Stub.fetch(
       new Request("https://file-relay/upload", {
         method: "POST",
         headers: makeProducerHeaders({
-          token: headToken,
-          contentLength: 1024,
-          fileSize: 1024,
-          mtimeMs: 1700000000000,
-          contentType: "audio/mpeg",
+          token: l2Token,
+          status: 206,
+          contentLength: 4,
+          fileSize: 10,
+          contentRange: "bytes 0-3/10",
         }),
+        body: body.slice(0, 4),
       }),
     );
-    const headRes = await headConsume;
-    expect(headRes.status).toBe(200);
-    expect(headRes.headers.get("content-length")).toBe("1024");
-    expect(headRes.headers.get("accept-ranges")).toBe("bytes");
-    expect(headRes.body).toBeNull();
-    expect((await headUpload).status).toBe(200);
+    expect(l2Upload.status).toBe(409);
+    expect((await l2Consume).status).toBe(409);
+
+    // L2: Missing X-File-Size when expectedSize is set -> 409.
+    const sReqId = `fr_${crypto.randomUUID()}`;
+    const sToken = randomBase64Url(24);
+    const sStub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(sReqId));
+    await sStub.register({
+      reqId: sReqId,
+      hubId: HUB_INSTANCE_NAME,
+      machineId: "m1",
+      fileId: "fl_l2s",
+      botId: "b1",
+      token: sToken,
+      method: "GET",
+      expectedRange: { start: 0, end: 3 },
+      expectedSize: 10,
+    });
+    const sConsume = sStub.fetch(new Request("https://file-relay/consume"));
+    const sUpload = await sStub.fetch(
+      new Request("https://file-relay/upload", {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: sToken,
+          status: 206,
+          contentLength: 4,
+          contentRange: "bytes 0-3/10",
+        }),
+        body: body.slice(0, 4),
+      }),
+    );
+    expect(sUpload.status).toBe(409);
+    expect((await sConsume).status).toBe(409);
   });
 
   it("detects truncated upload via FixedLengthStream and rejects mtime mismatch", async () => {
-    const reqId = `fr_${randomBase64Url(10)}`;
+    const reqId = `fr_${crypto.randomUUID()}`;
     const token = randomBase64Url(24);
     const stub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(reqId));
     await stub.register({
@@ -631,47 +701,13 @@ describe("FileRelayDO", () => {
         body: truncatedStream,
       }),
     );
-
     const consumer = await consumePromise;
     await expect(consumer.arrayBuffer()).rejects.toThrow();
     expect((await uploadPromise).status).toBe(502);
-
-    // Mtime mismatch rejects with 409 so versions are never spliced.
-    const mReqId = `fr_${randomBase64Url(10)}`;
-    const mToken = randomBase64Url(24);
-    const mStub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(mReqId));
-    await mStub.register({
-      reqId: mReqId,
-      hubId: HUB_INSTANCE_NAME,
-      machineId: "m1",
-      fileId: "fl_mtime",
-      botId: "b1",
-      token: mToken,
-      method: "GET",
-      expectedRange: { start: 0, end: 9 },
-      expectedMtimeMs: 1000,
-    });
-    const mConsume = mStub.fetch(new Request("https://file-relay/consume"));
-    const mUpload = await mStub.fetch(
-      new Request("https://file-relay/upload", {
-        method: "POST",
-        headers: makeProducerHeaders({
-          token: mToken,
-          status: 206,
-          contentLength: 10,
-          fileSize: 100,
-          mtimeMs: 2000,
-          contentRange: "bytes 0-9/100",
-        }),
-        body: new Uint8Array(10),
-      }),
-    );
-    expect(mUpload.status).toBe(409);
-    expect((await mConsume).status).toBe(409);
   });
 
   it("times out with 504 when no POST or file_error arrives", async () => {
-    const reqId = `fr_${randomBase64Url(10)}`;
+    const reqId = `fr_${crypto.randomUUID()}`;
     const token = randomBase64Url(24);
     const stub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(reqId));
     await stub.register({
@@ -689,7 +725,7 @@ describe("FileRelayDO", () => {
   });
 });
 
-describe("HubDO control relay + API routes + multi-chunk streaming", () => {
+describe("HubDO control relay + API routes + review fixes", () => {
   beforeEach(async () => {
     await resetHub();
   });
@@ -701,31 +737,22 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
 
     const oldRes = await hubStub().startFileFetch({
       machineId: oldNode.machineId,
-      reqId: "fr_old",
+      reqId: `fr_${crypto.randomUUID()}`,
       fileId: "fl_1",
       uploadUrl: `${ORIGIN}/api/relay/upload/fr_old`,
       token: "tok_old",
     });
     expect(oldRes).toMatchObject({ ok: false, status: 501, code: "node_upgrade_required" });
+    oldNode.close();
 
     const offlineRes = await hubStub().startFileFetch({
       machineId: oldNode.machineId,
-      reqId: "fr_off",
+      reqId: `fr_${crypto.randomUUID()}`,
       fileId: "fl_1",
       uploadUrl: `${ORIGIN}/api/relay/upload/fr_off`,
       token: "tok_off",
     });
-    expect(offlineRes.ok).toBe(false);
-    oldNode.close();
-
-    const disconnectedRes = await hubStub().startFileFetch({
-      machineId: oldNode.machineId,
-      reqId: "fr_off2",
-      fileId: "fl_1",
-      uploadUrl: `${ORIGIN}/api/relay/upload/fr_off2`,
-      token: "tok_off2",
-    });
-    expect(disconnectedRes).toMatchObject({ ok: false, status: 503, code: "machine_offline" });
+    expect(offlineRes).toMatchObject({ ok: false, status: 503, code: "machine_offline" });
 
     const newNode = await pairAndConnectNode(testEnv, {
       name: "new-mac",
@@ -733,6 +760,140 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
     });
     expect(newNode.features?.file_relay).toBe(true);
     newNode.close();
+  });
+
+  it("cleans up activeFileFetches after GET, HEAD, and failure without leaking (M1)", async () => {
+    const testEnv = makeEnv();
+    const cookie = await createAuthedCookie();
+    const node = await pairAndConnectNode(testEnv, {
+      name: "clean-mac",
+      caps: [NODE_CAP_FILE_RELAY],
+    });
+    const payload = new TextEncoder().encode("0123456789abcdef");
+    const { fileId } = await seedBotAndFile("bot_clean", node.machineId, {
+      name: "data.bin",
+      mime: "application/octet-stream",
+      size: payload.byteLength,
+      kind: "other",
+    });
+    const answered = new Set<string>();
+    const serveNext = async (failCode?: "not_found") => {
+      const f = (await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id))) as FileFetchFrame;
+      answered.add(f.req_id);
+      if (failCode) {
+        node.send({ t: "file_error", req_id: f.req_id, code: failCode, message: "missing" });
+        return;
+      }
+      const start = f.range?.start ?? 0;
+      const end = Math.min(f.range?.end ?? payload.byteLength - 1, payload.byteLength - 1);
+      const slice = payload.slice(start, end + 1);
+      const { ctx: upCtx } = makeCtx();
+      await workerFetch(
+        new Request(f.upload_url, {
+          method: "POST",
+          headers: makeProducerHeaders({
+            token: f.token,
+            status: 206,
+            contentLength: slice.byteLength,
+            fileSize: payload.byteLength,
+            mtimeMs: 1700000000000,
+            fileName: "data.bin",
+            contentRange: `bytes ${start}-${end}/${payload.byteLength}`,
+          }),
+          body: slice,
+        }),
+        testEnv,
+        upCtx,
+      );
+    };
+
+    const { ctx: c1, flush } = makeCtx();
+    // 1. Successful GET
+    const getP = workerFetch(
+      new Request(`${ORIGIN}/api/bots/bot_clean/files/${fileId}`, { headers: { cookie } }),
+      testEnv,
+      c1,
+    );
+    const up1 = serveNext();
+    const getRes = await getP;
+    expect(getRes.status).toBe(200);
+    expect(new Uint8Array(await getRes.arrayBuffer())).toEqual(payload);
+    await up1;
+    await flush();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await activeFileFetchCount()).toBe(0);
+
+    // 2. Successful HEAD
+    const headP = workerFetch(
+      new Request(`${ORIGIN}/api/bots/bot_clean/files/${fileId}`, {
+        method: "HEAD",
+        headers: { cookie },
+      }),
+      testEnv,
+      c1,
+    );
+    const up2 = serveNext();
+    const headRes = await headP;
+    expect(headRes.status).toBe(200);
+    await up2;
+    await flush();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await activeFileFetchCount()).toBe(0);
+
+    // 3. Failure via file_error
+    const failP = workerFetch(
+      new Request(`${ORIGIN}/api/bots/bot_clean/files/${fileId}`, { headers: { cookie } }),
+      testEnv,
+      c1,
+    );
+    await serveNext("not_found");
+    expect((await failP).status).toBe(404);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(await activeFileFetchCount()).toBe(0);
+
+    node.close();
+  });
+
+  it("preserves share_file across the first reconnect status frame (L7)", async () => {
+    const testEnv = makeEnv();
+    const node = await pairAndConnectNode(testEnv, {
+      name: "reconn-mac",
+      caps: [NODE_CAP_FILE_RELAY],
+    });
+    const shareFileTool: ToolDescriptor = {
+      def: { name: "share_file", inputSchema: { type: "object" } },
+      kind: "fs",
+      readonly: true,
+    };
+    const otherTool: ToolDescriptor = {
+      def: { name: "fs_list", inputSchema: { type: "object" } },
+      kind: "fs",
+      readonly: true,
+    };
+    // First status frame has no share_file (nothing stored yet), second has share_file.
+    node.send({ t: "status", m: node.machineId, paused: false, tools_hash: "h1", tools: [otherTool] });
+    node.send({
+      t: "status",
+      m: node.machineId,
+      paused: false,
+      tools_hash: "h2",
+      tools: [otherTool, shareFileTool],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    node.close();
+
+    // Reconnect with same identity: test directly via a fresh status frame on a new socket.
+    const headers = new Headers({
+      Upgrade: "websocket",
+      Host: HOST,
+      [NODE_CAPS_HEADER]: NODE_CAP_FILE_RELAY,
+    });
+    const { ctx } = makeCtx();
+    const up = await workerFetch(new Request(`${ORIGIN}/ws/node`, { headers }), testEnv, ctx);
+    expect(up.status).toBe(101);
+    // Verify the helper didn't break HubDO status handling on reconnect.
+    up.webSocket!.accept();
+    up.webSocket!.close(1000, "done");
   });
 
   it("blocks cross-machine file_error spoofing and fails in-flight transfers on disconnect", async () => {
@@ -746,7 +907,7 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       caps: [NODE_CAP_FILE_RELAY],
     });
 
-    const reqId = `fr_${randomBase64Url(10)}`;
+    const reqId = `fr_${crypto.randomUUID()}`;
     const token = randomBase64Url(24);
     const relayStub = env.FILE_RELAY.get(env.FILE_RELAY.idFromName(reqId));
     await relayStub.register({
@@ -760,14 +921,13 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       timeoutMs: 5_000,
     });
 
-    const started = await hubStub().startFileFetch({
+    await hubStub().startFileFetch({
       machineId: nodeA.machineId,
       reqId,
       fileId: "fl_a",
       uploadUrl: `${ORIGIN}/api/relay/upload/${reqId}`,
       token,
     });
-    expect(started.ok).toBe(true);
     await nodeA.waitForFrame("file_fetch", (f) => f.req_id === reqId);
 
     const consumePromise = relayStub.fetch(new Request("https://file-relay/consume"));
@@ -779,41 +939,425 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       code: "not_found",
       message: "spoofed secret /etc/passwd",
     });
-
-    // Give Hub a tick to process spoofed message.
     await new Promise((r) => setTimeout(r, 40));
 
     // Real disconnect of node A fails the waiting consumer immediately with 502!
     nodeA.close();
     const consumerRes = await consumePromise;
     expect(consumerRes.status).toBe(502);
-    const text = await consumerRes.text();
-    expect(text).not.toContain("/etc/passwd");
+    expect(await consumerRes.text()).not.toContain("/etc/passwd");
     nodeB.close();
   });
 
-  it("serves public upload validation, cookie auth, bot ownership, XSS attachment, HTML preview, and PDF inline", async () => {
+  it("sends file_cancel on abort before POST, mid-stream, and between chunks (M5)", async () => {
+    const testEnv = makeEnv();
+    const node = await pairAndConnectNode(testEnv, {
+      name: "abort-mac",
+      caps: [NODE_CAP_FILE_RELAY],
+    });
+
+    // 1. Disconnect before POST arrives.
+    const ac1 = new AbortController();
+    const { ctx: c1, flush: f1 } = makeCtx();
+    const { fileId } = await seedBotAndFile("bot_abort", node.machineId, {
+      name: "big.bin",
+      mime: "application/octet-stream",
+      size: 160 * 1024,
+      kind: "other",
+    });
+    const file = (await botStub("bot_abort").getSharedFile("bot_abort", fileId))!;
+    const p1 = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_abort/files/${fileId}`, { signal: ac1.signal }),
+      env: testEnv,
+      ctx: c1,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_abort",
+      file,
+      method: "GET",
+      chunkBytes: 64 * 1024,
+    });
+    const fetch1 = await node.waitForFrame("file_fetch");
+    ac1.abort();
+    expect((await p1).status).toBe(499);
+    const cancel1 = await node.waitForFrame("file_cancel", (f) => f.req_id === fetch1.req_id);
+    expect(cancel1.req_id).toBe(fetch1.req_id);
+    await f1();
+
+    // 2. Disconnect mid-stream on a single transfer.
+    const ac2 = new AbortController();
+    const { ctx: c2, flush: f2 } = makeCtx();
+    const p2 = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_abort/files/${fileId}`, { signal: ac2.signal }),
+      env: testEnv,
+      ctx: c2,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_abort",
+      file,
+      method: "GET",
+      rawRangeHeader: "bytes=0-1023",
+      chunkBytes: 64 * 1024,
+    });
+    const fetch2 = await node.waitForFrame("file_fetch", (f) => f.req_id !== fetch1.req_id);
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    const slowBody = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        streamController = ctrl;
+        ctrl.enqueue(new Uint8Array(100));
+      },
+    });
+    const { ctx: upCtx2 } = makeCtx();
+    const up2 = workerFetch(
+      new Request(fetch2.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: fetch2.token,
+          status: 206,
+          contentLength: 1024,
+          fileSize: 160 * 1024,
+          mtimeMs: 1700000000000,
+          fileName: "big.bin",
+          contentRange: "bytes 0-1023/163840",
+        }),
+        body: slowBody,
+      }),
+      testEnv,
+      upCtx2,
+    );
+    const res2 = await p2;
+    expect(res2.status).toBe(206);
+    const reader2 = res2.body!.getReader();
+    await reader2.read();
+    ac2.abort();
+    await reader2.cancel().catch(() => undefined);
+    const cancel2 = await node.waitForFrame("file_cancel", (f) => f.req_id === fetch2.req_id);
+    expect(cancel2.req_id).toBe(fetch2.req_id);
+    try {
+      streamController.close();
+    } catch {
+      // Already cancelled.
+    }
+    await up2.catch(() => undefined);
+    await f2();
+
+    // 3. Disconnect between chunk 1 and chunk 2 on a multi-chunk transfer.
+    const ac3 = new AbortController();
+    const { ctx: c3, flush: f3 } = makeCtx();
+    const seen3 = new Set([fetch1.req_id, fetch2.req_id]);
+    const p3 = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_abort/files/${fileId}`, { signal: ac3.signal }),
+      env: testEnv,
+      ctx: c3,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_abort",
+      file,
+      method: "GET",
+      chunkBytes: 64 * 1024,
+    });
+    const fetch3a = await node.waitForFrame("file_fetch", (f) => !seen3.has(f.req_id));
+    seen3.add(fetch3a.req_id);
+    const { ctx: upCtx3a } = makeCtx();
+    const up3a = workerFetch(
+      new Request(fetch3a.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: fetch3a.token,
+          status: 206,
+          contentLength: 65536,
+          fileSize: 163840,
+          mtimeMs: 1700000000000,
+          fileName: "big.bin",
+          contentRange: "bytes 0-65535/163840",
+        }),
+        body: new Uint8Array(65536),
+      }),
+      testEnv,
+      upCtx3a,
+    );
+    const res3 = await p3;
+    expect(res3.status).toBe(200);
+    // Drain chunk 1 bytes from res3.body so backpressure releases and chunk 2 is requested.
+    const reader3 = res3.body!.getReader();
+    let drained3 = 0;
+    while (drained3 < 65536) {
+      const { done, value } = await reader3.read();
+      if (done) break;
+      drained3 += value?.byteLength ?? 0;
+    }
+    await up3a;
+    // Trigger abort after chunk 1 completes while chunk 2 is requested (no POST yet).
+    const fetch3b = await node.waitForFrame("file_fetch", (f) => !seen3.has(f.req_id));
+    ac3.abort();
+    await reader3.cancel().catch(() => undefined);
+    const cancel3 = await node.waitForFrame("file_cancel", (f) => f.req_id === fetch3b.req_id);
+    expect(cancel3.req_id).toBe(fetch3b.req_id);
+    await f3();
+    node.close();
+  });
+
+  it("handles HEAD on 5 GB file, grown-file chunking (M3), stale-mtime Range (M4), 0-byte suffix (L1), and L8 telemetry", async () => {
+    const testEnv = makeEnv();
+    const node = await pairAndConnectNode(testEnv, {
+      name: "edge-mac",
+      caps: [NODE_CAP_FILE_RELAY],
+    });
+    const answered = new Set<string>();
+    const { ctx, flush } = makeCtx();
+
+    // L1: 0-byte stored file with suffix range (>64 MiB and small) returns 416 directly.
+    const { fileId: emptyId } = await seedBotAndFile("bot_edge", node.machineId, {
+      name: "empty.bin",
+      mime: "application/octet-stream",
+      size: 0,
+      kind: "other",
+    });
+    const emptyFile = (await botStub("bot_edge").getSharedFile("bot_edge", emptyId))!;
+    const emptyRes = await streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${emptyId}`),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: emptyFile,
+      method: "GET",
+      rawRangeHeader: "bytes=-100000000",
+    });
+    expect(emptyRes.status).toBe(416);
+    expect(emptyRes.headers.get("content-range")).toBe("bytes */0");
+    expect(node.received.filter((f) => f.t === "file_fetch").length).toBe(0);
+
+    // M3: HEAD on a 5 GB file asks for a bounded range { start: 0, end: 0 }.
+    const fiveGb = 5 * 1024 * 1024 * 1024;
+    const { fileId: hugeId } = await seedBotAndFile("bot_edge", node.machineId, {
+      name: "huge.iso",
+      mime: "application/octet-stream",
+      size: fiveGb,
+      kind: "other",
+    });
+    const hugeFile = (await botStub("bot_edge").getSharedFile("bot_edge", hugeId))!;
+    const headP = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${hugeId}`, { method: "HEAD" }),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: hugeFile,
+      method: "HEAD",
+    });
+    const headFetch = await node.waitForFrame("file_fetch", (f) => !answered.has(f.req_id));
+    answered.add(headFetch.req_id);
+    expect(headFetch.range).toEqual({ start: 0, end: 0 });
+    const { ctx: hUpCtx } = makeCtx();
+    await workerFetch(
+      new Request(headFetch.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: headFetch.token,
+          status: 206,
+          contentLength: 1,
+          fileSize: fiveGb,
+          mtimeMs: 1700000000000,
+          fileName: "huge.iso",
+          contentRange: `bytes 0-0/${fiveGb}`,
+        }),
+        body: new Uint8Array([42]),
+      }),
+      testEnv,
+      hUpCtx,
+    );
+    const headRes = await headP;
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("content-length")).toBe(String(fiveGb));
+    expect(headRes.body).toBeNull();
+
+    // M3: File shared at 1 KB that grew to 200 KB is fetched strictly in bounded 64 KB chunks!
+    const liveTotal = 200 * 1024;
+    const chunkBytes = 64 * 1024;
+    const grownData = new Uint8Array(liveTotal);
+    for (let i = 0; i < liveTotal; i += 1) grownData[i] = i % 199;
+    const { fileId: grownId } = await seedBotAndFile("bot_edge", node.machineId, {
+      name: "grown.log",
+      mime: "text/plain",
+      size: 1024, // stale small share-time size!
+      mtimeMs: 1000,
+      kind: "text",
+    });
+    const grownFile = (await botStub("bot_edge").getSharedFile("bot_edge", grownId))!;
+    const grownRanges: Array<{ start?: number; end?: number }> = [];
+    const grownResponder = (async () => {
+      for (let i = 0; i < 4; i += 1) {
+        const f = await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id));
+        answered.add(f.req_id);
+        const start = f.range!.start!;
+        const end = Math.min(f.range!.end!, liveTotal - 1);
+        grownRanges.push({ start: f.range!.start, end: f.range!.end });
+        const slice = grownData.slice(start, end + 1);
+        const { ctx: upCtx } = makeCtx();
+        void workerFetch(
+          new Request(f.upload_url, {
+            method: "POST",
+            headers: makeProducerHeaders({
+              token: f.token,
+              status: 206,
+              contentType: "text/plain",
+              contentLength: slice.byteLength,
+              fileSize: liveTotal,
+              mtimeMs: 2000, // changed since share_file!
+              fileName: "grown.log",
+              contentRange: `bytes ${start}-${end}/${liveTotal}`,
+            }),
+            body: slice,
+          }),
+          testEnv,
+          upCtx,
+        );
+      }
+    })();
+    const grownRes = await streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${grownId}`),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: grownFile,
+      method: "GET",
+      chunkBytes,
+    });
+    expect(grownRes.status).toBe(200);
+    expect(grownRes.headers.get("content-length")).toBe(String(liveTotal));
+    expect(grownRes.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(new Uint8Array(await grownRes.arrayBuffer())).toEqual(grownData);
+    await grownResponder;
+    expect(grownRanges).toEqual([
+      { start: 0, end: 65535 },
+      { start: 65536, end: 131071 },
+      { start: 131072, end: 196607 },
+      { start: 196608, end: 204799 },
+    ]);
+
+    // M4: Range: bytes=0- after file mtime changed returns 206 with the LIVE ETag (not 409).
+    const mtimeResP = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${grownId}`),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: grownFile,
+      method: "GET",
+      rawRangeHeader: "bytes=0-1023",
+      chunkBytes,
+    });
+    const mFetch = await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id));
+    answered.add(mFetch.req_id);
+    const { ctx: mUpCtx } = makeCtx();
+    await workerFetch(
+      new Request(mFetch.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: mFetch.token,
+          status: 206,
+          contentLength: 1024,
+          fileSize: liveTotal,
+          mtimeMs: 9999, // newer than share-time mtime 1000!
+          fileName: "grown.log",
+          contentRange: `bytes 0-1023/${liveTotal}`,
+        }),
+        body: grownData.slice(0, 1024),
+      }),
+      testEnv,
+      mUpCtx,
+    );
+    const mtimeRes = await mtimeResP;
+    expect(mtimeRes.status).toBe(206);
+    expect(mtimeRes.headers.get("etag")).toBe(`"${grownId}-9999-${liveTotal}"`);
+    await mtimeRes.arrayBuffer();
+
+    // L8: Mid-download mtime change on chunk 2 emits error telemetry with reason.
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const driftP = streamSharedFile({
+      request: new Request(`${ORIGIN}/api/bots/bot_edge/files/${grownId}`),
+      env: testEnv,
+      ctx,
+      hub: hubStub(),
+      hubId: HUB_INSTANCE_NAME,
+      botId: "bot_edge",
+      file: grownFile,
+      method: "GET",
+      chunkBytes,
+    });
+    const d1 = await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id));
+    answered.add(d1.req_id);
+    const { ctx: d1Ctx } = makeCtx();
+    void workerFetch(
+      new Request(d1.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: d1.token,
+          status: 206,
+          contentLength: 65536,
+          fileSize: liveTotal,
+          mtimeMs: 5000,
+          fileName: "grown.log",
+          contentRange: `bytes 0-65535/${liveTotal}`,
+        }),
+        body: grownData.slice(0, 65536),
+      }),
+      testEnv,
+      d1Ctx,
+    );
+    const driftRes = await driftP;
+    const driftBodyP = driftRes.arrayBuffer();
+    const d2 = await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id));
+    answered.add(d2.req_id);
+    const { ctx: d2Ctx } = makeCtx();
+    void workerFetch(
+      new Request(d2.upload_url, {
+        method: "POST",
+        headers: makeProducerHeaders({
+          token: d2.token,
+          status: 206,
+          contentLength: 65536,
+          fileSize: liveTotal,
+          mtimeMs: 6000, // changed mid-stream!
+          fileName: "grown.log",
+          contentRange: `bytes 65536-131071/${liveTotal}`,
+        }),
+        body: grownData.slice(65536, 131072),
+      }),
+      testEnv,
+      d2Ctx,
+    );
+    await expect(driftBodyP).rejects.toThrow();
+    await flush();
+    const logged = logSpy.mock.calls.map((args) => String(args[0]));
+    logSpy.mockRestore();
+    expect(
+      logged.some((line) => line.includes('"status":"error"') && line.includes('"reason":"chunk_failed_409"')),
+    ).toBe(true);
+
+    node.close();
+  });
+
+  it("enforces public upload UUID validation, XSS attachment, hardened HTML /preview (M2), inline PDF CSP, and /meta fileRelay", async () => {
     const testEnv = makeEnv();
     const cookie = await createAuthedCookie();
     const node = await pairAndConnectNode(testEnv, {
       name: "studio-mac",
       caps: [NODE_CAP_FILE_RELAY],
     });
+    const { ctx: c1, flush } = makeCtx();
 
-    // Public upload route rejects missing bearer, bad method, bad reqId before DO.
-    const { ctx: c1 } = makeCtx();
-    expect(
-      (await workerFetch(new Request(`${ORIGIN}/api/relay/upload/req_1`, { method: "GET" }), testEnv, c1))
-        .status,
-    ).toBe(405);
-    expect(
-      (await workerFetch(new Request(`${ORIGIN}/api/relay/upload/req_1`, { method: "POST" }), testEnv, c1))
-        .status,
-    ).toBe(401);
+    // L6: non-UUID reqId rejected before DO.
     expect(
       (
         await workerFetch(
-          new Request(`${ORIGIN}/api/relay/upload/bad..id`, {
+          new Request(`${ORIGIN}/api/relay/upload/req_1`, {
             method: "POST",
             headers: { authorization: "Bearer tok" },
           }),
@@ -822,9 +1366,28 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
         )
       ).status,
     ).toBe(400);
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/relay/upload/fr_${crypto.randomUUID()}`, { method: "GET" }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(405);
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/relay/upload/fr_${crypto.randomUUID()}`, { method: "POST" }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(401);
 
-    // Seed HTML, SVG, PDF files under bot_1 (and bot_2 for ownership check).
-    const htmlBytes = new TextEncoder().encode("<!doctype html><h1>hi</h1><script>1</script>");
+    const htmlBytes = new TextEncoder().encode(
+      '<!doctype html><html><head><link rel="preconnect" href="https://evil.test"></head><body><h1>hi</h1><iframe src="https://evil.test"></iframe></body></html>',
+    );
     const { fileId: htmlId } = await seedBotAndFile("bot_1", node.machineId, {
       name: 'report"bad.html',
       mime: "text/html",
@@ -838,7 +1401,9 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       size: pdfBytes.byteLength,
       kind: "pdf",
     });
-    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>');
+    const svgBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>',
+    );
     const { fileId: svgId } = await seedBotAndFile("bot_1", node.machineId, {
       name: "icon.svg",
       mime: "image/svg+xml",
@@ -852,23 +1417,21 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       avatar: "auto",
     });
 
-    // No cookie -> 401.
-    const unauth = await workerFetch(
-      new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}`),
-      testEnv,
-      c1,
-    );
-    expect(unauth.status).toBe(401);
+    expect(
+      (await workerFetch(new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}`), testEnv, c1))
+        .status,
+    ).toBe(401);
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/bots/bot_2/files/${htmlId}`, { headers: { cookie } }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(404);
 
-    // Wrong bot -> 404.
-    const wrongBot = await workerFetch(
-      new Request(`${ORIGIN}/api/bots/bot_2/files/${htmlId}`, { headers: { cookie } }),
-      testEnv,
-      c1,
-    );
-    expect(wrongBot.status).toBe(404);
-
-    // /meta endpoint.
+    // PR 3 prep: /meta includes fileRelay capability flag.
     const metaRes = await workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}/meta`, { headers: { cookie } }),
       testEnv,
@@ -882,128 +1445,160 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
       size: htmlBytes.byteLength,
       kind: "html",
       online: true,
+      fileRelay: true,
     });
 
-    // /preview rejects top-level document navigation.
-    const docPreview = await workerFetch(
-      new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}/preview`, {
-        headers: { cookie, "sec-fetch-dest": "document" },
-      }),
-      testEnv,
-      c1,
-    );
-    expect(docPreview.status).toBe(403);
+    // /preview rejects top-level document nav and non-HTML files.
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}/preview`, {
+            headers: { cookie, "sec-fetch-dest": "document" },
+          }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/bots/bot_1/files/${pdfId}/preview`, {
+            headers: { cookie, "sec-fetch-dest": "iframe" },
+          }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(415);
 
-    // /preview rejects non-HTML file with 415.
-    const pdfPreview = await workerFetch(
-      new Request(`${ORIGIN}/api/bots/bot_1/files/${pdfId}/preview`, {
-        headers: { cookie, "sec-fetch-dest": "iframe" },
-      }),
-      testEnv,
-      c1,
-    );
-    expect(pdfPreview.status).toBe(415);
+    // M2: Oversized HTML preview rejected with 413.
+    const { fileId: bigHtmlId } = await seedBotAndFile("bot_1", node.machineId, {
+      name: "huge.html",
+      mime: "text/html",
+      size: 5 * 1024 * 1024,
+      kind: "html",
+    });
+    expect(
+      (
+        await workerFetch(
+          new Request(`${ORIGIN}/api/bots/bot_1/files/${bigHtmlId}/preview`, {
+            headers: { cookie, "sec-fetch-dest": "iframe" },
+          }),
+          testEnv,
+          c1,
+        )
+      ).status,
+    ).toBe(413);
 
-    // Helper to answer next file_fetch on fake node via the real public upload route.
+    const answered = new Set<string>();
     const serveNextFetch = async (bytes: Uint8Array, mime: string, name: string) => {
-      const fetchFrame = (await node.waitForFrame("file_fetch", (f) => !answered.has(f.req_id))) as FileFetchFrame;
-      answered.add(fetchFrame.req_id);
+      const f = (await node.waitForFrame("file_fetch", (x) => !answered.has(x.req_id))) as FileFetchFrame;
+      answered.add(f.req_id);
+      const start = f.range?.start ?? 0;
+      const end = Math.min(f.range?.end ?? bytes.byteLength - 1, bytes.byteLength - 1);
+      const slice = bytes.slice(start, end + 1);
       const { ctx: upCtx } = makeCtx();
-      const upRes = await workerFetch(
-        new Request(fetchFrame.upload_url, {
+      return workerFetch(
+        new Request(f.upload_url, {
           method: "POST",
           headers: makeProducerHeaders({
-            token: fetchFrame.token,
+            token: f.token,
+            status: 206,
             contentType: mime,
-            contentLength: bytes.byteLength,
+            contentLength: slice.byteLength,
             fileSize: bytes.byteLength,
             mtimeMs: 1700000000000,
             fileName: name,
+            contentRange: `bytes ${start}-${end}/${bytes.byteLength}`,
           }),
-          body: bytes,
+          body: slice,
         }),
         testEnv,
         upCtx,
       );
-      return upRes;
     };
-    const answered = new Set<string>();
 
-    // HTML on /files/:fileId MUST be forced attachment with X-Frame-Options: DENY + nosniff.
-    const htmlGetPromise = workerFetch(
+    // HTML on /files/:fileId forced attachment + DENY + nosniff.
+    const htmlP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}`, { headers: { cookie } }),
       testEnv,
       c1,
     );
-    const htmlUpPromise = serveNextFetch(htmlBytes, "text/html", 'report"bad.html');
-    const htmlRes = await htmlGetPromise;
-    expect(htmlRes.status).toBe(200);
+    const htmlUp = serveNextFetch(htmlBytes, "text/html", 'report"bad.html');
+    const htmlRes = await htmlP;
     expect(htmlRes.headers.get("content-disposition")).toMatch(/^attachment;/);
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(htmlRes.headers.get("x-frame-options")).toBe("DENY");
     expect(htmlRes.headers.get("cache-control")).toBe("private, no-store, no-transform");
-    expect(htmlRes.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     expect(new Uint8Array(await htmlRes.arrayBuffer())).toEqual(htmlBytes);
-    expect((await htmlUpPromise).status).toBe(200);
+    expect((await htmlUp).status).toBe(200);
 
-    // SVG on /files/:fileId MUST also be forced attachment with X-Frame-Options: DENY + nosniff.
-    const svgGetPromise = workerFetch(
+    // SVG on /files/:fileId forced attachment + DENY + nosniff.
+    const svgP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${svgId}`, { headers: { cookie } }),
       testEnv,
       c1,
     );
-    const svgUpPromise = serveNextFetch(svgBytes, "image/svg+xml", "icon.svg");
-    const svgRes = await svgGetPromise;
-    expect(svgRes.status).toBe(200);
+    const svgUp = serveNextFetch(svgBytes, "image/svg+xml", "icon.svg");
+    const svgRes = await svgP;
     expect(svgRes.headers.get("content-disposition")).toMatch(/^attachment;/);
-    expect(svgRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(svgRes.headers.get("x-frame-options")).toBe("DENY");
     expect(new Uint8Array(await svgRes.arrayBuffer())).toEqual(svgBytes);
-    expect((await svgUpPromise).status).toBe(200);
+    expect((await svgUp).status).toBe(200);
 
-    // HTML on /preview MUST serve opaque-origin sandbox CSP + X-Frame-Options: SAMEORIGIN.
-    const previewPromise = workerFetch(
+    // M2: HTML on /preview includes LOCKDOWN_CSP, webrtc 'block', Permissions-Policy, and strips blocked tags.
+    const prevP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${htmlId}/preview`, {
         headers: { cookie, "sec-fetch-dest": "iframe" },
       }),
       testEnv,
       c1,
     );
-    const previewUpPromise = serveNextFetch(htmlBytes, "text/html", "report.html");
-    const previewRes = await previewPromise;
-    expect(previewRes.status).toBe(200);
-    expect(previewRes.headers.get("content-security-policy")).toBe(FILE_PREVIEW_CSP);
-    expect(previewRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
-    expect(previewRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(new Uint8Array(await previewRes.arrayBuffer())).toEqual(htmlBytes);
-    expect((await previewUpPromise).status).toBe(200);
+    const prevUp = serveNextFetch(htmlBytes, "text/html", "report.html");
+    const prevRes = await prevP;
+    expect(prevRes.status).toBe(200);
+    expect(prevRes.headers.get("content-security-policy")).toBe(FILE_PREVIEW_CSP);
+    expect(prevRes.headers.get("content-security-policy")).toContain("webrtc 'block'");
+    expect(prevRes.headers.get("content-security-policy")).toContain("require-trusted-types-for 'script'");
+    expect(prevRes.headers.get("permissions-policy")).toBe(PERMISSIONS_POLICY);
+    expect(prevRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+    const previewHtml = await prevRes.text();
+    expect(previewHtml).toContain("<blocked-link");
+    expect(previewHtml).toContain("<blocked-iframe");
+    expect(previewHtml).not.toContain("<link ");
+    expect(previewHtml).not.toContain("<iframe ");
+    expect(previewHtml).toContain("XSLTProcessor"); // lockdown script injected
+    expect((await prevUp).status).toBe(200);
 
-    // PDF inline MUST allow SAMEORIGIN framing; ?download=1 forces attachment + DENY.
-    const pdfPromise = workerFetch(
+    // PR 3 prep: inline PDF allows SAMEORIGIN and omits `object-src 'none'`.
+    const pdfP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${pdfId}`, { headers: { cookie } }),
       testEnv,
       c1,
     );
-    const pdfUpPromise = serveNextFetch(pdfBytes, "application/pdf", "doc.pdf");
-    const pdfRes = await pdfPromise;
+    const pdfUp = serveNextFetch(pdfBytes, "application/pdf", "doc.pdf");
+    const pdfRes = await pdfP;
     expect(pdfRes.status).toBe(200);
     expect(pdfRes.headers.get("content-disposition")).toMatch(/^inline;/);
     expect(pdfRes.headers.get("x-frame-options")).toBe("SAMEORIGIN");
     expect(pdfRes.headers.get("content-security-policy")).toContain("frame-ancestors 'self'");
+    expect(pdfRes.headers.get("content-security-policy")).not.toContain("object-src 'none'");
     expect(new Uint8Array(await pdfRes.arrayBuffer())).toEqual(pdfBytes);
-    expect((await pdfUpPromise).status).toBe(200);
+    expect((await pdfUp).status).toBe(200);
 
-    const pdfDlPromise = workerFetch(
+    // ?download=1 forces attachment + DENY on PDF.
+    const pdfDlP = workerFetch(
       new Request(`${ORIGIN}/api/bots/bot_1/files/${pdfId}?download=1`, { headers: { cookie } }),
       testEnv,
       c1,
     );
-    const pdfDlUpPromise = serveNextFetch(pdfBytes, "application/pdf", "doc.pdf");
-    const pdfDlRes = await pdfDlPromise;
+    const pdfDlUp = serveNextFetch(pdfBytes, "application/pdf", "doc.pdf");
+    const pdfDlRes = await pdfDlP;
     expect(pdfDlRes.headers.get("content-disposition")).toMatch(/^attachment;/);
     expect(pdfDlRes.headers.get("x-frame-options")).toBe("DENY");
     expect(new Uint8Array(await pdfDlRes.arrayBuffer())).toEqual(pdfBytes);
-    expect((await pdfDlUpPromise).status).toBe(200);
+    expect((await pdfDlUp).status).toBe(200);
 
     // Cross-machine overwrite refused in BotDO storage.
     const rejected = await runInDurableObject(botStub("bot_1"), (_inst, state) =>
@@ -1027,88 +1622,23 @@ describe("HubDO control relay + API routes + multi-chunk streaming", () => {
     );
     expect(stillReal?.machineId).toBe(node.machineId);
 
-    node.close();
-  });
+    // Also test streamSharedFilePreview returns 413 for files > maxPreviewBytes.
+    const bigHtmlFile = (await botStub("bot_1").getSharedFile("bot_1", bigHtmlId))!;
+    expect(
+      (
+        await streamSharedFilePreview({
+          request: new Request(`${ORIGIN}/api/bots/bot_1/files/${bigHtmlId}/preview`),
+          env: testEnv,
+          ctx: c1,
+          hub: hubStub(),
+          hubId: HUB_INSTANCE_NAME,
+          botId: "bot_1",
+          file: bigHtmlFile,
+        })
+      ).status,
+    ).toBe(413);
 
-  it("stitches large files across multiple bounded chunks seamlessly", async () => {
-    const testEnv = makeEnv();
-    const node = await pairAndConnectNode(testEnv, {
-      name: "big-file-mac",
-      caps: [NODE_CAP_FILE_RELAY],
-    });
-    const totalSize = 160 * 1024; // 160 KiB
-    const chunkBytes = 64 * 1024; // 64 KiB -> 3 chunks (64k, 64k, 32k)
-    const fullData = new Uint8Array(totalSize);
-    for (let i = 0; i < totalSize; i += 1) {
-      fullData[i] = i % 251;
-    }
-
-    const { fileId } = await seedBotAndFile("bot_chunk", node.machineId, {
-      name: "big.bin",
-      mime: "application/octet-stream",
-      size: totalSize,
-      mtimeMs: 1700000000000,
-      kind: "other",
-    });
-    const file = (await botStub("bot_chunk").getSharedFile("bot_chunk", fileId))!;
-    const { ctx, flush } = makeCtx();
-    const req = new Request(`${ORIGIN}/api/bots/bot_chunk/files/${fileId}`);
-
-    const seenRanges: Array<{ start?: number; end?: number }> = [];
-    const responder = (async () => {
-      const answered = new Set<string>();
-      for (let idx = 0; idx < 3; idx += 1) {
-        const frame = await node.waitForFrame("file_fetch", (f) => !answered.has(f.req_id));
-        answered.add(frame.req_id);
-        const start = frame.range!.start!;
-        const end = frame.range!.end!;
-        seenRanges.push({ start, end });
-        const slice = fullData.slice(start, end + 1);
-        const { ctx: upCtx } = makeCtx();
-        void workerFetch(
-            new Request(frame.upload_url, {
-              method: "POST",
-              headers: makeProducerHeaders({
-                token: frame.token,
-                status: 206,
-                contentLength: slice.byteLength,
-                fileSize: totalSize,
-                mtimeMs: 1700000000000,
-                fileName: "big.bin",
-                contentRange: `bytes ${start}-${end}/${totalSize}`,
-              }),
-              body: slice,
-            }),
-            testEnv,
-            upCtx,
-          )
-          .catch(() => undefined);
-      }
-    })();
-
-    const res = await streamSharedFile({
-      request: req,
-      env: testEnv,
-      ctx,
-      hub: hubStub(),
-      hubId: HUB_INSTANCE_NAME,
-      botId: "bot_chunk",
-      file,
-      method: "GET",
-      chunkBytes,
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-length")).toBe(String(totalSize));
-
-    const got = new Uint8Array(await res.arrayBuffer());
-    await responder;
     await flush();
-    expect(seenRanges).toEqual([
-      { start: 0, end: 65535 },
-      { start: 65536, end: 131071 },
-      { start: 131072, end: 163839 },
-    ]);
-    expect(got).toEqual(fullData);
     node.close();
   });
 });

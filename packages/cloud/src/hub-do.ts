@@ -424,6 +424,7 @@ export class HubDO extends DurableObject<Env> {
     string,
     { machineId: string; fileId: string; connectionId: string; createdAt: number }
   >();
+  private readonly seenFileRelayStatus = new Set<string>();
   private readonly appStates = new Map<string, AppSocketState>();
   private schemaInfo: InitializeSchemaResult = {
     version: 0,
@@ -4832,6 +4833,11 @@ export class HubDO extends DurableObject<Env> {
     return { ok: true };
   }
 
+  /** Removes a completed `file_fetch` from memory without sending `file_cancel`. */
+  async finishFileFetch(reqId: string): Promise<void> {
+    this.activeFileFetches.delete(reqId);
+  }
+
   /** Best-effort cancel of an in-flight `file_fetch` transfer. */
   async cancelFileFetch(reqId: string): Promise<void> {
     const entry = this.activeFileFetches.get(reqId);
@@ -5525,10 +5531,25 @@ export class HubDO extends DurableObject<Env> {
     switch (frame.t) {
       case "status": {
         try {
+          let reportedTools = frame.tools;
+          if (att.fileRelay && !this.seenFileRelayStatus.has(updatedAtt.connectionId)) {
+            this.seenFileRelayStatus.add(updatedAtt.connectionId);
+            // PR #217 nodes send an initial status frame before `hub_features`
+            // arrives (so `share_file` is momentarily absent); preserve any
+            // previously stored `share_file` descriptor until the second frame.
+            if (!reportedTools.some((t) => t.def.name === "share_file")) {
+              const machine = this.store.getMachine(boundMachineId);
+              const prevToolSet = machine?.toolsHash ? this.store.getToolSet(machine.toolsHash) : null;
+              const prevShareFile = prevToolSet?.tools.find((t) => t.def.name === "share_file");
+              if (prevShareFile) {
+                reportedTools = [...reportedTools, prevShareFile];
+              }
+            }
+          }
           const { toolSet } = this.store.reportMachineTools(
             boundMachineId,
             frame.tools_hash,
-            frame.tools,
+            reportedTools,
           );
           if (toolSet.droppedCount !== (att.droppedTools ?? 0)) {
             this.setAttachment(ws, { ...updatedAtt, droppedTools: toolSet.droppedCount });
@@ -5815,6 +5836,7 @@ export class HubDO extends DurableObject<Env> {
     } catch {
       // Machine may have been removed.
     }
+    this.seenFileRelayStatus.delete(att.connectionId);
     this.holdOrFailCallsForConnection(att.connectionId, callFailure);
     for (const [reqId, entry] of this.activeFileFetches) {
       if (entry.connectionId !== att.connectionId) continue;

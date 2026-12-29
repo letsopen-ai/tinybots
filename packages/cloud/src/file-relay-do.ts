@@ -49,6 +49,7 @@ interface RelaySession {
 
 interface HubCancelRpc {
   cancelFileFetch(reqId: string): Promise<void>;
+  finishFileFetch(reqId: string): Promise<void>;
 }
 
 const textEncoder = new TextEncoder();
@@ -226,8 +227,7 @@ function validateProducerHeaders(
 
   if (
     session.expectedMtimeMs !== undefined &&
-    parsedMtime !== null &&
-    parsedMtime !== session.expectedMtimeMs
+    (parsedMtime === null || parsedMtime !== session.expectedMtimeMs)
   ) {
     return {
       ok: false,
@@ -265,8 +265,7 @@ function validateProducerHeaders(
 
   if (
     session.expectedSize !== undefined &&
-    parsedFileSize !== null &&
-    parsedFileSize !== session.expectedSize
+    (parsedFileSize === null || parsedFileSize !== session.expectedSize)
   ) {
     return {
       ok: false,
@@ -392,6 +391,7 @@ export class FileRelayDO extends DurableObject<Env> {
   #pairingStarted = false;
   #settled = false;
   #cancelNotified = false;
+  #finishNotified = false;
   #waitTimer: ReturnType<typeof setTimeout> | null = null;
   #handoffTimer: ReturnType<typeof setTimeout> | null = null;
   #abortController: AbortController | null = null;
@@ -612,6 +612,7 @@ export class FileRelayDO extends DurableObject<Env> {
 
     // Hold the producer POST open until the FixedLengthStream transfer settles
     // (returning early breaks CF Workers).
+    let producerReadError = false;
     try {
       if (request.body) {
         const reader = request.body.getReader();
@@ -621,23 +622,40 @@ export class FileRelayDO extends DurableObject<Env> {
           void writer.abort(abortController.signal.reason).catch(() => undefined);
         };
         abortController.signal.addEventListener("abort", onAbort, { once: true });
+        // Watch writer.closed so a browser disconnecting mid-stream or while the
+        // producer is stalled triggers immediate file_cancel to the node.
+        void writer.closed.catch(() => {
+          if (!producerReadError && !this.#settled && !abortController.signal.aborted) {
+            this.#notifyCancel();
+            abortController.abort(new Error("consumer_disconnected"));
+          }
+        });
         let bytesTransferred = 0;
         try {
           while (true) {
             if (abortController.signal.aborted) {
               throw abortController.signal.reason ?? new Error("consumer_aborted");
             }
-            const { done, value } = await reader.read();
-            if (done) break;
+            let chunk: ReadableStreamReadResult<Uint8Array>;
+            try {
+              chunk = await reader.read();
+            } catch (readErr) {
+              producerReadError = true;
+              throw readErr;
+            }
+            if (chunk.done) break;
+            const { value } = chunk;
             if (value && value.byteLength > 0) {
               bytesTransferred += value.byteLength;
               if (bytesTransferred > meta.contentLength) {
+                producerReadError = true;
                 throw new Error("upload_exceeds_content_length");
               }
               await writer.write(value);
             }
           }
           if (bytesTransferred !== meta.contentLength) {
+            producerReadError = true;
             throw new Error("upload_truncated");
           }
           await writer.close();
@@ -650,6 +668,7 @@ export class FileRelayDO extends DurableObject<Env> {
         const writer = writable.getWriter();
         await writer.close();
       } else {
+        producerReadError = true;
         throw new Error("missing_request_body");
       }
       return new Response(null, {
@@ -658,6 +677,9 @@ export class FileRelayDO extends DurableObject<Env> {
       });
     } catch (error) {
       await writable.abort(error).catch(() => undefined);
+      if (!producerReadError && !abortController.signal.aborted) {
+        this.#notifyCancel();
+      }
       if (abortController.signal.aborted) {
         return new Response(null, {
           status: 499,
@@ -698,6 +720,14 @@ export class FileRelayDO extends DurableObject<Env> {
     this.ctx.waitUntil(hub.cancelFileFetch(reqId).catch(() => undefined));
   }
 
+  #notifyFinish(): void {
+    if (this.#cancelNotified || this.#finishNotified || !this.#session) return;
+    this.#finishNotified = true;
+    const { hubId, reqId } = this.#session;
+    const hub = this.env.HUB.get(this.env.HUB.idFromName(hubId)) as unknown as HubCancelRpc;
+    this.ctx.waitUntil(hub.finishFileFetch(reqId).catch(() => undefined));
+  }
+
   #clearWaitTimer(): void {
     if (this.#waitTimer !== null) {
       clearTimeout(this.#waitTimer);
@@ -717,6 +747,7 @@ export class FileRelayDO extends DurableObject<Env> {
     this.#clearWaitTimer();
     this.#clearHandoffTimer();
     this.#abortController = null;
+    this.#notifyFinish();
     if (this.#consumerDelivered) {
       this.#session = null;
       this.#pendingResponse = null;

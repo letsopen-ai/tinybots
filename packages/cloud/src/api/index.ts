@@ -1402,6 +1402,7 @@ export async function handleApi(
           mtimeMs: file.mtimeMs,
           durationMs: file.durationMs,
           online: status.online,
+          fileRelay: status.fileRelay,
         });
       }
 
