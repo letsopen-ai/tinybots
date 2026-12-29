@@ -194,7 +194,11 @@ const SETTING_KEYS = {
   antigravity: ["agents", "antigravity"],
   opencode: ["agents", "opencode"],
   pi: ["agents", "pi"],
+  ownSetup: ["agents", "use_own_setup"],
 };
+
+/** Settings that are on unless the file says otherwise. */
+const ON_BY_DEFAULT = new Set(["ownSetup"]);
 
 function settingsOf(snapshot) {
   return (snapshot && snapshot.settings) || {};
@@ -208,6 +212,10 @@ function groupEnabled(snapshot, group, field) {
 export function settingValue(snapshot, key) {
   const pair = SETTING_KEYS[key];
   if (!pair) return false;
+  if (ON_BY_DEFAULT.has(key)) {
+    const section = settingsOf(snapshot)[pair[0]];
+    return !section || section[pair[1]] !== false;
+  }
   return groupEnabled(snapshot, pair[0], pair[1]);
 }
 

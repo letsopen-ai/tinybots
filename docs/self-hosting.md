@@ -493,7 +493,8 @@ script or arguments mention a denied command word or denied folder path.
 
 Commands run directly without a shell. The working folder is optional, defaults
 to your home folder, and may be any folder that is not denied. Commands stop
-after 10 minutes by default and output is capped at 64 KiB. If a name is not
+after 30 minutes by default; change **Time limit** there to any value up to 120
+minutes. Output is capped at 64 KiB. If a name is not
 found, the result says **command '\<name\>' was not found on PATH. Check that
 it is installed on this computer.**
 
@@ -508,8 +509,23 @@ says **Found on this Mac** or **Not found on this Mac** for the `codex` or
 `claude` command on your PATH. tinybots never reads or stores their login;
 install and sign in to the CLI yourself. Both use your own subscription and
 quota. Codex and Claude may work in any folder that is not on the denied
-folder list and keep their own sandbox options. A local agent stops after 30
-minutes by default; its output text is capped at 64 KiB.
+folder list and keep their own sandbox options. A local agent stops after 120
+minutes by default; change **Time limit** there to any value up to 240 minutes.
+Its output text is capped at 64 KiB. **Turn on all installed agents** switches
+on every agent found on this computer.
+
+**Use my own setup** is on by default: Codex, Claude, Antigravity and Pi load
+your own config, MCP servers and skills, so a bot that hands them work can
+reach every tool you set up there. Turn it off to start them without that
+setup. OpenCode always uses your setup. Settings that come with a project
+folder are not used by Claude and Pi.
+
+### If settings.toml is damaged
+
+The window says what is wrong. A damaged section turns off only its own group.
+If the blocked places cannot be read, Files, Commands and the agents are all
+off until you fix the file. Unknown settings and repeated entries are ignored
+with a note.
 
 ### Start at login, activity, and Settings
 

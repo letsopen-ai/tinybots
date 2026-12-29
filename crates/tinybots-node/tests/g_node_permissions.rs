@@ -218,8 +218,9 @@ fn fresh_defaults_are_deny_lists_with_files_and_commands_on() {
             && !defaults.agents.pi
     );
     assert!(defaults.commands.deny.is_empty());
-    assert_eq!(defaults.commands.timeout_min, 10);
-    assert_eq!(defaults.agents.timeout_min, 30);
+    assert_eq!(defaults.commands.timeout_min, 30);
+    assert_eq!(defaults.agents.timeout_min, 120);
+    assert!(defaults.agents.use_own_setup);
     assert_eq!(defaults.limits.concurrency, 16);
     for expected in [
         "~/.ssh",
@@ -331,33 +332,13 @@ fn missing_broken_and_disappearing_settings_close_every_group() {
     let invalid_files: &[(&str, &str)] = &[
         ("syntax error", "[screen\nenabled = true"),
         (
-            "unknown top-level key",
-            "bogus = true\n[screen]\nenabled = true",
+            "wrong type schema version",
+            "schema_version = \"3\"\n[screen]\nenabled = true",
         ),
         (
-            "unknown nested key",
-            "[screen]\nenabled = true\nunknown_key = 1",
+            "zero schema version",
+            "schema_version = 0\n[screen]\nenabled = true",
         ),
-        ("wrong type bool", "[screen]\nenabled = \"yes\""),
-        (
-            "wrong type list",
-            "[commands]\nenabled = true\ndeny = \"git\"",
-        ),
-        (
-            "relative denied folder",
-            "[files]\nenabled = true\ndeny = [\"relative/path\"]",
-        ),
-        (
-            "duplicate denied folder",
-            "[files]\nenabled = true\ndeny = [\"~/.ssh\", \"~/.ssh\"]",
-        ),
-        (
-            "bad denied command",
-            "[commands]\nenabled = true\ndeny = [\"git; touch /tmp/pwn\"]",
-        ),
-        ("zero concurrency", "[limits]\nconcurrency = 0"),
-        ("zero command timeout", "[commands]\ntimeout_min = 0"),
-        ("zero agent timeout", "[agents]\ntimeout_min = 0"),
     ];
 
     for (label, contents) in invalid_files {
@@ -502,6 +483,246 @@ fn closed_groups_reject_their_tools_and_unknown_tools() {
         engine.evaluate("install_ffmpeg", None),
         "filtered installer tool",
     );
+}
+
+#[test]
+fn a_damaged_section_closes_only_what_it_must() {
+    let fixture = Fixture::new("damaged");
+    let engine = fixture.engine_with(&screen_on());
+    engine.set_cua_tools(1, vec![cua_tool("click", Some(false))]);
+    let secret = fixture.home.join(".ssh").join("id_test");
+    let head = "schema_version = 3\n";
+
+    // (label, file, screen, files, commands, agents)
+    let cases: &[(&str, &str, bool, bool, bool, bool)] = &[
+        (
+            "bad screen",
+            "[screen]\nenabled = \"yes\"\n[agents]\ncodex = true",
+            false,
+            true,
+            true,
+            true,
+        ),
+        (
+            "unknown key in screen",
+            "[screen]\nenabled = true\nunknown_key = 1\n[agents]\ncodex = true",
+            false,
+            true,
+            true,
+            true,
+        ),
+        (
+            "bad command list",
+            "[screen]\nenabled = true\n[commands]\nenabled = true\ndeny = \"git\"\n[agents]\ncodex = true",
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
+            "bad denied command",
+            "[screen]\nenabled = true\n[commands]\nenabled = true\ndeny = [\"git; touch /tmp/pwn\"]\n[agents]\ncodex = true",
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
+            "zero command timeout",
+            "[screen]\nenabled = true\n[commands]\ntimeout_min = 0\n[agents]\ncodex = true",
+            true,
+            true,
+            false,
+            true,
+        ),
+        (
+            "zero agent timeout",
+            "[screen]\nenabled = true\n[agents]\ncodex = true\ntimeout_min = 0",
+            true,
+            true,
+            true,
+            false,
+        ),
+        (
+            "files damaged, list readable",
+            "[screen]\nenabled = true\n[files]\nenabled = \"yes\"\ndeny = [\"~/.ssh\"]\n[agents]\ncodex = true",
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "blocked places unreadable",
+            "[screen]\nenabled = true\n[files]\nenabled = true\ndeny = [\"relative/path\"]\n[agents]\ncodex = true",
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "blocked places misspelled",
+            "[screen]\nenabled = true\n[files]\ndenied = [\"~/Private\"]\n[agents]\ncodex = true",
+            true,
+            false,
+            false,
+            false,
+        ),
+    ];
+    for (label, body, screen, files, commands, agents) in cases {
+        let contents = format!("{head}{body}");
+        fixture.write_raw(&contents);
+        let state = load_settings(fixture.settings_path());
+        assert!(state.valid && state.damaged, "{label}: {state:?}");
+        assert!(state.reason.is_some(), "{label}: missing reason");
+        assert_eq!(state.settings.screen.enabled, *screen, "{label}: screen");
+        assert_eq!(state.settings.files.enabled, *files, "{label}: files");
+        assert_eq!(
+            state.settings.commands.enabled, *commands,
+            "{label}: commands"
+        );
+        assert_eq!(state.settings.agents.codex, *agents, "{label}: agents");
+        assert!(parse_settings(&contents).is_err(), "{label}: strict parse");
+
+        // Whatever stays open, a blocked place never opens.
+        for (tool, call) in [
+            ("fs_read", json!({"path": secret.to_string_lossy()})),
+            (
+                "run_exec",
+                json!({"cmd": "cat", "args": [secret.to_string_lossy()]}),
+            ),
+        ] {
+            assert_reject(engine.evaluate(tool, Some(&args(call))), label);
+        }
+        // Reading never rewrites a damaged file.
+        assert_eq!(
+            fs::read_to_string(fixture.settings_path()).expect("settings"),
+            contents,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn harmless_mistakes_are_ignored_with_a_note() {
+    let fixture = Fixture::new("harmless");
+    fixture.write_raw(
+        r#"schema_version = 3
+future = true
+
+[limits]
+concurrency = 0
+other = 1
+
+[files]
+enabled = true
+deny = ["~/.ssh", "~/.ssh"]
+
+[commands]
+enabled = true
+deny = ["git", "git"]
+"#,
+    );
+    let state = load_settings(fixture.settings_path());
+    assert!(state.valid && !state.damaged, "{state:?}");
+    let reason = state.reason.expect("note");
+    for part in [
+        "future",
+        "limits.other",
+        "limits.concurrency",
+        "places",
+        "commands",
+    ] {
+        assert!(reason.contains(part), "missing {part}: {reason}");
+    }
+    assert_eq!(state.settings.limits.concurrency, 16);
+    assert_eq!(state.settings.files.deny, vec!["~/.ssh".to_string()]);
+    assert_eq!(state.settings.commands.deny, vec!["git".to_string()]);
+    assert!(write_settings_atomic(fixture.settings_path(), &state.settings).is_ok());
+}
+
+#[test]
+fn old_default_time_limits_rise_once_and_later_choices_stay() {
+    let fixture = Fixture::new("timeouts");
+    fixture.write_raw(
+        "schema_version = 2\n[limits]\nconcurrency = 1\n[commands]\ntimeout_min = 10\n[agents]\ntimeout_min = 30\n",
+    );
+    let first = load_settings(fixture.settings_path());
+    assert!(first.valid, "{:?}", first.reason);
+    assert_eq!(first.settings.commands.timeout_min, 30);
+    assert_eq!(first.settings.agents.timeout_min, 120);
+    assert_eq!(
+        first.settings.limits.concurrency, 1,
+        "a version 2 choice stays"
+    );
+
+    let mut chosen = first.settings.clone();
+    chosen.commands.timeout_min = 10;
+    chosen.agents.timeout_min = 30;
+    fixture.write_settings(&chosen);
+    let later = load_settings(fixture.settings_path());
+    assert_eq!(later.settings, chosen);
+
+    fixture
+        .write_raw("schema_version = 2\n[commands]\ntimeout_min = 7\n[agents]\ntimeout_min = 45\n");
+    let custom = load_settings(fixture.settings_path()).settings;
+    assert_eq!(
+        (custom.commands.timeout_min, custom.agents.timeout_min),
+        (7, 45)
+    );
+}
+
+#[test]
+fn own_setup_is_written_only_when_off_so_older_apps_can_read_the_file() {
+    let fixture = Fixture::new("own-setup");
+    let mut settings = Settings::default();
+    fixture.write_settings(&settings);
+    let text = fs::read_to_string(fixture.settings_path()).expect("settings");
+    assert!(!text.contains("use_own_setup"), "{text}");
+    settings.agents.use_own_setup = false;
+    fixture.write_settings(&settings);
+    let state = load_settings(fixture.settings_path());
+    assert!(
+        state.valid && !state.settings.agents.use_own_setup,
+        "{state:?}"
+    );
+}
+
+#[test]
+fn a_blocked_place_does_not_block_a_longer_name() {
+    let fixture = Fixture::new("whole-names");
+    let mut settings = Settings::default();
+    settings.files.deny = vec!["~/.claude".to_string()];
+    settings.commands.deny.clear();
+    let engine = fixture.engine_with(&settings);
+    let run = |script: &str| {
+        engine.evaluate(
+            "run_exec",
+            Some(&args(json!({
+                "cmd": "sh", "args": ["-c", script], "cwd": fixture.project_path()
+            }))),
+        )
+    };
+    for script in [
+        "ls ~/.claude-foo",
+        "ls ~/.claude_old/x",
+        "cat ~/.claude.json",
+        "ls $HOME/.claude2",
+    ] {
+        assert_allow(run(script), script);
+    }
+    for script in [
+        "ls ~/.claude",
+        "ls ~/.claude/",
+        "cat ~/.claude/x",
+        "cat '~/.claude'/x",
+        "ls ~/.claude; echo done",
+        "ls ~/.claude*",
+        "ls ~/.claude{,-foo}",
+        "echo see ~/.claude.",
+        "ls ~/.claude-foo ~/.claude",
+    ] {
+        assert_forbidden(&assert_reject(run(script), script), script);
+    }
 }
 
 #[test]
@@ -1938,7 +2159,7 @@ fn settings_tampering_mid_session_and_stale_tool_list_are_rejected_without_watch
     assert!(engine.snapshot().tools.is_empty());
 
     // Tamper to an invalid file: everything closes with a reason.
-    fixture.write_raw("[screen]\nenabled = true\nbogus_key = 1\n");
+    fixture.write_raw("[screen\nenabled = true\n");
     let reason = assert_reject(engine.evaluate("click", None), "invalid tamper");
     assert!(reason.contains("closed") || reason.contains("invalid"));
     assert!(engine.snapshot().tools.is_empty());

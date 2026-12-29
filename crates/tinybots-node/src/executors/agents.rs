@@ -250,6 +250,7 @@ pub async fn execute(
         &resolved_cwd,
         temp.as_ref().map(|temp| temp.path.as_path()),
         timeout_min,
+        settings.agents.use_own_setup,
     );
     let stdin_data = build_stdin(kind, &task);
     let spec = ProcessSpec {
@@ -659,13 +660,49 @@ fn build_stdin(kind: AgentKind, task: &str) -> Vec<u8> {
     }
 }
 
+/// `own_setup` lets a CLI load the owner's own config, MCP servers and skills.
+/// The write sandbox, the "never ask" flags and the ban on settings that come
+/// with a project folder stay the same either way.
 fn build_args(
     kind: AgentKind,
     cwd: &Path,
     output_file: Option<&Path>,
     timeout_min: u32,
+    own_setup: bool,
 ) -> Vec<String> {
     let cwd = cwd.to_string_lossy().into_owned();
+    let mut args = base_args(kind, cwd, output_file, timeout_min);
+    let isolation: &[&str] = match kind {
+        AgentKind::Codex => &["--ignore-user-config", "--ignore-rules"],
+        AgentKind::Claude => &[
+            "--restricted",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+        ],
+        AgentKind::Antigravity => &["--disable-slash-commands"],
+        AgentKind::Opencode => &[],
+        AgentKind::Pi => &["--no-mcp"],
+    };
+    // After the leading `exec` or `-p`. Antigravity starts with an option.
+    let at = usize::from(kind != AgentKind::Antigravity);
+    if !own_setup {
+        args.splice(at..at, isolation.iter().map(|flag| flag.to_string()));
+    } else if kind == AgentKind::Claude {
+        // The owner's settings only, not ones a project folder brings along.
+        args.splice(
+            at..at,
+            ["--setting-sources".to_string(), "user".to_string()],
+        );
+    }
+    args
+}
+
+fn base_args(
+    kind: AgentKind,
+    cwd: String,
+    output_file: Option<&Path>,
+    timeout_min: u32,
+) -> Vec<String> {
     match kind {
         AgentKind::Codex => {
             let mut args = vec![
@@ -677,8 +714,6 @@ fn build_args(
                 cwd,
                 "--skip-git-repo-check".to_string(),
                 "--ephemeral".to_string(),
-                "--ignore-user-config".to_string(),
-                "--ignore-rules".to_string(),
                 "--color".to_string(),
                 "never".to_string(),
                 "-c".to_string(),
@@ -697,15 +732,12 @@ fn build_args(
         }
         AgentKind::Claude => vec![
             "-p".to_string(),
-            "--restricted".to_string(),
             "--permission-mode".to_string(),
             "acceptEdits".to_string(),
             "--permission-prompts".to_string(),
             "none".to_string(),
-            "--strict-mcp-config".to_string(),
             "--no-session-persistence".to_string(),
             "--no-chrome".to_string(),
-            "--disable-slash-commands".to_string(),
             "--input-format".to_string(),
             "text".to_string(),
             "--output-format".to_string(),
@@ -716,7 +748,6 @@ fn build_args(
             "--mode".to_string(),
             "accept-edits".to_string(),
             "--sandbox".to_string(),
-            "--disable-slash-commands".to_string(),
             "--input-format".to_string(),
             "stream-json".to_string(),
             "--output-format".to_string(),
@@ -736,7 +767,6 @@ fn build_args(
             "--mode".to_string(),
             "json".to_string(),
             "--no-session".to_string(),
-            "--no-mcp".to_string(),
             "--no-approve".to_string(),
         ],
     }
@@ -1812,6 +1842,55 @@ impl Drop for AgentTemp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_setup_off_starts_every_agent_without_the_owners_config() {
+        let args = |kind, own_setup| {
+            build_args(
+                kind,
+                Path::new("/work"),
+                Some(Path::new("/out")),
+                5,
+                own_setup,
+            )
+            .join(" ")
+        };
+        for (kind, flags) in [
+            (AgentKind::Codex, "--ignore-user-config --ignore-rules"),
+            (
+                AgentKind::Claude,
+                "--restricted --strict-mcp-config --disable-slash-commands",
+            ),
+            (AgentKind::Antigravity, "--disable-slash-commands"),
+            (AgentKind::Pi, "--no-mcp"),
+        ] {
+            assert!(args(kind, false).contains(flags), "{}", args(kind, false));
+            for flag in flags.split(' ') {
+                assert!(!args(kind, true).contains(flag), "{}", args(kind, true));
+            }
+        }
+        // These stay either way: write sandbox, no questions, no project settings.
+        for own_setup in [true, false] {
+            let codex = args(AgentKind::Codex, own_setup);
+            assert!(codex.starts_with("exec "), "{codex}");
+            assert!(codex.ends_with(" -o /out -"), "{codex}");
+            assert!(codex.contains("--sandbox workspace-write"), "{codex}");
+            assert!(codex.contains("approval_policy=\"never\""), "{codex}");
+            let claude = args(AgentKind::Claude, own_setup);
+            assert!(claude.starts_with("-p "), "{claude}");
+            assert!(claude.contains("--permission-mode acceptEdits"), "{claude}");
+            assert!(claude.contains("--permission-prompts none"), "{claude}");
+            let agy = args(AgentKind::Antigravity, own_setup);
+            assert!(agy.contains("--mode accept-edits"), "{agy}");
+            assert!(agy.contains("--sandbox"), "{agy}");
+            assert!(args(AgentKind::Pi, own_setup).contains("--no-approve"));
+        }
+        assert!(args(AgentKind::Claude, true).contains("--setting-sources user"));
+        assert_eq!(
+            args(AgentKind::Opencode, true),
+            args(AgentKind::Opencode, false)
+        );
+    }
 
     #[test]
     fn opencode_json_preserves_partial_text_and_error() {

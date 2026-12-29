@@ -243,7 +243,11 @@ pub struct AppSnapshot {
     pub machine_id: Option<String>,
     pub hostname: Option<String>,
     pub settings: Settings,
+    /// The whole file is unusable, so everything is off.
     pub settings_broken: bool,
+    /// The file is usable, but a damaged section turned a group off.
+    pub settings_damaged: bool,
+    /// What is wrong, also for harmless mistakes that were ignored.
     pub settings_error: Option<String>,
     pub conversion_notice: Option<String>,
     pub screen: ScreenView,
@@ -771,7 +775,7 @@ impl DesktopApp {
 
     pub fn save_settings(&self, settings: &Settings, overwrite_broken: bool) -> Result<(), String> {
         let view = self.settings_view();
-        if view.broken && !overwrite_broken {
+        if (view.broken || view.damaged) && !overwrite_broken {
             let reason = view.error.clone().unwrap_or_default();
             return Err(format!(
                 "{BROKEN_SETTINGS_PREFIX} settings.toml is broken and was not changed: {reason}"
@@ -962,18 +966,11 @@ impl DesktopApp {
 
     fn settings_view(&self) -> SettingsView {
         let state = load_settings(&self.paths.settings_path);
-        if state.valid {
-            SettingsView {
-                settings: state.settings,
-                broken: false,
-                error: None,
-            }
-        } else {
-            SettingsView {
-                settings: Settings::all_off(),
-                broken: true,
-                error: state.reason,
-            }
+        SettingsView {
+            broken: !state.valid,
+            damaged: state.damaged,
+            settings: state.settings,
+            error: state.reason,
         }
     }
 
@@ -1070,6 +1067,7 @@ impl DesktopApp {
                 .or_else(|| self.hostname.clone()),
             settings: settings.settings,
             settings_broken: settings.broken,
+            settings_damaged: settings.damaged,
             settings_error: settings.error,
             conversion_notice,
             screen: self.screen_view(),
@@ -1132,6 +1130,7 @@ impl DesktopApp {
 struct SettingsView {
     settings: Settings,
     broken: bool,
+    damaged: bool,
     error: Option<String>,
 }
 

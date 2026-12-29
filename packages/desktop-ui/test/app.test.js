@@ -218,6 +218,86 @@ describe("desktop window", () => {
     expect(document.getElementById("aboutNotices").textContent).toBe("Notices text");
   });
 
+  it("turns on every installed agent with one button and leaves the rest off", async () => {
+    const { app, calls } = setup(snapshot({ pi_found: false }));
+    await tick();
+    app.openDetail("agents");
+    const button = [...document.querySelectorAll("#detailBody button")].find(
+      (item) => item.textContent === "Turn on all installed agents"
+    );
+    button.click();
+    await tick();
+    const saved = calls.find((call) => call.command === "save_settings").args.settings.agents;
+    expect(saved).toMatchObject({
+      codex: true,
+      claude: true,
+      antigravity: true,
+      opencode: true,
+      pi: false,
+    });
+    await tick();
+    expect(document.getElementById("detailBody").textContent).not.toContain(
+      "Turn on all installed agents"
+    );
+  });
+
+  it("lets agents use the owner's setup by default, with a switch to turn it off", async () => {
+    const { app, calls } = setup(snapshot());
+    await tick();
+    app.openDetail("agents");
+    const find = () => document.querySelector('[data-focus-key="switch-ownSetup"]');
+    expect(find().getAttribute("aria-checked")).toBe("true");
+    find().click();
+    await tick();
+    await tick();
+    expect(calls.at(-1).args.settings.agents.use_own_setup).toBe(false);
+    expect(find().getAttribute("aria-checked")).toBe("false");
+    find().click();
+    await tick();
+    await tick();
+    expect(calls.at(-1).args.settings.agents.use_own_setup).toBe(true);
+  });
+
+  it("shows and saves both time limits, and refuses a bad value", async () => {
+    const { app, calls } = setup(snapshot());
+    await tick();
+    for (const [group, start, max, next] of [
+      ["commands", "10", 120, 90],
+      ["agents", "30", 240, 180],
+    ]) {
+      app.openDetail(group);
+      const input = document.querySelector(`[data-focus-key="time-${group}"]`);
+      expect(input.value).toBe(start);
+      const message = () => document.querySelector(`[data-message="time-${group}"]`).textContent;
+      const submit = (value) => {
+        const live = document.querySelector(`[data-focus-key="time-${group}"]`);
+        live.value = String(value);
+        live.dispatchEvent(new Event("input", { bubbles: true }));
+        live.form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      };
+      const before = calls.length;
+      submit(max + 1);
+      expect(message()).toBe(`Enter whole minutes from 1 to ${max}.`);
+      expect(calls.length).toBe(before);
+      submit(next);
+      await tick();
+      await tick();
+      expect(calls.at(-1).args.settings[group].timeout_min).toBe(next);
+      expect(message()).toBe("Saved.");
+    }
+  });
+
+  it("says which part of settings.toml is damaged without closing the window", async () => {
+    setup(
+      snapshot({ settings_damaged: true, settings_error: "Commands are off: the section is damaged" })
+    );
+    await tick();
+    const banner = document.getElementById("brokenBanner");
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("Part of settings.toml is damaged.");
+    expect(banner.textContent).toContain("Commands are off");
+  });
+
   it("keeps command validation and typed text across a poll", async () => {
     const { app, setState } = setup(snapshot());
     await tick();

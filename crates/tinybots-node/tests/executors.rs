@@ -478,6 +478,66 @@ async fn folder_tools_work_through_node_client() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fs_write_creates_missing_parent_folders_but_never_in_a_denied_place() {
+    let fixture = Fixture::new("fswrite-parents");
+    let mut settings = fixture.default_settings();
+    let denied = fixture.proj.join("private");
+    settings.files.deny = vec![fixture.abs(&denied)];
+    fixture.write_settings(&settings);
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local).await;
+
+    let target = fixture.proj.join("a/b/c/note.txt");
+    let frame = call_tool(
+        &mut node,
+        "w:parents",
+        "fs_write",
+        json!({"path": fixture.abs(&target), "content": "hello"}),
+    )
+    .await;
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(!is_error, "{text}");
+    assert_eq!(fs::read_to_string(&target).expect("written"), "hello");
+
+    let blocked = denied.join("x/note.txt");
+    let _ = call_tool(
+        &mut node,
+        "w:denied",
+        "fs_write",
+        json!({"path": fixture.abs(&blocked), "content": "no"}),
+    )
+    .await;
+    assert!(!denied.exists(), "nothing may be created in a denied place");
+
+    // A file where a folder is needed is an error, not a replacement.
+    fs::write(fixture.proj.join("file"), "keep").expect("file");
+    let frame = call_tool(
+        &mut node,
+        "w:file-parent",
+        "fs_write",
+        json!({"path": fixture.abs(&fixture.proj.join("file/x.txt")), "content": "no"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            &frame,
+            Frame::Result {
+                status: ResultStatus::RejectedLocal,
+                ..
+            }
+        ),
+        "{frame:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.proj.join("file")).expect("file"),
+        "keep"
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn fs_write_preserves_existing_permissions_and_default_for_new_files() {
     use std::os::unix::fs::PermissionsExt;
@@ -1256,8 +1316,8 @@ async fn agent_codex_and_claude_use_fixed_templates_and_stdin_prompt() {
     assert!(args_log.contains("exec"), "{args_log}");
     assert!(args_log.contains("--json"), "{args_log}");
     assert!(args_log.contains("--sandbox workspace-write"), "{args_log}");
-    assert!(args_log.contains("--ignore-user-config"), "{args_log}");
-    assert!(args_log.contains("--ignore-rules"), "{args_log}");
+    assert!(!args_log.contains("--ignore-user-config"), "{args_log}");
+    assert!(!args_log.contains("--ignore-rules"), "{args_log}");
     assert!(args_log.contains("approval_policy=\"never\""), "{args_log}");
     assert!(
         args_log.contains("sandbox_workspace_write.exclude_slash_tmp=true"),
@@ -1289,9 +1349,14 @@ async fn agent_codex_and_claude_use_fixed_templates_and_stdin_prompt() {
     assert_eq!(stdin_log, claude_task);
     assert!(!args_log.contains("hello claude"), "{args_log}");
     assert!(args_log.contains("-p"), "{args_log}");
-    assert!(args_log.contains("--restricted"), "{args_log}");
+    assert!(!args_log.contains("--restricted"), "{args_log}");
+    assert!(args_log.contains("--setting-sources user"), "{args_log}");
+    assert!(
+        args_log.contains("--permission-mode acceptEdits"),
+        "{args_log}"
+    );
     assert!(args_log.contains("--permission-prompts none"), "{args_log}");
-    assert!(args_log.contains("--strict-mcp-config"), "{args_log}");
+    assert!(!args_log.contains("--strict-mcp-config"), "{args_log}");
     assert!(args_log.contains("--input-format text"), "{args_log}");
     assert!(
         args_log.contains("--output-format stream-json --verbose"),
@@ -1377,6 +1442,7 @@ async fn agent_missing_program_returns_install_message() {
         opencode: true,
         pi: true,
         timeout_min: 30,
+        ..Default::default()
     };
     fixture.write_settings(&settings);
     let engine = fixture.engine();
@@ -1557,6 +1623,7 @@ async fn agent_antigravity_opencode_and_pi_use_fixed_templates_and_parse_output(
         opencode: true,
         pi: true,
         timeout_min: 12,
+        ..Default::default()
     };
     fixture.write_settings(&settings);
     let engine = fixture.engine();
@@ -1580,7 +1647,7 @@ async fn agent_antigravity_opencode_and_pi_use_fixed_templates_and_parse_output(
     let agy_stdin = fs::read_to_string(fixture.proj.join("agy-stdin.txt")).expect("agy stdin");
     assert!(agy_args.contains("--mode accept-edits"), "{agy_args}");
     assert!(agy_args.contains("--sandbox"), "{agy_args}");
-    assert!(agy_args.contains("--disable-slash-commands"), "{agy_args}");
+    assert!(!agy_args.contains("--disable-slash-commands"), "{agy_args}");
     assert!(
         agy_args.contains("--input-format stream-json"),
         "{agy_args}"
@@ -1634,7 +1701,7 @@ async fn agent_antigravity_opencode_and_pi_use_fixed_templates_and_parse_output(
     let pi_stdin = fs::read_to_string(fixture.proj.join("pi-stdin.txt")).expect("pi stdin");
     assert_eq!(pi_stdin, pi_task);
     assert!(
-        pi_args.contains("-p --mode json --no-session --no-mcp --no-approve"),
+        pi_args.contains("-p --mode json --no-session --no-approve"),
         "{pi_args}"
     );
     assert!(!pi_args.contains("bad.js"), "{pi_args}");
@@ -1672,6 +1739,7 @@ async fn agent_antigravity_opencode_and_pi_report_unauth_and_json_errors() {
         opencode: true,
         pi: true,
         timeout_min: 30,
+        ..Default::default()
     };
     fixture.write_settings(&settings);
     let engine = fixture.engine();

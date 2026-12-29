@@ -3,8 +3,10 @@
 //! (design v7 §5.2, §9.1; v1-local-permissions 19 December 2026).
 //!
 //! The loader is intentionally cache-free: every call re-reads the file from
-//! disk. A missing, unreadable, unparseable or semantically invalid file
-//! closes every group. There is no path from a Hub frame to the writer in this
+//! disk. A missing, unreadable or unparseable file closes every group. A
+//! damaged section closes that group only, unless the blocked places cannot be
+//! read: then every group that relies on them closes too. Harmless mistakes
+//! are ignored with a note. There is no path from a Hub frame to the writer in this
 //! module; the writer exists only for the local settings window.
 
 use std::collections::BTreeSet;
@@ -21,10 +23,14 @@ pub const DEFAULT_CONCURRENCY: usize = 16;
 pub const MAX_CONCURRENCY: usize = 32;
 /// Current `settings.toml` schema version. Files without `schema_version` (or
 /// `< 2`) were written before `DEFAULT_CONCURRENCY` was raised from `1` to `16`
-/// and receive a one-time silent migration on load/startup.
-pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
-pub const DEFAULT_RUN_TIMEOUT_MIN: u32 = 10;
-pub const DEFAULT_AGENT_TIMEOUT_MIN: u32 = 30;
+/// and receive a one-time silent migration on load/startup. Version 3 raised
+/// the default time limits the same way.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+pub const DEFAULT_RUN_TIMEOUT_MIN: u32 = 30;
+pub const DEFAULT_AGENT_TIMEOUT_MIN: u32 = 120;
+/// Defaults written by apps before schema version 3.
+const OLD_DEFAULT_RUN_TIMEOUT_MIN: u32 = 10;
+const OLD_DEFAULT_AGENT_TIMEOUT_MIN: u32 = 30;
 
 /// Clamps a positive concurrency limit into the supported `[1, MAX_CONCURRENCY]`
 /// safety range.
@@ -224,7 +230,15 @@ pub struct AgentsSettings {
     pub antigravity: bool,
     pub opencode: bool,
     pub pi: bool,
+    /// Local agents load the owner's own config, MCP servers and skills.
+    /// Left out of the file while on, so older apps still read the file.
+    #[serde(skip_serializing_if = "is_true")]
+    pub use_own_setup: bool,
     pub timeout_min: u32,
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for AgentsSettings {
@@ -235,6 +249,7 @@ impl Default for AgentsSettings {
             antigravity: false,
             opencode: false,
             pi: false,
+            use_own_setup: true,
             timeout_min: DEFAULT_AGENT_TIMEOUT_MIN,
         }
     }
@@ -248,11 +263,15 @@ pub struct SettingsStatus {
 }
 
 /// Result of a fail-closed settings read. `settings` is always safe to use:
-/// either the parsed file or `Settings::all_off()`.
+/// the parsed file with damaged groups off, or `Settings::all_off()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsState {
     pub settings: Settings,
+    /// False when the whole file is unusable and everything is off.
     pub valid: bool,
+    /// True when the file is usable but a damaged section turned a group off.
+    pub damaged: bool,
+    /// What is wrong, in plain words. Also set for ignored, harmless mistakes.
     pub reason: Option<String>,
 }
 
@@ -261,6 +280,7 @@ impl SettingsState {
         Self {
             settings: Settings::all_off(),
             valid: false,
+            damaged: false,
             reason: Some(reason.into()),
         }
     }
@@ -373,63 +393,250 @@ fn path_from_home(segments: &[&str], file_name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Parses and validates a new-format settings document. Any failure is
-/// returned as a plain reason and callers must treat every group as off.
-pub fn parse_settings(input: &str) -> Result<Settings, String> {
-    let mut settings: Settings =
+/// A usable settings file. Damaged groups are already off in `settings`.
+struct ParsedSettings {
+    settings: Settings,
+    /// Damaged sections and the groups they turned off.
+    damage: Vec<String>,
+    /// Harmless mistakes that were ignored.
+    notes: Vec<String>,
+}
+
+impl ParsedSettings {
+    fn is_clean(&self) -> bool {
+        self.damage.is_empty() && self.notes.is_empty()
+    }
+
+    fn into_state(self) -> SettingsState {
+        let damaged = !self.damage.is_empty();
+        let messages: Vec<String> = self.damage.into_iter().chain(self.notes).collect();
+        SettingsState {
+            settings: self.settings,
+            valid: true,
+            damaged,
+            reason: (!messages.is_empty()).then(|| messages.join(" ")),
+        }
+    }
+}
+
+fn section<T: serde::de::DeserializeOwned + Default>(
+    table: &toml::Table,
+    name: &str,
+) -> Result<T, String> {
+    match table.get(name) {
+        None => Ok(T::default()),
+        Some(value) => value
+            .clone()
+            .try_into()
+            .map_err(|err: toml::de::Error| err.message().to_string()),
+    }
+}
+
+/// Removes repeated entries, keeping the first of each.
+fn remove_repeats(entries: &mut Vec<String>) -> bool {
+    let before = entries.len();
+    let mut seen = BTreeSet::new();
+    entries.retain(|entry| seen.insert(entry.clone()));
+    entries.len() != before
+}
+
+/// Reads a new-format settings document. Only an unusable document is an
+/// error; a damaged section turns off its own group.
+fn read_settings(input: &str) -> Result<ParsedSettings, String> {
+    let table: toml::Table =
         toml::from_str(input).map_err(|err| format!("settings file is invalid: {err}"))?;
-    validate_settings(&settings)?;
-    settings.limits.concurrency = clamp_concurrency(settings.limits.concurrency);
-    Ok(settings)
+    let schema_version = match table.get("schema_version") {
+        None => SETTINGS_SCHEMA_VERSION,
+        Some(value) => value
+            .as_integer()
+            .and_then(|version| u32::try_from(version).ok())
+            .filter(|version| *version >= 1)
+            .ok_or_else(|| {
+                "settings file is invalid: schema_version must be at least 1".to_string()
+            })?,
+    };
+    let mut damage = Vec::new();
+    let mut notes = Vec::new();
+
+    for key in table.keys() {
+        if ![
+            "schema_version",
+            "limits",
+            "screen",
+            "files",
+            "commands",
+            "agents",
+        ]
+        .contains(&key.as_str())
+        {
+            notes.push(format!("Ignored unknown setting {key:?}."));
+        }
+    }
+
+    let mut limits = LimitsSettings::default();
+    match table.get("limits") {
+        None => {}
+        Some(toml::Value::Table(values)) => {
+            for (key, value) in values {
+                if key != "concurrency" {
+                    notes.push(format!("Ignored unknown setting \"limits.{key}\"."));
+                    continue;
+                }
+                match value.as_integer().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => limits.concurrency = clamp_concurrency(n),
+                    _ => notes.push(format!(
+                        "limits.concurrency is not a whole number above 0, so {DEFAULT_CONCURRENCY} is used."
+                    )),
+                }
+            }
+        }
+        Some(_) => {
+            notes.push("Ignored the limits section because it is not a section.".to_string())
+        }
+    }
+
+    let screen = section::<ScreenSettings>(&table, "screen").unwrap_or_else(|reason| {
+        damage.push(format!("Screen is off: its section is damaged ({reason})."));
+        ScreenSettings { enabled: false }
+    });
+
+    let mut commands = section::<CommandsSettings>(&table, "commands")
+        .and_then(|commands| validate_commands(&commands).map(|()| commands))
+        .unwrap_or_else(|reason| {
+            damage.push(format!(
+                "Commands are off: the section is damaged ({reason})."
+            ));
+            CommandsSettings {
+                enabled: false,
+                ..CommandsSettings::default()
+            }
+        });
+    if remove_repeats(&mut commands.deny) {
+        notes.push("Ignored repeated blocked commands.".to_string());
+    }
+
+    let mut agents = section::<AgentsSettings>(&table, "agents")
+        .and_then(|agents| validate_agents(&agents).map(|()| agents))
+        .unwrap_or_else(|reason| {
+            damage.push(format!(
+                "AI Agents are off: the section is damaged ({reason})."
+            ));
+            AgentsSettings::default()
+        });
+
+    let mut files = match section::<FilesSettings>(&table, "files")
+        .and_then(|files| validate_files(&files).map(|()| files))
+    {
+        Ok(files) => files,
+        Err(reason) => {
+            damage.push(format!("Files are off: the section is damaged ({reason})."));
+            let deny = readable_deny_list(table.get("files"));
+            if deny.is_none() {
+                // Commands and agents check the same list, so without it they
+                // could open a place the owner blocked.
+                commands.enabled = false;
+                agents = AgentsSettings {
+                    use_own_setup: agents.use_own_setup,
+                    timeout_min: agents.timeout_min,
+                    ..AgentsSettings::default()
+                };
+                damage.push(
+                    "Commands and AI Agents are off too, because the blocked places could not be read."
+                        .to_string(),
+                );
+            }
+            FilesSettings {
+                enabled: false,
+                deny: deny.unwrap_or_else(|| FilesSettings::default().deny),
+            }
+        }
+    };
+    if remove_repeats(&mut files.deny) {
+        notes.push("Ignored repeated blocked places.".to_string());
+    }
+
+    Ok(ParsedSettings {
+        settings: Settings {
+            schema_version,
+            limits,
+            screen,
+            files,
+            commands,
+            agents,
+        },
+        damage,
+        notes,
+    })
+}
+
+/// The blocked places of a damaged Files section, only if every entry is
+/// present and usable. A missing list is unknown, not empty.
+fn readable_deny_list(files: Option<&toml::Value>) -> Option<Vec<String>> {
+    files?
+        .get("deny")?
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_str()?;
+            validate_denied_folder_path(entry).ok()?;
+            Some(entry.to_string())
+        })
+        .collect()
+}
+
+/// Parses a complete, undamaged settings document.
+pub fn parse_settings(input: &str) -> Result<Settings, String> {
+    let parsed = read_settings(input)?;
+    if parsed.damage.is_empty() {
+        Ok(parsed.settings)
+    } else {
+        Err(format!(
+            "settings file is invalid: {}",
+            parsed.damage.join(" ")
+        ))
+    }
+}
+
+/// Raises time limits that still have the old default. Before version 3 the
+/// app had no control for them, so an old default is not the owner's choice.
+fn raise_old_default_timeouts(settings: &mut Settings) {
+    if settings.commands.timeout_min == OLD_DEFAULT_RUN_TIMEOUT_MIN {
+        settings.commands.timeout_min = DEFAULT_RUN_TIMEOUT_MIN;
+    }
+    if settings.agents.timeout_min == OLD_DEFAULT_AGENT_TIMEOUT_MIN {
+        settings.agents.timeout_min = DEFAULT_AGENT_TIMEOUT_MIN;
+    }
 }
 
 enum Classified {
-    New(Result<Settings, String>),
+    New(Result<ParsedSettings, String>),
     /// Pre-schema_version (or older `schema_version < SETTINGS_SCHEMA_VERSION`)
     /// settings file needing a one-time silent in-place upgrade.
-    NeedsSchemaMigration(Result<Settings, String>),
+    NeedsSchemaMigration(ParsedSettings),
     Legacy(Result<Settings, String>),
 }
 
 fn classify_settings(raw: &str) -> Classified {
-    let parsed: Result<toml::Value, toml::de::Error> = toml::from_str(raw);
-    match parsed {
-        Ok(toml::Value::Table(table))
-            if table.contains_key("folders") || table.contains_key("run") =>
-        {
-            Classified::Legacy(parse_legacy_settings(raw))
-        }
-        Ok(toml::Value::Table(table)) => {
-            let raw_version = match table.get("schema_version") {
-                Some(toml::Value::Integer(version)) => Some(*version),
-                None => None,
-                // Wrong type: let `parse_settings` report the serde type error.
-                Some(_) => return Classified::New(parse_settings(raw)),
-            };
-            let parsed_settings = parse_settings(raw);
-            let needs_migration = match raw_version {
-                None => true,
-                Some(version)
-                    if version >= 1 && (version as u64) < u64::from(SETTINGS_SCHEMA_VERSION) =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            if needs_migration {
-                Classified::NeedsSchemaMigration(parsed_settings.map(|mut settings| {
-                    if settings.limits.concurrency == 1 {
-                        settings.limits.concurrency = DEFAULT_CONCURRENCY;
-                    }
-                    settings.limits.concurrency = clamp_concurrency(settings.limits.concurrency);
-                    settings.schema_version = SETTINGS_SCHEMA_VERSION;
-                    settings
-                }))
-            } else {
-                Classified::New(parsed_settings)
+    let Ok(table) = toml::from_str::<toml::Table>(raw) else {
+        return Classified::New(read_settings(raw));
+    };
+    if table.contains_key("folders") || table.contains_key("run") {
+        return Classified::Legacy(parse_legacy_settings(raw));
+    }
+    let version = table
+        .get("schema_version")
+        .map_or(1, |value| value.as_integer().unwrap_or(0));
+    match read_settings(raw) {
+        Ok(mut parsed) if version < i64::from(SETTINGS_SCHEMA_VERSION) => {
+            let settings = &mut parsed.settings;
+            if version < 2 && settings.limits.concurrency == 1 {
+                settings.limits.concurrency = DEFAULT_CONCURRENCY;
             }
+            raise_old_default_timeouts(settings);
+            settings.schema_version = SETTINGS_SCHEMA_VERSION;
+            Classified::NeedsSchemaMigration(parsed)
         }
-        _ => Classified::New(parse_settings(raw)),
+        result => Classified::New(result),
     }
 }
 
@@ -504,7 +711,7 @@ fn parse_legacy_settings(raw: &str) -> Result<Settings, String> {
     } else {
         clamp_concurrency(legacy.limits.concurrency)
     };
-    Ok(Settings {
+    let mut settings = Settings {
         schema_version: SETTINGS_SCHEMA_VERSION,
         limits: LimitsSettings { concurrency },
         screen: legacy.screen,
@@ -515,12 +722,14 @@ fn parse_legacy_settings(raw: &str) -> Result<Settings, String> {
             timeout_min: legacy.run.timeout_min,
         },
         agents: legacy.agents,
-    })
+    };
+    raise_old_default_timeouts(&mut settings);
+    Ok(settings)
 }
 
 /// Reads and parses `path` fail-closed, migrating an old-format file once.
-/// A missing, unreadable, unparseable, unknown-key, wrong-type, or
-/// semantically invalid file closes everything.
+/// A missing, unreadable or unparseable file closes everything; a damaged
+/// section closes its own group.
 pub fn load_settings_full(path: &Path) -> SettingsLoad {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -541,21 +750,15 @@ pub fn load_settings_full(path: &Path) -> SettingsLoad {
     };
 
     match classify_settings(&raw) {
-        Classified::New(Ok(settings)) => SettingsLoad {
-            state: SettingsState {
-                settings,
-                valid: true,
-                reason: None,
-            },
+        Classified::New(Ok(parsed)) => SettingsLoad {
+            state: parsed.into_state(),
             notice: None,
         },
-        Classified::New(Err(reason))
-        | Classified::NeedsSchemaMigration(Err(reason))
-        | Classified::Legacy(Err(reason)) => SettingsLoad {
+        Classified::New(Err(reason)) | Classified::Legacy(Err(reason)) => SettingsLoad {
             state: SettingsState::closed(format!("{reason}; all groups are off")),
             notice: None,
         },
-        Classified::NeedsSchemaMigration(Ok(_)) => migrate_schema_locked(path),
+        Classified::NeedsSchemaMigration(_) => migrate_schema_locked(path),
         Classified::Legacy(Ok(_)) => migrate_legacy_locked(path),
     }
 }
@@ -585,30 +788,23 @@ fn migrate_schema_locked(path: &Path) -> SettingsLoad {
         }
     };
     match classify_settings(&raw) {
-        Classified::New(Ok(settings)) => SettingsLoad {
-            state: SettingsState {
-                settings,
-                valid: true,
-                reason: None,
-            },
+        Classified::New(Ok(parsed)) => SettingsLoad {
+            state: parsed.into_state(),
             notice: None,
         },
-        Classified::New(Err(reason))
-        | Classified::NeedsSchemaMigration(Err(reason))
-        | Classified::Legacy(Err(reason)) => SettingsLoad {
+        Classified::New(Err(reason)) | Classified::Legacy(Err(reason)) => SettingsLoad {
             state: SettingsState::closed(format!("{reason}; all groups are off")),
             notice: None,
         },
-        Classified::NeedsSchemaMigration(Ok(migrated)) => {
+        Classified::NeedsSchemaMigration(migrated) => {
             // Best-effort persistence: even on a read-only config folder, a
-            // valid settings file stays usable with the upgraded defaults.
-            let _ = write_settings_atomic(path, &migrated);
+            // valid settings file stays usable with the upgraded defaults. A
+            // file with mistakes is never rewritten without the owner.
+            if migrated.is_clean() {
+                let _ = write_settings_atomic(path, &migrated.settings);
+            }
             SettingsLoad {
-                state: SettingsState {
-                    settings: migrated,
-                    valid: true,
-                    reason: None,
-                },
+                state: migrated.into_state(),
                 notice: None,
             }
         }
@@ -642,19 +838,11 @@ fn migrate_legacy_locked(path: &Path) -> SettingsLoad {
         }
     };
     match classify_settings(&raw) {
-        Classified::New(Ok(settings)) | Classified::NeedsSchemaMigration(Ok(settings)) => {
-            SettingsLoad {
-                state: SettingsState {
-                    settings,
-                    valid: true,
-                    reason: None,
-                },
-                notice: None,
-            }
-        }
-        Classified::New(Err(reason))
-        | Classified::NeedsSchemaMigration(Err(reason))
-        | Classified::Legacy(Err(reason)) => SettingsLoad {
+        Classified::New(Ok(parsed)) | Classified::NeedsSchemaMigration(parsed) => SettingsLoad {
+            state: parsed.into_state(),
+            notice: None,
+        },
+        Classified::New(Err(reason)) | Classified::Legacy(Err(reason)) => SettingsLoad {
             state: SettingsState::closed(format!("{reason}; all groups are off")),
             notice: None,
         },
@@ -685,6 +873,7 @@ fn migrate_legacy_locked(path: &Path) -> SettingsLoad {
                 state: SettingsState {
                     settings: converted,
                     valid: true,
+                    damaged: false,
                     reason: None,
                 },
                 notice: Some(notice),
@@ -755,50 +944,54 @@ pub fn ensure_settings_at_startup(path: &Path) -> Result<Option<String>, String>
     }
 }
 
-/// Semantic validation beyond serde's structural checks. Any failure makes the
-/// entire file fail closed, matching the "one file, all groups off" rule.
-pub fn validate_settings(settings: &Settings) -> Result<(), String> {
-    if settings.schema_version == 0 {
-        return Err("settings file is invalid: schema_version must be at least 1".to_string());
-    }
-    if settings.limits.concurrency == 0 {
-        return Err("settings file is invalid: limits.concurrency must be at least 1".to_string());
-    }
-    if settings.commands.timeout_min == 0 {
-        return Err(
-            "settings file is invalid: commands.timeout_min must be at least 1".to_string(),
-        );
-    }
-    if settings.agents.timeout_min == 0 {
-        return Err("settings file is invalid: agents.timeout_min must be at least 1".to_string());
-    }
-
-    for (index, folder) in settings.files.deny.iter().enumerate() {
+fn validate_files(files: &FilesSettings) -> Result<(), String> {
+    for (index, folder) in files.deny.iter().enumerate() {
         validate_denied_folder_path(folder)
-            .map_err(|reason| format!("settings file is invalid: files.deny[{index}] {reason}"))?;
+            .map_err(|reason| format!("files.deny[{index}] {reason}"))?;
     }
-    let mut seen_folders = BTreeSet::new();
-    for folder in &settings.files.deny {
-        if !seen_folders.insert(folder.as_str()) {
-            return Err(format!(
-                "settings file is invalid: duplicate denied folder {folder:?}"
-            ));
-        }
-    }
-
-    let mut seen_commands = BTreeSet::new();
-    for command in &settings.commands.deny {
-        validate_denied_command_entry(command).map_err(|reason| {
-            format!("settings file is invalid: commands.deny entry {command:?} {reason}")
-        })?;
-        if !seen_commands.insert(command.as_str()) {
-            return Err(format!(
-                "settings file is invalid: duplicate denied command {command:?}"
-            ));
-        }
-    }
-
     Ok(())
+}
+
+fn validate_commands(commands: &CommandsSettings) -> Result<(), String> {
+    if commands.timeout_min == 0 {
+        return Err("commands.timeout_min must be at least 1".to_string());
+    }
+    for command in &commands.deny {
+        validate_denied_command_entry(command)
+            .map_err(|reason| format!("commands.deny entry {command:?} {reason}"))?;
+    }
+    Ok(())
+}
+
+fn validate_agents(agents: &AgentsSettings) -> Result<(), String> {
+    if agents.timeout_min == 0 {
+        return Err("agents.timeout_min must be at least 1".to_string());
+    }
+    Ok(())
+}
+
+/// Strict check used before writing: the app never saves a file it would have
+/// to complain about later.
+pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    let check = || -> Result<(), String> {
+        if settings.schema_version == 0 {
+            return Err("schema_version must be at least 1".to_string());
+        }
+        if settings.limits.concurrency == 0 {
+            return Err("limits.concurrency must be at least 1".to_string());
+        }
+        validate_commands(&settings.commands)?;
+        validate_agents(&settings.agents)?;
+        validate_files(&settings.files)?;
+        if remove_repeats(&mut settings.files.deny.clone()) {
+            return Err("a denied folder is listed twice".to_string());
+        }
+        if remove_repeats(&mut settings.commands.deny.clone()) {
+            return Err("a denied command is listed twice".to_string());
+        }
+        Ok(())
+    };
+    check().map_err(|reason| format!("settings file is invalid: {reason}"))
 }
 
 pub fn validate_denied_folder_path(path: &str) -> Result<(), String> {
