@@ -194,6 +194,7 @@ export interface LiveTransport {
   readonly baseUrl?: string;
   getBots(): Promise<{ bots: ApiBot[] }>;
   getBot(botId: string): Promise<{ bot: ApiBot }>;
+  deleteBot(botId: string): Promise<{ deleted: boolean }>;
   createBot(input: {
     name: string;
     themeColor?: string;
@@ -578,6 +579,10 @@ export class LiveClient implements LiveTransport {
 
   getBot(botId: string): Promise<{ bot: ApiBot }> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}`);
+  }
+
+  deleteBot(botId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}`, { method: "DELETE" });
   }
 
   createBot(input: {

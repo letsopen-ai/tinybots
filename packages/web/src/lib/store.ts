@@ -213,6 +213,8 @@ export interface AppActions {
     theme: ThemeId;
     connectionId: CloudConnectionId;
   }): void;
+  /** Deletes the bot for good. Returns an error message, or null when it is gone. */
+  deleteBot(botId: string): Promise<string | null>;
   renameBot(botId: string, name: string): boolean | Promise<boolean>;
   /** `soulVersion` is the version the text was written from; an older one is refused. */
   saveSoul(
@@ -1815,6 +1817,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     createBot() {
       // Creating live bots is available in the live app.
+    },
+
+    deleteBot() {
+      return Promise.resolve("Live bots are not connected in the demo.");
     },
 
     renameBot() {

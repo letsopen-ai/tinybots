@@ -220,6 +220,46 @@ function IdentityPage({ bot }: { bot: Bot }) {
       </div>
 
       <SoulHistory bot={bot} startOpen={startAtHistory} />
+
+      <DeleteBot key={bot.id} bot={bot} />
+    </div>
+  );
+}
+
+function DeleteBot({ bot }: { bot: Bot }) {
+  const store = useAppStore();
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function remove(): Promise<void> {
+    setBusy(true);
+    setError("");
+    // When this works, the bot is gone and this page closes by itself.
+    setError((await store.deleteBot(bot.id)) ?? "");
+    setBusy(false);
+  }
+
+  if (!confirming) {
+    return (
+      <Button className="pill wide danger" onPress={() => setConfirming(true)}>
+        Delete bot
+      </Button>
+    );
+  }
+  return (
+    <div className="notice" role="alert">
+      <b>Delete {bot.name}?</b> This stops its work and deletes its chats, memories and routines.
+      Shared memory stays. This cannot be undone.
+      {error ? <p className="botPageError">{error}</p> : null}
+      <div className="actions">
+        <Button className="pill danger" onPress={() => void remove()} isDisabled={busy}>
+          {busy ? "Deleting…" : `Delete ${bot.name}`}
+        </Button>
+        <Button className="pill" onPress={() => setConfirming(false)} isDisabled={busy}>
+          Cancel
+        </Button>
+      </div>
     </div>
   );
 }

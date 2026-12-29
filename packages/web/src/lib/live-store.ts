@@ -64,6 +64,7 @@ import {
   type TaskRun,
   type ThemeId,
 } from "./api";
+import { getTopSessionForBot } from "./selectors";
 import {
   APPROVAL_WINDOW_SESSION,
   API_THEME_COLORS,
@@ -2030,7 +2031,8 @@ export function createLiveStore(
     })();
   }
 
-  function removeBotFromEvent(botId: string): void {
+  function removeBot(botId: string): void {
+    const wasActive = state.activeBotId === botId;
     cursorByBot.delete(botId);
     earlyEventsByBot.delete(botId);
     setState((draft) => {
@@ -2042,9 +2044,26 @@ export function createLiveStore(
       delete draft.decks?.[botId];
       delete draft.inboxCounts?.[botId];
       if (draft.activeBotId === botId) {
-        draft.activeBotId = draft.bots[0]?.id ?? "";
+        // The app view needs a bot with a chat.
+        const next = draft.bots.find((bot) =>
+          draft.sessions.some((session) => session.botId === bot.id),
+        );
+        draft.activeBotId = next?.id ?? draft.bots[0]?.id ?? "";
       }
+      // Nothing on screen may still point at the deleted bot.
+      draft.modalStack = draft.modalStack.flatMap((screen): Screen[] => {
+        if (!("botId" in screen) || screen.botId !== botId) return [screen];
+        return screen.name === "bots" && draft.bots.length > 0
+          ? [{ name: "bots", view: "overview" }]
+          : [];
+      });
     });
+    if (!wasActive || !state.activeBotId) return;
+    const session = state.sessions.some((candidate) => candidate.botId === state.activeBotId)
+      ? getTopSessionForBot(state, state.activeBotId)
+      : undefined;
+    if (session && !session.loaded) void loadHistory(session.botId, session.id);
+    void loadMemories(state.activeBotId);
   }
 
   function applyMachinesSnapshot(machines: ApiMachine[]): void {
@@ -2183,7 +2202,7 @@ export function createLiveStore(
         upsertBotFromEvent(event.bot);
         return;
       case "bot.deleted":
-        removeBotFromEvent(event.botId);
+        removeBot(event.botId);
         return;
     }
   }
@@ -5155,6 +5174,20 @@ export function createLiveStore(
           updateToast(error instanceof Error ? error.message : "Could not create the bot.");
         }
       })();
+    },
+
+    async deleteBot(botId) {
+      try {
+        await transport.deleteBot(botId);
+      } catch (error) {
+        if (handleAuthError(error)) return "Signed out.";
+        // Already deleted, for example on another device.
+        if (!(error instanceof LiveApiError && error.code === "bot_not_found")) {
+          return "Could not delete this bot. Try again.";
+        }
+      }
+      removeBot(botId);
+      return null;
     },
 
     renameBot(botId, name) {

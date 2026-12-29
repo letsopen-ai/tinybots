@@ -1791,8 +1791,8 @@ describe("routines in workerd with the fake model and controlled time", () => {
       }),
     });
     expect(secondsRes.status).toBe(400);
-    const deleteBotRes = await api(`/api/bots/${s.botId}`, { method: "DELETE" });
-    expect(deleteBotRes.status).toBe(405);
+    const postBotRes = await api(`/api/bots/${s.botId}`, { method: "POST" });
+    expect(postBotRes.status).toBe(405);
 
     const deleteRes = await api(`/api/routines/${routine.id}`, { method: "DELETE" });
     expect(deleteRes.status).toBe(200);
