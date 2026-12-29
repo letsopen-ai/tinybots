@@ -44,6 +44,7 @@ use crate::picker::{FolderPicker, system_folder_picker};
 use crate::policy::LocalPolicy;
 use crate::proxy::{ProxyMode, is_loopback_host};
 use crate::agent_usage::AgentUsageLink;
+use crate::file_registry::FileRegistry;
 use crate::remote_update::UpdateLink;
 use crate::screen::{
     PermissionRequester, PermissionsSnapshot, ScreenExecutor, ScreenHost, ScreenHostConfig,
@@ -293,6 +294,7 @@ pub struct DesktopApp {
     notifier: Arc<dyn Notifier>,
     update_link: Arc<UpdateLink>,
     agent_usage_link: Arc<AgentUsageLink>,
+    file_registry: Arc<FileRegistry>,
     url_opener: Arc<dyn UrlOpener>,
     conversion_notice: StdMutex<Option<String>>,
     fda_step_dismissed: AtomicBool,
@@ -318,12 +320,14 @@ impl DesktopApp {
         }
         let engine = Arc::new(PermissionEngine::with_options(engine_options));
         let agent_usage_link = Arc::new(AgentUsageLink::new());
+        let file_registry = Arc::new(FileRegistry::in_dir(&config.paths.config_dir));
         let native = Arc::new(
             match &config.program_search_path {
                 Some(path) => LocalExecutor::from_engine_with_search_path(&engine, path.clone()),
                 None => LocalExecutor::from_engine(&engine),
             }
-            .with_agent_usage(Arc::clone(&agent_usage_link)),
+            .with_agent_usage(Arc::clone(&agent_usage_link))
+            .with_file_registry(Arc::clone(&file_registry)),
         );
         let screen_host = match &config.permission_requester {
             Some(requester) => ScreenHost::with_permission_requester(
@@ -368,6 +372,7 @@ impl DesktopApp {
             notifier: config.notifier,
             update_link: Arc::default(),
             agent_usage_link,
+            file_registry,
             url_opener: config.url_opener,
             conversion_notice: StdMutex::new(conversion_notice),
             fda_step_dismissed: AtomicBool::new(false),
@@ -603,6 +608,9 @@ impl DesktopApp {
         config.notices = Arc::clone(&self.notices);
         config.update = Some(Arc::clone(&self.update_link));
         config.agent_usage = Some(Arc::clone(&self.agent_usage_link));
+        config.file_registry = Some(Arc::clone(&self.file_registry));
+        config.settings_path = Some(self.paths.settings_path.clone());
+        config.home_dir = self.engine.home_dir().map(PathBuf::from);
         let handle = DesktopNodeHandle::start_with_identity(config, identity)
             .await
             .map_err(|err| format!("could not start the node: {err}"))?;

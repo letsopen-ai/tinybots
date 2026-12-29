@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tinybots_protocol::Platform;
 
 use crate::agent_usage::AgentUsageLink;
+use crate::file_registry::FileRegistry;
 use crate::audit::AuditLog;
 use crate::client::{NodeConfig, NodeHandle, NodeMetrics, spawn_node};
 use crate::clock::SystemClock;
@@ -66,6 +67,9 @@ pub struct ServiceConfig {
     pub paused: bool,
     pub update: Option<Arc<UpdateLink>>,
     pub agent_usage: Option<Arc<AgentUsageLink>>,
+    pub file_registry: Option<Arc<FileRegistry>>,
+    pub settings_path: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
 }
 
 impl ServiceConfig {
@@ -106,6 +110,9 @@ impl ServiceConfig {
             paused: false,
             update: None,
             agent_usage: None,
+            file_registry: None,
+            settings_path: None,
+            home_dir: None,
         }
     }
 }
@@ -178,6 +185,10 @@ impl DesktopNodeHandle {
         node_config.paused = config.paused;
         node_config.update = config.update.clone();
         node_config.agent_usage = config.agent_usage.clone();
+        node_config.hub_url = Some(credentials.hub_url.clone());
+        node_config.file_registry = config.file_registry.clone();
+        node_config.settings_path = config.settings_path.clone();
+        node_config.home_dir = config.home_dir.clone();
         let handle = spawn_node(
             node_config,
             identity,

@@ -2073,6 +2073,7 @@ async fn agent_usage_respects_hub_features_capability_and_reports_limit_signal()
                 remote_update: true,
                 agent_usage: hub_supports_agent_usage.then_some(true),
                 open_calls: None,
+                file_relay: None,
             },
         )
         .await;

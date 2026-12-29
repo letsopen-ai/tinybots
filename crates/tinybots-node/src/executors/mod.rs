@@ -27,6 +27,7 @@ use serde_json::json;
 use tinybots_protocol::{JsonRpcId, McpJsonRpcResponse};
 
 use crate::agent_usage::AgentUsageLink;
+use crate::file_registry::FileRegistry;
 
 use crate::executor::{
     ExecutionOutcome, ExecutionRequest, ExecutorFuture, NoToolsExecutor, ToolExecutor,
@@ -35,7 +36,7 @@ use crate::permissions::engine::{PermissionEngine, default_home_dir};
 use crate::permissions::settings::{Settings, load_settings};
 use crate::permissions::tools::{
     AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_OPENCODE, AGENT_PI, FS_LIST, FS_READ,
-    FS_WRITE, RUN_EXEC,
+    FS_WRITE, RUN_EXEC, SHARE_FILE,
 };
 
 use background::BackgroundCommands;
@@ -48,6 +49,7 @@ pub const NATIVE_TOOL_NAMES: &[&str] = &[
     FS_LIST,
     FS_READ,
     FS_WRITE,
+    SHARE_FILE,
     RUN_EXEC,
     AGENT_CODEX,
     AGENT_CLAUDE,
@@ -67,18 +69,32 @@ pub struct LocalExecutor {
     home_dir: Option<PathBuf>,
     resolver: ProgramResolver,
     agent_usage: Option<Arc<AgentUsageLink>>,
+    file_registry: Arc<FileRegistry>,
     background: Arc<BackgroundCommands>,
+}
+
+fn default_file_registry_for_settings(settings_path: &std::path::Path) -> Arc<FileRegistry> {
+    match settings_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(dir) => Arc::new(FileRegistry::in_dir(dir)),
+        None => Arc::new(FileRegistry::in_memory()),
+    }
 }
 
 impl LocalExecutor {
     pub fn new(settings_path: impl Into<PathBuf>) -> Self {
+        let settings_path = settings_path.into();
+        let file_registry = default_file_registry_for_settings(&settings_path);
         let resolver = ProgramResolver::login_default();
         resolver.start_warmup();
         Self {
-            settings_path: settings_path.into(),
+            settings_path,
             home_dir: default_home_dir(),
             resolver,
             agent_usage: None,
+            file_registry,
             background: Arc::default(),
         }
     }
@@ -88,24 +104,30 @@ impl LocalExecutor {
         settings_path: impl Into<PathBuf>,
         path: impl Into<OsString>,
     ) -> Self {
+        let settings_path = settings_path.into();
+        let file_registry = default_file_registry_for_settings(&settings_path);
         Self {
-            settings_path: settings_path.into(),
+            settings_path,
             home_dir: default_home_dir(),
             resolver: ProgramResolver::explicit(path.into()),
             agent_usage: None,
+            file_registry,
             background: Arc::default(),
         }
     }
 
     /// Uses the same settings file and home directory as a live engine.
     pub fn from_engine(engine: &PermissionEngine) -> Self {
+        let settings_path = engine.settings_path().to_path_buf();
+        let file_registry = default_file_registry_for_settings(&settings_path);
         let resolver = ProgramResolver::login_default();
         resolver.start_warmup();
         Self {
-            settings_path: engine.settings_path().to_path_buf(),
+            settings_path,
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver,
             agent_usage: None,
+            file_registry,
             background: Arc::default(),
         }
     }
@@ -115,11 +137,14 @@ impl LocalExecutor {
         engine: &PermissionEngine,
         path: impl Into<OsString>,
     ) -> Self {
+        let settings_path = engine.settings_path().to_path_buf();
+        let file_registry = default_file_registry_for_settings(&settings_path);
         Self {
-            settings_path: engine.settings_path().to_path_buf(),
+            settings_path,
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver: ProgramResolver::explicit(path.into()),
             agent_usage: None,
+            file_registry,
             background: Arc::default(),
         }
     }
@@ -127,6 +152,15 @@ impl LocalExecutor {
     pub fn with_agent_usage(mut self, link: Arc<AgentUsageLink>) -> Self {
         self.agent_usage = Some(link);
         self
+    }
+
+    pub fn with_file_registry(mut self, registry: Arc<FileRegistry>) -> Self {
+        self.file_registry = registry;
+        self
+    }
+
+    pub fn file_registry(&self) -> Arc<FileRegistry> {
+        Arc::clone(&self.file_registry)
     }
 
     /// Commands that run on after their call, oldest first.
@@ -176,6 +210,7 @@ impl ToolExecutor for LocalExecutor {
         let home_dir = self.home_dir.clone();
         let resolver = self.resolver.clone();
         let agent_usage = self.agent_usage.clone();
+        let file_registry = Arc::clone(&self.file_registry);
         let background = Arc::clone(&self.background);
         Box::pin(async move {
             let config_dir = settings_path
@@ -206,6 +241,26 @@ impl ToolExecutor for LocalExecutor {
                     {
                         Ok(outcome) => outcome,
                         Err(_) => tool_error(&request, "folder operation failed"),
+                    }
+                }
+                SHARE_FILE => {
+                    let blocking_request = request.clone();
+                    let blocking_settings = settings.clone();
+                    let blocking_home = home_dir.clone();
+                    let blocking_config = config_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        folders::share_file(
+                            &blocking_request,
+                            &blocking_settings,
+                            blocking_home.as_deref(),
+                            blocking_config.as_deref(),
+                            &file_registry,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(_) => tool_error(&request, "share_file operation failed"),
                     }
                 }
                 RUN_EXEC => {

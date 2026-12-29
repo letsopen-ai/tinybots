@@ -72,7 +72,9 @@ pub fn validate_authenticated_inbound(
         | Frame::Cancel { .. }
         | Frame::Revoked { .. }
         | Frame::HubFeatures { .. }
-        | Frame::Update { .. } => Ok(()),
+        | Frame::Update { .. }
+        | Frame::FileFetch { .. }
+        | Frame::FileCancel { .. } => Ok(()),
         other => Err(GateRejection::UnexpectedFrame {
             frame_type: other.frame_type(),
         }),

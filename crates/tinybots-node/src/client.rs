@@ -26,6 +26,8 @@ use crate::dedup::{
     ResultCache, call_fingerprint,
 };
 use crate::executor::{CancelToken, ExecutionOutcome, ExecutionRequest, ToolExecutor};
+use crate::file_registry::FileRegistry;
+use crate::file_relay::{FileFetchRequest, FileRelayConfig, FileRelayTransfers, HubOrigin};
 use crate::gate::{MAX_RESULT_FRAME_BYTES, encode_result_with_cap, validate_authenticated_inbound};
 use crate::identity::{KeyStore, NodeIdentity};
 use crate::notify::ActivityNotifier;
@@ -80,6 +82,15 @@ pub struct NodeConfig {
     pub update: Option<Arc<UpdateLink>>,
     /// Privacy-safe local agent availability/limit signals from tinybots' own runs.
     pub agent_usage: Option<Arc<AgentUsageLink>>,
+    /// Paired Hub HTTP(S) origin used to validate `file_fetch.upload_url`.
+    /// When `None`, derived from `ws_url`.
+    pub hub_url: Option<String>,
+    /// Shared local `file_id` registry for outbound file relay.
+    pub file_registry: Option<Arc<FileRegistry>>,
+    /// Live `settings.toml` path re-read on every `file_fetch`.
+    pub settings_path: Option<PathBuf>,
+    /// Home directory for expanding `~/` during `file_fetch` re-authorization.
+    pub home_dir: Option<PathBuf>,
 }
 
 impl NodeConfig {
@@ -113,6 +124,10 @@ impl NodeConfig {
             paused: false,
             update: None,
             agent_usage: None,
+            hub_url: None,
+            file_registry: None,
+            settings_path: None,
+            home_dir: None,
         }
     }
 }
@@ -380,6 +395,7 @@ struct NodeContext {
     key_store: Arc<dyn KeyStore>,
     notices: Arc<ActivityNotifier>,
     metrics: Arc<NodeMetrics>,
+    file_relay: Option<Arc<FileRelayTransfers>>,
 }
 
 enum SessionExit {
@@ -400,6 +416,25 @@ async fn run_node_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<ControlCmd>,
     metrics: Arc<NodeMetrics>,
 ) {
+    let file_relay = config.file_registry.as_ref().and_then(|registry| {
+        let origin_src = config.hub_url.as_deref().unwrap_or(&config.ws_url);
+        let allowed_origin = match HubOrigin::from_hub_or_ws_url(origin_src) {
+            Ok(origin) => origin,
+            Err(err) => {
+                eprintln!("file relay disabled: {err}");
+                return None;
+            }
+        };
+        let relay_cfg = FileRelayConfig::new(
+            Arc::clone(registry),
+            config.settings_path.clone(),
+            config.home_dir.clone(),
+            Arc::clone(&audit),
+            config.machine_id.clone(),
+            allowed_origin,
+        );
+        Some(Arc::new(FileRelayTransfers::new(relay_cfg)))
+    });
     let ctx = NodeContext {
         config: Arc::new(config),
         identity: Arc::new(identity),
@@ -409,6 +444,7 @@ async fn run_node_loop(
         key_store,
         notices,
         metrics: Arc::clone(&metrics),
+        file_relay,
     };
     let mut cache = ResultCache::new(
         ctx.config.call_id_ttl,
@@ -446,6 +482,9 @@ async fn run_node_loop(
                 }
             }
         }
+    }
+    if let Some(relay) = &ctx.file_relay {
+        relay.cancel_all();
     }
     abort_in_flight(
         &ctx,
@@ -1088,6 +1127,7 @@ async fn run_single_session(
     // understands them: an older Hub closes the connection on unknown frames.
     let mut hub_takes_updates = false;
     let mut hub_takes_agent_usage = false;
+    let mut hub_takes_file_relay = false;
     let mut report_rx = ctx.config.update.as_ref().map(|link| link.subscribe());
     let mut sent_report = Report::default();
     let mut agent_usage_rx = ctx.config.agent_usage.as_ref().map(|link| link.subscribe());
@@ -1154,6 +1194,7 @@ async fn run_single_session(
                                 remote_update,
                                 agent_usage,
                                 open_calls,
+                                file_relay,
                             } => {
                                 hub_waits_for_calls = open_calls.is_some();
                                 reconcile_calls(ctx, cache, &out_tx, calls, open_calls.as_deref());
@@ -1164,6 +1205,41 @@ async fn run_single_session(
                                 hub_takes_agent_usage = agent_usage.unwrap_or(false);
                                 if hub_takes_agent_usage {
                                     send_agent_usage_if_due(ctx, &out_tx, &mut agent_usage_session);
+                                }
+                                hub_takes_file_relay = file_relay.unwrap_or(false);
+                            }
+                            Frame::FileFetch {
+                                req_id,
+                                file_id,
+                                upload_url,
+                                token,
+                                range,
+                            } => {
+                                if hub_takes_file_relay {
+                                    if let Some(relay) = &ctx.file_relay {
+                                        relay.spawn_fetch(
+                                            FileFetchRequest {
+                                                req_id,
+                                                file_id,
+                                                upload_url,
+                                                token,
+                                                range,
+                                            },
+                                            out_tx.clone(),
+                                        );
+                                    } else {
+                                        let _ = out_tx.send(Frame::FileError {
+                                            req_id,
+                                            code: tinybots_protocol::FileErrorCode::NotFound,
+                                            message: "file relay is not configured on this node"
+                                                .to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                            Frame::FileCancel { req_id } => {
+                                if let Some(relay) = &ctx.file_relay {
+                                    relay.cancel(&req_id);
                                 }
                             }
                             Frame::Update { id, version, .. } => {
@@ -1298,6 +1374,9 @@ async fn run_single_session(
         }
     };
 
+    if let Some(relay) = &ctx.file_relay {
+        relay.cancel_all();
+    }
     let error = format!("Call aborted: {lost_connection}");
     let dropped = matches!(exit, SessionExit::Disconnected { .. });
     let aborted = if dropped && (hub_waits_for_calls || calls.offline_since.is_some()) {

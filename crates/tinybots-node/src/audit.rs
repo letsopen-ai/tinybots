@@ -301,6 +301,11 @@ fn field_summary(tool: &str, key: &str) -> Option<FieldSummary> {
             "path" => Some(FieldSummary::Value),
             _ => None,
         },
+        "share_file" => match key {
+            "path" => Some(FieldSummary::Value),
+            "title" => Some(FieldSummary::Chars),
+            _ => None,
+        },
         "fs_write" => match key {
             "path" => Some(FieldSummary::Value),
             "content" => Some(FieldSummary::Bytes),

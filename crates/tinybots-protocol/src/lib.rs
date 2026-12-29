@@ -11,14 +11,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// The allowed thin-envelope frame types (design v7 §6.4, remote updates,
-/// and local agent availability/limit reporting).
+/// local agent availability/limit reporting, keep-calls, and file relay).
 ///
 /// Explicitly excludes settings mutation, local rule edits, resume-from-pause,
 /// telemetry toggles, and package installation frames. `update` only says
 /// "update now"; it carries no address, key or package. `agent_usage` is
 /// narrower than telemetry: operational agent availability state for the
-/// owner's own Hub, derived locally and visible in the app.
-pub const FRAME_TYPES: [&str; 16] = [
+/// owner's own Hub, derived locally and visible in the app. `file_fetch`,
+/// `file_cancel` and `file_error` are control frames only — file bytes never
+/// traverse the WebSocket.
+pub const FRAME_TYPES: [&str; 19] = [
     "hello",
     "challenge",
     "auth",
@@ -35,6 +37,9 @@ pub const FRAME_TYPES: [&str; 16] = [
     "update_status",
     "agent_usage",
     "lost_calls",
+    "file_fetch",
+    "file_cancel",
+    "file_error",
 ];
 
 #[derive(Debug)]
@@ -268,9 +273,34 @@ pub struct AgentUsageEntry {
     pub measured_at: u64,
 }
 
+/// Optional inclusive/open-ended byte range for `file_fetch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRange {
+    pub start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<u64>,
+}
+
+/// Machine-readable error codes returned by `file_error` before opening an upload POST.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileErrorCode {
+    NotFound,
+    Forbidden,
+    Revoked,
+    RangeNotSatisfiable,
+    IoError,
+    InvalidUrl,
+}
+
 /// Request header on the node's WebSocket upgrade listing the extras it accepts.
 pub const NODE_CAPS_HEADER: &str = "x-tinybots-node-caps";
-pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls";
+pub const NODE_CAP_BOT_AVATAR: &str = "bot-avatar";
+pub const NODE_CAP_AGENT_USAGE: &str = "agent-usage";
+pub const NODE_CAP_KEEP_CALLS: &str = "keep-calls";
+pub const NODE_CAP_FILE_RELAY: &str = "file-relay";
+pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls,file-relay";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
@@ -341,11 +371,33 @@ pub enum Frame {
         /// `keep-calls`; its presence means the Hub waits out a short disconnect.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open_calls: Option<Vec<String>>,
+        /// Only sent to nodes that advertise `file-relay`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_relay: Option<bool>,
     },
     /// The `open_calls` this computer is not running and has no result for.
     LostCalls {
         m: String,
         ids: Vec<String>,
+    },
+    /// Hub → Node control frame asking the node to stream a shared file over outbound HTTPS POST.
+    FileFetch {
+        req_id: String,
+        file_id: String,
+        upload_url: String,
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<FileRange>,
+    },
+    /// Hub → Node control frame cancelling an active `file_fetch` stream.
+    FileCancel {
+        req_id: String,
+    },
+    /// Node → Hub control frame signalling immediate failure before opening an upload POST.
+    FileError {
+        req_id: String,
+        code: FileErrorCode,
+        message: String,
     },
     Update {
         m: String,
@@ -545,6 +597,29 @@ impl Frame {
                     }
                 }
             }
+            Self::FileFetch {
+                req_id,
+                file_id,
+                upload_url,
+                token,
+                range,
+            } => {
+                require_non_empty("req_id", req_id)?;
+                require_non_empty("file_id", file_id)?;
+                require_non_empty("upload_url", upload_url)?;
+                require_non_empty("token", token)?;
+                if let Some(range) = range
+                    && let Some(end) = range.end
+                    && end < range.start
+                {
+                    return Err(ProtocolError::Validation(
+                        "field 'range.end' must be >= 'range.start'".to_string(),
+                    ));
+                }
+            }
+            Self::FileCancel { req_id } | Self::FileError { req_id, .. } => {
+                require_non_empty("req_id", req_id)?;
+            }
         }
         Ok(())
     }
@@ -567,6 +642,9 @@ impl Frame {
             Self::UpdateStatus { .. } => "update_status",
             Self::AgentUsage { .. } => "agent_usage",
             Self::LostCalls { .. } => "lost_calls",
+            Self::FileFetch { .. } => "file_fetch",
+            Self::FileCancel { .. } => "file_cancel",
+            Self::FileError { .. } => "file_error",
         }
     }
 
@@ -587,7 +665,10 @@ impl Frame {
             | Self::Auth { .. }
             | Self::Ping { .. }
             | Self::Pong { .. }
-            | Self::HubFeatures { .. } => None,
+            | Self::HubFeatures { .. }
+            | Self::FileFetch { .. }
+            | Self::FileCancel { .. }
+            | Self::FileError { .. } => None,
         }
     }
 
@@ -611,6 +692,7 @@ impl Frame {
                 | Self::UpdateStatus { .. }
                 | Self::AgentUsage { .. }
                 | Self::LostCalls { .. }
+                | Self::FileError { .. }
         )
     }
 
@@ -625,6 +707,8 @@ impl Frame {
                 | Self::Revoked { .. }
                 | Self::HubFeatures { .. }
                 | Self::Update { .. }
+                | Self::FileFetch { .. }
+                | Self::FileCancel { .. }
         )
     }
 }
