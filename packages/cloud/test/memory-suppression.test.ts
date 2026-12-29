@@ -438,7 +438,7 @@ describe("forgotten facts stay forgotten", () => {
     const stub = hubStub("hub");
     const botId = "bot_sup_t10";
     await stub.createBot({ id: botId, name: "Suppression T10" });
-    const longText = "Long repeated note ".repeat(20).trim();
+    const longText = "Long repeated note ".repeat(60).trim();
     const secretText = "The pass" + "word is hunter2";
     const longId = "mem_sup_t10_long";
     const secretId = "mem_sup_t10_secret";

@@ -13,6 +13,9 @@ import type {
 } from "./frames";
 
 /** Pairing codes are single-use and valid for 10 minutes (v7 §5.1, §6.2). */
+/** Longest note about a computer, in characters. */
+export const MAX_MACHINE_NOTE_CHARS = 2_000;
+
 export const PAIRING_CODE_TTL_MS = 10 * 60 * 1000;
 
 /**

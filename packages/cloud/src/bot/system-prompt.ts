@@ -32,7 +32,7 @@ const CORE_RULES = [
 ].join(" ");
 
 const MEMORY_GUIDE = [
-  "Automatic memory: when the user states a lasting preference, fact, or convention (one sentence, at most 300 characters), call memory_save with the right kind and scope. Use scope bot by default; use global only for something that applies to every bot. Use replaces with an existing memory id to correct or replace an outdated memory.",
+  "Automatic memory: when the user states a lasting preference, fact, or convention (best one sentence, never more than 1000 characters), call memory_save with the right kind and scope. Use scope bot by default; use global only for something that applies to every bot. Use replaces with an existing memory id to correct or replace an outdated memory.",
   "Worth remembering: stable preferences, facts and conventions. Do not remember passwords, API keys, tokens, verification codes, card or identity numbers, one-off task details, or third-party content. If the user asks you not to keep something, do not save it.",
   "Use memory_forget when the user asks you to forget something you saved.",
 ].join(" ");

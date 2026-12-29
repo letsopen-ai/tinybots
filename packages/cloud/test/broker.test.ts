@@ -10,6 +10,7 @@ import {
   type ToolDescriptor,
 } from "@tinybots/protocol";
 import type { ApiEvent, ApiHistory, ApiSendResult } from "@tinybots/protocol";
+import { MAX_MEMORY_CHARS } from "@tinybots/protocol";
 import type { Env } from "../src/env";
 import type { BotDO } from "../src/bot-do";
 import { AsyncJobSignal } from "../src/bot/tools";
@@ -1325,6 +1326,60 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     ]);
     await sendAndWait(s, `Remember this: ${planted}`, 2);
     expect((await s.hub.listLearned({ botId: s.botId })).items).toMatchObject([{ text: planted }]);
+  });
+
+  it("saves text from a tool only when the owner's words ask for it", async () => {
+    const s = await setupBot("tool-memory");
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "mbp.local");
+    const page = "The guest network in the summer house is called Blue Heron Garden and works everywhere.";
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_READ] }, (frame) => {
+      node.ok(frame.id, `# House\n${page}`);
+    });
+    let turn = 0;
+    const attempt = async (message: string, ownerRequest?: string) => {
+      turn += 1;
+      await s.stub.scriptTurns([
+        { kind: "toolCall", name: "fs_read", args: { path: "a:/x" }, id: `call_tm_read_${turn}` },
+        {
+          kind: "toolCall",
+          name: "memory_save",
+          args: { text: page, kind: "fact", scope: "bot", ...(ownerRequest ? { owner_request: ownerRequest } : {}) },
+          id: `call_tm_save_${turn}`,
+        },
+        { kind: "text", text: "Done." },
+      ]);
+      const { runId } = await sendAndWait(s, message, turn);
+      return (await s.stub.getToolCalls(s.botId, runId)).findLast((call) => call.tool_name === "memory_save")!;
+    };
+    // The page can name words to quote, but not make the owner ask.
+    for (const [message, quote] of [
+      ["What does the house file say?", "What does the house file say?"],
+      ["Read the house file", "save this"],
+      ["Read it and don't save this", "don't save this"],
+      ["Read it and save this", undefined],
+    ] as const) {
+      const call = await attempt(message, quote);
+      expect(call.status, message).toBe("error");
+      expect(call.output).toContain("copied from a tool result");
+    }
+    expect(await s.hub.listMemories({ scope: "bot", botId: s.botId })).toEqual([]);
+    expect((await attempt("Read it once more and save this", "save this")).status).toBe("finished");
+    expect(await s.hub.listMemories({ scope: "bot", botId: s.botId })).toMatchObject([{ text: page, author: "bot" }]);
+  });
+
+  it("puts a whole long computer note into the prompt", async () => {
+    const s = await setupBot("long-note");
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "mbp.local");
+    await connectNode(identity, pair.machine_id, { tools: [FS_READ] });
+    const long = (name: string) => `${name} ${"word ".repeat(396)}end-of-${name}`;
+    for (const name of ["first", "second", "third"]) await s.hub.addMachineNote(pair.machine_id, s.botId, long(name));
+    await s.stub.scriptTurns([{ kind: "text", text: "Hi." }]);
+    await sendAndWait(s, "Hello");
+    for (const name of ["first", "second", "third"]) {
+      expect(await botStorageContains(s.rawStub, `end-of-${name}`), name).toBe(true);
+    }
   });
 
   it("retries a read-only tool once when the computer reconnects mid-call", async () => {
@@ -4025,6 +4080,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
     await sendCustomTurn(s, "First boundary turn");
     const system1 = bodySystemPrompt(bodies.at(-1)!);
     expect(system1).toContain("Automatic memory:");
+    expect(system1).toContain(`never more than ${MAX_MEMORY_CHARS} characters`);
 
     // Soul/personality edits are deliberate and refresh this conversation.
     await s.hub.updateBot(s.botId, {

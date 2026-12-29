@@ -6,8 +6,10 @@ import type {
   ApiLearnedItem,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiDreamStatus,
   ApiMemoryBatch,
   ApiMemoryBatchReceipt,
+  ApiMemoryUse,
   ApiMemoryBatchUndo,
   ApiOutputItem,
   ApiOutputsResponse,
@@ -78,7 +80,11 @@ import type {
   ApiUsageTotals,
   SecretConsumerKind,
 } from "@tinybots/protocol";
-import { mismatchedKeyProvider } from "@tinybots/protocol";
+import {
+  MEMORY_RANDOM_TEXT_MESSAGE,
+  filterMemoryText,
+  mismatchedKeyProvider,
+} from "@tinybots/protocol";
 import type {
   AuthenticationResponseJSON,
   PublicKeyCredentialCreationOptionsJSON,
@@ -374,8 +380,11 @@ export class FakeLiveServer implements LiveTransport {
     connected: boolean;
   }>();
   memoryBatches = new Map<string, ApiMemoryBatch>();
+  dreamStatus: ApiDreamStatus = { failure: null, refused: null };
   /** Batch lines by chat. */
   batchReceipts = new Map<string, ApiMemoryBatchReceipt[]>();
+  /** Runs by chat that could not see all memories. */
+  memoryUses = new Map<string, ApiMemoryUse[]>();
   /** Soul history by bot, newest first. */
   soulVersions = new Map<string, ApiSoulVersion[]>();
   streamConnections = 0;
@@ -800,6 +809,7 @@ export class FakeLiveServer implements LiveTransport {
       lastSeq: (this.events.get(botId) ?? []).at(-1)?.seq ?? 0,
       memoryReceipts: receipts,
       memoryBatches: this.batchReceipts.get(sessionId) ?? [],
+      memoryUses: this.memoryUses.get(sessionId) ?? [],
       soulReceipts: (this.events.get(botId) ?? []).flatMap((event, _index, all) =>
         event.type === "soul.changed" && event.action === "learned" && event.sessionId === sessionId
           ? [
@@ -1917,10 +1927,11 @@ export class FakeLiveServer implements LiveTransport {
 
   async createMemory(
     botId: string,
-    input: { text: string; kind: string; scope: string },
+    input: { text: string; kind: string; scope: string; saveAnyway?: boolean },
   ): Promise<{ memory: ApiMemory }> {
     this.record("createMemory", botId, input);
     this.requireAuth();
+    this.checkMemoryText(input.text, input.saveAnyway);
     const now = Date.now();
     const memory: ApiMemory = {
       id: this.id("mem"),
@@ -1936,9 +1947,23 @@ export class FakeLiveServer implements LiveTransport {
     return { memory };
   }
 
-  async updateMemory(memoryId: string, text: string): Promise<{ memory: ApiMemory }> {
+  /** The same rules as the Hub: random text needs a second click, a key never passes. */
+  private checkMemoryText(text: string, saveAnyway = false): void {
+    const filtered = filterMemoryText(text);
+    if (filtered.allowed || (filtered.onlyRandom && saveAnyway)) return;
+    throw filtered.onlyRandom
+      ? new LiveApiError(400, "memory_random", MEMORY_RANDOM_TEXT_MESSAGE)
+      : new LiveApiError(400, "memory_secret", `memory text was rejected: ${filtered.reason}`);
+  }
+
+  async updateMemory(
+    memoryId: string,
+    text: string,
+    saveAnyway?: boolean,
+  ): Promise<{ memory: ApiMemory }> {
     this.record("updateMemory", memoryId, text);
     this.requireAuth();
+    this.checkMemoryText(text, saveAnyway);
     const memory = this.memories.find((item) => item.id === memoryId);
     if (!memory) throw new LiveApiError(404, "memory_not_found", "memory not found");
     memory.text = text;
@@ -2609,6 +2634,12 @@ export class FakeLiveServer implements LiveTransport {
       soul: bot.soul,
       soulVersion: bot.soulVersion,
     };
+  }
+
+  async getDreamStatus(botId: string): Promise<ApiDreamStatus> {
+    this.record("getDreamStatus", botId);
+    this.requireAuth();
+    return this.dreamStatus;
   }
 
   async getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }> {

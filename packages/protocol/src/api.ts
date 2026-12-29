@@ -10,7 +10,7 @@ import type { ReplyBlock } from "./reply";
 import type { FormValues } from "./ui/form";
 import type { ApiApproval } from "./connectors";
 import type { ApiSecretRequest, ApiSecretResolution } from "./secrets";
-import type { ApiMemoryBatchReceipt, ApiMemoryReceipt } from "./memory";
+import type { ApiMemoryBatchReceipt, ApiMemoryReceipt, ApiMemoryUse } from "./memory";
 import type { ApiModelConnectionsCapabilities } from "./model-catalog";
 import type { ApiRoutine, ApiRoutineAction } from "./routines";
 import type { ApiMachine, ApiScreenLeaseHolder } from "./machines";
@@ -275,6 +275,8 @@ export interface ApiHistory {
   soulReceipts?: ApiSoulReceipt[];
   /** Batches of memory changes that came from this chat, oldest first. */
   memoryBatches?: ApiMemoryBatchReceipt[];
+  /** Runs in this chat that could not see all memories, oldest first. */
+  memoryUses?: ApiMemoryUse[];
   /** Trusted connector approvals for this session, surviving reloads. */
   approvals?: ApiApproval[];
   /** Trusted secret requests for this session, surviving reloads. */
@@ -466,6 +468,7 @@ export const API_EVENT_TYPES = [
   "run.spec",
   "run.tool",
   "run.image",
+  "run.memory",
   "run.paused",
   "run.resumed",
   "run.retrying",
@@ -558,6 +561,12 @@ export type ApiEvent =
       runId: string;
       image: ApiImage;
     })
+  | (ApiEventBase &
+      ApiMemoryUse & {
+        /** This run could see only some of the memories. */
+        type: "run.memory";
+        sessionId: string;
+      })
   | (ApiEventBase & {
       type: "run.paused";
       sessionId: string;

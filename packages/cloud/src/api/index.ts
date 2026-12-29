@@ -2,10 +2,12 @@ import {
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   API_RECOMMENDED_MODELS,
+  MEMORY_RANDOM_TEXT_MESSAGE,
   WORK_LOCAL_AGENTS,
   type ApiBlocked,
   type ApiBotAvatar,
   type ApiConnectionKind,
+  type ApiDreamStatus,
   type ApiImage,
   type ApiErrorBody,
   type ApiHistory,
@@ -117,6 +119,7 @@ interface ShownImageBytes {
 }
 
 interface BotRpc {
+  dreamStatus(botId: string): Promise<ApiDreamStatus>;
   ownerQuotes(botId: string, cited: readonly ApiMemoryEvidence[]): Promise<(string | null)[]>;
   recordMemoryUndo(botId: string, batch: MemoryBatchRecord): Promise<void>;
   getActiveRun(botId: string): Promise<ApiRun | null>;
@@ -478,6 +481,9 @@ export function hubErrorFrom(error: unknown): HubErrorLike | null {
   }
   if (/memory .* does not exist/i.test(message)) {
     return { code: "memory_not_found", message, status: 404 };
+  }
+  if (message === MEMORY_RANDOM_TEXT_MESSAGE) {
+    return { code: "memory_random", message, status: 400 };
   }
   if (/memory text was rejected/i.test(message)) {
     return { code: "memory_secret", message, status: 400 };
@@ -1271,11 +1277,22 @@ export async function handleApi(
           kind: kind as ApiMemoryKind,
           text,
           author: "owner",
+          allowRandom: body.saveAnyway === true,
         });
         await emitMemoryChanged(env, [botId], memoryRouteInput({ action: "saved", memory: created }));
         return json({ memory: toApiMemory(created) }, 201);
       }
       return json(errorBody("method_not_allowed", "method not allowed"), 405);
+    }
+
+    // /api/bots/:botId/dream: how the last background memory update went
+    if (parts[1] === "bots" && parts[3] === "dream" && parts.length === 4) {
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      if (method !== "GET") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      return json((await botStub(env, botId).dreamStatus(botId)) satisfies ApiDreamStatus);
     }
 
     // /api/bots/:botId/memory-batches[/:batchId[/undo]]
@@ -1595,7 +1612,10 @@ export async function handleApi(
         if (typeof body.text !== "string") {
           return json(errorBody("memory_invalid_text", "text is required"), 400);
         }
-        const updated = await hub.updateMemory(memoryId, { text: body.text });
+        const updated = await hub.updateMemory(memoryId, {
+          text: body.text,
+          allowRandom: body.saveAnyway === true,
+        });
         return json({ memory: toApiMemory(updated) });
       }
       if (method === "DELETE") {

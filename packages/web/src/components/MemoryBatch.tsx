@@ -58,6 +58,11 @@ function Change({ change, undone }: { change: ApiMemoryBatchChange; undone: bool
 }
 
 /** What one batch changed, old text and new, with the owner's words behind it. */
+/** Undo also stops the bot from saving the same facts by itself. */
+export function undoNote(name: string): string {
+  return `After Undo, ${name} will not save these again unless you ask.`;
+}
+
 export function MemoryChanges({ botId, batchId }: { botId: string; batchId: string }) {
   const store = useAppStore();
   const [batch, setBatch] = useState<ApiMemoryBatch | string | null>(null);
@@ -148,6 +153,7 @@ export function MemoryNotice({ bot, receipt }: { bot: Bot; receipt: ApiMemoryBat
           {open ? "Hide" : "View"}
         </button>
       </div>
+      {canUndo ? <small className="memoryUndoNote">{undoNote(bot.name)}</small> : null}
       {open ? <MemoryChanges botId={bot.id} batchId={receipt.batchId} /> : null}
     </div>
   );

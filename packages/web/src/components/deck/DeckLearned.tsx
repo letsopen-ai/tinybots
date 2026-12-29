@@ -5,7 +5,7 @@ import type { Bot } from "@/lib/api";
 import { selectDeckRead, selectLearned, serverNow } from "@/lib/deck";
 import { agoLabel } from "@/lib/when";
 import { Icon } from "../Icon";
-import { keptText, MemoryChanges } from "../MemoryBatch";
+import { keptText, MemoryChanges, undoNote } from "../MemoryBatch";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
 
 const ROWS = 3;
@@ -218,7 +218,12 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
             return (
               <Fragment key={item.id}>
                 {row}
-                {isOpen ? <MemoryChanges botId={bot.id} batchId={item.id} /> : null}
+                {isOpen ? (
+                  <>
+                    <MemoryChanges botId={bot.id} batchId={item.id} />
+                    <small className="memoryUndoNote">{undoNote(bot.name)}</small>
+                  </>
+                ) : null}
               </Fragment>
             );
           })}

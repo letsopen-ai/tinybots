@@ -1047,7 +1047,7 @@ describe("HubStore: memories", () => {
           scope: "bot",
           botId: "bot_m",
           kind: "fact",
-          text: "x".repeat(301),
+          text: "x".repeat(1_001),
         }),
       /memory text/,
     );

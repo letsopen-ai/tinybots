@@ -10,6 +10,7 @@ import type {
   ApiSecretList,
   ApiSecretRequest,
   ApiMemoryBatchReceipt,
+  ApiMemoryUse,
   ApiSoulReceipt,
   ApiBlocked,
   ApiConnection,
@@ -206,6 +207,8 @@ export interface Session {
   soulReceipts?: ApiSoulReceipt[];
   /** Memory changes the bot made from this chat while the owner was away. */
   memoryBatches?: ApiMemoryBatchReceipt[];
+  /** Runs that could not see all memories. */
+  memoryUses?: ApiMemoryUse[];
   taskReceipts: TaskReceipt[];
   approvals?: ApiApproval[];
   /** Trusted secret requests from the Hub. Cards are drawn only from these. */

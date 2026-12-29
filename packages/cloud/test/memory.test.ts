@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { env, runInDurableObject } from "cloudflare:test";
+import { MAX_MEMORIES_PER_SCOPE } from "@tinybots/protocol";
 import {
   ORDINARY_MEMORY_SENTENCES,
   filterMemoryText,
@@ -121,7 +122,7 @@ describe("memory storage, Chinese search and limits", () => {
     });
   });
 
-  it("deduplicates canonically and enforces 200 items per scope", async () => {
+  it("deduplicates canonically and enforces the limit per scope", async () => {
     const stub = hubStub("store-memory-limits");
     await stub.createBot({ id: "bot_limit", name: "Limit" });
     const first = await stub.createMemory({
@@ -147,7 +148,7 @@ describe("memory storage, Chinese search and limits", () => {
       const store = new HubStore(state.storage.sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
-      for (let i = 1; i < 200; i += 1) {
+      for (let i = 1; i < MAX_MEMORIES_PER_SCOPE; i += 1) {
         store.createMemory({
           scope: "bot",
           botId: "bot_limit",
@@ -160,9 +161,9 @@ describe("memory storage, Chinese search and limits", () => {
           scope: "bot",
           botId: "bot_limit",
           kind: "fact",
-          text: "Fact 201",
+          text: "One fact too many",
         }),
-      ).toThrow(/already has 200 memories/);
+      ).toThrow(/already has 1000 memories/);
     });
   });
 

@@ -23,6 +23,7 @@ import {
   putSoul,
   putSoulReceipt,
   putMemoryBatch,
+  putMemoryUse,
   resumeClock,
   serverNow,
   setDeckRead,
@@ -399,6 +400,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     memoryReceipts: existing?.memoryReceipts ?? [],
     ...(existing?.soulReceipts ? { soulReceipts: existing.soulReceipts } : {}),
     ...(existing?.memoryBatches ? { memoryBatches: existing.memoryBatches } : {}),
+    ...(existing?.memoryUses ? { memoryUses: existing.memoryUses } : {}),
     taskReceipts: existing?.taskReceipts ?? [],
     approvals: existing?.approvals ?? [],
     ...(existing?.streamText !== undefined ? { streamText: existing.streamText } : {}),
@@ -1371,6 +1373,7 @@ export function createLiveStore(
     // Merged: a change made after this history was read must not disappear.
     for (const receipt of history.soulReceipts ?? []) putSoulReceipt(session, receipt);
     for (const receipt of history.memoryBatches ?? []) putMemoryBatch(session, receipt);
+    for (const use of history.memoryUses ?? []) putMemoryUse(session, use);
     session.approvals = (history.approvals ?? []).slice();
     session.secretRequests = (history.secretRequests ?? []).slice();
     if (!newerLiveEvent) {
@@ -1734,6 +1737,10 @@ export function createLiveStore(
             text: event.replace ? event.text : `${session.streamSpec?.text ?? ""}${event.text}`,
             done: event.done === true,
           };
+          break;
+        }
+        case "run.memory": {
+          putMemoryUse(ensureSession(draft, botId, event.sessionId), event);
           break;
         }
         case "run.image": {
@@ -4467,15 +4474,11 @@ export function createLiveStore(
         });
     },
 
-    editMemory(memoryId, rawText) {
+    editMemory(memoryId, rawText, saveAnyway) {
       const text = rawText.trim();
       if (!text) return Promise.resolve(false);
-      setState((draft) => {
-        const memory = draft.memories.find((candidate) => candidate.id === memoryId);
-        if (memory) memory.text = text;
-      });
       return transport
-        .updateMemory(memoryId, text)
+        .updateMemory(memoryId, text, saveAnyway)
         .then((result) => {
           const updated = result.memory ?? (result.id ? (result as ApiMemory) : null);
           if (updated) {
@@ -4488,8 +4491,8 @@ export function createLiveStore(
           return true;
         })
         .catch((error) => {
-          if (!handleAuthError(error)) updateToast("Could not save that memory.");
-          return false;
+          if (handleAuthError(error)) return false;
+          return error instanceof Error ? error.message : false;
         });
     },
 
@@ -4670,6 +4673,11 @@ export function createLiveStore(
 
     undoSoulChange(botId, changeId) {
       return deck.undoSoulChange(botId, changeId);
+    },
+
+    loadDreamStatus(botId) {
+      // An older Worker does not have it, and nothing depends on it.
+      return transport.getDreamStatus(botId).catch(() => null);
     },
 
     loadMemoryBatch(botId, batchId) {
@@ -5540,7 +5548,12 @@ export function createLiveStore(
       const botId = input.botId ?? state.activeBotId;
       if (!botId) return Promise.resolve("Choose a bot first.");
       return transport
-        .createMemory(botId, { text, kind: input.kind, scope: input.scope })
+        .createMemory(botId, {
+          text,
+          kind: input.kind,
+          scope: input.scope,
+          ...(input.saveAnyway ? { saveAnyway: true } : {}),
+        })
         .then((result) => {
           const memory = result.memory ?? (result.id ? (result as ApiMemory) : null);
           if (memory) {

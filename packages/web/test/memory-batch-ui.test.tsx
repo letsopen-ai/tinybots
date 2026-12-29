@@ -15,6 +15,7 @@ import { FakeLiveServer } from "./fake-live";
 
 const stores: AppStore[] = [];
 const TEXT = "1 added, 1 updated, 1 removed";
+const NOTE = "After Undo, Nova will not save these again unless you ask.";
 
 afterEach(() => {
   for (const store of stores.splice(0)) store.destroy();
@@ -98,7 +99,7 @@ describe("the line in a chat", () => {
     act(() => tidy(server));
     act(() => tidy(server));
     expect(document.querySelectorAll(".memoryNotice")).toHaveLength(1);
-    expect(line().textContent).toBe(`Memory updated ${TEXT}UndoView`);
+    expect(line().textContent).toBe(`Memory updated ${TEXT}UndoView${NOTE}`);
     const order = [...document.querySelectorAll("#thread .entry")].map((entry) => entry.textContent);
     expect(order).toEqual(["I moved.", "Noted.", line().textContent]);
     expect(store.getState().sessions.filter((item) => item.memoryBatches)).toHaveLength(1);
@@ -131,7 +132,7 @@ describe("the line in a chat", () => {
       // The old texts are gone after 30 days, so there is nothing to undo.
       "Memory updated 3 addedView",
       "Memory change undone 2 addedView",
-      `Memory updated ${TEXT}UndoView`,
+      `Memory updated ${TEXT}UndoView${NOTE}`,
     ]);
     await act(async () => store.selectSession("sess_2"));
     expect(document.querySelectorAll(".memoryNotice")).toHaveLength(0);

@@ -31,7 +31,6 @@ const cite = (s: Setup, messageId: string, start: number, end: number, session =
 const save = (s: Setup, text: string) =>
   s.hub.createMemory({ scope: "bot", botId: s.botId, kind: "fact", text, author: "bot", authorBotId: s.botId } as never);
 
-/** A dream changes at most a quarter of the memories, so eight allow two. */
 const saveEight = async (s: Setup) => {
   const all = [];
   for (let i = 0; i < 8; i += 1) all.push(await save(s, `Fact number ${i}`));

@@ -62,6 +62,7 @@ import type {
   ApiInboxPage,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiDreamStatus,
   ApiMemoryBatch,
   ApiMemoryBatchUndo,
   ApiSoulHistory,
@@ -433,9 +434,13 @@ export interface LiveTransport {
   deleteSecret(kind: SecretConsumerKind, id: string): Promise<{ deleted: boolean }>;
   createMemory(
     botId: string,
-    input: { text: string; kind: string; scope: string },
+    input: { text: string; kind: string; scope: string; saveAnyway?: boolean },
   ): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>>;
-  updateMemory(memoryId: string, text: string): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>>;
+  updateMemory(
+    memoryId: string,
+    text: string,
+    saveAnyway?: boolean,
+  ): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>>;
   deleteMemory(memoryId: string): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>>;
   restoreMemory(memoryId: string): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>>;
   getRoutines(botId?: string): Promise<{ routines: ApiRoutine[] }>;
@@ -462,6 +467,7 @@ export interface LiveTransport {
     changeId: string,
   ): Promise<{ change: ApiLearnedSoul; soul: string; soulVersion: number }>;
   listSoulVersions(botId: string, before?: number): Promise<ApiSoulHistory>;
+  getDreamStatus(botId: string): Promise<ApiDreamStatus>;
   getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }>;
   undoMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatchUndo>;
   restoreSoul(botId: string, version: number, soulVersion: number): Promise<{ bot: ApiBot }>;
@@ -1041,7 +1047,7 @@ export class LiveClient implements LiveTransport {
 
   createMemory(
     botId: string,
-    input: { text: string; kind: string; scope: string },
+    input: { text: string; kind: string; scope: string; saveAnyway?: boolean },
   ): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}/memories`, {
       method: "POST",
@@ -1052,10 +1058,11 @@ export class LiveClient implements LiveTransport {
   updateMemory(
     memoryId: string,
     text: string,
+    saveAnyway = false,
   ): Promise<{ memory?: ApiMemory } & Partial<ApiMemory>> {
     return this.request(`/api/memories/${encodeURIComponent(memoryId)}`, {
       method: "PATCH",
-      body: this.jsonBody({ text }),
+      body: this.jsonBody({ text, ...(saveAnyway ? { saveAnyway } : {}) }),
     });
   }
 
@@ -1340,6 +1347,10 @@ export class LiveClient implements LiveTransport {
       `/api/bots/${encodeURIComponent(botId)}/soul-changes/${encodeURIComponent(changeId)}/undo`,
       { method: "POST" },
     );
+  }
+
+  getDreamStatus(botId: string): Promise<ApiDreamStatus> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/dream`);
   }
 
   getMemoryBatch(botId: string, batchId: string): Promise<{ batch: ApiMemoryBatch }> {

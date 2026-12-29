@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { parseStreamingReply, type ReplyBlock } from "@tinybots/protocol";
+import { parseStreamingReply, type ApiMemoryUse, type ReplyBlock } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import {
@@ -107,6 +107,7 @@ function MessageEntry({
   onReplyClick,
   forms,
   receipts,
+  memoryUse,
   streaming,
 }: {
   message: Message;
@@ -118,6 +119,7 @@ function MessageEntry({
   onReplyClick?: ((elementId: string, blockId?: string, option?: number) => void) | undefined;
   forms?: Parameters<typeof ReplyBlocks>[0]["forms"];
   receipts: MemoryReceipt[];
+  memoryUse?: ApiMemoryUse | undefined;
   /**
    * Set while the reply is still being written. The finished message takes over
    * this same element, so its cards are updated in place instead of remounted.
@@ -210,6 +212,11 @@ function MessageEntry({
       {receipts.map((receipt) => (
         <MemoryReceiptStrip key={receipt.id} receipt={receipt} />
       ))}
+      {memoryUse ? (
+        <small className="memoryUse">
+          Used {memoryUse.used} of {memoryUse.total} memories
+        </small>
+      ) : null}
     </div>
   );
 }
@@ -572,6 +579,11 @@ export function Thread() {
                     : undefined
                 }
                 receipts={receipts}
+                memoryUse={
+                  replyKeys.has(message.id)
+                    ? session.memoryUses?.find((use) => use.runId === message.runId)
+                    : undefined
+                }
               />
             );
           }

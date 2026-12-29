@@ -1,6 +1,12 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
+  MAX_MACHINE_NOTE_CHARS,
+  MAX_MEMORIES_PER_SCOPE,
+  MAX_MEMORY_CHARS,
+  MEMORY_RANDOM_TEXT_MESSAGE,
   MEMORY_RETENTION_MS,
+  type ApiDreamRefusal,
+  type ApiDreamRefusals,
   type ApiSoulHistory,
   type ApiSoulVersion,
   type SoulAuthor,
@@ -55,7 +61,14 @@ import type { VerifiedAssertion } from "../auth/assertion";
 import { hasMemoriesFts, type SqlDatabase } from "./schema";
 import { knownPasskeyUse, sameDeviceIds } from "./passkey-usage";
 import { filterMemoryText } from "../memory/filter";
-import type { DreamCursor, DreamEvidence, DreamOp, DreamSoul } from "../memory/dream";
+import {
+  countRefusal,
+  type DreamCursor,
+  type DreamEvidence,
+  type DreamForgotten,
+  type DreamOp,
+  type DreamSoul,
+} from "../memory/dream";
 import {
   PROMPT_MEMORY_TOKEN_BUDGET,
   estimateMemoryTokens,
@@ -120,6 +133,7 @@ export type HubErrorCode =
   | "memory_duplicate"
   | "memory_suppressed"
   | "memory_secret"
+  | "memory_random"
   | "memory_limit"
   | "routine_not_found"
   | "routine_invalid"
@@ -198,14 +212,11 @@ export function isReservedSettingKey(key: string): boolean {
 }
 
 export const MACHINE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,15}$/;
-export const MAX_MEMORY_TEXT_CHARS = 300;
-export const MAX_MEMORIES_PER_SCOPE = 200;
 export { MEMORY_RETENTION_MS };
 export const MEMORY_SUPPRESSED_MESSAGE =
   "The owner had this forgotten. If their latest chat message asks you to remember it again, call memory_save again with owner_request set to their exact words. Otherwise leave it forgotten.";
 const MEMORY_SUPPRESSION_KEY_SETTING = "__memory_suppression_key";
 const MEMORY_EPOCH_SETTING_PREFIX = "__memory_epoch:";
-export const MAX_NOTE_TEXT_CHARS = 2000;
 /** Signed-out sign-in challenges are cheap and never evict registration ones. */
 export const MAX_SIGNIN_WEBAUTHN_CHALLENGES = 1000;
 /** Each signed-in device can have only a few registration ceremonies in flight. */
@@ -1225,9 +1236,6 @@ export function normalizeCanonicalMemory(text: string): string {
     .replace(/[\s.!?,;:]+$/u, "");
 }
 
-/** Dream may replace or remove at most this share of a bot's memories at once. */
-export const DREAM_MAX_LOSS = 0.25;
-
 export interface MemoryBatchChange {
   action: "added" | "updated" | "removed";
   memory: MemoryRecord | null;
@@ -1255,13 +1263,22 @@ export interface DreamBase {
   soul: DreamSoul;
   memories: MemoryRecord[];
   version: string;
-  /** When the owner or the bot last forgot something this bot could see. 0 for never. */
-  forgottenAt: number;
+  forgotten: DreamForgotten;
 }
 
-export type DreamCommit =
+/** `refused` counts the changes that were left out. It is missing when there are none. */
+export type DreamCommit = (
   | { status: "committed"; batch: MemoryBatchRecord }
-  | { status: "empty" | "stale" | "off" };
+  | { status: "empty" | "stale" | "off" }
+) & { refused?: ApiDreamRefusals };
+
+/** Why the Hub would not save a change. */
+const DREAM_REFUSAL_OF: Partial<Record<string, ApiDreamRefusal>> = {
+  memory_duplicate: "duplicate",
+  memory_suppressed: "forgotten",
+  memory_limit: "full",
+  memory_secret: "secret",
+};
 
 type MemoryBatchRow = Record<string, string | number | null> & {
   id: string;
@@ -2876,10 +2893,10 @@ export class HubStore {
     if (trimmed.length === 0) {
       throw new HubError("note_empty", "machine note must be non-empty");
     }
-    if ([...trimmed].length > MAX_NOTE_TEXT_CHARS) {
+    if ([...trimmed].length > MAX_MACHINE_NOTE_CHARS) {
       throw new HubError(
         "note_too_long",
-        `machine note must be at most ${MAX_NOTE_TEXT_CHARS} characters`,
+        `machine note must be at most ${MAX_MACHINE_NOTE_CHARS} characters`,
       );
     }
     const id = newId("note_");
@@ -5249,12 +5266,26 @@ export class HubStore {
     author?: "bot" | "owner" | null;
     authorBotId?: string | null;
     createdAt?: number;
+    allowRandom?: boolean;
   }): MemoryRecord {
     return this.tx(() => {
       const memory = this.createMemoryInTx(input);
       this.purgeDeletedMemories(this.now() - MEMORY_RETENTION_MS);
       return memory;
     });
+  }
+
+  private assertMemoryTextIsSafe(text: string, byOwner: boolean, allowRandom = false): void {
+    const filtered = filterMemoryText(text);
+    if (filtered.allowed) return;
+    if (byOwner && filtered.onlyRandom) {
+      if (allowRandom) return;
+      throw new HubError("memory_random", MEMORY_RANDOM_TEXT_MESSAGE);
+    }
+    throw new HubError(
+      "memory_secret",
+      `memory text was rejected: ${filtered.reason ?? "sensitive content"}`,
+    );
   }
 
   private createMemoryInTx(input: {
@@ -5271,6 +5302,8 @@ export class HubStore {
     authorBotId?: string | null;
     createdAt?: number;
     ownerRequestedAt?: number | null;
+    /** The owner saves text that only looks random. A known key shape stays refused. */
+    allowRandom?: boolean;
   }): MemoryRecord {
     if (!(MEMORY_SCOPES as readonly string[]).includes(input.scope)) {
       throw new HubError("memory_invalid_scope", "memory scope must be bot or global");
@@ -5279,10 +5312,10 @@ export class HubStore {
       throw new HubError("memory_invalid_kind", "invalid memory kind");
     }
     const normalizedText = input.text.trim();
-    if (normalizedText.length === 0 || [...normalizedText].length > MAX_MEMORY_TEXT_CHARS) {
+    if (normalizedText.length === 0 || [...normalizedText].length > MAX_MEMORY_CHARS) {
       throw new HubError(
         "memory_invalid_text",
-        `memory text must be 1–${MAX_MEMORY_TEXT_CHARS} characters`,
+        `memory text must be 1–${MAX_MEMORY_CHARS} characters`,
       );
     }
     const botId = input.scope === "global" ? null : (input.botId ?? null);
@@ -5294,10 +5327,7 @@ export class HubStore {
     } else if (input.botId !== undefined && input.botId !== null) {
       throw new HubError("memory_invalid_bot_scope", "global memory must not specify a botId");
     }
-    const filtered = filterMemoryText(normalizedText);
-    if (!filtered.allowed) {
-      throw new HubError("memory_secret", `memory text was rejected: ${filtered.reason ?? "sensitive content"}`);
-    }
+    this.assertMemoryTextIsSafe(normalizedText, input.author === "owner", input.allowRandom);
     const canonicalText = normalizeCanonicalMemory(input.canonicalText ?? normalizedText);
     const timestamp = input.createdAt ?? this.now();
     const id = input.id ?? newId("mem_");
@@ -5330,7 +5360,7 @@ export class HubStore {
     if ((countRow?.count ?? 0) >= MAX_MEMORIES_PER_SCOPE) {
       throw new HubError(
         "memory_limit",
-        `scope already has ${MAX_MEMORIES_PER_SCOPE} memories`,
+        `Memory is full: it already has ${MAX_MEMORIES_PER_SCOPE} memories. Delete some that are no longer needed.`,
       );
     }
     this.sql.exec(
@@ -5408,7 +5438,7 @@ export class HubStore {
 
   updateMemory(
     memoryId: string,
-    patch: { text?: string; kind?: MemoryKind; canonicalText?: string },
+    patch: { text?: string; kind?: MemoryKind; canonicalText?: string; allowRandom?: boolean },
   ): MemoryRecord {
     const current = this.getMemory(memoryId);
     if (!current) {
@@ -5419,21 +5449,14 @@ export class HubStore {
       throw new HubError("memory_invalid_kind", "invalid memory kind");
     }
     const text = patch.text === undefined ? current.text : patch.text.trim();
-    if (text.length === 0 || [...text].length > MAX_MEMORY_TEXT_CHARS) {
+    if (text.length === 0 || [...text].length > MAX_MEMORY_CHARS) {
       throw new HubError(
         "memory_invalid_text",
-        `memory text must be 1–${MAX_MEMORY_TEXT_CHARS} characters`,
+        `memory text must be 1–${MAX_MEMORY_CHARS} characters`,
       );
     }
-    if (patch.text !== undefined) {
-      const filtered = filterMemoryText(text);
-      if (!filtered.allowed) {
-        throw new HubError(
-          "memory_secret",
-          `memory text was rejected: ${filtered.reason ?? "sensitive content"}`,
-        );
-      }
-    }
+    // Only the owner edits a memory.
+    if (patch.text !== undefined) this.assertMemoryTextIsSafe(text, true, patch.allowRandom);
     const canonicalText =
       patch.canonicalText !== undefined
         ? normalizeCanonicalMemory(patch.canonicalText)
@@ -5730,7 +5753,7 @@ export class HubStore {
         settledAt: settledAt ?? 0,
       },
       memories,
-      forgottenAt: forgottenAt ?? 0,
+      forgotten: this.forgottenSources(botId),
       version: createHash("sha256")
         .update(
           JSON.stringify([
@@ -5741,6 +5764,70 @@ export class HubStore {
         )
         .digest("hex"),
     };
+  }
+
+  /**
+   * The messages and runs that forgotten memories came from, and the runs that
+   * forgot them. A replaced memory leads to the one before it. This lasts as long
+   * as the deleted text; the same words stay refused after that.
+   */
+  private forgottenSources(botId: string): DreamForgotten {
+    const deleted = this.sql
+      .exec<MemoryRow>(
+        "SELECT * FROM memories WHERE deleted_at IS NOT NULL AND (scope = 'global' OR bot_id = ?)",
+        botId,
+      )
+      .toArray()
+      .map(rowToMemory);
+    const byId = new Map(deleted.map((memory) => [memory.id, memory]));
+    const gone = new Set(
+      deleted
+        .filter((memory) =>
+          this.isMemorySuppressed(
+            memory.canonicalText,
+            [memoryScopeKey(memory.scope, memory.botId)],
+            null,
+          ),
+        )
+        .map((memory) => memory.id),
+    );
+    const messages = new Set<string>();
+    const runs = new Set<string>();
+    if (gone.size === 0) return { messages: [], runs: [] };
+
+    const calls = this.sql
+      .exec<{ action: string; run_id: string; memory_id: string; replaced_id: string | null }>(
+        "SELECT action, run_id, memory_id, replaced_id FROM memory_tool_calls",
+      )
+      .toArray();
+    for (const call of calls) {
+      if (call.action === "forgotten" && gone.has(call.memory_id)) runs.add(call.run_id);
+    }
+    const ops = this.sql
+      .exec<{ memory_id: string; previous_id: string | null; evidence_json: string }>(
+        `SELECT o.memory_id, o.previous_id, o.evidence_json FROM memory_batch_ops o
+           JOIN memory_batches b ON b.id = o.batch_id
+          WHERE b.bot_id = ? AND o.memory_id IS NOT NULL`,
+        botId,
+      )
+      .toArray();
+    // A set also visits what is added while it is read.
+    for (const id of gone) {
+      const memory = byId.get(id);
+      if (memory?.sourceMsgId) messages.add(memory.sourceMsgId);
+      if (memory?.sourceRunId) runs.add(memory.sourceRunId);
+      for (const call of calls) {
+        if (call.memory_id === id && call.replaced_id) gone.add(call.replaced_id);
+      }
+      for (const op of ops) {
+        if (op.memory_id !== id) continue;
+        for (const item of JSON.parse(op.evidence_json) as DreamEvidence[]) {
+          messages.add(item.messageId);
+        }
+        if (op.previous_id) gone.add(op.previous_id);
+      }
+    }
+    return { messages: [...messages], runs: [...runs] };
   }
 
   /** Whether the owner had exactly this text forgotten, for this bot or for all. */
@@ -5767,6 +5854,7 @@ export class HubStore {
   /**
    * Applies a Dream in one transaction, only when nothing changed since
    * `readDreamBase`. A change that breaks a rule is left out and the rest stay.
+   * Undo can put back everything a batch replaced or removed.
    * All of them raise the memory epoch once, so prompts are rebuilt once.
    */
   commitDream(input: {
@@ -5789,22 +5877,34 @@ export class HubStore {
       const at = this.now();
       const batchId = newId("mbt_");
       const active = new Map(base.memories.map((memory) => [memory.id, memory]));
-      let losses = Math.floor(active.size * DREAM_MAX_LOSS);
+      const forgotten = new Set(base.forgotten.messages);
+      const refused: ApiDreamRefusals = {};
+      const counted = () => (Object.keys(refused).length > 0 ? { refused } : {});
       let seq = 0;
       let changedOld = false;
       for (const op of input.ops) {
-        // Words from before the last forget could bring back what was forgotten.
-        if (op.evidence.length === 0 || op.evidence.some((item) => item.at <= base.forgottenAt)) {
+        if (op.evidence.length === 0) {
+          countRefusal(refused, "quote");
+          continue;
+        }
+        // The words behind a forgotten memory could bring it back.
+        if (op.evidence.some((item) => forgotten.has(item.messageId))) {
+          countRefusal(refused, "forgotten");
           continue;
         }
         const previous = op.op === "add" ? null : active.get(op.memoryId);
-        if (previous === undefined) continue;
-        if (previous && (previous.author !== "bot" || losses === 0)) continue;
-        const memory = this.applyDreamOp(op, botId, at);
-        if (memory === undefined) continue;
+        if (previous === undefined || (previous && previous.author !== "bot")) {
+          countRefusal(refused, "protected");
+          continue;
+        }
+        const applied = this.applyDreamOp(op, botId, at);
+        if ("refused" in applied) {
+          countRefusal(refused, applied.refused);
+          continue;
+        }
+        const { memory } = applied;
         if (previous) {
           active.delete(previous.id);
-          losses -= 1;
           changedOld = true;
         }
         this.sql.exec(
@@ -5818,7 +5918,7 @@ export class HubStore {
         );
         seq += 1;
       }
-      if (seq === 0) return { status: "empty" };
+      if (seq === 0) return { status: "empty", ...counted() };
       this.sql.exec(
         `INSERT INTO memory_batches
            (id, bot_id, from_message, through_at, through_id, message_count, model_id, created_at)
@@ -5834,20 +5934,24 @@ export class HubStore {
       );
       if (changedOld) this.raiseMemoryEpoch(`bot:${botId}`);
       this.purgeDeletedMemories(at - MEMORY_RETENTION_MS);
-      return { status: "committed", batch: this.getMemoryBatch(botId, batchId) };
+      return { status: "committed", batch: this.getMemoryBatch(botId, batchId), ...counted() };
     });
   }
 
-  /** The new memory, null after a removal, or undefined when the change was refused. */
-  private applyDreamOp(op: DreamOp, botId: string, at: number): MemoryRecord | null | undefined {
+  /** The new memory, or null after a removal. Or why the change was refused. */
+  private applyDreamOp(
+    op: DreamOp,
+    botId: string,
+    at: number,
+  ): { memory: MemoryRecord | null } | { refused: ApiDreamRefusal } {
     try {
       // Its own transaction, so a refused update keeps the old memory.
       return this.tx(() => {
         if (op.op !== "add") this.markMemoryDeleted(op.memoryId, at);
-        if (op.op === "remove") return null;
+        if (op.op === "remove") return { memory: null };
         this.assertNoActiveMemoryDuplicate("global", null, normalizeCanonicalMemory(op.text));
         // Not an owner request: anything they forgot stays forgotten.
-        return this.createMemoryInTx({
+        const memory = this.createMemoryInTx({
           scope: "bot",
           botId,
           kind: op.kind,
@@ -5858,9 +5962,10 @@ export class HubStore {
           authorBotId: botId,
           createdAt: at,
         });
+        return { memory };
       });
     } catch (error) {
-      if (error instanceof HubError) return undefined;
+      if (error instanceof HubError) return { refused: DREAM_REFUSAL_OF[error.code] ?? "format" };
       throw error;
     }
   }
@@ -6135,6 +6240,17 @@ export class HubStore {
       )
       .toArray()
       .map(rowToMemory);
+  }
+
+  /** How many memories a prompt of this bot could hold if there was room for all. */
+  countPromptMemories(botId: string): number {
+    return this.sql
+      .exec<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM memories
+          WHERE deleted_at IS NULL AND (bot_id = ? OR (scope = 'global' AND bot_id IS NULL))`,
+        botId,
+      )
+      .one().count;
   }
 
   /**

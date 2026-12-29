@@ -11,6 +11,9 @@ import {
   type ApiSecretWarning,
   type ApiSendMode,
   type ApiSendToWorkResult,
+  MAX_MACHINE_NOTE_CHARS,
+  MAX_MEMORY_CHARS,
+  type ApiDreamStatus,
   type ApiMemoryBatch,
   type ApiSoulHistory,
   type ApiSoulVersion,
@@ -176,7 +179,12 @@ export interface AppActions {
   undoMemory(memoryId: string): void;
   restoreMemory(memoryId: string): void;
   deleteMemory(memoryId: string): void;
-  editMemory(memoryId: string, text: string): boolean | Promise<boolean>;
+  /** True when saved. A text says why not, and false that the text can not be saved. */
+  editMemory(
+    memoryId: string,
+    text: string,
+    saveAnyway?: boolean,
+  ): boolean | Promise<boolean | string>;
   openScreen(screen: Screen, options?: { replace?: boolean }): void;
   openRoot(screen: Screen): void;
   openBots(
@@ -279,6 +287,8 @@ export interface AppActions {
     text: string;
     kind: "preference" | "fact" | "convention";
     scope: "bot" | "global";
+    /** The owner read that the text looks random. */
+    saveAnyway?: boolean;
     /** Owner bot for a private memory; defaults to the active chat bot. */
     botId?: string;
   }): string | null | Promise<string | null>;
@@ -395,6 +405,8 @@ export interface AppActions {
   inboxCallDetails(botId: string, itemId: string): Promise<InboxCallDetails>;
   /** Puts back the exact soul from before a learned change. */
   undoSoulChange(botId: string, changeId: string): Promise<string | null>;
+  /** How the last background memory update went. Null when it could not be read. */
+  loadDreamStatus(botId: string): Promise<ApiDreamStatus | null>;
   /** One batch of memory changes with old and new texts, or an error text. */
   loadMemoryBatch(botId: string, batchId: string): Promise<ApiMemoryBatch | string>;
   /** Undoes a batch. Resolves to how many changes stayed, or an error text. */
@@ -1428,7 +1440,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     editMemory(memoryId, rawText) {
       const text = rawText.trim();
-      if (!text || text.length > 300 || memoryBlocked(text)) return false;
+      if (!text || text.length > MAX_MEMORY_CHARS || memoryBlocked(text)) return false;
       let edited = false;
       setState((draft) => {
         const memory = draft.memories.find((candidate) => candidate.id === memoryId);
@@ -1630,7 +1642,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       const bot = selectorGetActiveBot(state);
       if (!machine || !canUseMachine(machine, bot.id)) return `Unavailable to ${bot.name}`;
       const text = rawText.trim();
-      if (!text || text.length > 300 || looksSensitive(text)) {
+      if (!text || text.length > MAX_MACHINE_NOTE_CHARS || looksSensitive(text)) {
         return "Enter a short note without credentials.";
       }
       setState((draft) => {
@@ -2338,6 +2350,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         change.undoneAt = now();
         markSoulUndone(draft, changeId);
       });
+      return Promise.resolve(null);
+    },
+
+    loadDreamStatus() {
       return Promise.resolve(null);
     },
 
