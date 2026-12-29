@@ -606,7 +606,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
   });
 
-  it("pops a 24h connector approval card for scheduled Works, runs again meanwhile, skips after three waiting runs, and resumes when approved", async () => {
+  it("pops a 7-day connector approval card for scheduled Works, runs again meanwhile, skips after three waiting runs, and resumes when approved", async () => {
     const server = new FakeMcpServer();
     server.tools = [{ name: "deploy_report", description: "Publish daily report" }];
     setConnectorFetchForTests(server.fetch);

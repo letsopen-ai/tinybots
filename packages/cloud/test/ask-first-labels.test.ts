@@ -14,7 +14,8 @@ import {
   parseScreenLook,
 } from "../src/ask-first/screen-net";
 import {
-  extractCreatedDirsFromMkdir,
+  createdByMkdir,
+  readMkdir,
   inspectCommandForRecursiveDelete,
 } from "../src/ask-first/command-net";
 
@@ -449,6 +450,12 @@ describe("screen-net parsing, diffs, run_steps, frames, and tool coverage", () =
   });
 });
 
+/** The folders of a mkdir call when the computer reports nothing. */
+function extractCreatedDirsFromMkdir(tool: string, args: Record<string, unknown>): string[] {
+  const request = readMkdir(tool, args);
+  return request ? createdByMkdir(request, undefined) : [];
+}
+
 describe("command-net recursive delete and mkdir checks (items 3 & 8)", () => {
   it("flags dangerous recursive deletes, find -L / -exec, wrappers, volumes, and opaque shell -c", () => {
     expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/Users/alice/Documents"] }).needsDeleteGrant).toBe(true);
@@ -466,7 +473,7 @@ describe("command-net recursive delete and mkdir checks (items 3 & 8)", () => {
     expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/Volumes/Data/build"] }).needsDeleteGrant).toBe(true);
     expect(inspectCommandForRecursiveDelete({ cmd: "sh", args: ["-c", "rm -rf $TARGET"], cwd: "/Users/alice/repo" }).needsDeleteGrant).toBe(true);
     expect(inspectCommandForRecursiveDelete({ cmd: "bash", args: ["-lc", "cd /Users/alice && rm -rf Documents"] }).needsDeleteGrant).toBe(true);
-    expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/tmp/work/../etc"] }).needsDeleteGrant).toBe(true);
+    expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/tmp/work/../../etc"] }).needsDeleteGrant).toBe(true);
   });
 
   it("allows safe sh -c pipelines, regenerated dirs, and ordinary commands", () => {
@@ -478,7 +485,53 @@ describe("command-net recursive delete and mkdir checks (items 3 & 8)", () => {
     expect(inspectCommandForRecursiveDelete({ cmd: "git", args: ["clean", "-n", "-fd"], cwd: "/Users/alice/repo" }).needsDeleteGrant).toBe(false);
   });
 
-  it("only extracts mkdir without -p and never fs_write or top-level folders (item 3)", () => {
+  it("resolves .. first and then uses the normal rule", () => {
+    const asks = (path: string, cwd: string | null = "/Users/alice/repo") =>
+      inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", path], cwd }).needsDeleteGrant;
+    // Ends in a free place.
+    expect(asks("/tmp/work/../etc")).toBe(false);
+    expect(asks("../repo/dist")).toBe(false);
+    expect(asks("src/../node_modules")).toBe(false);
+    // Ends somewhere else.
+    expect(asks("/tmp/../Users/alice/Documents")).toBe(true);
+    expect(asks("/tmp/work/..")).toBe(true);
+    expect(asks("dist/..")).toBe(true);
+    expect(asks("node_modules/../src")).toBe(true);
+    expect(asks("dist/../../../Documents")).toBe(true);
+    // Above home, or above a folder the Hub does not know, the end is unknown.
+    expect(asks("~/../bob/repo/node_modules")).toBe(true);
+    expect(asks("../../x/node_modules", null)).toBe(true);
+    // A run folder does not cover its neighbours.
+    const options = { runCreatedDirs: ["/Users/alice/repo/new"] };
+    const run = (path: string) =>
+      inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", path] }, options).needsDeleteGrant;
+    expect(run("/Users/alice/repo/new/a/../b")).toBe(false);
+    expect(run("/Users/alice/repo/new/../src")).toBe(true);
+  });
+
+  it("counts for mkdir -p only what the computer says is new", () => {
+    const made = (args: string[], reported: unknown, cwd?: string) => {
+      const request = readMkdir("run_exec", { cmd: "mkdir", args, ...(cwd ? { cwd } : {}) });
+      return request ? createdByMkdir(request, reported) : [];
+    };
+    const repo = "/Users/alice/repo";
+    expect(made(["-p", `${repo}/a/b`], [`${repo}/a`])).toEqual([`${repo}/a`]);
+    expect(made(["-p", "a/b"], ["a"], repo)).toEqual([`${repo}/a`]);
+    expect(made(["-pm", "755", `${repo}/a`], [`${repo}/a`])).toEqual([`${repo}/a`]);
+    // It was there already, or the app is too old to say.
+    expect(made(["-p", `${repo}/a`], [])).toEqual([]);
+    expect(made(["-p", `${repo}/a`], undefined)).toEqual([]);
+    expect(made(["--parents", `${repo}/a`], "yes")).toEqual([]);
+    // Only a folder on the way to a requested one counts, and never a top folder.
+    expect(made(["-p", `${repo}/a/b`], [`${repo}/other`, "/Users/alice", `${repo}/a/b/c`, 7])).toEqual([]);
+    expect(made(["-p", `${repo}/a/b`], [`${repo}/a/../src`])).toEqual([]);
+    expect(made(["-p", "/Users/alice/Documents"], ["/Users/alice/Documents"])).toEqual([]);
+    // Without a shell, ~ is a folder called ~ and not home.
+    expect(made(["-p", "~/repo/notes"], ["~"], repo)).toEqual([]);
+    expect(made(["-p", "~/repo/notes"], ["~/repo/notes"], repo)).toEqual([]);
+  });
+
+  it("only takes a plain mkdir at its word, and never fs_write or top-level folders (item 3)", () => {
     expect(extractCreatedDirsFromMkdir("fs_write", { path: "/Users/alice/Documents/n.txt" })).toEqual([]);
     expect(extractCreatedDirsFromMkdir("run_exec", { cmd: "mkdir", args: ["-p", "/Users/alice/Documents"] })).toEqual([]);
     expect(extractCreatedDirsFromMkdir("run_exec", { cmd: "mkdir", args: ["--parents", "/Users/alice/repo/sub"] })).toEqual([]);
@@ -500,7 +553,7 @@ describe("command-net recursive delete and mkdir checks (items 3 & 8)", () => {
     expect(inspectCommandForRecursiveDelete({ cmd: "rd", args: ["/s", "/q", "C:\\Users\\alice\\Documents"] }).needsDeleteGrant).toBe(true);
     expect(inspectCommandForRecursiveDelete({ cmd: "cmd.exe", args: ["/c", "rmdir", "/s", "/q", "C:\\Users\\alice\\Documents"] }).needsDeleteGrant).toBe(true);
     expect(inspectCommandForRecursiveDelete({ cmd: "powershell", args: ["-Command", "Remove-Item -Recurse -Force C:\\Users\\alice\\Documents"] }).needsDeleteGrant).toBe(true);
-    expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/tmp/a\\..\\Users\\alice"] }).needsDeleteGrant).toBe(true);
+    expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "/tmp/a\\..\\..\\Users\\alice"] }).needsDeleteGrant).toBe(true);
     expect(inspectCommandForRecursiveDelete({ cmd: "rm", args: ["-rf", "C:\\tmp\\..\\Users\\alice\\Documents"] }).needsDeleteGrant).toBe(true);
   });
 });

@@ -1017,8 +1017,10 @@ export class BotDO extends DurableObject<Env> {
         if (run) {
           // Finding 5: release held leases only; keep queued waits on other machines.
           this.#syncRunClock(runId);
-          if (run.work_id && this.#hasParkedApproval(runId)) {
-            this.#markWorkNeedsApproval(run.work_id);
+          if (this.#hasParkedApproval(runId)) {
+            if (run.work_id) this.#markWorkNeedsApproval(run.work_id);
+            // A chat that waits for the owner gives its slot back too.
+            else this.#scheduleWorkDispatch();
           }
           this.#emitWork(runId);
           this.ctx.waitUntil(
@@ -6785,7 +6787,8 @@ export class BotDO extends DurableObject<Env> {
 
   /**
    * Counts active execution slots synchronously (DB + in-flight admissions).
-   * Paused or parked-approval Works do not consume an active execution slot.
+   * Paused Works, and Works and chats that wait for the owner's approval, do not
+   * consume an active execution slot: an approval may wait for 7 days.
    */
   #activeSlotCounts(): {
     activeChatRuns: number;
@@ -6808,7 +6811,7 @@ export class BotDO extends DurableObject<Env> {
         if (!parkedOrPaused) {
           activeWorkRuns += 1;
         }
-      } else {
+      } else if (!this.#hasParkedApproval(run.id)) {
         activeChatRuns += 1;
       }
     }

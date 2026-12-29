@@ -660,8 +660,8 @@ Remote HTTP MCP connectors are available from **Settings → Connectors**.
    the app asks you to test and refresh first.
 6. When a bot calls an **Ask** tool, the chat shows an **Approval needed** card
    with **Allow once**, **Always allow**, and **Deny**. Always allow changes
-   that bot's tool setting to **Allow**. Pending approvals expire after 24
-   hours or when the run is stopped. Connector results return at most 64 KB of
+   that bot's tool setting to **Allow**. Pending approvals expire after 7
+   days or when the run is stopped. Connector results return at most 64 KB of
    text, and one call may take up to three minutes. While a decision is pending,
    the chat's task card says **Waiting for you**, and the bot and its waiting
    session are marked **Approval needed** in the sidebar (or under the bot name

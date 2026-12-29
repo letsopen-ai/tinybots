@@ -510,7 +510,7 @@ describe("ask_owner_first BotDO end-to-end and activation truth", () => {
     ).toBe(true);
   });
 
-  it("defers the 10-minute grant clock while paused until resume (F13) and releases screen lease on park (M9)", async () => {
+  it("defers the 30-minute grant clock while paused until resume (F13) and releases screen lease on park (M9)", async () => {
     const s = await setupBot("pause");
     const owner = await seedOwner(s.hub);
     const mac = await connectMachine(s.hub, `mac_${crypto.randomUUID()}`, `pz-${crypto.randomUUID().slice(0, 6)}`);
@@ -581,6 +581,37 @@ describe("ask_owner_first BotDO end-to-end and activation truth", () => {
     expect(stopDuringPause.stopped).toBe(true);
     await waitUntil(async () => (await s.hub.getApproval(approvalId))?.stepGrantResult === "cancelled");
     expect(runId).toBeTruthy();
+  });
+
+  it("gives the run slot of a waiting chat to another chat", async () => {
+    const s = await setupBot("slot");
+    const mac = await connectMachine(s.hub, `mac_${crypto.randomUUID()}`, `sl-${crypto.randomUUID().slice(0, 6)}`);
+    await runInDurableObject(s.stub as never, (bot: BotDO) =>
+      bot.setWorkLimitsForTests({ maxConcurrentRuns: 1 }),
+    );
+    await s.stub.scriptTurns([
+      {
+        kind: "tool",
+        name: "ask_owner_first",
+        args: { kind: "pay", question: "Pay $42?", machine: mac.name, target: "Pay $42" },
+      },
+      { kind: "text", text: "Answer in the other chat." },
+    ]);
+    const send = (sessionId: string) =>
+      s.stub.sendMessage({ botId: s.botId, sessionId, sessionTitle: "Chat", text: "Go" });
+    expect((await send(s.sessionId)).accepted).toBe(true);
+    await waitUntil(
+      async () => (await s.hub.listApprovals({ botId: s.botId, status: "pending" })).length === 1,
+    );
+    const other = await s.hub.createSession({ botId: s.botId, title: "Other" });
+    await waitUntil(async () => (await send(other.id)).accepted);
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId, 0)).some(
+        (event) => event.type === "run.finished" && event.status === "done",
+      ),
+    );
+    expect(await s.hub.listApprovals({ botId: s.botId, status: "pending" })).toHaveLength(1);
+    await s.stub.stop(s.botId, s.sessionId);
   });
 
   it("resumes a paused approved grant when resumed (F13)", async () => {

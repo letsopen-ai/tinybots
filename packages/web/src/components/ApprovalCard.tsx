@@ -73,12 +73,12 @@ export function finalLabel(approval: ApiApproval, pending: boolean): string {
     if (soul) return "Kept current soul";
     return step ? "Not allowed" : "Denied";
   }
-  if (approval.status === "expired") return "Expired after 24 hours";
+  if (approval.status === "expired") return "Expired without an answer";
   if (approval.closedReason === "before-passkeys") return "Allowed before passkeys, so it didn’t run";
   if (approval.closedReason === "passkey-reset") return "Passkeys were reset, so it didn’t run";
   if (approval.status === "cancelled") return "Cancelled";
   // The deadline has passed but the Hub has not recorded the expiry yet.
-  return "Expired after 24 hours";
+  return "Expired without an answer";
 }
 
 /**

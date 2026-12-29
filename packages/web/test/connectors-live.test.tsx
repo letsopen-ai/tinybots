@@ -683,7 +683,7 @@ describe("live web approval card", () => {
     expect(within(screen.getByRole("button", { name: /Bots and sessions, Sunny/ })).getByText("Assistant")).toBeTruthy();
 
     const card = screen.getByLabelText("Approval for Docs search search");
-    expect(within(card).getByText("Expired after 24 hours")).toBeTruthy();
+    expect(within(card).getByText("Expired without an answer")).toBeTruthy();
     expect(within(card).queryByRole("button", { name: "Allow once" })).toBeNull();
   });
 

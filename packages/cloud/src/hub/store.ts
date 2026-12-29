@@ -85,6 +85,7 @@ import {
 } from "../bot/soul";
 import { keptLocks, locksAfterRestore } from "../deck/soul";
 import { connectorHostOnly } from "../connectors/address";
+import { APPROVAL_TTL_MS } from "../connectors/approval";
 import {
   describeNextRun,
   describeRoutineSchedule,
@@ -7424,7 +7425,7 @@ export class HubStore {
     }
     const id = input.id ?? newId("apr_");
     const createdAt = input.createdAt ?? this.now();
-    const expiresAt = input.expiresAt ?? createdAt + 24 * 60 * 60 * 1000;
+    const expiresAt = input.expiresAt ?? createdAt + APPROVAL_TTL_MS;
     return this.tx(() => {
       if (kind === "step") {
         // Refuse a step approval for a run that already ended so a stop racing
@@ -7815,7 +7816,7 @@ export class HubStore {
   }
 
   /**
-   * Starts the 10-minute grant clock once, when the bot resumes after the
+   * Starts the 30-minute grant clock once, when the bot resumes after the
    * owner allowed a step. Also marks the computer's screen as needing a fresh
    * look before the next mutating screen call.
    */
@@ -7865,7 +7866,7 @@ export class HubStore {
     });
   }
 
-  /** Expires any active unused step grants past their 10-minute deadline. */
+  /** Expires any active unused step grants past their 30-minute deadline. */
   expireStepGrants(at?: number): number {
     const now = at ?? this.now();
     const rows = this.sql
