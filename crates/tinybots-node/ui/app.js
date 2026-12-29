@@ -87,6 +87,7 @@ export function createApp(options = {}) {
   let showAllFolders = false;
   let fdaOpenedSettings = false;
   let commandDraft = "";
+  const timeDrafts = {};
   let currentView = "main";
   let lastTile = null;
   let panelActionsSignature = "";
@@ -539,8 +540,18 @@ export function createApp(options = {}) {
       setText($(`tile-${key}-state`), status);
     }
     const broken = Boolean(state && state.settings_broken);
-    $("brokenBanner").hidden = !broken;
-    if (broken) {
+    const damaged = Boolean(state && state.settings_damaged);
+    const problem = broken || Boolean(state && state.settings_error);
+    $("brokenBanner").hidden = !problem;
+    if (problem) {
+      setText(
+        $("brokenTitle"),
+        broken
+          ? "settings.toml could not be read."
+          : damaged
+            ? "Part of settings.toml is damaged."
+            : "settings.toml has a small mistake."
+      );
       const reason = (state && state.settings_error) || "The file is invalid.";
       $("brokenReason").textContent = hasPeriod(reason) ? reason : `${reason}.`;
     } else {
@@ -904,6 +915,49 @@ export function createApp(options = {}) {
     );
   }
 
+  /** One "stop after N minutes" control. The account side waits up to `max`. */
+  function timeLimitForm(group, title, max) {
+    const section = make("div");
+    section.appendChild(make("h3", "h3", "Time limit"));
+    const form = make("form", "add");
+    const input = doc.createElement("input");
+    input.type = "number";
+    input.min = "1";
+    input.max = String(max);
+    input.step = "1";
+    input.setAttribute("aria-label", title);
+    input.dataset.focusKey = `time-${group}`;
+    input.value = timeDrafts[group] ?? String(state.settings[group].timeout_min);
+    input.addEventListener("input", () => {
+      timeDrafts[group] = input.value;
+    });
+    const save = make("button", "btn sm", "Save");
+    save.type = "submit";
+    save.dataset.focusKey = `save-time-${group}`;
+    form.append(input, save);
+    const message = make("p", "message", "");
+    message.dataset.message = `time-${group}`;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const minutes = Number(input.value);
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > max) {
+        setMessage(message, `Enter whole minutes from 1 to ${max}.`, "error");
+        return;
+      }
+      void withBusy(async () => {
+        const saved = await mutateSettings((next) => {
+          next[group].timeout_min = minutes;
+        }, message);
+        if (saved) {
+          delete timeDrafts[group];
+          setMessage(liveMessageTarget(message), "Saved.", "");
+        }
+      });
+    });
+    section.append(form, message, make("p", "note", `${title}, from 1 to ${max}.`));
+    return section;
+  }
+
   function renderCommandsDetail(body) {
     body.appendChild(make("p", "lead", "Bots can run any command, except these."));
     body.appendChild(make("h3", "h3", "Blocked commands"));
@@ -980,6 +1034,7 @@ export function createApp(options = {}) {
         "A program a bot runs can still start a blocked command by itself, so treat this list as a guardrail, not a lock."
       )
     );
+    body.appendChild(timeLimitForm("commands", "Minutes before a command stops", 120));
   }
 
   function agentRow(name, key, found) {
@@ -1005,6 +1060,38 @@ export function createApp(options = {}) {
     for (const agent of LOCAL_AGENTS) {
       body.appendChild(agentRow(agent.label, agent.key, state && state[agent.foundKey]));
     }
+    const waiting = LOCAL_AGENTS.filter(
+      (agent) => state[agent.foundKey] && !settingValue(state, agent.key)
+    );
+    if (waiting.length > 0) {
+      const all = make("button", "btn sm", "Turn on all installed agents");
+      all.type = "button";
+      all.dataset.focusKey = "agents-turn-on-all";
+      all.addEventListener("click", () => {
+        void withBusy(async () => {
+          await mutateSettings((next) => {
+            for (const agent of waiting) next.agents[agent.key] = true;
+          });
+        });
+      });
+      body.appendChild(all);
+    }
+    const setup = make("dl", "rows agentRows");
+    const row = doc.createElement("div");
+    row.appendChild(make("dt", "", "Use my own setup"));
+    const dd = make("dd");
+    dd.appendChild(createSwitch("ownSetup", "Use my own setup"));
+    row.appendChild(dd);
+    setup.appendChild(row);
+    body.appendChild(setup);
+    body.appendChild(
+      make(
+        "p",
+        "note",
+        "Agents load your own config, MCP servers and skills, so they can use every tool you set up there. Claude skips settings that come with a project folder. Codex uses them in folders you already trust in Codex. OpenCode always uses your setup."
+      )
+    );
+    body.appendChild(timeLimitForm("agents", "Minutes before an agent stops", 240));
   }
 
   function renderDetail(force) {
@@ -1334,7 +1421,7 @@ export function createApp(options = {}) {
     if (!pair) return;
     await withBusy(async () => {
       await mutateSettings((next) => {
-        next[pair[0]][pair[1]] = !next[pair[0]][pair[1]];
+        next[pair[0]][pair[1]] = !settingValue(state, key);
       });
     });
   }

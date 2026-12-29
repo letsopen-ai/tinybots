@@ -2071,6 +2071,23 @@ async fn broken_settings_are_shown_closed_and_never_overwritten_without_confirma
     assert!(!snapshot.settings_broken);
     assert_eq!(snapshot.settings, desired);
     app.shutdown().await;
+
+    // A damaged section turns off its own group and is protected the same way.
+    let damaged_text = "schema_version = 3\n[commands]\ntimeout_min = 0\n";
+    fs::write(&paths.settings_path, damaged_text).expect("damage one section");
+    let snapshot = app.snapshot().await;
+    assert!(snapshot.settings_damaged && !snapshot.settings_broken);
+    assert!(snapshot.settings.files.enabled && !snapshot.settings.commands.enabled);
+    assert!(snapshot.settings_error.is_some());
+    app.save_settings(&snapshot.settings, false)
+        .expect_err("a damaged file must not be overwritten without confirmation");
+    assert_eq!(
+        fs::read_to_string(&paths.settings_path).expect("damaged file still there"),
+        damaged_text
+    );
+    app.save_settings(&snapshot.settings, true)
+        .expect("overwrite after confirmation");
+    assert!(!app.snapshot().await.settings_damaged);
 }
 
 #[tokio::test]

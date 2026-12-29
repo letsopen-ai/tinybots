@@ -176,6 +176,17 @@ fn tokenize(text: &str) -> Vec<String> {
     words
 }
 
+/// Whether a path name ends where `rest` starts, so blocking `~/.claude` does
+/// not block `~/.claude-foo`. Anything that is not clearly part of a longer
+/// name counts as an end, including shell wildcards such as `*`.
+fn path_name_ends(rest: &str) -> bool {
+    // Trailing dots can close a sentence, and Windows drops them from names.
+    match rest.trim_start_matches('.').chars().next() {
+        None => true,
+        Some(ch) => !(ch.is_alphanumeric() || matches!(ch, '-' | '_' | '+' | '@' | '~')),
+    }
+}
+
 fn contains_path_pattern_exact(text: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return false;
@@ -186,8 +197,7 @@ fn contains_path_pattern_exact(text: &str, pattern: &str) -> bool {
         let before_ok =
             at == 0 || !matches!(text.as_bytes()[at - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
         let end = at + pattern.len();
-        let after_ok = end >= text.len()
-            || !matches!(text.as_bytes()[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9');
+        let after_ok = path_name_ends(&text[end..]);
         if before_ok && after_ok {
             return true;
         }

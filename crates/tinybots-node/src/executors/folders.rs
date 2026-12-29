@@ -210,15 +210,27 @@ fn fs_write(
     let existing_permissions = fs::metadata(&resolved)
         .ok()
         .map(|metadata| metadata.permissions());
-    let parent = match resolved.parent() {
-        Some(parent) if parent.is_dir() => parent,
-        _ => {
+    let Some(parent) = resolved.parent() else {
+        return tool_error(request, "target path has no parent folder");
+    };
+    if !parent.is_dir() {
+        // The full path was checked above, so its missing folders are allowed.
+        if let Err(err) = fs::create_dir_all(parent) {
             return tool_error(
                 request,
-                format!("parent directory of {raw_path} does not exist"),
+                with_full_disk_access_hint(
+                    format!("cannot create the folder for {raw_path}: {err}"),
+                    &err,
+                ),
             );
         }
-    };
+        // Check again: the new folders must still lead to the same place.
+        match authorize_file_path(settings, home_dir, config_dir, &raw_path, false, false) {
+            Ok(again) if again == resolved => {}
+            Ok(_) => return tool_error(request, format!("{raw_path} changed while writing")),
+            Err(reason) => return tool_error(request, reason),
+        }
+    }
     let file_name = match resolved.file_name() {
         Some(name) => name.to_string_lossy().into_owned(),
         None => return tool_error(request, "target path has no file name"),
