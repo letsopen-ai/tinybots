@@ -103,7 +103,7 @@ const STATES = [
     templateGlyphMask: "",
     solidBadge: `
   <circle cx="35" cy="35" r="5.4" fill="#18171C"/>
-  <circle cx="35" cy="35" r="4.2" fill="#17A673"/>`,
+  <circle cx="35" cy="35" r="4.2" fill="#05CA47"/>`,
   },
   {
     key: "working",
