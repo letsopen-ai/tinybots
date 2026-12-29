@@ -696,8 +696,8 @@ describe("live usage and export screens", () => {
       within(sheet).getByText(/Secrets, device data, connection keys and tokens are never included/),
     ).toBeTruthy();
     expect(sheet.textContent).not.toMatch(/paged|streamed|escaping|file and folder names/i);
-    const link = within(sheet).getByRole("link", { name: "Download export" });
-    expect(link.getAttribute("href")).toBe("/api/export");
-    expect(link.hasAttribute("download")).toBe(true);
+    // Not a link: a link could not carry the passkey answer.
+    expect(within(sheet).queryByRole("link", { name: "Download export" })).toBeNull();
+    expect(within(sheet).getByRole("button", { name: "Download export" })).toBeTruthy();
   });
 });

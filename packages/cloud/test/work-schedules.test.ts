@@ -855,7 +855,6 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
       id: machineId,
       name: "mac-studio",
       pubkey: identity.pubkey,
-      bots: [s.botId],
     });
     const tools: ToolDescriptor[] = [
       {

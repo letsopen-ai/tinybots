@@ -135,6 +135,7 @@ used as a secret-guessing oracle.
 | Turn a connector on for a bot | Turn it off |
 | Change its address, sign-in kind, token or header; begin OAuth sign-in | Sign out |
 | Make a computer pairing code | Remove or rename a computer |
+| Make an invite link for another device; export all data | Both, while no passkey exists yet: an invite is then how the first one gets added from another browser |
 | Save or replace a connector secret via a secret card or Settings | Model provider keys, cancelling a request, deleting a secret |
 
 Routines, soul, model providers and their keys, memory and a bot's computer
@@ -153,12 +154,13 @@ never counts as this check.
 | Another passkey | An existing passkey answers a challenge that names the new credential |
 | Remove, alone or with a device | An existing passkey; at least one must remain |
 | Sign out other devices | An existing passkey, not in its first day after a setup link, answers for exactly that list of devices |
-| Change how often this device asks | An existing passkey, in either direction (including to or from until restart or sign-out) |
+| Ask less often on this device | An existing passkey (including for until restart or sign-out) |
 | Undo a change, which includes restoring a removed passkey | Another passkey than the one in question |
 | Setup-link recovery | The one-time link. That device session may add one passkey within 15 minutes |
 | Reset from the deploy computer | The one-time reset link, within 15 minutes of making it |
 
-Reading the list, dismissing a notice and signing out this device are free. Signing out another
+Asking more often on this device, reading the list, dismissing a notice and signing out this
+device are free. The Hub compares the two windows itself. Signing out another
 device is not, although it only takes access away: with it, one stolen session
 could keep the owner out. "This device has no passkeys" is checked again when it
 is removed, so one added meanwhile is never left behind unseen.
@@ -198,6 +200,9 @@ used.
   were added and removed again". That covers passkeys a device added and removed
   within a day. One that was kept longer has its own line when it is removed.
 - A sign-in by invite has no Undo, only a way to **Sign-in & security**.
+- An export has the same kind of notice. The Hub keeps the last ten in
+  `hub_settings`, outside the passkey events, and shows them after everything
+  else as one line. A reset keeps them: whoever exported may be why it was done.
 - If passkeys exist when the Hub is upgraded to this version, the owner sees one
   notice that lists them and says they can now approve. Before, they could only
   sign in, so an unknown one deserves a second look now.
@@ -321,7 +326,7 @@ which the Hub has tied to that key.
 
 | Threat | Result |
 | --- | --- |
-| Stolen device cookie | Can read, chat, deny and tighten settings. Cannot answer a card with Allow, widen access in settings (connectors, tool Allow, OAuth sign-in, pairing codes), change passkeys or sign out other devices. If the owner has no passkey yet, it can add the first one |
+| Stolen device cookie | Can read, chat, deny and tighten settings. Cannot answer a card with Allow, widen access in settings (connectors, tool Allow, OAuth sign-in, pairing codes), make an invite, export the data, let this device ask less often, change passkeys or sign out other devices. If the owner has no passkey yet, it can add the first one |
 | Replayed or altered request | Refused: single-use challenges, one decision per approval, and signatures tied to the approval, decision and arguments |
 | Arguments changed after the owner looked | Refused with "This changed while you were looking" |
 | Browser storage copied from disk | Holds no approval key |

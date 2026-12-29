@@ -680,16 +680,15 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(winNode.calls()[0]!.mcp.params.arguments).toEqual({ x: 2 });
   });
 
-  it("reports missing/wrong machine names and access denied without dispatch", async () => {
+  it("reports missing, wrong and removed machine names without dispatch", async () => {
     const s = await setupBot("names");
     const macId = await generateIdentity();
     const winId = await generateIdentity();
-    const deniedId = await generateIdentity();
+    const removedId = await generateIdentity();
     const mac = await pairMachine(macId, "mbp.local", "macos");
     const win = await pairMachine(winId, "winbox.local", "windows");
-    const denied = await pairMachine(deniedId, "secret.local", "linux");
-    await s.hub.createBot({ id: "bot_other", name: "Other" });
-    await s.hub.setMachineAllowedBots(denied.machine_id, ["bot_other"]);
+    const removed = await pairMachine(removedId, "secret.local", "linux");
+    await s.hub.revokeMachine(removed.machine_id);
     const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK] }, (frame) => {
       macNode.ok(frame.id, "never");
     });
@@ -704,7 +703,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_names_1" },
       { kind: "toolCall", name: "cua_click", args: { machine: "nope", x: 1 }, id: "call_names_2" },
-      { kind: "toolCall", name: "cua_click", args: { machine: denied.name, x: 1 }, id: "call_names_3" },
+      { kind: "toolCall", name: "cua_click", args: { machine: removed.name, x: 1 }, id: "call_names_3" },
       { kind: "text", text: "Names checked." },
     ]);
     await sendAndWait(s, "Check names");
@@ -715,7 +714,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(errors.map((call) => call.output ?? "")).toEqual([
       expect.stringContaining("Parameter 'machine' is required"),
       expect.stringContaining("Unknown computer 'nope'"),
-      expect.stringContaining("Access denied"),
+      expect.stringContaining("Unknown computer 'secret'"),
     ]);
   });
 
@@ -726,7 +725,6 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const mac = await pairMachine(macId, "mbp.local", "macos");
     const win = await pairMachine(winId, "winbox.local", "windows");
     await s.hub.pinMachine(s.botId, mac.machine_id);
-    await s.hub.setMachineAllowedBots(win.machine_id, [s.botId]);
     const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK] }, (frame) => {
       macNode.ok(frame.id, "pinned click");
     });
@@ -752,7 +750,6 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await connectNode(pausedId, paused.machine_id, { tools: [FS_READ], paused: true }, (frame) => {
       throw new Error(`paused machine must not be called: ${frame.id}`);
     });
-    await s.hub.setMachineAllowedBots(paused.machine_id, [s.botId]);
     offlineNode.close();
     await waitUntil(async () => (await s.hub.getMachineInfo(offline.machine_id))?.online === false);
     await s.stub.scriptTurns([

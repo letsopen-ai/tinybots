@@ -1072,18 +1072,16 @@ async function main() {
     const codeValue = await page.evaluate("document.getElementById('code')?.value ?? ''");
     if (codeValue !== BOOTSTRAP_CODE) await page.fill("#code", BOOTSTRAP_CODE);
     await page.clickByText("Sign in this device", { exact: true });
-    // The passkey step comes before the first bot and has no way to skip it.
+    // The passkey step comes before the first bot. "Later" opens the app, until a reload.
     await page.waitFor("document.querySelector('.passkeyStep h1')?.innerText === 'Add your passkey'", {
       label: "passkey step after link sign-in",
       timeout: 15000,
     });
-    assert(
-      !(await page.evaluate(
-        "Array.from(document.querySelectorAll('button')).some((b) => /skip|later|not now|anyway/i.test(b.innerText))",
-      )),
-      "the first passkey step must not offer a way to skip it",
-    );
     await shot("01b-passkey-step", { dark: true });
+    await page.clickByText("Later", { exact: true });
+    await page.waitFor("document.body.innerText.includes('Name your first bot')", {
+      label: "app opened without a passkey",
+    });
     await page.goto(`${webUrl}/`);
     await page.waitFor("document.querySelector('.passkeyStep h1')?.innerText === 'Add your passkey'", {
       label: "passkey step again after a reload",
@@ -1107,7 +1105,7 @@ async function main() {
       !(await page.evaluate("document.body.innerText.includes('Sign in to tinybots')")),
       "reload must stay signed in",
     );
-    record("1", "pass", "setup link signed in, the first passkey was added before anything else, and reload stayed signed in");
+    record("1", "pass", "setup link signed in, the first passkey could wait and was then added, and reload stayed signed in");
 
     // ---- Step 2: custom model connection, streamed reply, memory, new session ----
     log("creating bot with the custom connection");
@@ -2094,12 +2092,21 @@ async function main() {
     // ---- Step 9: export and open the zip ----
     await openSettings();
     await page.clickByText("Data & export", { exact: true });
-    await page.waitFor("!!document.querySelector('a.exportDownload')", { label: "export screen" });
+    await page.waitFor("!!Array.from(document.querySelectorAll('button')).some((b) => b.innerText.includes('Download export'))", { label: "export screen" });
     await shot("11-export");
     await page.send(
       "Page.setDownloadBehavior",
       { behavior: "allow", downloadPath: downloadsDir },
       page.sessionId,
+    );
+    await refreshCookie();
+    const cookieOnly = [
+      (await api("/api/export", { method: "POST", body: {} })).status,
+      (await api("/api/export")).status,
+    ];
+    assert(
+      cookieOnly.join() === "403,405",
+      `an export without a passkey should be refused, got ${cookieOnly}`,
     );
     await page.clickByText("Download export", { exact: false });
     const downloadedZip = await waitUntil(() => {
@@ -2127,7 +2134,7 @@ async function main() {
     record(
       "9",
       "pass",
-      `export downloaded (${zip.entries.length} files) and opened; chats, memories, routines present and secrets/devices absent`,
+      `export downloaded (${zip.entries.length} files) and opened; chats, memories, routines present and secrets/devices absent; the cookie alone could not export`,
     );
 
     // ---- Step 10: unpair the computer ----
@@ -2233,14 +2240,14 @@ async function main() {
         passkeysBeforeSignOut.data.passkeys[1].name === "Rehearsal passkey",
       "the Hub should list the first passkey and the added one by name",
     );
-    // How often this device asks is itself a passkey change.
+    // Asking more often needs no passkey; asking less often does.
     await page.evaluate(
       "Array.from(document.querySelectorAll('.radioRow')).find((row) => row.innerText.includes('Every time'))?.click()",
     );
     await waitUntil(async () => {
       const current = await api("/api/auth/passkeys");
       return current.data.device?.approvalWindowMinutes === 0;
-    }, 15000, 200, "approval setting saved after a passkey check");
+    }, 15000, 200, "approval setting saved");
 
     await page.clickByText("Sign out", { exact: true });
     await page.waitFor(
@@ -2380,7 +2387,7 @@ async function main() {
     record(
       "11",
       "pass",
-      "second passkey added with Chrome's virtual authenticator only after the first confirmed it, and the approval setting changed with a passkey check; sign out then passkey sign-in created a normal device row and cookie; unsupported browser showed an explanation; the new device was told about the added passkey, and a removed one came back through Undo only with a passkey check",
+      "second passkey added with Chrome's virtual authenticator only after the first confirmed it, and asking more often needed no passkey; sign out then passkey sign-in created a normal device row and cookie; unsupported browser showed an explanation; the new device was told about the added passkey, and a removed one came back through Undo only with a passkey check",
     );
 
     await captureNotificationStates();
@@ -2944,12 +2951,17 @@ async function main() {
 
     // ---- Step 13: invited devices, and starting again with a reset link ----
     async function joinByInvite(label) {
-      const invite = await api("/api/auth/invites", { method: "POST", body: {} });
-      assert(invite.status === 201 || invite.status === 200, `invite failed: ${invite.status}`);
+      const linkOnPage = "document.querySelector('.inviteItem code')?.innerText ?? ''";
+      const previous = await page.evaluate(linkOnPage);
+      await page.clickByText("Create invite link", { exact: true });
+      const link = await waitUntil(async () => {
+        const shown = await page.evaluate(linkOnPage);
+        return shown && shown !== previous ? shown : null;
+      }, 15000, 100, "invite link after a passkey check");
       const response = await fetch(`${webUrl}/api/auth/invite`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: webUrl },
-        body: JSON.stringify({ code: invite.data.code, label }),
+        body: JSON.stringify({ code: new URL(link).hash.slice(1), label }),
       });
       assert(response.status === 200, `joining by invite failed: ${response.status}`);
       const own = response.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
@@ -2960,8 +2972,19 @@ async function main() {
     }
     await page.goto(webUrl);
     await page.waitFor("!!document.getElementById('composer')", { label: "app before invites" });
+    const cookieInvite = await api("/api/auth/invites", { method: "POST", body: {} });
+    assert(
+      cookieInvite.status === 403,
+      `an invite without a passkey should be refused, got ${cookieInvite.status}`,
+    );
+    await openSettings();
+    await page.clickByText("Sign-in & security", { exact: true });
+    await page.waitFor("document.body.innerText.includes('Create invite link')", {
+      label: "invite section",
+    });
     const spare = await joinByInvite("Old tablet");
     const helper = await joinByInvite("New phone");
+    await closeModal();
     await page.waitFor(`${noticeTitle}.startsWith('2 new devices signed in')`, {
       label: "one notice for both invited devices",
     });
@@ -3029,7 +3052,8 @@ async function main() {
     });
     const after = (await api("/api/auth/passkeys")).data;
     assert(
-      after.passkeys.length === 1 && after.notices.length === 0,
+      after.passkeys.length === 1 &&
+        after.notices.every((notice) => notice.kind === "data-export"),
       "only the new passkey should be left, with nothing to undo",
     );
     assert(
@@ -3046,7 +3070,7 @@ async function main() {
     record(
       "13",
       "pass",
-      "invited devices showed one notice without Undo; removing one needed a passkey; a reset link changed nothing until confirmed, then signed every other device out, removed every passkey, kept the bots and did not work twice",
+      "an invite needed a passkey; invited devices showed one notice without Undo; removing one needed a passkey; a reset link changed nothing until confirmed, then signed every other device out, removed every passkey, kept the bots and did not work twice",
     );
 
     const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);

@@ -189,6 +189,12 @@ export function runOutcomePushPayload(
   };
 }
 
+/** What a push needs to know: which notice it is about, and its kind. */
+export interface PasskeyPushEvent {
+  id: string;
+  kind: ApiPasskeyNoticeKind;
+}
+
 const PASSKEY_PUSH_TITLES: Record<ApiPasskeyNoticeKind, string> = {
   added: "A passkey was added",
   removed: "A passkey was removed",
@@ -198,19 +204,23 @@ const PASSKEY_PUSH_TITLES: Record<ApiPasskeyNoticeKind, string> = {
   upgrade: "Your passkeys can approve now",
   "require-passkey-off": "Require passkey was turned off",
   "require-passkey-on": "Require passkey was turned on",
+  "data-export": "Your data was exported",
 };
 
 /**
  * Names nothing and links nowhere by itself: the details, Undo and its passkey
  * check are in the app.
  */
-export function passkeyPushPayload(event: PasskeyEventRecord): Record<string, unknown> {
+export function passkeyPushPayload(
+  event: PasskeyPushEvent | PasskeyEventRecord,
+): Record<string, unknown> {
   return {
     title: PASSKEY_PUSH_TITLES[event.kind],
     body:
       event.kind === "invite-signin" ||
       event.kind === "require-passkey-off" ||
-      event.kind === "require-passkey-on"
+      event.kind === "require-passkey-on" ||
+      event.kind === "data-export"
         ? "Not you? Open tinybots to check your devices."
         : "Not you? Open tinybots to undo it.",
     tag: `passkey-${event.id}`,
@@ -475,7 +485,7 @@ export class PushService {
    * Tells every subscribed device about a passkey change. The run-notification
    * switch does not apply. The notice in the app is the durable record.
    */
-  schedulePasskeyEvents(events: readonly PasskeyEventRecord[]): void {
+  schedulePasskeyEvents(events: readonly PasskeyPushEvent[]): void {
     try {
       const subscriptions = this.deps.store.listPushSubscriptions();
       if (subscriptions.length === 0) return;

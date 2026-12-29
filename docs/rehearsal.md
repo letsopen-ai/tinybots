@@ -134,8 +134,9 @@ servers, and the temporary localhost port).
    deny another. A reload asks for the passkey again, and the
    next card counts down the time without one. Then allow one from the Inbox on
    the Deck, which asks for the passkey too.
-9. Download the export from the web app, open the zip and check its contents
-   and that secrets and device data are absent.
+9. Check that the cookie alone cannot export. Download the export from the web
+   app with a passkey, open the zip and check its contents and that secrets and
+   device data are absent.
 10. Remove the computer in the web app; verify the node is revoked and deletes
     its local key and credentials.
 11. Add a second passkey in **Settings → Sign-in & security**, confirmed with
@@ -152,7 +153,8 @@ servers, and the temporary localhost port).
     the plain message, cancel a sign-in and return to the connector, then add
     the fake service that offers no supported registration and check the
     unsupported message and its access-token fallback.
-13. Let two devices in by invite and see one notice for both, without Undo. Check
+13. Check that the cookie alone cannot make an invite. Let two devices in by
+    invite and see one notice for both, without Undo. Check
     that a device cannot be removed with the cookie alone, then remove one with
     the passkey. Open a passkey reset link: loading it changes nothing;
     confirming it signs out the other device, removes every passkey and asks this

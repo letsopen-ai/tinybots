@@ -10,6 +10,7 @@ import {
   type PairingCodeResponse,
   type Platform,
 } from "@tinybots/protocol";
+import { checkSignInRateLimit, failedAttemptWait } from "../auth/rate-limit";
 import { getHub } from "../auth/session";
 import { resolveWebAuthnConfig } from "../auth/webauthn";
 import type { Env } from "../env";
@@ -31,6 +32,12 @@ const MACHINES_PAIR_PATH = "/api/machines/pair";
 const PAIRING_CODES_PATH = "/api/machines/pairing-codes";
 const MACHINES_PATH = "/api/machines";
 const NODE_WS_PATH = "/ws/node";
+const PAIRING_LIMIT_SCOPE = "pairing";
+const WRONG_PAIRING_CODES = new Set([
+  "pairing_code_not_found",
+  "pairing_code_used",
+  "pairing_code_expired",
+]);
 const MACHINE_PATH_PATTERN = /^\/api\/machines\/([^/]+)$/;
 const MACHINE_UPDATE_PATTERN = /^\/api\/machines\/([^/]+)\/update$/;
 const MACHINE_AGENT_RESET_PATTERN = /^\/api\/machines\/([^/]+)\/agents\/([^/]+)\/reset$/;
@@ -114,21 +121,21 @@ export const MACHINE_MUTATING_ROUTES: readonly MachineMutatingRoute[] = [
   },
 ];
 
-// Compatibility window: codes issued by the previous six-digit release can
-// still be redeemed until they expire (10-minute TTL). New codes are always
-// 12-character Crockford base32; remove this after the rollout window.
-const LEGACY_PAIRING_CODE_PATTERN = /^\d{6}$/;
-
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return Response.json(body, {
     status,
-    headers: { "cache-control": "no-store" },
+    headers: { "cache-control": "no-store", ...headers },
   });
 }
 
-function errorResponse(status: number, code: string, error: string): Response {
+function errorResponse(
+  status: number,
+  code: string,
+  error: string,
+  headers: Record<string, string> = {},
+): Response {
   const body: MachineErrorBody = { error, code };
-  return json(body, status);
+  return json(body, status, headers);
 }
 
 function methodNotAllowed(): Response {
@@ -161,8 +168,6 @@ function pairingErrorStatus(code: string): number {
       return 409;
     case "pairing_code_expired":
       return 410;
-    case "pairing_rate_limited":
-      return 429;
     default:
       return 400;
   }
@@ -210,7 +215,7 @@ async function handlePair(request: Request, env: Env): Promise<Response> {
   const rawPlatform = body.platform;
   const rawHostname = body.hostname;
   const normalizedCode = typeof rawCode === "string" ? normalizePairingCode(rawCode) : "";
-  if (!isValidPairingCode(normalizedCode) && !LEGACY_PAIRING_CODE_PATTERN.test(normalizedCode)) {
+  if (!isValidPairingCode(normalizedCode)) {
     return errorResponse(
       400,
       "invalid_request",
@@ -240,6 +245,15 @@ async function handlePair(request: Request, env: Env): Promise<Response> {
     platform: rawPlatform,
     hostname: rawHostname.trim(),
   };
+  const waitSeconds = failedAttemptWait(request, PAIRING_LIMIT_SCOPE);
+  if (waitSeconds > 0) {
+    return errorResponse(
+      429,
+      "pairing_rate_limited",
+      "too many wrong pairing attempts; try again later",
+      { "retry-after": String(waitSeconds) },
+    );
+  }
   const codeHash = await sha256Hex(pairRequest.code);
   const hub = getHub(env);
   const result = await hub.redeemPairingCode({
@@ -249,6 +263,8 @@ async function handlePair(request: Request, env: Env): Promise<Response> {
     hostname: pairRequest.hostname,
   });
   if (!result.ok) {
+    // Only wrong codes count, so pairing many computers is never slowed down.
+    if (WRONG_PAIRING_CODES.has(result.code)) checkSignInRateLimit(request, PAIRING_LIMIT_SCOPE);
     return errorResponse(pairingErrorStatus(result.code), result.code, result.error);
   }
   const response: MachinePairResponse = {

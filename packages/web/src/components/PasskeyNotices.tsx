@@ -15,10 +15,11 @@ const TITLES: Record<ApiPasskeyNotice["kind"], string> = {
   upgrade: "Your passkeys can approve now",
   "require-passkey-off": "Require passkey turned off",
   "require-passkey-on": "Require passkey turned on",
+  "data-export": "Your data was exported",
 };
 
 function title({ kind, count = 1 }: ApiPasskeyNotice): string {
-  if (count > 1) {
+  if (count > 1 && kind !== "data-export") {
     return kind === "invite-signin" ? `${count} new devices signed in` : "Passkeys came and went";
   }
   return TITLES[kind];
@@ -49,6 +50,10 @@ function whatHappened(notice: ApiPasskeyNotice): string {
       return `On ${device}, ${when(notice.at)}.`;
     case "require-passkey-on":
       return `On ${device}, ${when(notice.at)}.`;
+    case "data-export":
+      return count > 1
+        ? `${count} times. The latest is on ${device}, ${when(notice.at)}.`
+        : `On ${device}, ${when(notice.at)}.`;
     default:
       if (count > 1) {
         return `${count} passkeys were added and removed again, from ${device}. Last one ${when(notice.at)}.`;
@@ -73,7 +78,11 @@ function undoNote(notice: ApiPasskeyNotice): string {
     case "done":
       return "This is already undone.";
     case "none":
-      if (notice.kind === "require-passkey-off" || notice.kind === "require-passkey-on") {
+      if (
+        notice.kind === "require-passkey-off" ||
+        notice.kind === "require-passkey-on" ||
+        notice.kind === "data-export"
+      ) {
         return "Not you? Check your devices in Sign-in & security.";
       }
       return notice.kind === "upgrade"

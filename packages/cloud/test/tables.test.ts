@@ -23,23 +23,19 @@ describe("HubStore: devices, invites, model connections and settings", () => {
     const touched = await stub.touchDevice("dev_1", 2_000);
     expect(touched.lastSeenAt).toBe(2_000);
 
-    const invite = await stub.createDeviceInvite({
-      codeHash: "invite_hash",
-      createdByDeviceId: "dev_1",
-      expiresAt: 10_000,
-      createdAt: 2_000,
-    });
-    expect(invite.usedAt).toBeNull();
-    await expectHubError(
-      stub,
-      (hub) =>
-        hub.createDeviceInvite({
-          codeHash: "invite_bad",
-          createdByDeviceId: "missing_device",
-          expiresAt: 10_000,
-        }),
-      /does not exist/,
+    // Free while there is no passkey yet.
+    const noProof = { proof: undefined, site: null };
+    const invite = await stub.createDeviceInvite(
+      { codeHash: "invite_hash", createdByDeviceId: "dev_1", expiresAt: 10_000, createdAt: 2_000 },
+      noProof,
     );
+    expect(invite).toMatchObject({ ok: true, result: { usedAt: null } });
+    expect(
+      await stub.createDeviceInvite(
+        { codeHash: "invite_bad", createdByDeviceId: "missing_device", expiresAt: 10_000 },
+        noProof,
+      ),
+    ).toMatchObject({ ok: false, code: "device_not_found" });
 
     const consumed = await stub.consumeDeviceInvite("invite_hash", 3_000);
     expect(consumed.usedAt).toBe(3_000);
@@ -49,11 +45,10 @@ describe("HubStore: devices, invites, model connections and settings", () => {
       /already used/,
     );
 
-    await stub.createDeviceInvite({
-      codeHash: "invite_expired",
-      createdByDeviceId: "dev_1",
-      expiresAt: 5_000,
-    });
+    await stub.createDeviceInvite(
+      { codeHash: "invite_expired", createdByDeviceId: "dev_1", expiresAt: 5_000 },
+      noProof,
+    );
     await expectHubError(
       stub,
       (hub) => hub.consumeDeviceInvite("invite_expired", 5_000),

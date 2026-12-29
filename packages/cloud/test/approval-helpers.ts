@@ -267,6 +267,26 @@ export async function ownerSession(
   };
 }
 
+/**
+ * The passkey proof for an invite or an export from one browser, answered with
+ * a passkey of another when it has none itself. Undefined when it is free.
+ */
+export async function proveOwnerAction(
+  by: Pick<OwnerSession, "send">,
+  signer: OwnerSession,
+  kind: "device-invite" | "data-export",
+  passkey?: TestAuthenticator,
+): Promise<unknown> {
+  const begun = await by.send("/api/auth/access-changes/options", {
+    method: "POST",
+    body: JSON.stringify({ change: { kind } }),
+  });
+  if (begun.status !== 200) throw new Error(`no prompt: ${begun.status} ${await begun.text()}`);
+  const { options } = (await begun.json()) as { options?: { challenge: string } };
+  if (!options) return undefined;
+  return { type: "passkey", response: await signer.answer(options.challenge, {}, passkey) };
+}
+
 /** Forgets every device, passkey and proof in the Hub these tests share. */
 export async function resetOwners(): Promise<void> {
   await rawHub().listDevices();

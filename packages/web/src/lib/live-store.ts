@@ -68,6 +68,7 @@ import {
 import { getTopSessionForBot } from "./selectors";
 import {
   APPROVAL_WINDOW_SESSION,
+  isShorterApprovalWindow,
   API_THEME_COLORS,
   MCP_SETUP_PROVIDERS,
   PAIRING_CODE_TTL_MS,
@@ -101,6 +102,7 @@ import {
 import type {
   ApiAppEvent,
   ApiApproval,
+  ApiApprovalDevice,
   ApiApprovalDecision,
   ApiSecretRequest,
   ApiBot,
@@ -686,6 +688,24 @@ function passkeyRegistrationMessage(error: unknown): string {
     }
   }
   return withPasskeyDetail("Could not add that passkey. Try again.", error);
+}
+
+type PasskeySettingChange =
+  | { kind: "check" }
+  | { kind: "approval-window"; minutes: ApprovalWindowMinutes }
+  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION };
+
+/** Hands a file the app already has to the browser's downloads. */
+function saveFile(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // Some browsers read the file only after the click has returned.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function wasCancelled(error: unknown): boolean {
@@ -2910,8 +2930,7 @@ export function createLiveStore(
         // Keep "Passkey added" on screen until the owner moves on.
         if (draft.passkeyStep !== "added" && draft.passkeyStep !== "checked") {
           const step = result.step ?? null;
-          // Without any passkey there is no way around the step.
-          draft.passkeyStep = passkeyStepClosed && step !== "add" ? null : step;
+          draft.passkeyStep = passkeyStepClosed ? null : step;
         }
       });
       return true;
@@ -2960,6 +2979,7 @@ export function createLiveStore(
   }
 
   let pairingInFlight = false;
+  let inviteInFlight = false;
 
   /**
    * Runs one access-widening request with a passkey answer or single-use
@@ -2982,10 +3002,33 @@ export function createLiveStore(
       });
     } catch (error) {
       if (error instanceof LiveApiError && error.code === "no_passkey") {
+        // This is what the owner put off with "Later", so show it again now.
+        passkeyStepClosed = false;
         void loadPasskeys();
       }
       throw error;
     }
+  }
+
+  /**
+   * An invite or an export. Without any passkey both are free, and an invite is
+   * the way to add the first one from a browser that can.
+   */
+  async function withOwnerActionProof<T>(
+    kind: "device-invite" | "data-export",
+    send: (proof?: import("@tinybots/protocol").ApiAccessChangeProof) => Promise<T>,
+  ): Promise<T> {
+    if (state.passkeys === null || state.passkeys === undefined) await loadPasskeys();
+    if (state.passkeys?.length === 0) {
+      try {
+        return await send();
+      } catch (error) {
+        // Another device added the first passkey since this page looked.
+        if (!(error instanceof LiveApiError) || error.code !== "passkey_proof_required") throw error;
+        await loadPasskeys();
+      }
+    }
+    return withAccessProof({ kind }, send);
   }
 
   function accessChangeErrorMessage(error: unknown, fallback: string): string {
@@ -3102,14 +3145,32 @@ export function createLiveStore(
     return authenticateWithPasskey(options);
   }
 
+  /** A shorter window needs no passkey. Null when this change does need one. */
+  async function askMoreOften(
+    change: PasskeySettingChange,
+  ): Promise<{ device: ApiApprovalDevice } | null> {
+    const device = state.approvalDevice;
+    if (change.kind !== "approval-window" || !device) return null;
+    const next = "window" in change ? change.window : change.minutes;
+    if (!isShorterApprovalWindow(next, device.approvalWindow ?? device.approvalWindowMinutes)) {
+      return null;
+    }
+    try {
+      return await transport.shortenApprovalWindow(next);
+    } catch (error) {
+      // Another tab changed it first, so it is not shorter any more.
+      if (error instanceof LiveApiError && error.code === "passkey_proof_required") return null;
+      throw error;
+    }
+  }
+
   async function changePasskeySetting(
-    change:
-      | { kind: "check" }
-      | { kind: "approval-window"; minutes: ApprovalWindowMinutes }
-      | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION },
+    change: PasskeySettingChange,
   ): Promise<string | null> {
     try {
-      const result = await transport.applyPasskeyChange(change, await answerFor(change));
+      const result =
+        (await askMoreOften(change)) ??
+        (await transport.applyPasskeyChange(change, await answerFor(change)));
       if (change.kind === "approval-window") dropApprovalKey();
       setState((draft) => {
         draft.approvalDevice = result.device;
@@ -5414,9 +5475,27 @@ export function createLiveStore(
       return signInWithPasskey();
     },
 
+    async exportData() {
+      try {
+        const { blob, fileName } = await withOwnerActionProof("data-export", (proof) =>
+          transport.downloadExport(proof),
+        );
+        saveFile(blob, fileName);
+        return null;
+      } catch (error) {
+        if (handleAuthError(error)) return null;
+        if (wasCancelled(error)) return passkeyCheckMessage(error, "Nothing was exported.");
+        if (error instanceof LiveApiError && error.status === 0) {
+          return "The download didn’t finish. Check your connection and try again.";
+        }
+        return accessChangeErrorMessage(error, "Could not export your data. Try again.");
+      }
+    },
+
     createInvite() {
-      void transport
-        .createInvite()
+      if (inviteInFlight) return;
+      inviteInFlight = true;
+      void withOwnerActionProof("device-invite", (proof) => transport.createInvite(proof))
         .then((invite: LiveInvite) => {
           setState((draft) => {
             draft.invite = { code: invite.code, url: invite.url, expiresAt: invite.expiresAt };
@@ -5424,8 +5503,15 @@ export function createLiveStore(
           });
         })
         .catch((error) => {
-          if (handleAuthError(error)) return;
-          updateToast("Could not create an invite link.");
+          if (wasCancelled(error) || handleAuthError(error)) return;
+          updateToast(
+            error instanceof LiveApiError && error.status === 403
+              ? accessChangeErrorMessage(error, "Could not create an invite link.")
+              : "Could not create an invite link.",
+          );
+        })
+        .finally(() => {
+          inviteInFlight = false;
         });
     },
 

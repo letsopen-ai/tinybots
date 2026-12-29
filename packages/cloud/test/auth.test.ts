@@ -250,12 +250,15 @@ describe("Worker authentication", () => {
 
     const expiredCode = "expired-invite-code";
     const hub = env.HUB.get(env.HUB.idFromName(HUB_INSTANCE_NAME));
-    await hub.createDeviceInvite({
-      codeHash: await sha256Hex(expiredCode),
-      createdByDeviceId: deviceA.deviceId,
-      expiresAt: Date.now() - 1_000,
-      createdAt: Date.now() - 601_000,
-    });
+    await hub.createDeviceInvite(
+      {
+        codeHash: await sha256Hex(expiredCode),
+        createdByDeviceId: deviceA.deviceId,
+        expiresAt: Date.now() - 1_000,
+        createdAt: Date.now() - 601_000,
+      },
+      { proof: undefined, site: null },
+    );
     const expiredResponse = await call(
       testEnv,
       makeRequest("/api/auth/invite", {

@@ -20,7 +20,6 @@ export type PairingRedeemErrorCode =
   | "pairing_code_not_found"
   | "pairing_code_used"
   | "pairing_code_expired"
-  | "pairing_rate_limited"
   | "machine_name_taken";
 
 export function baseMachineName(hostname: string): string {

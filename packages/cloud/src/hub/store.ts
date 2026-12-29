@@ -27,6 +27,7 @@ import {
   type StepFact,
   type StepOwnerWords,
   isApprovalWindowChoice,
+  isShorterApprovalWindow,
   isApprovalWindowMinutes,
   isStepKind,
   type AgentUsageConfidence,
@@ -276,6 +277,8 @@ export const PASSKEY_RESTORE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PASSKEY_NOTICE_NEW_DEVICE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PASSKEY_NOTICES = 50;
 const MAX_PASSKEY_EVENTS_READ = 2000;
+const DATA_EXPORTS_KEY = "__data_exports";
+const MAX_DATA_EXPORTS_KEPT = 10;
 export const MAX_ROUTINES_PER_BOT = 200;
 /** The owner can keep push subscriptions on a small number of devices. */
 export const MAX_PUSH_SUBSCRIPTIONS = 10;
@@ -370,7 +373,6 @@ export interface MachineRecord {
   pubkey: string | null;
   platform: Platform;
   /** `null` means all current and future bots; array is an explicit allowlist. */
-  bots: string[] | null;
   toolsHash: string | null;
   lastSeen: number | null;
   paused: boolean;
@@ -516,10 +518,21 @@ export interface PasskeyChangeResult {
 }
 
 /** One passkey change or setup-link sign-in, kept for every device to see. */
+/** One full export, kept in `hub_settings` so every device can be told. */
+interface DataExportRecord {
+  id: string;
+  at: number;
+  deviceId: string;
+  deviceLabel: string;
+  /** Devices that closed the notice. */
+  dismissedBy: string[];
+}
+
 export interface PasskeyEventRecord {
   id: string;
   seq: number;
-  kind: ApiPasskeyNoticeKind;
+  /** Exports are kept apart: see `DataExportRecord`. */
+  kind: Exclude<ApiPasskeyNoticeKind, "data-export">;
   passkeyId: string | null;
   passkeyName: string | null;
   deviceId: string;
@@ -1419,21 +1432,6 @@ function rowToSession(row: SessionRow): SessionRecord {
   };
 }
 
-function parseBotsColumn(value: string | null): string[] | null {
-  if (value === null) {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
-      return parsed;
-    }
-  } catch {
-    // fall through to conservative explicit empty allowlist
-  }
-  return [];
-}
-
 function rowToMachine(row: MachineRow): MachineRecord {
   return {
     id: row.id,
@@ -1442,7 +1440,6 @@ function rowToMachine(row: MachineRow): MachineRecord {
     pairingId: row.pairing_id ?? null,
     pubkey: row.pubkey,
     platform: row.platform as Platform,
-    bots: parseBotsColumn(row.bots),
     toolsHash: row.tools_hash,
     lastSeen: row.last_seen,
     paused: row.paused === 1,
@@ -1609,7 +1606,7 @@ function rowToPasskeyEvent(row: PasskeyEventRow): PasskeyEventRecord {
   return {
     id: row.id,
     seq: row.seq,
-    kind: row.kind as ApiPasskeyNoticeKind,
+    kind: row.kind as PasskeyEventRecord["kind"],
     passkeyId: row.passkey_id,
     passkeyName: row.passkey_name,
     deviceId: row.device_id,
@@ -2200,7 +2197,7 @@ export class HubStore {
       if (!machine) {
         throw new HubError("machine_not_found", `machine ${pinnedMachineId} does not exist`);
       }
-      if (machine.state !== "active" || !this.isBotAllowedOnMachineRow(machine, botId)) {
+      if (machine.state !== "active") {
         throw new HubError(
           "machine_access_denied",
           `bot ${botId} is not allowed to pin machine ${machine.name}`,
@@ -2356,21 +2353,12 @@ export class HubStore {
     );
   }
 
-  private isBotAllowedOnMachineRow(machine: MachineRow, botId: string): boolean {
-    const bots = parseBotsColumn(machine.bots);
-    return bots === null || bots.includes(botId);
-  }
-
   hasMachineAccess(machineId: string, botId: string): boolean {
     const row = this.getMachineRow(machineId);
     if (!row || row.state !== "active") {
       return false;
     }
-    const bot = this.getBot(botId);
-    if (bot?.computerMode === "none") {
-      return false;
-    }
-    return this.isBotAllowedOnMachineRow(row, botId);
+    return this.getBot(botId)?.computerMode !== "none";
   }
 
   private assertMachineAccess(machineId: string, botId: string): MachineRow {
@@ -2382,7 +2370,7 @@ export class HubStore {
     if (machine.state === "revoked") {
       throw new HubError("machine_access_denied", `machine ${machine.name} is revoked`);
     }
-    if (machine.state !== "active" || !this.isBotAllowedOnMachineRow(machine, botId)) {
+    if (machine.state !== "active") {
       throw new HubError(
         "machine_access_denied",
         `bot ${botId} does not have access to machine ${machine.name}`,
@@ -2403,7 +2391,7 @@ export class HubStore {
     if (machine.state === "revoked") {
       throw new HubError("machine_access_denied", `machine ${machine.name} is revoked`);
     }
-    if (machine.state !== "active" || !this.isBotAllowedOnMachineRow(machine, botId)) {
+    if (machine.state !== "active") {
       throw new HubError(
         "machine_access_denied",
         `bot ${botId} is not allowed to pin machine ${machine.name}`,
@@ -2429,31 +2417,6 @@ export class HubStore {
       botId,
     );
     return this.getBot(botId)!;
-  }
-
-  private normalizeMachineBots(botIds: readonly string[] | null): string[] | null {
-    if (botIds === null) {
-      return null;
-    }
-    const unique: string[] = [];
-    const seen = new Set<string>();
-    for (const botId of botIds) {
-      if (typeof botId !== "string" || botId.length === 0) {
-        throw new HubError("invalid_machine_bots", "machine bot IDs must be strings");
-      }
-      if (seen.has(botId)) {
-        continue;
-      }
-      const exists = this.sql
-        .exec<{ id: string }>("SELECT id FROM bots WHERE id = ?", botId)
-        .toArray();
-      if (exists.length === 0) {
-        throw new HubError("bot_not_found", `bot ${botId} does not exist`);
-      }
-      seen.add(botId);
-      unique.push(botId);
-    }
-    return unique;
   }
 
   createPairingCode(
@@ -2538,20 +2501,18 @@ export class HubStore {
     const timestamp = input.now ?? this.now();
     return this.tx(() => {
       const pairingCode = this.consumePairingCode(input.pairingCodeHash, timestamp);
-      const bots = this.normalizeMachineBots(input.bots ?? null);
       const id = input.id ?? `m_${crypto.randomUUID().replace(/-/g, "")}`;
       try {
         this.sql.exec(
           `INSERT INTO machines
-             (id, name, state, pairing_id, pubkey, platform, bots, tools_hash, last_seen,
+             (id, name, state, pairing_id, pubkey, platform, tools_hash, last_seen,
               created_at, updated_at)
-           VALUES (?, ?, 'pending', ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+           VALUES (?, ?, 'pending', ?, ?, ?, NULL, NULL, ?, ?)`,
           id,
           input.name,
           pairingCode.pairingId,
           input.pubkey,
           input.platform,
-          bots === null ? null : JSON.stringify(bots),
           timestamp,
           timestamp,
         );
@@ -2586,7 +2547,7 @@ export class HubStore {
 
   approveMachine(
     machineId: string,
-    input: { name?: string; bots?: readonly string[] | null } = {},
+    input: { name?: string } = {},
   ): MachineRecord {
     return this.tx(() => {
       const machine = this.getMachineRow(machineId);
@@ -2623,20 +2584,12 @@ export class HubStore {
           throw new HubError("machine_name_taken", `machine name ${name} is taken`);
         }
       }
-      const bots =
-        input.bots === undefined
-          ? machine.bots
-          : (() => {
-              const normalized = this.normalizeMachineBots(input.bots);
-              return normalized === null ? null : JSON.stringify(normalized);
-            })();
       const updatedAt = this.now();
       this.sql.exec(
         `UPDATE machines
-           SET name = ?, state = 'active', bots = ?, updated_at = ?
+           SET name = ?, state = 'active', updated_at = ?
          WHERE id = ?`,
         name,
-        bots,
         updatedAt,
         machineId,
       );
@@ -2704,59 +2657,6 @@ export class HubStore {
       this.sql.exec("DELETE FROM machine_usage_marks WHERE machine_id = ?", machineId);
       this.sql.exec("DELETE FROM machine_agent_usage WHERE machine_id = ?", machineId);
       return this.getMachine(machineId)!;
-    });
-  }
-
-  setMachineAllowedBots(
-    machineId: string,
-    botIds: readonly string[] | null,
-  ): { machine: MachineRecord; clearedPins: Array<{ botId: string; machineId: string }> } {
-    return this.tx(() => {
-      const machine = this.getMachineRow(machineId);
-      if (!machine) {
-        throw new HubError("machine_not_found", `machine ${machineId} does not exist`);
-      }
-      const normalized = this.normalizeMachineBots(botIds);
-      const timestamp = this.now();
-      this.sql.exec(
-        "UPDATE machines SET bots = ?, updated_at = ? WHERE id = ?",
-        normalized === null ? null : JSON.stringify(normalized),
-        timestamp,
-        machineId,
-      );
-
-      const clearedPins: Array<{ botId: string; machineId: string }> = [];
-      if (normalized !== null) {
-        const allowed = new Set(normalized);
-        const pinned = this.sql
-          .exec<{ id: string }>("SELECT id FROM bots WHERE pinned_machine_id = ?", machineId)
-          .toArray();
-        for (const row of pinned) {
-          if (!allowed.has(row.id)) {
-            this.sql.exec(
-              "UPDATE bots SET pinned_machine_id = NULL, updated_at = ? WHERE id = ?",
-              timestamp,
-              row.id,
-            );
-            clearedPins.push({ botId: row.id, machineId });
-          }
-        }
-        const marks = this.sql
-          .exec<{
-            bot_id: string;
-          }>("SELECT bot_id FROM machine_usage_marks WHERE machine_id = ?", machineId)
-          .toArray();
-        for (const row of marks) {
-          if (!allowed.has(row.bot_id)) {
-            this.sql.exec(
-              "DELETE FROM machine_usage_marks WHERE machine_id = ? AND bot_id = ?",
-              machineId,
-              row.bot_id,
-            );
-          }
-        }
-      }
-      return { machine: this.getMachine(machineId)!, clearedPins };
     });
   }
 
@@ -2892,9 +2792,6 @@ export class HubStore {
     const result: MachineForBot[] = [];
     for (const row of rows) {
       const machine = rowToMachine(row);
-      if (machine.bots !== null && !machine.bots.includes(botId)) {
-        continue;
-      }
       result.push({
         ...machine,
         lastUsedAt: row.last_used_at,
@@ -3839,12 +3736,16 @@ export class HubStore {
     return result.rowsWritten;
   }
 
-  createDeviceInvite(input: {
-    codeHash: string;
-    createdByDeviceId: string;
-    expiresAt: number;
-    createdAt?: number;
-  }): DeviceInviteRecord {
+  createDeviceInvite(
+    input: {
+      codeHash: string;
+      createdByDeviceId: string;
+      expiresAt: number;
+      createdAt?: number;
+    },
+    proof: VerifiedAccessProof | null,
+    expectedChangeDigest: string,
+  ): DeviceInviteRecord {
     if (!input.codeHash) {
       throw new HubError("device_invite_not_found", "invite code hash is required");
     }
@@ -3852,16 +3753,19 @@ export class HubStore {
       throw new HubError("device_not_found", `device ${input.createdByDeviceId} does not exist`);
     }
     const createdAt = input.createdAt ?? this.now();
-    this.sql.exec(
-      `INSERT INTO device_invites
-         (code_hash, created_by_device_id, expires_at, used_at, created_at)
-       VALUES (?, ?, ?, NULL, ?)`,
-      input.codeHash,
-      input.createdByDeviceId,
-      input.expiresAt,
-      createdAt,
-    );
-    return this.getDeviceInvite(input.codeHash)!;
+    return this.tx(() => {
+      this.claimOwnerActionProof(input.createdByDeviceId, proof, expectedChangeDigest);
+      this.sql.exec(
+        `INSERT INTO device_invites
+           (code_hash, created_by_device_id, expires_at, used_at, created_at)
+         VALUES (?, ?, ?, NULL, ?)`,
+        input.codeHash,
+        input.createdByDeviceId,
+        input.expiresAt,
+        createdAt,
+      );
+      return this.getDeviceInvite(input.codeHash)!;
+    });
   }
 
   getDeviceInvite(codeHash: string): DeviceInviteRecord | null {
@@ -4138,7 +4042,7 @@ export class HubStore {
   // -------------------------------------------------------------------------
 
   private recordPasskeyEvent(
-    kind: ApiPasskeyNoticeKind,
+    kind: PasskeyEventRecord["kind"],
     device: DeviceRecord,
     passkey: PasskeyRecord | null,
     options: { recovery?: boolean; quiet?: boolean; vouchedBy?: string } = {},
@@ -4194,7 +4098,7 @@ export class HubStore {
   listPasskeyNotices(deviceId: string): ApiPasskeyNotice[] {
     const device = this.getDevice(deviceId);
     if (!device || device.revokedAt !== null) return [];
-    return this.passkeyNoticeLines(device).map(({ event, count }) => {
+    const lines = this.passkeyNoticeLines(device).map(({ event, count }): ApiPasskeyNotice => {
       const undo = this.passkeyUndoState(event, deviceId);
       return {
         id: event.id,
@@ -4212,6 +4116,8 @@ export class HubStore {
         ...(undo === "ready" ? { undoes: this.describeUndo(event, deviceId) } : {}),
       };
     });
+    // Last, so an export can never push a passkey notice out of view.
+    return [...lines, ...this.dataExportNotice(device)];
   }
 
   /**
@@ -4328,6 +4234,18 @@ export class HubStore {
 
   /** Hides a notice, with everything its line stood for, on one device only. */
   dismissPasskeyNotice(noticeId: string, deviceId: string): void {
+    const exports = this.listDataExports();
+    if (exports.some(({ id }) => id === noticeId)) {
+      const seen = exports.findIndex(({ id }) => id === noticeId);
+      this.writeDataExports(
+        exports.map((record, index) =>
+          index < seen || record.dismissedBy.includes(deviceId)
+            ? record
+            : { ...record, dismissedBy: [...record.dismissedBy, deviceId] },
+        ),
+      );
+      return;
+    }
     const event = this.getPasskeyEvent(noticeId);
     if (!event) {
       throw new HubError("passkey_notice_not_found", "that notice does not exist");
@@ -4871,6 +4789,18 @@ export class HubStore {
   // -------------------------------------------------------------------------
   // Approval window and delegated approval keys
   // -------------------------------------------------------------------------
+
+  /** Asking more often takes nothing but a signed-in device. Anything else is refused. */
+  shortenApprovalWindow(deviceId: string, choice: ApprovalWindowChoice): DeviceRecord {
+    return this.tx(() => {
+      const device = this.requireActiveDevice(deviceId);
+      if (!isShorterApprovalWindow(choice, device.approvalWindow)) {
+        throw new HubError("passkey_proof_required", "this change needs one of your passkeys");
+      }
+      this.saveApprovalWindow(deviceId, choice);
+      return this.getDevice(deviceId)!;
+    });
+  }
 
   /** Ends the current window too, so the new choice starts clean. */
   private saveApprovalWindow(deviceId: string, choice: ApprovalWindowChoice): void {
@@ -7857,6 +7787,102 @@ export class HubStore {
     if (!delegation || delegation.publicKey !== proof.delegation.publicKey) {
       throw new HubError("approval_delegation_invalid", "the passkey window ended");
     }
+  }
+
+  /**
+   * Whether an invite or an export asks for a passkey now. With no passkey yet
+   * there is nothing to ask, and an invite is how one gets added elsewhere.
+   */
+  ownerActionNeedsPasskey(): boolean {
+    return this.isPasskeyRequired() && this.countPasskeys() > 0;
+  }
+
+  /** As `claimAccessProof`, for the actions that stay free when it is not needed. */
+  private claimOwnerActionProof(
+    deviceId: string,
+    proof: VerifiedAccessProof | null,
+    expectedChangeDigest: string,
+  ): void {
+    if (this.ownerActionNeedsPasskey()) {
+      if (proof && proof.deviceId !== deviceId) {
+        throw new HubError("passkey_proof_invalid", "that passkey answer was for another device");
+      }
+      this.claimAccessProof(proof, expectedChangeDigest);
+    }
+  }
+
+  /** Allows one export and remembers it, so every device can be told. */
+  startDataExport(
+    deviceId: string,
+    proof: VerifiedAccessProof | null,
+    expectedChangeDigest: string,
+  ): DataExportRecord {
+    return this.tx(() => {
+      const device = this.requireActiveDevice(deviceId);
+      this.claimOwnerActionProof(deviceId, proof, expectedChangeDigest);
+      const record: DataExportRecord = {
+        id: newId("exp_"),
+        at: this.now(),
+        deviceId: device.id,
+        deviceLabel: device.label,
+        dismissedBy: [],
+      };
+      this.writeDataExports([record, ...this.listDataExports()].slice(0, MAX_DATA_EXPORTS_KEPT));
+      return record;
+    });
+  }
+
+  private listDataExports(): DataExportRecord[] {
+    const row = this.sql
+      .exec<{ value_json: string }>(
+        "SELECT value_json FROM hub_settings WHERE key = ?",
+        DATA_EXPORTS_KEY,
+      )
+      .toArray()[0];
+    try {
+      const saved: unknown = JSON.parse(row?.value_json ?? "[]");
+      return Array.isArray(saved) ? (saved as DataExportRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeDataExports(records: DataExportRecord[]): void {
+    this.sql.exec(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`,
+      DATA_EXPORTS_KEY,
+      JSON.stringify(records),
+      this.now(),
+    );
+  }
+
+  /** Exports this device has not dismissed, newest first, as one line. */
+  private dataExportNotice(device: DeviceRecord): ApiPasskeyNotice[] {
+    const since = Math.min(device.createdAt, this.now() - PASSKEY_NOTICE_NEW_DEVICE_MS);
+    const unseen = this.listDataExports().filter(
+      (record) => record.at >= since && !record.dismissedBy.includes(device.id),
+    );
+    const [latest] = unseen;
+    if (!latest) return [];
+    return [
+      {
+        id: latest.id,
+        kind: "data-export",
+        ...(unseen.length > 1 ? { count: unseen.length } : {}),
+        at: latest.at,
+        device: {
+          id: latest.deviceId,
+          label: latest.deviceLabel,
+          current: latest.deviceId === device.id,
+        },
+        passkeyName: null,
+        recovery: false,
+        undo: "none",
+      },
+    ];
   }
 
   /**

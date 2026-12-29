@@ -338,7 +338,6 @@ describe("BotDO interrupt & queue modes", () => {
     const mac = await addActiveMachine(s.hub, {
       id: "mac_qi_approval",
       name: "work-mac",
-      bots: null,
     });
     await s.stub.scriptTurns([
       {

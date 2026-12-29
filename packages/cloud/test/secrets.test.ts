@@ -16,7 +16,7 @@ import {
   setModelFetchForTests,
 } from "../src/models/connections";
 import { decryptSecret, encryptSecret } from "../src/models/crypto";
-import { hubStub, realAccessProof } from "./helpers";
+import { hubStub, realAccessProof, setRequirePasskey } from "./helpers";
 import { envWithHost } from "./approval-helpers";
 
 // Fake on purpose. These strings must never be found outside the ciphertext.
@@ -823,7 +823,9 @@ describe("canary", () => {
     expect(connectorAuth.at(-1)).toBe(`mcp.linear.app Bearer ${CANARY}`);
     expect(s.toolResult()).toContain("You sent");
     const closed = await api(url, "POST", { values: { secret: CANARY } });
-    const exported = await api("/api/export");
+    await setRequirePasskey(s.hub, false);
+    const exported = await api("/api/export", "POST");
+    await setRequirePasskey(s.hub, true);
     expect(exported.status).toBe(200);
 
     const surfaces = {

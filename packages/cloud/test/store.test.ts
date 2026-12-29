@@ -149,7 +149,6 @@ describe("HubStore: No computer setting", () => {
     const machine = await addActiveMachine(stub, {
       id: "m_nc",
       name: "studio",
-      bots: null,
     });
     expect((await stub.listMachinesForBot("bot_nc")).map((m) => m.id)).toEqual([machine.id]);
     expect(await stub.hasMachineAccess(machine.id, "bot_nc")).toBe(true);
@@ -247,7 +246,6 @@ describe("HubStore: machines, pairing and access", () => {
       now: 2_000,
     });
     expect(pending.state).toBe("pending");
-    expect(pending.bots).toBeNull();
     expect(pending.pubkey).toBe("pk_mbp");
 
     // Duplicate names and reused pairing codes are rejected.
@@ -372,112 +370,39 @@ describe("HubStore: machines, pairing and access", () => {
     await expectHubError(stub, (hub) => hub.renameMachine(newMachine.id, other.name), /taken/);
   });
 
-  it("treats machines.bots = NULL as all current and future bots, and preserves explicit lists", async () => {
+  it("lets every bot use a paired computer, whatever an old saved list says", async () => {
     const stub = hubStub("store-default-access");
     await stub.createBot({ id: "bot_a", name: "A" });
-    await stub.createBot({ id: "bot_b", name: "B" });
-
-    const open = await addActiveMachine(stub, {
-      id: "m_open",
-      name: "open-mac",
-      bots: null,
+    await addActiveMachine(stub, { id: "m_open", name: "open-mac" });
+    await addActiveMachine(stub, { id: "m_list", name: "studio-pc" });
+    await runInDurableObject(stub, (_hub, state) => {
+      state.storage.sql.exec("UPDATE machines SET bots = '[]' WHERE id = 'm_list'");
     });
-    expect(open.bots).toBeNull();
 
-    const botC = await stub.createBot({ id: "bot_c", name: "C" });
-    expect(botC.id).toBe("bot_c");
-    expect(await stub.hasMachineAccess("m_open", "bot_c")).toBe(true);
-    expect((await stub.listMachinesForBot("bot_c")).map((m) => m.id)).toContain("m_open");
-
-    const restricted = await addActiveMachine(stub, {
-      id: "m_restricted",
-      name: "studio-pc",
-      bots: ["bot_a"],
-    });
-    expect(restricted.bots).toEqual(["bot_a"]);
-
-    // Creating a new bot preserves explicit restrictions.
-    await stub.createBot({ id: "bot_d", name: "D" });
-    expect(await stub.hasMachineAccess("m_restricted", "bot_a")).toBe(true);
-    expect(await stub.hasMachineAccess("m_restricted", "bot_d")).toBe(false);
-    expect((await stub.listMachinesForBot("bot_d")).map((m) => m.id)).not.toContain("m_restricted");
-
-    // Adding the new bot later works.
-    await stub.setMachineAllowedBots("m_restricted", ["bot_a", "bot_d"]);
-    expect(await stub.hasMachineAccess("m_restricted", "bot_d")).toBe(true);
-
-    // Empty list keeps the machine paired but allows no bots.
-    const empty = await stub.setMachineAllowedBots("m_restricted", []);
-    expect(empty.machine.state).toBe("active");
-    expect(empty.machine.bots).toEqual([]);
-    expect(await stub.hasMachineAccess("m_restricted", "bot_a")).toBe(false);
-    expect((await stub.listMachinesForBot("bot_a")).map((m) => m.id)).toEqual(["m_open"]);
-
-    // Explicit list still preserved after another bot is created.
-    await stub.setMachineAllowedBots("m_restricted", ["bot_a"]);
-    await stub.createBot({ id: "bot_e", name: "E" });
-    expect((await stub.getMachine("m_restricted"))?.bots).toEqual(["bot_a"]);
-    expect(await stub.hasMachineAccess("m_restricted", "bot_e")).toBe(false);
-
-    // Restoring NULL grants everyone including future bots.
-    const restored = await stub.setMachineAllowedBots("m_restricted", null);
-    expect(restored.machine.bots).toBeNull();
-    expect(await stub.hasMachineAccess("m_restricted", "bot_e")).toBe(true);
-    await stub.createBot({ id: "bot_f", name: "F" });
-    expect(await stub.hasMachineAccess("m_restricted", "bot_f")).toBe(true);
-
-    await expectHubError(
-      stub,
-      (hub) => hub.setMachineAllowedBots("m_restricted", ["missing_bot"]),
-      /does not exist/,
-    );
-  });
-
-  it("removing a bot's access clears only that bot's pin and reports cleared pins", async () => {
-    const stub = hubStub("store-pin-clearing");
-    await stub.createBot({ id: "bot_a", name: "A" });
+    // A bot made after pairing gets both computers, can pin either, and unpin again.
     await stub.createBot({ id: "bot_b", name: "B" });
-    await stub.createBot({ id: "bot_c", name: "C" });
+    expect((await stub.listMachinesForBot("bot_b")).map((m) => m.id).sort()).toEqual([
+      "m_list",
+      "m_open",
+    ]);
+    expect(await stub.hasMachineAccess("m_list", "bot_b")).toBe(true);
+    await stub.pinMachine("bot_a", "m_list");
+    await stub.pinMachine("bot_b", "m_list");
+    expect((await stub.unpinMachine("bot_b")).pinnedMachineId).toBeNull();
+    expect((await stub.getBot("bot_a"))?.pinnedMachineId).toBe("m_list");
+    expect((await stub.getMachineInfo("m_list"))?.bots).toBeNull();
 
-    await addActiveMachine(stub, { id: "m_1", name: "mac-one" });
-    await addActiveMachine(stub, { id: "m_2", name: "mac-two" });
-
-    await stub.pinMachine("bot_a", "m_1");
-    await stub.pinMachine("bot_b", "m_1");
-    await stub.pinMachine("bot_c", "m_2");
-
-    const result = await stub.setMachineAllowedBots("m_1", ["bot_b"]);
-    expect(result.machine.bots).toEqual(["bot_b"]);
-    expect(result.clearedPins).toEqual([{ botId: "bot_a", machineId: "m_1" }]);
-
-    expect((await stub.getBot("bot_a"))?.pinnedMachineId).toBeNull();
-    expect((await stub.getBot("bot_b"))?.pinnedMachineId).toBe("m_1");
-    expect((await stub.getBot("bot_c"))?.pinnedMachineId).toBe("m_2");
-
-    // Unauthorized bots cannot pin or be pinned; restoring access does not restore the old pin.
-    await expectHubError(stub, (hub) => hub.pinMachine("bot_a", "m_1"), /not allowed/);
-    await stub.setMachineAllowedBots("m_1", ["bot_a", "bot_b"]);
-    expect((await stub.getBot("bot_a"))?.pinnedMachineId).toBeNull();
-    expect((await stub.getBot("bot_b"))?.pinnedMachineId).toBe("m_1");
-
-    // Unpinning one bot leaves other bots' pins untouched.
-    const unpinned = await stub.unpinMachine("bot_b");
-    expect(unpinned.pinnedMachineId).toBeNull();
-    expect((await stub.getBot("bot_c"))?.pinnedMachineId).toBe("m_2");
-
-    // Empty allowlist clears all pins on that machine.
-    await stub.pinMachine("bot_a", "m_1");
-    await stub.pinMachine("bot_b", "m_1");
-    const clearedAll = await stub.setMachineAllowedBots("m_1", []);
-    expect(clearedAll.clearedPins.map((p) => p.botId).sort()).toEqual(["bot_a", "bot_b"]);
-    expect((await stub.getBot("bot_a"))?.pinnedMachineId).toBeNull();
-    expect((await stub.getBot("bot_b"))?.pinnedMachineId).toBeNull();
-    expect((await stub.getBot("bot_c"))?.pinnedMachineId).toBe("m_2");
+    // No computer for the bot, and a removed computer, still mean no.
+    await stub.updateBot("bot_b", { computerMode: "none" });
+    expect(await stub.hasMachineAccess("m_list", "bot_b")).toBe(false);
+    await stub.revokeMachine("m_list");
+    expect(await stub.hasMachineAccess("m_list", "bot_a")).toBe(false);
+    await expectHubError(stub, (hub) => hub.pinMachine("bot_a", "m_list"), /revoked/);
   });
 });
 
 describe("HubStore: machine notes and shared usage marks", () => {
-  it("rejects unauthorized bots on machine notes read and write", async () => {
+  it("keeps notes from every bot and refuses them on a removed computer", async () => {
     const stub = hubStub("store-machine-notes");
     await stub.createBot({ id: "bot_a", name: "A" });
     await stub.createBot({ id: "bot_b", name: "B" });
@@ -485,7 +410,6 @@ describe("HubStore: machine notes and shared usage marks", () => {
     await addActiveMachine(stub, {
       id: "m_mac",
       name: "mac",
-      bots: ["bot_a", "bot_b"],
     });
 
     const noteA = await stub.addMachineNote("m_mac", "bot_a", "Safari is signed in");
@@ -497,17 +421,18 @@ describe("HubStore: machine notes and shared usage marks", () => {
     expect(notes.map((n) => n.authorBotId)).toEqual(["bot_a", "bot_b"]);
     expect(notes[0]?.text).toBe("Safari is signed in");
 
-    await expectHubError(stub, (hub) => hub.listMachineNotes("m_mac", "bot_c"), /access/);
-    await expectHubError(
-      stub,
-      (hub) => hub.addMachineNote("m_mac", "bot_c", "Should not write"),
-      /access/,
-    );
     await expectHubError(stub, (hub) => hub.addMachineNote("m_mac", "bot_a", "   "), /non-empty/);
     await expectHubError(
       stub,
       (hub) => hub.addMachineNote("m_mac", "bot_a", "x".repeat(2001)),
       /at most/,
+    );
+    await stub.revokeMachine("m_mac");
+    await expectHubError(stub, (hub) => hub.listMachineNotes("m_mac", "bot_c"), /revoked/);
+    await expectHubError(
+      stub,
+      (hub) => hub.addMachineNote("m_mac", "bot_c", "Should not write"),
+      /revoked/,
     );
   });
 
@@ -516,7 +441,7 @@ describe("HubStore: machine notes and shared usage marks", () => {
     await stub.createBot({ id: "bot_a", name: "A" });
     await stub.createBot({ id: "bot_b", name: "B" });
     await stub.createBot({ id: "bot_c", name: "C" });
-    await addActiveMachine(stub, { id: "m_shared", name: "shared", bots: ["bot_a", "bot_b"] });
+    await addActiveMachine(stub, { id: "m_shared", name: "shared" });
 
     const a = await stub.setUsageMark({
       machineId: "m_shared",
@@ -562,7 +487,8 @@ describe("HubStore: machine notes and shared usage marks", () => {
     expect(await stub.clearUsageMark("m_shared", "bot_b")).toBe(true);
     expect(await stub.listUsageMarks("m_shared")).toEqual([]);
 
-    // Unauthorized bot cannot set a usage mark.
+    // Nobody can set a usage mark on a removed computer.
+    await stub.revokeMachine("m_shared");
     await expectHubError(
       stub,
       (hub) =>
@@ -573,11 +499,11 @@ describe("HubStore: machine notes and shared usage marks", () => {
           runId: "run_c",
           state: "working",
         }),
-      /access/,
+      /revoked/,
     );
   });
 
-  it("clears only affected usage marks when access is removed or a machine is revoked", async () => {
+  it("clears only a revoked machine's usage marks", async () => {
     const stub = hubStub("store-usage-mark-cleanup");
     await stub.createBot({ id: "bot_a", name: "A" });
     await stub.createBot({ id: "bot_b", name: "B" });
@@ -606,16 +532,9 @@ describe("HubStore: machine notes and shared usage marks", () => {
       state: "working",
     });
 
-    // Removing A's access clears A's mark on m_1, leaving B's mark and m_2 alone.
-    await stub.setMachineAllowedBots("m_1", ["bot_b"]);
-    expect(await stub.getUsageMark("m_1", "bot_a")).toBeNull();
-    expect((await stub.getUsageMark("m_1", "bot_b"))?.state).toBe("paused");
-    expect((await stub.getUsageMark("m_2", "bot_a"))?.state).toBe("working");
-
-    // Empty allowlist clears all remaining marks on that machine.
-    await stub.setMachineAllowedBots("m_1", []);
+    await stub.revokeMachine("m_1");
     expect(await stub.listUsageMarks("m_1")).toEqual([]);
-    expect(await stub.getUsageMark("m_2", "bot_a")).not.toBeNull();
+    expect((await stub.getUsageMark("m_2", "bot_a"))?.state).toBe("working");
 
     // Revoking m_2 clears its marks too.
     await stub.revokeMachine("m_2");

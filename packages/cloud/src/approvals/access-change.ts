@@ -14,6 +14,9 @@ const textEncoder = new TextEncoder();
 export const ACCESS_CHANGE_SECRET_DOMAIN = "tinybots/access-change-secret/v1";
 const ACCESS_CHANGE_SECRET_KEY_DOMAIN = "tinybots/access-change-secret-key/v1";
 
+/** One-time actions that open the account up: a sign-in link and a full copy. */
+export type OwnerActionKind = "device-invite" | "data-export";
+
 /**
  * The canonical, secret-free description of an access-widening change.
  * Tokens and header values are never placed here directly: only an HMAC
@@ -67,6 +70,9 @@ export type AccessChangeSpec =
     }
   | {
       kind: "pairing-code";
+    }
+  | {
+      kind: OwnerActionKind;
     }
   | {
       kind: "secret-fulfil";
@@ -378,6 +384,10 @@ export function connectorSignInSpec(connectorId: string, url: string): AccessCha
 
 export function pairingCodeSpec(): AccessChangeSpec {
   return { kind: "pairing-code" };
+}
+
+export function ownerActionSpec(kind: OwnerActionKind): AccessChangeSpec {
+  return { kind };
 }
 
 export async function secretFulfilSpec(

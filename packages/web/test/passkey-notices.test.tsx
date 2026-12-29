@@ -267,6 +267,6 @@ describe("passkey notices", () => {
     expect(store.getState().passkeyStep).toBeNull();
     server.passkeyStep = "add";
     await act(() => store.loadPasskeys());
-    expect(store.getState().passkeyStep).toBe("add");
+    expect(store.getState().passkeyStep).toBeNull();
   });
 });

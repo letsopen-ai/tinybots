@@ -151,6 +151,7 @@ async function signAccessChange(
   session: OwnerSession,
   window: TrustedWindow,
   change: Record<string, unknown>,
+  path = "/api/machines/pairing-codes",
 ): Promise<{ ok: boolean; status: number; code?: string }> {
   const begun = await session.send("/api/auth/access-changes/options", {
     method: "POST",
@@ -175,7 +176,7 @@ async function signAccessChange(
       deviceId: session.deviceId,
     }),
   );
-  const created = await session.send("/api/machines/pairing-codes", {
+  const created = await session.send(path, {
     method: "POST",
     body: JSON.stringify({
       proof: {
@@ -285,6 +286,34 @@ describe("trusted device approval window", () => {
       kind: "pairing-code",
     });
     expect(accessResult).toEqual({ ok: true, status: 201 });
+  });
+
+  it("covers an invite and an export, each only for itself", async () => {
+    expect((await setWindow(owner, 5)).status).toBe(200);
+    const window = await openTrustedWindow(owner, 5);
+    const invites = "/api/auth/invites";
+    const invite = { kind: "device-invite" };
+    const data = { kind: "data-export" };
+    expect(await signAccessChange(owner, window, invite, invites)).toEqual({ ok: true, status: 201 });
+    expect(await signAccessChange(owner, window, data, "/api/export")).toEqual({ ok: true, status: 200 });
+    for (const [change, path] of [
+      [data, invites],
+      [{ kind: "pairing-code" }, invites],
+      [invite, "/api/export"],
+    ] as const) {
+      expect(await signAccessChange(owner, window, change, path)).toEqual({
+        ok: false,
+        status: 403,
+        code: "passkey_proof_invalid",
+      });
+    }
+    // Asking more often ends the window, so it signs nothing after that.
+    const shorter = await owner.send("/api/auth/approval-window/shorten", {
+      method: "POST",
+      body: JSON.stringify({ window: 0 }),
+    });
+    expect(shorter.status).toBe(200);
+    expect((await signAccessChange(owner, window, invite, invites)).status).toBe(403);
   });
 
   it("ends immediately on sign-out, removal, passkey removal, passkey undo, setting change, and reset (including after Hub restart)", async () => {

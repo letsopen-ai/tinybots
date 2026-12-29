@@ -43,7 +43,9 @@ import {
 } from "@tinybots/protocol";
 import type { Env } from "../env";
 import { HUB_INSTANCE_NAME, getHub } from "../auth/session";
+import { resolveWebAuthnConfig } from "../auth/webauthn";
 import { streamSharedFile, streamSharedFilePreview } from "../file-relay";
+import { readOptionalJsonBody } from "../http/optional-json";
 import type {
   BotRecord,
   MemoryBatchRecord,
@@ -815,8 +817,30 @@ export async function handleApi(
 
     // /api/export streams a zip of owner data page by page.
     if (parts[1] === "export" && parts.length === 2) {
-      if (method !== "GET") {
-        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      if (method !== "POST") {
+        // A plain link cannot carry a passkey answer, so an older page has to reload.
+        return new Response("Reload tinybots, then press Download export again.\n", {
+          status: 405,
+          headers: {
+            allow: "POST",
+            "content-type": "text/plain; charset=utf-8",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      const optional = await readOptionalJsonBody(request);
+      if (optional.body === null) {
+        return json(errorBody("invalid_request", "request body must be a JSON object"), 400);
+      }
+      const started = await hub.startDataExport({
+        deviceId: auth.deviceId,
+        proof: optional.body.proof,
+        site: resolveWebAuthnConfig(request, env),
+      });
+      if (!started.ok) {
+        const status =
+          started.code === "no_passkey" ? 409 : started.code === "passkey_unavailable" ? 503 : 403;
+        return json(errorBody(started.code, started.error), status);
       }
       return createExportResponse(env, ctx);
     }

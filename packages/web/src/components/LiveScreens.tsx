@@ -4,6 +4,7 @@ import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { Button } from "@/components/ui/button";
 import {
   APPROVAL_WINDOW_SESSION,
+  isShorterApprovalWindow,
   MAX_BOT_NAME_CHARS,
   type ApiChatGptDeviceLogin,
   type ApiCodexModelCatalog,
@@ -602,8 +603,10 @@ function ApprovalWindowSetting() {
       ) : null}
       <p>
         {saving !== null
-          ? "Waiting for your passkey…"
-          : "This is about saying yes to your bots. Saying no never needs a passkey. Changing it does."}
+          ? isShorterApprovalWindow(saving, current)
+            ? "Saving…"
+            : "Waiting for your passkey…"
+          : "This is about saying yes to your bots. Saying no never needs a passkey. Asking less often does."}
       </p>
       {error ? (
         <p className="passkeyError" role="alert">
@@ -1009,7 +1012,13 @@ export function DevicesScreen() {
       <RequirePasskeySetting />
       <ApprovalWindowSetting />
       <h3>Invite another device</h3>
-      <p>Create a one-time link valid for ten minutes. Open it on the phone or computer you want to add.</p>
+      <p>
+        Create a one-time link valid for ten minutes. Open it on the phone or computer you want to
+        add.
+        {state.requirePasskey !== false && passkeys.length > 0
+          ? " It asks for your passkey. If you lost every passkey, make a new setup link from your deploy instead."
+          : null}
+      </p>
       <Button className="pill wide" onPress={() => store.createInvite()}>
         <Icon name="link" size={17} />
         Create invite link

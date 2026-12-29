@@ -902,7 +902,7 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
     });
   });
 
-  it("redeems a legacy six-digit code during the rollout window", async () => {
+  it("refuses an old six-digit code even when one is saved", async () => {
     const identity = await generateIdentity();
     const legacyCode = "123456";
     await hubStub().createPairingCode(
@@ -930,28 +930,19 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
       }),
       testEnv,
     );
-    expect(response?.status).toBe(200);
-    const body = (await response!.json()) as { machine_id: string };
-    const listed = await handleMachineApi(
-      new Request("https://hub.example.test/api/machines", { method: "GET" }),
-      testEnv,
-      ctx,
-      { deviceId: "dev_test" },
-    );
-    const listBody = (await listed!.json()) as { machines: Array<Record<string, unknown>> };
-    expect(listBody.machines.find((machine) => machine.id === body.machine_id)?.pairingId).toBeNull();
+    expect(response?.status).toBe(400);
+    expect(await hubStub().listMachines()).toEqual([]);
   });
 
-  it("limits wrong pairing attempts inside HubDO", async () => {
+  it("limits wrong pairing codes for one address and leaves the others alone", async () => {
     const identity = await generateIdentity();
-    let last: Response | null = null;
-    for (let i = 0; i < 10; i += 1) {
-      last = await handleMachinePublic(
+    const tryCode = (code: string, ip: string) =>
+      handleMachinePublic(
         new Request("https://hub.example.test/api/machines/pair", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "application/json", "cf-connecting-ip": ip },
           body: JSON.stringify({
-            code: String(100000 + i).padStart(12, "0"),
+            code,
             pubkey: identity.pubkey,
             platform: "linux",
             hostname: "box",
@@ -959,25 +950,20 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
         }),
         testEnv,
       );
-      expect(last?.status).toBe(401);
+    for (let i = 0; i < 30; i += 1) {
+      const wrong = await tryCode(String(100000 + i).padStart(12, "0"), "198.51.100.7");
+      expect(wrong?.status).toBe(401);
     }
-    const limited = await handleMachinePublic(
-      new Request("https://hub.example.test/api/machines/pair", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          code: String(999999).padStart(12, "0"),
-          pubkey: identity.pubkey,
-          platform: "linux",
-          hostname: "box",
-        }),
-      }),
-      testEnv,
-    );
+    const { code } = await createPairingCode();
+    const limited = await tryCode(code, "198.51.100.7");
     expect(limited?.status).toBe(429);
+    expect(Number(limited!.headers.get("retry-after"))).toBeGreaterThan(0);
     const body = (await limited!.json()) as Record<string, unknown>;
     expect(body.code).toBe("pairing_rate_limited");
     expect(Object.keys(body).sort()).toEqual(["code", "error"]);
+
+    // The owner, somewhere else, still pairs with the same code.
+    expect((await tryCode(code, "203.0.113.9"))?.status).toBe(200);
   });
 
   it("rejects a bad signature and drops/closes on a wrong m", async () => {
@@ -1065,7 +1051,7 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
     const stub = hubStub();
     await stub.createBot({ id: "bot_allowed", name: "Allowed" });
     await stub.createBot({ id: "bot_denied", name: "Denied" });
-    await stub.setMachineAllowedBots(pair.machine_id, ["bot_allowed"]);
+    await stub.updateBot("bot_denied", { computerMode: "none" });
 
     const denied = await stub.callMachine({
       machineId: pair.machine_id,

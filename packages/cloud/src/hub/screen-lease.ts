@@ -1248,46 +1248,6 @@ export class ScreenLeaseStore {
     });
   }
 
-  revokeDisallowedBots(machineId: string, allowedBotIds: readonly string[]): string[] {
-    return this.tx(() => {
-      const now = this.now();
-      const allowed = new Set(allowedBotIds);
-      const changed = new Set<string>();
-      const waiters = this.sql
-        .exec<QueueRow>(
-          "SELECT * FROM screen_lease_queue WHERE machine_id = ? ORDER BY seq ASC",
-          machineId,
-        )
-        .toArray();
-      for (const waiter of waiters) {
-        if (allowed.has(waiter.bot_id)) continue;
-        this.sql.exec("DELETE FROM screen_lease_queue WHERE seq = ?", waiter.seq);
-        this.enqueueWakeup({
-          machineId,
-          botId: waiter.bot_id,
-          sessionId: waiter.session_id,
-          runId: waiter.run_id,
-          kind: "offline",
-          reason: "access_denied",
-          now,
-        });
-      }
-      const lease = this.getLeaseRow(machineId);
-      if (lease && !allowed.has(lease.bot_id)) {
-        if (this.inflightCount(machineId) > 0) {
-          this.sql.exec(
-            "UPDATE screen_leases SET release_requested = 1 WHERE machine_id = ?",
-            machineId,
-          );
-        } else {
-          this.releaseAndPromoteLocked(machineId, now);
-          changed.add(machineId);
-        }
-      }
-      return [...changed];
-    });
-  }
-
   getWaitStatus(machineId: string, run: ScreenLeaseRun): ScreenWaitStatus {
     return this.tx(() => {
       const now = this.now();

@@ -174,12 +174,13 @@ running the auth, machine and web end-to-end suites plus the local rehearsal.
   hosts are accepted. Tests cover wrong Host, wrong Origin, and unauthenticated
   `/api` and WebSocket upgrade requests.
 - **Rate limits:** sign-in endpoints are limited to 30 attempts per IP per
-  minute in memory; pairing has a Hub DO counter of 10 failures per 10 minutes.
+  minute in memory; wrong pairing codes share that limit, so one address cannot
+  keep the owner from pairing. A code is 12 characters and lives 10 minutes.
 - **Every `/api` route:** the Worker authenticates all `/api/*` paths except the
   documented public `/api/auth/*` sign-in routes and `/api/machines/pair`.
   `/ws/node` is public by design and authenticates with the Ed25519 challenge.
   `/api/export` has a readable sign-in-required response, and the web app's
-  download link is only reachable after sign-in. Tests exercise the Worker
+  download button is only reachable after sign-in. Tests exercise the Worker
   entry for protected API and WebSocket paths.
 
 **Accepted v1 limits:** the per-IP sign-in bucket lives in Worker memory, not
@@ -269,7 +270,7 @@ code and their tests.
   unknown tools and fields log names only). No connector/model secrets
   are injected into the node. The desktop app's stderr only prints
   startup/window errors.
-- **Export:** `GET /api/export` streams a ZIP of bots, chats, memories, routines
+- **Export:** `POST /api/export` (with a passkey proof while Require passkey is on) streams a ZIP of bots, chats, memories, routines
   and machine notes only. It omits devices, invite/device hashes, connections
   and encrypted secrets, connectors, tokens and usage/admin data. File names are
   sanitized against traversal and collisions. Tests unzip an export containing

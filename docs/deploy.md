@@ -116,9 +116,10 @@ way back in. tinybots still has one owner; there are no accounts, usernames or
 emails.
 
 An already signed-in browser can create a 10-minute single-use invite for
-another device by calling `POST /api/auth/invites` with its cookie; the response
-contains a one-time `https://<your-host>/invite#<code>` URL. Device management
-uses the same signed-in cookie:
+another device in **Settings → Sign-in & security**. It is a one-time
+`https://<your-host>/invite#<code>` URL. While **Require passkey** is on and a
+passkey exists, it needs a passkey check, so the cookie alone cannot make one.
+Device management uses the signed-in cookie:
 
 - `GET /api/auth/devices` lists devices.
 - `POST /api/auth/devices/<id>/revoke` revokes a device. Any device but your own
