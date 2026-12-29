@@ -69,7 +69,9 @@ import type {
   ApiMemoryBatchUndo,
   ApiSoulHistory,
   ApiOutputsResponse,
+  ApiResolveTaskResult,
   ApiResolveUnknownResult,
+  ApiTaskDecision,
   ApiSendToWorkResult,
   ApiUnknownDecision,
   ApiWorkControlAction,
@@ -476,6 +478,12 @@ export interface LiveTransport {
   getInbox(botId: string, query?: LivePageQuery): Promise<ApiInboxPage>;
   getLearned(botId: string, query?: LivePageQuery): Promise<ApiLearnedPage>;
   getInboxCallDetails(botId: string, itemId: string): Promise<ApiInboxCallDetails>;
+  /** "retry" starts new tries; "dismiss" hides the item. */
+  resolveInboxTask(
+    botId: string,
+    itemId: string,
+    decision: ApiTaskDecision,
+  ): Promise<ApiResolveTaskResult>;
   resolveInboxItem(
     botId: string,
     itemId: string,
@@ -1417,6 +1425,17 @@ export class LiveClient implements LiveTransport {
   getInboxCallDetails(botId: string, itemId: string): Promise<ApiInboxCallDetails> {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(itemId)}`,
+    );
+  }
+
+  resolveInboxTask(
+    botId: string,
+    itemId: string,
+    decision: ApiTaskDecision,
+  ): Promise<ApiResolveTaskResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(itemId)}`,
+      { method: "POST", body: this.jsonBody({ decision }) },
     );
   }
 

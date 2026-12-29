@@ -2,7 +2,7 @@ import type { ApiInboxCallDetails, ApiWorkPage } from "@tinybots/protocol";
 import type { getHub } from "../auth/session";
 import type { Env } from "../env";
 import { toApiBot } from "../api-shapes";
-import type { SoulChange } from "./store";
+import { type SoulChange, parseTaskId } from "./store";
 import { type DeckCursor, decodeCursor } from "./cursor";
 
 function json(body: unknown, status = 200): Response {
@@ -84,6 +84,13 @@ export async function handleDeckApi(
     if (request.method !== "POST") return fail(405, "method_not_allowed", "method not allowed");
     const body = (await request.json().catch(() => null)) as { decision?: unknown } | null;
     const decision = body?.decision;
+    if (parseTaskId(id)) {
+      if (decision !== "retry" && decision !== "dismiss") {
+        return fail(400, "invalid_decision", "decision must be retry or dismiss");
+      }
+      const answered = await hub.resolveParkedTask(botId, id, decision);
+      return answered.ok ? json(answered.value) : deckFailure(answered);
+    }
     if (decision !== "happened" && decision !== "retry") {
       return fail(400, "invalid_decision", "decision must be happened or retry");
     }

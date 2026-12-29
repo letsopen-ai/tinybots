@@ -7,7 +7,7 @@ The Deck is one bot's home page: Work, Inbox, Learned and Scheduled. This is the
 | List | Source of truth | Read | Live updates |
 | --- | --- | --- | --- |
 | Work | the Bot DO's `bot_runs` | `GET /api/bots/:id/work` | `work.changed`, `work.removed` |
-| Inbox | the Hub's `approvals`, `unknown_results` and `credential_requests` | `GET /api/bots/:id/inbox` | `inbox.changed`, and counts in `app.state` |
+| Inbox | the Hub's `approvals`, `unknown_results` and `credential_requests`, and given-up rows of `due_intents` | `GET /api/bots/:id/inbox` | `inbox.changed`, and counts in `app.state` |
 | Learned | the Hub's `memories` and `soul_changes` | `GET /api/bots/:id/learned` | `memory.changed`, `soul.changed` |
 | Scheduled | the Hub's `routines` | `GET /api/routines` | `routine.changed`, `routine.fired` |
 
@@ -41,6 +41,8 @@ If the owner already answered, the report is only recorded, with one exception. 
 For a connector write, a dropped connection, a 502, 503, 504 or Cloudflare 52x, or an unreadable reply is an unknown result. A clear refusal is a failure.
 
 Inbox items have a `type`, so questions can be added later.
+
+A `task` item is a due intent the Hub gave up on after four tries: a look at a waiting Work, or tidying memory. It belongs to no chat. "Try again" starts four new tries and "Dismiss" keeps the row but hides it, so the same list from the bot does not bring it back. It also goes away when the bot no longer needs it.
 
 ## Learning needs no approval
 

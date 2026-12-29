@@ -3,6 +3,7 @@ import {
   type ApiInboxApproval,
   type ApiInboxItem,
   type ApiInboxSecret,
+  type ApiInboxTask,
   type ApiInboxUnknown,
   type ApiLearnedItem,
   type ApiLearnedPage,
@@ -404,6 +405,7 @@ export function selectOutputs(state: AppState, botId: string): { items: ApiOutpu
 export type InboxRow =
   | ApiInboxUnknown
   | ApiInboxSecret
+  | ApiInboxTask
   | (ApiInboxApproval & { approval: ApiApproval | null });
 
 export interface InboxView {
@@ -417,6 +419,10 @@ export function selectInbox(state: AppState, botId: string, now = Date.now()): I
   const at = serverNow(state, now);
   const items: InboxRow[] = [];
   for (const item of deck?.inbox ?? []) {
+    if (item.type === "task") {
+      items.push(item);
+      continue;
+    }
     const session = state.sessions.find((candidate) => candidate.id === item.sessionId);
     const row = { ...item, sessionTitle: session?.title ?? item.sessionTitle };
     if (row.type === "unknown") {

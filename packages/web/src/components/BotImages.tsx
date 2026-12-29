@@ -194,14 +194,18 @@ function useBotImage(botId: string, image: ApiImage) {
   const actions = useImageActions();
   const key = imageKey(botId, image);
   const url = imageUrl(botId, image);
-  const [state, setState] = useState<LoadState>(() => actions.getState(key));
+  const removed = image.removed === true;
+  const [state, setState] = useState<LoadState>(() =>
+    removed ? { status: "gone" } : actions.getState(key),
+  );
 
   useEffect(() => {
+    if (removed) return;
     setState(actions.getState(key));
     const unsubscribe = actions.subscribe(key, setState);
     actions.ensure(key, url);
     return unsubscribe;
-  }, [actions, key, url]);
+  }, [actions, key, url, removed]);
 
   const open = (returnFocus: HTMLElement | null) => {
     if (state.status !== "ready") return;
@@ -393,7 +397,9 @@ export function BotImage({ botId, image }: { botId: string; image: ApiImage }) {
         ) : null}
         {state.status === "gone" ? (
           <div className="botImageState" role="status">
-            This image is no longer available.
+            {image.removed
+              ? "Deleted to make room for newer images."
+              : "This image is no longer available."}
           </div>
         ) : null}
         {state.status === "failed" ? (

@@ -3,7 +3,7 @@ import type { ApiImage } from "@tinybots/protocol";
 /** The most one shown image may weigh, matching the screenshot frame cap. */
 export const MAX_IMAGE_BYTES = 1024 * 1024;
 export const MAX_IMAGES_PER_REPLY = 4;
-export const MAX_IMAGES_PER_BOT_BYTES = 100 * 1024 * 1024;
+export const MAX_IMAGES_PER_BOT_BYTES = 500 * 1024 * 1024;
 /** Only the newest screenshots stay in memory for the model and show_image. */
 export const MAX_CACHED_IMAGES_PER_RUN = 8;
 /** Working images are not validated, so also cap their total in-memory size. */

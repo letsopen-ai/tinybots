@@ -7,6 +7,7 @@ import {
   botHasNoComputer,
   CLOUD_CONNECTION_IDS,
   canUseMachine,
+  type Machine,
   computersForBot,
   hasCliAccess,
   machineToolSummary,
@@ -272,12 +273,55 @@ function DeleteBot({ bot }: { bot: Bot }) {
   );
 }
 
+/** Where Codex can run for this bot, also while those computers are away. */
+function codexPlaces(machines: readonly Machine[]): string {
+  if (machines.length === 0) return "No computer with Codex yet";
+  const online = machines.filter((machine) => machine.online !== false);
+  const names = (online.length > 0 ? online : machines).map((machine) => machine.name).join(", ");
+  return online.length > 0 ? `On ${names}` : `On ${names} · computer offline`;
+}
+
+/**
+ * Always shown, so it does not vanish with the computer. A live bot has no switch
+ * for this: it may use Codex whenever a computer it can use offers it.
+ */
+function CodexRow({ bot }: { bot: Bot }) {
+  const state = useAppState();
+  const store = useAppStore();
+  const usable = state.machines.filter((machine) => canUseMachine(machine, bot.id));
+  if (state.mode === "live") {
+    const places = codexPlaces(usable.filter((machine) => machine.agentIds?.includes("codex")));
+    return (
+      <div className="botPageSwitchRow" data-testid="codex-row">
+        <span className="grow">
+          <b>Codex</b>
+          <small>{places}</small>
+          <small>{bot.name} can hand it a project when a computer offers it.</small>
+        </span>
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="botPageSwitchRow"
+      role="switch"
+      aria-checked={bot.delegateToCodex}
+      aria-label="Delegate to Codex"
+      onClick={() => store.setDelegateToCodex(bot.id, !bot.delegateToCodex)}
+    >
+      <span className="grow">
+        <b>Delegate to Codex</b>
+        <small>{codexPlaces(usable.filter(hasCliAccess))}</small>
+      </span>
+      <span className="switch" aria-hidden="true" />
+    </button>
+  );
+}
+
 function ModelPage({ bot }: { bot: Bot }) {
   const state = useAppState();
   const store = useAppStore();
-  const cliComputers = state.machines.filter(
-    (machine) => canUseMachine(machine, bot.id) && machine.online && hasCliAccess(machine),
-  );
 
   function pick(id: CloudConnectionId, usable: boolean): void {
     if (usable) {
@@ -339,22 +383,7 @@ function ModelPage({ bot }: { bot: Bot }) {
         })}
       </div>
 
-      {cliComputers.length > 0 ? (
-        <button
-          type="button"
-          className="botPageSwitchRow"
-          role="switch"
-          aria-checked={bot.delegateToCodex}
-          aria-label="Delegate to Codex"
-          onClick={() => store.setDelegateToCodex(bot.id, !bot.delegateToCodex)}
-        >
-          <span className="grow">
-            <b>Delegate to Codex</b>
-            <small>On {cliComputers.map((machine) => machine.name).join(", ")}</small>
-          </span>
-          <span className="switch" aria-hidden="true" />
-        </button>
-      ) : null}
+      <CodexRow bot={bot} />
 
       <div className="botPageActions">
         <Button className="pill" onPress={() => store.openAppSettings("providers")}>

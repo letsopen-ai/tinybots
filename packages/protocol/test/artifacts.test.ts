@@ -79,7 +79,7 @@ describe("artifact fences", () => {
     expect(parsed.artifacts).toEqual([]);
     expect(parsed.blocks).toMatchObject([
       { type: "text", markdown: "Before." },
-      { type: "broken", source: "artifact", reason: "It is larger than 128 KB." },
+      { type: "broken", source: "artifact", reason: "It is larger than 512 KB." },
       { type: "text", markdown: "After." },
     ]);
     expect(parseReplyText(fence("artifact", "a".repeat(MAX_ARTIFACT_BYTES))).valid).toBe(true);

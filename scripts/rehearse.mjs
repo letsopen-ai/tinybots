@@ -582,6 +582,11 @@ async function main() {
     await sleep(200);
   }
   async function waitToastGone() {
+    // News goes away by itself. A problem stays until someone closes it.
+    const closed = await page.evaluate(
+      "(() => { const toast = document.querySelector('#toast'); const button = toast?.querySelector('button'); button?.click(); return button ? toast.textContent : null; })()",
+    );
+    if (closed) log(`closed a message: ${closed}`);
     await page.waitFor("!document.getElementById('toast')", {
       label: "toast gone",
       timeout: 6000,
@@ -1313,12 +1318,8 @@ async function main() {
     await page.waitFor("document.querySelectorAll('.artifactViewer').length === 2", {
       label: "artifact viewers",
     });
-    assert(
-      !(await page.evaluate("!!document.querySelector('[data-kind=html] iframe')")),
-      "an HTML artifact must wait for Run",
-    );
     const userMessages = await page.evaluate("document.querySelectorAll('.entry.mine').length");
-    await page.clickByText("Run", { exact: true });
+    // It is new in the open chat, so it starts by itself.
     await page.waitFor("document.getElementById('message').value === 'origin null'", {
       label: "suggestion from the sandboxed page",
     });
@@ -1336,11 +1337,20 @@ async function main() {
       !(await page.evaluate("!!document.querySelector('[data-kind=html] iframe')")),
       "Stop must remove the running artifact",
     );
+    await page.goto(await page.evaluate("location.href"));
+    await page.waitFor("document.querySelectorAll('.artifactViewer').length === 2", {
+      label: "artifact viewers after a reload",
+    });
+    await sleep(500);
+    assert(
+      !(await page.evaluate("!!document.querySelector('[data-kind=html] iframe')")),
+      "an old HTML artifact must wait for Run",
+    );
     await page.fill("#message", "");
     record(
       "2",
       "pass",
-      "custom connection accepted, reply streamed, artifacts ran sandboxed after Run without sending, bot soul used in the prompt, bot and shared memories saved and labelled separately, and a bot's own soul change applied at once, was listed in Learned and was undone exactly",
+      "custom connection accepted, reply streamed, a new artifact ran sandboxed by itself without sending and an old one waited for Run, bot soul used in the prompt, bot and shared memories saved and labelled separately, and a bot's own soul change applied at once, was listed in Learned and was undone exactly",
     );
 
     // ---- Step 3: pairing code in web app, pair node, see computer online ----

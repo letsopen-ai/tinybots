@@ -12,6 +12,8 @@ export interface ArtifactHost {
   botName: string;
   /** Puts text in the composer. It must never send. */
   onSuggest?: (text: string) => void;
+  /** The reply finished while its chat was open, so its HTML starts by itself. */
+  isNew?: boolean;
 }
 
 const START_HEIGHT = { html: 320, mermaid: 240 } as const;
@@ -53,12 +55,17 @@ function ArtifactSource({ url }: { url: string }) {
   );
 }
 
+const SAFETY_NOTE = "Runs in a sandbox. Don't type passwords or keys into it.";
+
 /**
- * Frame around one sandboxed artifact. HTML runs only after a click. Diagrams
- * draw on their own: their frame runs our Mermaid code, not the bot's.
+ * Frame around one sandboxed artifact. HTML starts by itself only when it is new
+ * in the open chat; an old one waits for a click, so a page that freezes can not
+ * do it again each time the chat opens. Diagrams always draw on their own: their
+ * frame runs our Mermaid code, not the bot's.
  */
 export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: ArtifactHost }) {
   const diagram = block.kind === "mermaid";
+  const startsItself = diagram || host.isNew === true;
   const scheme = useResolvedScheme();
   const titleId = useId();
   const rootRef = useRef<HTMLElement>(null);
@@ -88,9 +95,9 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
     setHeight(block.height ?? START_HEIGHT[block.kind]);
   };
 
-  // A diagram loads its 2.7 MB renderer only when it is close to the screen.
+  // It loads only when it is close to the screen; a diagram's renderer is 2.7 MB.
   useEffect(() => {
-    if (!diagram) return;
+    if (!startsItself) return;
     const element = rootRef.current;
     if (!element || typeof IntersectionObserver === "undefined") return start();
     const observer = new IntersectionObserver(
@@ -103,7 +110,7 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
     );
     observer.observe(element);
     return () => observer.disconnect();
-  }, [diagram, base]);
+  }, [startsItself, base]);
 
   const onSuggestRef = useRef(host.onSuggest);
   onSuggestRef.current = host.onSuggest;
@@ -216,11 +223,12 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
               <Icon name="play" size={16} />
               Run
             </button>
-            <p>Runs in a sandbox. Don't type passwords or keys into it.</p>
+            <p>{SAFETY_NOTE}</p>
           </div>
         )}
       </div>
 
+      {run && !diagram && startsItself ? <p className="artifactNote">{SAFETY_NOTE}</p> : null}
       {suggested ? (
         <p className="artifactNote" role="status">
           Added to your message box. Nothing is sent until you send it.

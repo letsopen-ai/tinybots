@@ -490,8 +490,8 @@ new screenshot.
 Shown images are stored only in that bot's Cloudflare Durable Object SQLite
 database, not in R2, KV, the event stream, logs or tool-call records. Each image
 is at most 1 MiB and must be PNG, JPEG, WebP or GIF. At most four images are
-kept per reply and 100 MB per bot; when the bot is full the oldest images are
-removed first and show **This image is no longer available**. Deleting a chat or
+kept per reply and 500 MB per bot; when the bot is full the oldest images are
+removed first and show **Deleted to make room for newer images**. Deleting a chat or
 bot deletes its images. Image data is served only to a signed-in device through
 an authenticated same-origin endpoint.
 

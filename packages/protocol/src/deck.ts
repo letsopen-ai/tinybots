@@ -162,14 +162,38 @@ export interface ApiInboxSecret extends ApiInboxBase {
   request: ApiSecretRequest;
 }
 
+export const API_TASK_DECISIONS = ["retry", "dismiss"] as const;
+export type ApiTaskDecision = (typeof API_TASK_DECISIONS)[number];
+
+/**
+ * Something the Hub was to ask the bot to do later, and gave up on: a look at a
+ * waiting Work, or tidying memory. It belongs to no chat and no run.
+ */
+export interface ApiInboxTask {
+  type: "task";
+  id: string;
+  botId: string;
+  task: "work" | "memory";
+  /** The Work it is about. */
+  workId?: string;
+  attempts: number;
+  /** When the Hub stopped trying. */
+  createdAt: number;
+}
+
 /** Discriminated by `type` so new kinds (such as questions) can be added. */
-export type ApiInboxItem = ApiInboxApproval | ApiInboxUnknown | ApiInboxSecret;
+export type ApiInboxItem = ApiInboxApproval | ApiInboxUnknown | ApiInboxSecret | ApiInboxTask;
 
 export interface ApiInboxPage {
   /** Pending items, newest first. */
   items: ApiInboxItem[];
   nextCursor: string | null;
   /** Everything pending for this bot, not just this page. */
+  pending: number;
+}
+
+/** `POST /api/bots/:botId/inbox/:itemId` for a `task`. */
+export interface ApiResolveTaskResult {
   pending: number;
 }
 

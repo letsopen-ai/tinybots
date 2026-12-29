@@ -23,6 +23,14 @@ const MAX_ATTEMPTS = DUE_INTENT_RETRY_MS.length + 1;
 
 const KNOWN = `kind IN (${DUE_INTENT_KINDS.map((kind) => `'${kind}'`).join(", ")})`;
 const READY_AT = "MAX(due_at, COALESCE(lease_until, 0))";
+/**
+ * A parked row holds no lease, so this marks one the owner has dismissed. The row
+ * stays, because the bot may send the same list again; a new revision clears it.
+ */
+const DISMISSED = "dismissed";
+/** Parked rows the owner still has to see. */
+export const PARKED_INTENTS = `FROM due_intents
+  WHERE parked_at IS NOT NULL AND lease_token IS NOT '${DISMISSED}' AND ${KNOWN}`;
 
 export interface DueIntentInput {
   kind: DueIntentKind;
@@ -42,10 +50,18 @@ export interface DueIntentClaim {
   attempts: number;
 }
 
+export interface ParkedIntent {
+  kind: DueIntentKind;
+  botId: string;
+  attempts: number;
+}
+
 export class DueIntentStore {
   constructor(
     private readonly sql: SqlDatabase,
     private readonly tx: <T>(work: () => T) => T,
+    /** Told once for every row the Hub gives up on. */
+    private readonly onParked: (parked: ParkedIntent) => void = () => undefined,
   ) {}
 
   /** Makes a bot's rows of these kinds match the list. Its other kinds stay. */
@@ -117,15 +133,22 @@ export class DueIntentStore {
 
   /** Takes due rows for one try each. The try is counted before it starts. */
   claimDue(now: number): DueIntentClaim[] {
-    return this.tx(() => {
+    const parked: ParkedIntent[] = [];
+    const claims = this.tx(() => {
       // The last try never reported back, so the Hub stopped during it.
-      this.sql.exec(
-        `UPDATE due_intents SET parked_at = ?, lease_token = NULL, lease_until = NULL
-          WHERE parked_at IS NULL AND attempts >= ? AND ${READY_AT} <= ?`,
-        now,
-        MAX_ATTEMPTS,
-        now,
-      );
+      const lost = this.sql
+        .exec<{ kind: string; bot_id: string; attempts: number }>(
+          `UPDATE due_intents SET parked_at = ?, lease_token = NULL, lease_until = NULL
+            WHERE parked_at IS NULL AND attempts >= ? AND ${KNOWN} AND ${READY_AT} <= ?
+            RETURNING kind, bot_id, attempts`,
+          now,
+          MAX_ATTEMPTS,
+          now,
+        )
+        .toArray();
+      for (const row of lost) {
+        parked.push({ kind: row.kind as DueIntentKind, botId: row.bot_id, attempts: row.attempts });
+      }
       return this.sql
         .exec<{ kind: string; bot_id: string; subject_id: string; revision: string; attempts: number }>(
           `SELECT kind, bot_id, subject_id, revision, attempts FROM due_intents
@@ -157,6 +180,8 @@ export class DueIntentStore {
           return claim;
         });
     });
+    for (const intent of parked) this.onParked(intent);
+    return claims;
   }
 
   /** Removes a finished row, unless it was replaced or taken over meanwhile. */
@@ -167,12 +192,51 @@ export class DueIntentStore {
   /** Plans the next try, or parks the row. A parked row never sets the alarm. */
   fail(claim: DueIntentClaim, now: number): void {
     const wait = DUE_INTENT_RETRY_MS[claim.attempts - 1];
-    this.sql.exec(
-      `UPDATE due_intents SET due_at = ?, parked_at = ?, lease_token = NULL, lease_until = NULL
-        WHERE lease_token = ?`,
-      now + (wait ?? 0),
-      wait === undefined ? now : null,
-      claim.leaseToken,
+    const changed = this.sql
+      .exec(
+        `UPDATE due_intents SET due_at = ?, parked_at = ?, lease_token = NULL, lease_until = NULL
+          WHERE lease_token = ? RETURNING kind`,
+        now + (wait ?? 0),
+        wait === undefined ? now : null,
+        claim.leaseToken,
+      )
+      .toArray();
+    if (wait === undefined && changed.length > 0) {
+      this.onParked({ kind: claim.kind, botId: claim.botId, attempts: claim.attempts });
+    }
+  }
+
+  /** How many parked rows of this bot the owner still has to see. */
+  parkedCount(botId: string): number {
+    return this.sql
+      .exec<{ n: number }>(`SELECT COUNT(*) AS n ${PARKED_INTENTS} AND bot_id = ?`, botId)
+      .toArray()[0]!.n;
+  }
+
+  /** The owner's answer about a parked row. False when there is nothing left to answer. */
+  resolveParked(
+    botId: string,
+    kind: string,
+    subjectId: string,
+    decision: "retry" | "dismiss",
+    now: number,
+  ): boolean {
+    const set =
+      decision === "retry"
+        ? { sql: "due_at = ?, attempts = 0, parked_at = NULL, lease_token = NULL", value: now }
+        : { sql: "lease_token = ?", value: DISMISSED };
+    return (
+      this.sql
+        .exec(
+          `UPDATE due_intents SET ${set.sql} WHERE bot_id = ? AND kind = ? AND subject_id = ?
+             AND parked_at IS NOT NULL AND lease_token IS NOT '${DISMISSED}' AND ${KNOWN}
+           RETURNING kind`,
+          set.value,
+          botId,
+          kind,
+          subjectId,
+        )
+        .toArray().length > 0
     );
   }
 }

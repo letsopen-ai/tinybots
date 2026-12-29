@@ -259,7 +259,7 @@ and `test/connector-oauth.test.ts` plus the connector web tests.
 - **Type and size:** `show_image` accepts only PNG, JPEG, WebP and GIF by
   sniffing the bytes, rejects SVG and other data, checks that a declared data-URL
   type matches, reads the dimensions from the image itself, and caps one shown
-  image at 1 MiB, four per reply and 100 MiB per bot. Ordinary screenshots and
+  image at 1 MiB, four per reply and 500 MiB per bot. Ordinary screenshots and
   connector images are kept only in the run's memory until `show_image` stores
   them.
 - **Who can read them:** `GET /api/bots/:botId/images/:imageId` requires the

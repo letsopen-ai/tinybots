@@ -100,7 +100,9 @@ import type {
   ApiInboxUnknown,
   ApiLearnedPage,
   ApiMachine,
+  ApiResolveTaskResult,
   ApiResolveUnknownResult,
+  ApiTaskDecision,
   ApiScreenLeaseHolder,
   ApiUnknownDecision,
 } from "@tinybots/protocol";
@@ -110,6 +112,7 @@ import {
   callOutcomeOf,
   type DeckResult,
   DeckStore,
+  parseTaskId,
   type SoulChange,
   type UnknownResultInput,
   unknownResultId,
@@ -495,7 +498,15 @@ export class HubDO extends DurableObject<Env> {
       now: () => this.now(),
     });
     this.runTokens = new RunTokenService({ sql: ctx.storage.sql });
-    this.dueIntents = new DueIntentStore(ctx.storage.sql, transactionSync);
+    this.dueIntents = new DueIntentStore(ctx.storage.sql, transactionSync, (parked) => {
+      console.log({
+        event: "due_intent_parked",
+        kind: parked.kind,
+        botId: parked.botId,
+        attempts: parked.attempts,
+      });
+      this.broadcastInbox(parked.botId);
+    });
     this.screenLeases = new ScreenLeaseStore(ctx.storage.sql, {
       transactionSync,
       now: () => this.now(),
@@ -622,8 +633,37 @@ export class HubDO extends DurableObject<Env> {
   }): Promise<void> {
     // A deleted bot may still send one last list.
     if (!this.store.getBot(input.botId)) return;
-    this.dueIntents.replace(input.botId, input.kinds, input.intents, this.now());
+    this.replaceDueIntents(input.botId, input.kinds, input.intents);
     await this.refreshAlarm();
+  }
+
+  /** A bot that moved on also takes its given-up tasks out of the Inbox. */
+  private replaceDueIntents(
+    botId: string,
+    kinds: readonly DueIntentKind[],
+    intents: readonly DueIntentInput[],
+  ): void {
+    const before = this.dueIntents.parkedCount(botId);
+    this.dueIntents.replace(botId, kinds, intents, this.now());
+    if (this.dueIntents.parkedCount(botId) !== before) this.broadcastInbox(botId);
+  }
+
+  /** The owner answers a task the Hub gave up on. "Try again" starts four new tries. */
+  async resolveParkedTask(
+    botId: string,
+    id: string,
+    decision: ApiTaskDecision,
+  ): Promise<DeckResult<ApiResolveTaskResult>> {
+    const task = parseTaskId(id);
+    if (
+      !task ||
+      !this.dueIntents.resolveParked(botId, task.kind, task.subjectId, decision, this.now())
+    ) {
+      return { ok: false, code: "task_not_found", message: "That was already answered." };
+    }
+    this.broadcastInbox(botId);
+    if (decision === "retry") await this.refreshAlarm();
+    return { ok: true, value: { pending: this.deck.inboxCount(botId) } };
   }
 
   private async runDueIntents(): Promise<void> {
@@ -1031,7 +1071,7 @@ export class HubDO extends DurableObject<Env> {
     const bot = this.store.updateBot(botId, patch);
     if (bot.autoMemory !== before) {
       if (!bot.autoMemory) {
-        this.dueIntents.replace(botId, [DREAM_INTENT_KIND], [], this.now());
+        this.replaceDueIntents(botId, [DREAM_INTENT_KIND], []);
         await this.refreshAlarm();
       }
       const stub = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {

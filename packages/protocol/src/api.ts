@@ -162,6 +162,8 @@ export interface ApiImage {
   /** Computer name or connector name, used for alt text. */
   sourceLabel: string;
   createdAt: number;
+  /** Deleted to make room for newer images. Its bytes can not be read any more. */
+  removed?: true;
 }
 
 export interface ApiReplyFallback {

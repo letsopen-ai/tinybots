@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "../src/App";
-import { accessSummary, type BotSettingsPage } from "../src/lib/api";
+import { accessSummary, createDemoSnapshot, type BotSettingsPage } from "../src/lib/api";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
@@ -589,6 +589,42 @@ describe("settings, memory, computers and pairing views", () => {
     await user.click(delegate);
     expect(store.getState().bots.find((bot) => bot.id === "sunny")?.delegateToCodex).toBe(true);
     expect(store.getState().bots.find((bot) => bot.id === "sunny")?.model).toBe("custom");
+  });
+
+  it("keeps the Codex switch while its computer is offline", async () => {
+    const snapshot = createDemoSnapshot(Date.now());
+    for (const machine of snapshot.machines) machine.online = false;
+    const { user, store } = setupWithStore(createAppStore({ timing: CURRENT_TIMING_LARGE, snapshot }));
+    act(() => store.openBots("bot", "sunny", "model"));
+    const sheet = dialog("Bots");
+    const delegate = within(sheet).getByRole("switch", { name: "Delegate to Codex" });
+    expect(delegate.textContent).toContain("computer offline");
+    await user.click(delegate);
+    expect(delegate.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("keeps a problem on screen until it is closed, and lets news go away", () => {
+    vi.useFakeTimers();
+    try {
+      const { store } = setup();
+      act(() => store.setToast("Could not stop the run."));
+      act(() => void vi.advanceTimersByTime(60_000));
+      expect(screen.getByRole("alert").textContent).toContain("Could not stop the run.");
+      fireEvent.click(screen.getByRole("button", { name: "Close message" }));
+      expect(screen.queryByText("Could not stop the run.")).toBeNull();
+
+      act(() => store.setToast("Routine started.", true));
+      expect(screen.getByText("Routine started.")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Close message" })).toBeNull();
+      act(() => void vi.advanceTimersByTime(2800));
+      expect(screen.queryByText("Routine started.")).toBeNull();
+      // A problem after news stays again.
+      act(() => store.setToast("Could not load computers."));
+      act(() => void vi.advanceTimersByTime(60_000));
+      expect(screen.getByText("Could not load computers.")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("pairs and approves a new computer with all tools off and rejects duplicate names", async () => {
