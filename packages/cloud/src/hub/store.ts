@@ -227,15 +227,16 @@ export const PASSKEY_RESTORE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PASSKEY_NOTICE_NEW_DEVICE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PASSKEY_NOTICES = 50;
 const MAX_PASSKEY_EVENTS_READ = 2000;
-export const MAX_ROUTINES_PER_BOT = 50;
+export const MAX_ROUTINES_PER_BOT = 200;
 /** The owner can keep push subscriptions on a small number of devices. */
 export const MAX_PUSH_SUBSCRIPTIONS = 10;
 /** Account-wide hub_settings key for requiring passkeys on approvals and access changes. */
 export const REQUIRE_PASSKEY_SETTING_KEY = "require_passkey";
 /** One device may re-register its browser subscription a few times. */
 export const MAX_PUSH_SUBSCRIPTIONS_PER_DEVICE = 5;
+/** Waits after the first busy try, and after every later one. */
 export const BUSY_RETRY_MS = 30_000;
-export const BUSY_WAIT_LIMIT_MS = 30 * 60 * 1000;
+export const BUSY_RETRY_LATER_MS = 5 * 60 * 1000;
 export const START_RETRY_LIMIT = 3;
 export const START_RETRY_MS = 5_000;
 
@@ -7028,7 +7029,8 @@ export class HubStore {
       this.sql.exec(
         `UPDATE routines SET last_outcome = ?, last_reason = ?, last_status = ? WHERE id = ?`,
         input.status,
-        input.reason ?? null,
+        // A run that started late keeps saying so.
+        input.reason ?? (input.status === "finished" ? (occurrence?.reason ?? null) : null),
         input.status,
         routineId,
       );

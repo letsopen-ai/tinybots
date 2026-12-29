@@ -72,5 +72,7 @@ export interface ApiRunRoutineResult {
   routine: ApiRoutine;
   runId?: string;
   sessionId?: string;
+  /** The bot is busy. The routine starts by itself when there is a free place. */
+  waiting?: boolean;
   reason?: string;
 }

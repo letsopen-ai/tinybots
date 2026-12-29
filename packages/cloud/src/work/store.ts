@@ -15,6 +15,7 @@ import type {
   WorkWhenDone,
 } from "@tinybots/protocol";
 import { resultLine } from "../deck/result";
+import { describeDelay } from "../routines/schedule";
 
 /** Active Work execution cap per bot (proven safe under DO 128 MB RSS limit). */
 export const DEFAULT_MAX_ACTIVE_WORKS = 4;
@@ -24,6 +25,8 @@ export const MAX_QUEUED_WORKS = 50;
 export const WORK_ROUNDS_NOTE_EVERY = 500;
 /** Maximum continuation-wake chain depth before stopping auto-wakes. */
 export const MAX_WORK_CHAIN_DEPTH = 10;
+/** So many runs of one routine may wait for the owner before the next is skipped. */
+export const MAX_WAITING_ROUTINE_WORKS = 3;
 export const MAX_WORK_TITLE_CHARS = 120;
 export const MAX_WORK_BRIEF_CHARS = 16_000;
 export const MAX_WORK_QUESTION_CHARS = 4_000;
@@ -357,6 +360,18 @@ export function formatWorkResultNote(note: Pick<WorkNoteRow, "work_id" | "title"
   const header = `[Work update: ${note.title} (${note.work_id}) — ${note.state}]`;
   const body = note.summary.trim() || `Work ended with state: ${note.state}.`;
   return `${header}\n${body}`;
+}
+
+export const routineLateNote = (lateMs: number): string =>
+  `[App note: this routine starts ${describeDelay(lateMs)} later than planned.]`;
+
+/** A routine's prompt as the brief of its Work. The owner sees it there, with every cut and delay. */
+export function routineWorkBrief(prompt: string, lateMs: number): string {
+  const text = prompt.trim();
+  const late = lateMs > 0 ? `\n\n${routineLateNote(lateMs)}` : "";
+  if (text.length + late.length <= MAX_WORK_BRIEF_CHARS) return text && text + late;
+  const cut = `\n\n[App note: the routine's prompt was cut here. A run can use at most ${MAX_WORK_BRIEF_CHARS.toLocaleString("en-US")} characters.]`;
+  return text.slice(0, MAX_WORK_BRIEF_CHARS - cut.length - late.length) + cut + late;
 }
 
 /** Longest part of a result shown in the chat. The Work has all of it. */

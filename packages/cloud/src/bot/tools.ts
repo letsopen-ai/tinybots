@@ -34,6 +34,7 @@ import {
 } from "./artifacts";
 import {
   createRoutineTools,
+  OWN_ROUTINE_TOOL_NAMES,
   ROUTINE_TOOL_NAMES,
   type RoutineToolDeps,
   type RoutineToolName,
@@ -112,6 +113,8 @@ export interface ToolRun {
   origin: Origin;
   /** Set when this run executes inside a first-class Work thread. */
   workId?: string | null;
+  /** Set when a routine started this run. */
+  routineId?: string | null;
 }
 
 /**
@@ -317,7 +320,7 @@ export const LEARNING_TOOL_NAMES: readonly BotToolName[] = [
   "memory_forget",
   "soul_propose",
 ];
-export { ROUTINE_TOOL_NAMES, WORK_THREAD_TOOL_NAMES, WORK_TOOL_NAMES };
+export { OWN_ROUTINE_TOOL_NAMES, ROUTINE_TOOL_NAMES, WORK_THREAD_TOOL_NAMES, WORK_TOOL_NAMES };
 
 /** Typed registry that later tasks extend with memory, MCP and computer tools. */
 export interface BotToolRegistry {

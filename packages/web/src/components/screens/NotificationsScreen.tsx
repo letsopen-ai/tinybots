@@ -169,7 +169,7 @@ export function NotificationsScreen() {
             <b>Routine and long-chat alerts</b>
             <small>
               {runNotifications
-                ? "Notify when a routine finishes, fails, or hits a limit, or when a long chat task finishes while you are away."
+                ? "Notify when a routine finishes, fails, is skipped, or hits a limit, or when a long chat task finishes while you are away."
                 : "Finish and failure alerts are off on all devices."}
             </small>
           </span>

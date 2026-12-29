@@ -4578,6 +4578,10 @@ export function createLiveStore(
           setState((draft) => {
             upsertRoutine(draft, result.routine);
           });
+          if (result.waiting) {
+            updateToast("This bot is busy. The routine starts when it has a free place.");
+            return null;
+          }
           if (!result.started) {
             const message =
               result.reason === "bot_busy"

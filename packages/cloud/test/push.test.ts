@@ -673,6 +673,44 @@ describe("approval push delivery", () => {
     expect(fake.calls).toHaveLength(1);
   });
 
+  it("pushes a skipped routine with its reason, once per skip", async () => {
+    const stub = hubStub("push-skip");
+    const bot = await createBot(stub, "Sunny");
+    const device = await createDevice(stub, "phone");
+    const keys = await makeSubscription("https://push.example.test/skip");
+    await stub.savePushSubscription(device.id, keys.subscription, ORIGIN);
+    const fake = new FakePushService();
+    setPushFetchForTests(fake.fetch);
+    const input = {
+      botId: bot.id,
+      sessionId: "sess_routine_1",
+      runId: "skip-rt_1:100",
+      routineId: "rt_1",
+      origin: "routine" as const,
+      outcome: "skipped" as const,
+      reason: "the bot was busy until the next run",
+    };
+    await stub.notifyRunOutcome(input as never);
+    await waitUntil(async () => fake.calls.length === 1);
+    const read = async (index: number) =>
+      JSON.parse(await decryptPushBody(fake.calls[index]!.body, keys)) as {
+        title: string;
+        body: string;
+        tag: string;
+      };
+    const first = await read(0);
+    expect(first.title).toBe("Sunny skipped a routine");
+    expect(first.body).toContain("The bot was busy until the next run");
+    expect(first.tag).toBe("routine-skip-rt_1");
+    await stub.notifyRunOutcome(input as never);
+    await sleep(80);
+    expect(fake.calls).toHaveLength(1);
+    // A newer skip of the same routine takes the place of the older one.
+    await stub.notifyRunOutcome({ ...input, runId: "skip-rt_1:200" } as never);
+    await waitUntil(async () => fake.calls.length === 2);
+    expect((await read(1)).tag).toBe(first.tag);
+  });
+
   it("sends a run outcome at most once per run and outcome across a restart", async () => {
     const name = "push-run-idempotent";
     const stub = hubStub(name);
