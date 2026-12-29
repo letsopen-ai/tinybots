@@ -29,7 +29,10 @@ v7 §5.2 and §7.3.
   An argument that is itself a path inside a denied folder is refused, and for
   `sh`/`bash`/`zsh`/`env`-style wrappers a denied command word or denied folder
   path in the script or arguments is refused. This is a guard against ordinary
-  use, not a sandbox.
+  use, not a sandbox. What a command leaves running ends with it, and the
+  answer names what was stopped. With `background: true` a command runs on
+  without a time limit: the bot gets its process ID and a log file, the window
+  lists it, and Stop, Unpair and Quit end it.
 - **Refusals:** tell the bot plainly that the user has forbidden this on this
   computer and that it must not look for another way around it.
 - **Screen, Codex, Claude:** keep their switches and current defaults (off).

@@ -548,9 +548,23 @@ export function panelState(snapshot, options = {}) {
     "mint",
     "online",
     "Bots can use this Mac.",
-    "Nothing is running right now.",
+    backgroundLine(snapshot) || "Nothing is running right now.",
     withStop([], snapshot, opts)
   );
+}
+
+function backgroundLine(snapshot) {
+  const count = (snapshot.background_commands || []).length;
+  if (count === 0) return "";
+  return count === 1
+    ? "1 command is running in the background."
+    : `${count} commands are running in the background.`;
+}
+
+/** Who started it, where and under which process ID, below the program name. */
+export function backgroundDetail(command) {
+  const bot = String(command.bot || "").trim() || "A bot";
+  return `${bot}, in ${command.folder}, process ${command.pid}`;
 }
 
 export function activityLabel(tool) {

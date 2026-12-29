@@ -1,4 +1,4 @@
-//! Direct child-process execution with bounded tail capture and whole-tree
+//! Direct child-process execution with bounded output capture and whole-tree
 //! termination on timeout, cancel, disconnect and future drop.
 //!
 //! Unix children run in their own session/process group (`setsid`), so
@@ -30,15 +30,24 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct Tail {
+    /// The start of the output, set only when the middle was dropped.
+    pub start: Option<String>,
     pub text: String,
     pub total_bytes: u64,
     pub truncated: bool,
 }
 
 impl Tail {
-    /// Renders the kept tail with a clear marker when bytes were dropped.
+    /// Renders the kept output with a clear marker where bytes were dropped.
     pub fn rendered(&self) -> String {
-        if self.truncated {
+        if let Some(start) = &self.start {
+            let kept = (start.len() + self.text.len()) as u64;
+            format!(
+                "{start}\n[... {} bytes omitted in the middle ...]\n{}",
+                self.total_bytes.saturating_sub(kept),
+                self.text
+            )
+        } else if self.truncated {
             format!(
                 "[truncated: showing last {} of {} bytes]\n{}",
                 self.text.len(),
@@ -53,6 +62,8 @@ impl Tail {
 
 #[derive(Debug, Default)]
 struct TailCapture {
+    /// The first bytes, when the caller wants to keep the start as well.
+    start: Vec<u8>,
     bytes: Vec<u8>,
     total_bytes: u64,
 }
@@ -65,6 +76,16 @@ pub struct ProcessSpec {
     pub stdin_data: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_output: usize,
+    /// How much of `max_output` is for the start of the output. With 0 only the
+    /// end is kept.
+    pub keep_start: usize,
+}
+
+/// A process a command left running, which ended together with the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftProcess {
+    pub pid: u32,
+    pub name: String,
 }
 
 #[derive(Debug)]
@@ -73,6 +94,8 @@ pub enum ProcessOutcome {
         exit_code: Option<i32>,
         stdout: Tail,
         stderr: Tail,
+        /// What was still running after the program ended, and was stopped.
+        stopped: Vec<LeftProcess>,
     },
     TimedOut,
     Cancelled,
@@ -83,8 +106,8 @@ pub enum ProcessError {
     Spawn { source: io::Error },
 }
 
-/// Runs one program directly (never through a shell), capturing the end of
-/// stdout and stderr up to `max_output` bytes per stream.
+/// Runs one program directly (never through a shell), capturing up to
+/// `max_output` bytes of stdout and of stderr.
 pub async fn run_process(
     spec: ProcessSpec,
     cancel: &CancelToken,
@@ -93,12 +116,13 @@ pub async fn run_process(
     let mut guard = ProcessGuard::new(child).map_err(|source| ProcessError::Spawn { source })?;
 
     let cap = spec.max_output.max(1);
+    let keep_start = spec.keep_start.min(cap - 1);
     let stdin_pipe = guard.child_mut().stdin.take();
     let stdout_pipe = guard.child_mut().stdout.take();
     let stderr_pipe = guard.child_mut().stderr.take();
 
-    let stdout_task = tokio::spawn(read_tail(stdout_pipe, cap));
-    let stderr_task = tokio::spawn(read_tail(stderr_pipe, cap));
+    let stdout_task = tokio::spawn(read_output(stdout_pipe, cap, keep_start));
+    let stderr_task = tokio::spawn(read_output(stderr_pipe, cap, keep_start));
     let stdin_task = match (stdin_pipe, spec.stdin_data) {
         (Some(mut pipe), Some(data)) => Some(tokio::spawn(async move {
             let _ = pipe.write_all(&data).await;
@@ -122,10 +146,12 @@ pub async fn run_process(
         _ = cancel.cancelled() => WaitResult::Cancelled,
     };
 
+    let mut stopped = Vec::new();
     match &wait_result {
         WaitResult::Exited(_) => {
             // Even after a normal exit, make sure no background descendant
-            // outlives the call.
+            // outlives the call. The caller says which ones were stopped.
+            stopped = guard.tree.running();
             guard.kill_tree();
         }
         WaitResult::TimedOut | WaitResult::Cancelled => {
@@ -140,19 +166,21 @@ pub async fn run_process(
         let _ = (&mut stdin_task).await;
     }
 
-    let stdout = finalize_tail(stdout_task, cap).await;
-    let stderr = finalize_tail(stderr_task, cap).await;
+    let stdout = finalize_tail(stdout_task, cap, keep_start).await;
+    let stderr = finalize_tail(stderr_task, cap, keep_start).await;
 
     Ok(match wait_result {
         WaitResult::Exited(Ok(status)) => ProcessOutcome::Exited {
             exit_code: status.code(),
             stdout,
             stderr,
+            stopped,
         },
         WaitResult::Exited(Err(_)) => ProcessOutcome::Exited {
             exit_code: None,
             stdout,
             stderr,
+            stopped,
         },
         WaitResult::TimedOut => ProcessOutcome::TimedOut,
         WaitResult::Cancelled => ProcessOutcome::Cancelled,
@@ -160,7 +188,7 @@ pub async fn run_process(
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
+pub(super) fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
     let spawned = macos_spawn::spawn_setsid(
         spec.program.as_os_str(),
         &spec.args,
@@ -178,7 +206,7 @@ fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
+pub(super) fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -222,13 +250,27 @@ pub fn tail_from_bytes(bytes: &[u8], cap: usize) -> Tail {
         bytes
     };
     let mut capture = TailCapture {
+        start: Vec::new(),
         bytes: slice.to_vec(),
         total_bytes: total,
     };
-    capture_to_tail(&mut capture, cap)
+    capture_to_tail(&mut capture, cap, 0)
 }
 
-async fn finalize_tail(mut handle: JoinHandle<TailCapture>, cap: usize) -> Tail {
+/// The start and the end of `bytes`, with a marker where the middle was dropped.
+pub(super) fn cut_middle(bytes: &[u8], cap: usize, keep_start: usize) -> String {
+    if bytes.len() <= cap {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut capture = TailCapture {
+        start: bytes[..keep_start].to_vec(),
+        bytes: bytes[bytes.len() - (cap - keep_start)..].to_vec(),
+        total_bytes: bytes.len() as u64,
+    };
+    capture_to_tail(&mut capture, cap, keep_start).rendered()
+}
+
+async fn finalize_tail(mut handle: JoinHandle<TailCapture>, cap: usize, keep_start: usize) -> Tail {
     let mut capture = match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
         Ok(Ok(capture)) => capture,
         Ok(Err(_)) => TailCapture::default(),
@@ -237,10 +279,28 @@ async fn finalize_tail(mut handle: JoinHandle<TailCapture>, cap: usize) -> Tail 
             TailCapture::default()
         }
     };
-    capture_to_tail(&mut capture, cap)
+    capture_to_tail(&mut capture, cap, keep_start)
 }
 
-fn capture_to_tail(capture: &mut TailCapture, cap: usize) -> Tail {
+fn capture_to_tail(capture: &mut TailCapture, cap: usize, keep_start: usize) -> Tail {
+    let mut start = None;
+    let mut cap = cap;
+    if !capture.start.is_empty() {
+        if capture.total_bytes <= cap as u64 {
+            let end = std::mem::take(&mut capture.bytes);
+            capture.bytes = std::mem::take(&mut capture.start);
+            capture.bytes.extend(end);
+        } else {
+            // Never leave half of a character at the cut.
+            let bytes = &capture.start;
+            let cut = match std::str::from_utf8(bytes) {
+                Err(err) if err.error_len().is_none() => err.valid_up_to(),
+                _ => bytes.len(),
+            };
+            start = Some(String::from_utf8_lossy(&bytes[..cut]).into_owned());
+            cap -= keep_start;
+        }
+    }
     if capture.bytes.len() > cap {
         let excess = capture.bytes.len() - cap;
         capture.bytes.drain(..excess);
@@ -267,13 +327,14 @@ fn capture_to_tail(capture: &mut TailCapture, cap: usize) -> Tail {
     }
 
     Tail {
+        start,
         text,
         total_bytes: capture.total_bytes,
         truncated: dropped_tail,
     }
 }
 
-async fn read_tail<R>(reader: Option<R>, cap: usize) -> TailCapture
+async fn read_output<R>(reader: Option<R>, cap: usize, keep_start: usize) -> TailCapture
 where
     R: AsyncRead + Unpin,
 {
@@ -281,6 +342,7 @@ where
         return TailCapture::default();
     };
     let mut capture = TailCapture {
+        start: Vec::new(),
         bytes: Vec::with_capacity(cap.min(8192)),
         total_bytes: 0,
     };
@@ -291,7 +353,9 @@ where
             Ok(0) => break,
             Ok(n) => {
                 capture.total_bytes = capture.total_bytes.saturating_add(n as u64);
-                capture.bytes.extend_from_slice(&buf[..n]);
+                let first = n.min(keep_start - capture.start.len());
+                capture.start.extend_from_slice(&buf[..first]);
+                capture.bytes.extend_from_slice(&buf[first..n]);
                 if capture.bytes.len() > soft_limit {
                     let excess = capture.bytes.len() - cap;
                     capture.bytes.drain(..excess);
@@ -342,17 +406,25 @@ impl Drop for ProcessGuard {
 }
 
 #[cfg(unix)]
-struct ProcessTree {
+pub(super) struct ProcessTree {
     pgid: Option<u32>,
 }
 
 #[cfg(unix)]
 impl ProcessTree {
-    fn attach(child: &Child) -> io::Result<Self> {
+    pub(super) fn attach(child: &Child) -> io::Result<Self> {
         Ok(Self { pgid: child.id() })
     }
 
-    fn kill(&mut self) {
+    /// The live processes of the group.
+    pub(super) fn running(&self) -> Vec<LeftProcess> {
+        match self.pgid {
+            Some(pgid) if pgid > 0 => group_processes(pgid),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn kill(&mut self) {
         if let Some(pgid) = self.pgid.take()
             && pgid > 0
         {
@@ -366,14 +438,118 @@ impl ProcessTree {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn group_processes(pgid: u32) -> Vec<LeftProcess> {
+    use std::mem::{size_of, size_of_val, zeroed};
+    /// `PROC_PGRP_ONLY` in `sys/proc_info.h`.
+    const PROC_PGRP_ONLY: u32 = 2;
+    const ZOMBIE: u32 = 5;
+
+    let mut pids = [0 as libc::pid_t; 1024];
+    // SAFETY: the buffer and its size in bytes belong together.
+    let bytes = unsafe {
+        libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            pgid,
+            pids.as_mut_ptr().cast(),
+            size_of_val(&pids) as libc::c_int,
+        )
+    };
+    let count = usize::try_from(bytes).unwrap_or(0) / size_of::<libc::pid_t>();
+    pids[..count.min(pids.len())]
+        .iter()
+        .filter(|pid| **pid > 0)
+        .filter_map(|pid| {
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            // SAFETY: a plain C struct that proc_pidinfo fills, with its size.
+            let (read, info) = unsafe {
+                let mut info: libc::proc_bsdinfo = zeroed();
+                let read = libc::proc_pidinfo(
+                    *pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&raw mut info).cast(),
+                    size,
+                );
+                (read, info)
+            };
+            if read != size || info.pbi_status == ZOMBIE {
+                return None;
+            }
+            let name: Vec<u8> = info
+                .pbi_comm
+                .iter()
+                .map(|byte| *byte as u8)
+                .take_while(|byte| *byte != 0)
+                .collect();
+            Some(LeftProcess {
+                pid: *pid as u32,
+                name: String::from_utf8_lossy(&name).into_owned(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn group_processes(pgid: u32) -> Vec<LeftProcess> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // `pid (name) state ppid pgrp ...`; the name may hold any character.
+            let (before, after) = stat.rsplit_once(')')?;
+            let mut fields = after.split_whitespace();
+            let state = fields.next()?;
+            let group: u32 = fields.nth(1)?.parse().ok()?;
+            if group != pgid || matches!(state, "Z" | "X") {
+                return None;
+            }
+            Some(LeftProcess {
+                pid,
+                name: before.split_once('(')?.1.to_string(),
+            })
+        })
+        .collect()
+}
+
 #[cfg(windows)]
-struct ProcessTree {
+fn process_name(pid: u32) -> String {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the handle is checked and closed; the buffer length is passed.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return "process".to_string();
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length);
+        CloseHandle(handle);
+        ok
+    };
+    if ok == 0 {
+        return "process".to_string();
+    }
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    path.rsplit('\\').next().unwrap_or("process").to_string()
+}
+
+#[cfg(windows)]
+pub(super) struct ProcessTree {
     job: Option<isize>,
 }
 
 #[cfg(windows)]
 impl ProcessTree {
-    fn attach(child: &Child) -> io::Result<Self> {
+    pub(super) fn attach(child: &Child) -> io::Result<Self> {
         use core::ffi::c_void;
         use std::mem::size_of;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -417,7 +593,48 @@ impl ProcessTree {
         }
     }
 
-    fn kill(&mut self) {
+    /// The live processes of the job, without the console host Windows adds.
+    pub(super) fn running(&self) -> Vec<LeftProcess> {
+        use core::ffi::c_void;
+        use std::mem::size_of;
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+
+        let Some(job) = self.job else {
+            return Vec::new();
+        };
+        // The struct ends in an array, so give it room for many process ids.
+        let mut buffer = [0usize; 1024];
+        // SAFETY: the buffer is aligned for the struct and its size is passed.
+        let ids = unsafe {
+            let ok = QueryInformationJobObject(
+                job as *mut c_void,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                size_of::<[usize; 1024]>() as u32,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 {
+                return Vec::new();
+            }
+            let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let count = (*list).NumberOfProcessIdsInList as usize;
+            let first = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
+            let room =
+                buffer.len() - (first as usize - buffer.as_ptr() as usize) / size_of::<usize>();
+            std::slice::from_raw_parts(first, count.min(room)).to_vec()
+        };
+        ids.into_iter()
+            .map(|id| LeftProcess {
+                pid: id as u32,
+                name: process_name(id as u32),
+            })
+            .filter(|process| !process.name.eq_ignore_ascii_case("conhost.exe"))
+            .collect()
+    }
+
+    pub(super) fn kill(&mut self) {
         use core::ffi::c_void;
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
@@ -434,15 +651,19 @@ impl ProcessTree {
 }
 
 #[cfg(all(not(unix), not(windows)))]
-struct ProcessTree;
+pub(super) struct ProcessTree;
 
 #[cfg(all(not(unix), not(windows)))]
 impl ProcessTree {
-    fn attach(_child: &Child) -> io::Result<Self> {
+    pub(super) fn attach(_child: &Child) -> io::Result<Self> {
         Ok(Self)
     }
 
-    fn kill(&mut self) {}
+    pub(super) fn running(&self) -> Vec<LeftProcess> {
+        Vec::new()
+    }
+
+    pub(super) fn kill(&mut self) {}
 }
 
 #[cfg(test)]
@@ -516,6 +737,7 @@ mod tests {
             stdin_data: None,
             timeout: Duration::from_secs(5),
             max_output: 4096,
+            keep_start: 0,
         };
         let cancel = CancelToken::new();
         let started = Instant::now();
@@ -541,6 +763,7 @@ mod tests {
                 stdin_data: None,
                 timeout: Duration::from_secs(30),
                 max_output: 4096,
+                keep_start: 0,
             };
             let cancel = CancelToken::new();
             if abort {
@@ -610,6 +833,7 @@ mod tests {
             stdin_data: Some(b"probe-stdin\n".to_vec()),
             timeout: Duration::from_secs(5),
             max_output: 4096,
+            keep_start: 0,
         };
         let outcome = run_process(spec, &CancelToken::new()).await.expect("spawn");
         match outcome {
@@ -617,6 +841,7 @@ mod tests {
                 exit_code,
                 stdout,
                 stderr,
+                ..
             } => {
                 assert_eq!(exit_code, Some(0), "stderr: {}", stderr.text);
                 assert!(stdout.text.contains("PROGRAM_OK"), "{}", stdout.text);
@@ -661,6 +886,7 @@ mod tests {
             stdin_data: None,
             timeout: Duration::from_secs(5),
             max_output: 4096,
+            keep_start: 0,
         };
         let outcome = run_process(spec, &CancelToken::new()).await.expect("spawn");
         match outcome {
@@ -668,6 +894,7 @@ mod tests {
                 exit_code,
                 stdout,
                 stderr,
+                ..
             } => {
                 assert_eq!(exit_code, Some(0), "stderr: {}", stderr.text);
                 assert!(stdout.text.contains("NO_SHEBANG_OK"), "{}", stdout.text);

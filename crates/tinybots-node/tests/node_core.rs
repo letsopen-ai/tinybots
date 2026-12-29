@@ -2047,6 +2047,7 @@ async fn default_executor_has_no_tools() {
     let request = ExecutionRequest {
         call_id: "run:1".to_string(),
         bot: "bot".to_string(),
+        bot_name: "Bot".to_string(),
         origin: Origin::Chat,
         tool_name: "click".to_string(),
         arguments: None,

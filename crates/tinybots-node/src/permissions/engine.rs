@@ -298,7 +298,7 @@ impl PermissionEngine {
         if !settings.commands.enabled {
             return reject("Commands are turned off on this computer");
         }
-        if let Err(reason) = reject_unknown_keys(args, &["cmd", "args", "cwd"]) {
+        if let Err(reason) = reject_unknown_keys(args, &["cmd", "args", "cwd", "background"]) {
             return reject(reason);
         }
         let cmd = match required_string(args, "cmd") {
@@ -316,6 +316,12 @@ impl PermissionEngine {
             if argument.contains('\0') {
                 return reject("argument contains a NUL byte");
             }
+        }
+        if !matches!(
+            args.get("background"),
+            None | Some(Value::Null | Value::Bool(_))
+        ) {
+            return reject("argument 'background' must be true or false");
         }
         let resolved_target = if super::folders::looks_like_path(cmd) {
             resolve_user_path(cmd, self.home_dir.as_deref()).ok()

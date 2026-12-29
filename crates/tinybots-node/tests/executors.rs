@@ -874,6 +874,8 @@ async fn run_exec_returns_exit_code_truncated_tails_and_nonzero_normally() {
     write_script(
         &fixture.fake_bin.join("longcmd"),
         "#!/bin/sh\n\
+         printf 'STDOUT-START-MARK'\n\
+         printf 'STDERR-START-MARK' >&2\n\
          dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'A'\n\
          printf 'STDOUT-TAIL-MARK'\n\
          dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'B' >&2\n\
@@ -911,7 +913,9 @@ async fn run_exec_returns_exit_code_truncated_tails_and_nonzero_normally() {
     let (text, is_error) = assert_ok_result(&frame);
     assert!(!is_error, "{text}");
     assert!(text.contains("exit_code: 0"), "{text}");
-    assert!(text.contains("[truncated:"), "expected truncation marker");
+    assert_eq!(text.matches("bytes omitted in the middle").count(), 2);
+    assert!(text.contains("STDOUT-START-MARK"), "stdout start was lost");
+    assert!(text.contains("STDERR-START-MARK"), "stderr start was lost");
     assert!(
         text.contains("STDOUT-TAIL-MARK"),
         "stdout tail was not kept"
@@ -995,6 +999,200 @@ async fn run_exec_returns_exit_code_truncated_tails_and_nonzero_normally() {
     assert!(text.contains("exit_code: 7"), "{text}");
 
     node.handle.shutdown().await;
+}
+
+fn background_answer(text: &str) -> (i32, PathBuf) {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap_or_else(|| panic!("no {name} in {text}"))
+            .to_string()
+    };
+    (
+        field("pid: ").parse().expect("pid"),
+        PathBuf::from(field("log: ")),
+    )
+}
+
+async fn wait_gone(pid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pid_is_alive(pid) {
+        assert!(Instant::now() < deadline, "process {pid} is still alive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_background_command_outlives_its_call_and_the_connection() {
+    let fixture = Fixture::new("background");
+    write_script(
+        &fixture.fake_bin.join("server"),
+        "#!/bin/sh\necho listening on $1\necho a warning >&2\nsleep 60 &\nwait\n",
+    );
+    fixture.write_settings(&fixture.default_settings());
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local.clone()).await;
+    let started = Instant::now();
+    let frame = call_tool(
+        &mut node,
+        "c:server",
+        "run_exec",
+        json!({
+            "cmd": "server",
+            "args": ["8080", "private-token"],
+            "cwd": fixture.abs(&fixture.proj),
+            "background": true,
+        }),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(!is_error, "{text}");
+    let (pid, log) = background_answer(&text);
+    assert!(pid_is_alive(pid));
+
+    let listed = local.background_commands();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pid, pid as u32);
+    assert_eq!(listed[0].program, "server");
+    assert!(listed[0].folder.ends_with("proj"), "{}", listed[0].folder);
+    assert!(!format!("{listed:?}").contains("private-token"));
+
+    // The bot reads the log with its ordinary file tool.
+    let frame = call_tool(
+        &mut node,
+        "c:log",
+        "fs_read",
+        json!({"path": log.to_string_lossy()}),
+    )
+    .await;
+    let (text, _) = assert_ok_result(&frame);
+    assert!(text.contains("listening on 8080"), "{text}");
+    assert!(text.contains("a warning"), "{text}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = fs::metadata(log.parent().expect("folder")).expect("metadata");
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+    }
+
+    // Without a Hub it goes on, and the stop command from the answer ends it all.
+    node.handle.force_disconnect().expect("disconnect");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(pid_is_alive(pid));
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", "--", &format!("-{pid}")])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    wait_gone(pid).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !local.background_commands().is_empty() {
+        assert!(Instant::now() < deadline, "an ended command stays listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(log.exists(), "the log stays readable after the end");
+    node.handle.shutdown().await;
+    local.remove_background_logs();
+    assert!(!log.exists());
+}
+
+#[tokio::test]
+async fn a_background_script_may_end_and_leave_its_server_running() {
+    let fixture = Fixture::new("background-left");
+    let pid_file = fixture.temp.path().join("server.pid");
+    write_script(
+        &fixture.fake_bin.join("launch"),
+        &format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho launched\n",
+            pid_file.display()
+        ),
+    );
+    write_script(
+        &fixture.fake_bin.join("broken"),
+        "#!/bin/sh\necho port in use >&2\nexit 3\n",
+    );
+    fixture.write_settings(&fixture.default_settings());
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local.clone()).await;
+    let read_pid = || -> i32 {
+        fs::read_to_string(&pid_file)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid")
+    };
+
+    // Without the flag the server is stopped, and the answer names it.
+    let frame = call_tool(&mut node, "c:plain", "run_exec", json!({"cmd": "launch"})).await;
+    let (text, _) = assert_ok_result(&frame);
+    let server = read_pid();
+    wait_gone(server).await;
+    assert!(text.contains("launched"), "{text}");
+    assert!(
+        text.contains(&format!("stopped: sleep (pid {server}).")),
+        "{text}"
+    );
+    assert!(text.contains("background: true"), "{text}");
+
+    let frame = call_tool(
+        &mut node,
+        "c:kept",
+        "run_exec",
+        json!({"cmd": "launch", "background": true}),
+    )
+    .await;
+    let (text, _) = assert_ok_result(&frame);
+    background_answer(&text);
+    let server = read_pid();
+    assert!(pid_is_alive(server));
+    assert_eq!(local.background_commands().len(), 1);
+
+    // One that fails at once says so, and is not listed.
+    let frame = call_tool(
+        &mut node,
+        "c:broken",
+        "run_exec",
+        json!({"cmd": "broken", "background": true}),
+    )
+    .await;
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(!is_error, "{text}");
+    assert!(text.contains("is not running"), "{text}");
+    assert!(text.contains("exit_code: 3"), "{text}");
+    assert!(text.contains("port in use"), "{text}");
+    assert_eq!(local.background_commands().len(), 1);
+
+    // Paused: the running one ends, and a late call starts nothing.
+    local.set_paused(true);
+    assert!(local.background_commands().is_empty());
+    wait_gone(server).await;
+    fs::remove_file(&pid_file).expect("remove pid file");
+    let frame = call_tool(
+        &mut node,
+        "c:late",
+        "run_exec",
+        json!({"cmd": "launch", "background": true}),
+    )
+    .await;
+    assert_eq!(result_status(&frame), ResultStatus::Cancelled);
+    assert!(local.background_commands().is_empty());
+    local.set_paused(false);
+
+    let frame = call_tool(
+        &mut node,
+        "c:type",
+        "run_exec",
+        json!({"cmd": "launch", "background": "yes"}),
+    )
+    .await;
+    assert_eq!(result_status(&frame), ResultStatus::RejectedLocal);
+    assert!(result_error(&frame).contains("must be true or false"));
+    node.handle.shutdown().await;
+    local.remove_background_logs();
 }
 
 #[cfg(unix)]
@@ -1535,6 +1733,7 @@ async fn app_executor_routes_native_tools_to_native_and_others_to_screen() {
         let request = ExecutionRequest {
             call_id: format!("c:{tool}"),
             bot: "b".to_string(),
+            bot_name: "B".to_string(),
             origin: Origin::Chat,
             tool_name: tool.to_string(),
             arguments: Some(arguments.clone()),
@@ -1574,6 +1773,7 @@ async fn app_executor_routes_native_tools_to_native_and_others_to_screen() {
         .execute(ExecutionRequest {
             call_id: "c:fallback".to_string(),
             bot: "b".to_string(),
+            bot_name: "B".to_string(),
             origin: Origin::Chat,
             tool_name: "screenshot".to_string(),
             arguments: None,

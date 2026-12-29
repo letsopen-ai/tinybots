@@ -599,6 +599,10 @@ select:focus-visible,
   color: color-mix(in srgb, var(--ink) 72%, transparent);
 }
 
+.backgroundBox {
+  margin-bottom: 22px;
+}
+
 .activityTitle {
   margin: 0 0 2px;
   font-size: 15px;

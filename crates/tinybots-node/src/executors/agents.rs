@@ -261,6 +261,7 @@ pub async fn execute(
         stdin_data: Some(stdin_data),
         timeout,
         max_output: AGENT_JSON_CAPTURE_BYTES,
+        keep_start: 0,
     };
 
     match run_process(spec, &request.cancel).await {
@@ -305,6 +306,7 @@ pub async fn execute(
             exit_code,
             stdout,
             stderr,
+            ..
         }) => {
             let now_ms = now_unix_ms();
             let mut succeeded = exit_code == Some(0);
