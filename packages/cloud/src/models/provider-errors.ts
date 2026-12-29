@@ -86,7 +86,13 @@ export interface ProviderErrorEvent extends ProviderErrorDetails {
 }
 
 const MISSING_MODEL_PATTERN =
-  /\bno[\s_-]?model\b|\bmodel(?:\s+\S+)?\s+is(?:n't| not) available\b/i;
+  /\bno_model\b|\bno model is configured\b|\bmodel(?:\s+\S+)?\s+is(?:n't| not) available\b/i;
+
+/** A rate limit or a server error is temporary, whatever its text says about the model. */
+function isMissingModel(text: string, status: number | null): boolean {
+  return status !== 429 && (status === null || status < 500) && MISSING_MODEL_PATTERN.test(text);
+}
+
 const PROVIDER_CODE_PATTERN = /^[a-z0-9_.-]{1,64}$/;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9._:/@+-]{1,160}$/;
@@ -343,7 +349,7 @@ export function classifyProviderError(
   ) {
     return "usage_limit";
   }
-  if (MISSING_MODEL_PATTERN.test(text)) return "no_model";
+  if (isMissingModel(text, status)) return "no_model";
   if (status === 404 || /model_not_found|unknown_model|no_such_model/.test(text)) {
     return "model_not_found";
   }
@@ -456,7 +462,7 @@ export function providerFailureText(
   if (reason === "refresh_failed") {
     return "Couldn't refresh ChatGPT sign-in. Try again.";
   }
-  if (reason === "no_model" || (!hasStructured && MISSING_MODEL_PATTERN.test(rawText))) {
+  if (reason === "no_model" || (!hasStructured && isMissingModel(rawText, status))) {
     return "This model isn't available on this connection. Choose another model.";
   }
   if (!hasStructured && status === null && !/^(?:provider finish_reason|the stream ended without|the model returned an empty)/i.test(rawText)) {

@@ -95,6 +95,22 @@ describe("provider error safety", () => {
     expect(safeRunFailureReason("database connection failed while saving memory")).toBeNull();
   });
 
+  it("keeps rate limits, server errors, and empty output out of no_model", () => {
+    const text = "Model x is not available";
+    expect(classifyProviderError(text, 429, null)).toBe("rate_limit");
+    expect(providerFailureText(`429: ${text}`)).toBe(
+      "The model provider rate-limited the request.",
+    );
+    expect(classifyProviderError(text, 503, null)).toBe("provider_error");
+    expect(providerFailureText(`503: ${text}`)).toBe(
+      "The model provider had a hiccup (503). Try again.",
+    );
+    expect(classifyProviderError("No model output was received", null, null)).toBe("unknown");
+    expect(providerFailureText("No model output was received")).toBe(
+      "The model could not complete the reply.",
+    );
+  });
+
   it("validates codes and request ids to strict allowlists", () => {
     expect(safeProviderErrorCode("Invalid Request / 400")).toBeNull();
     expect(safeProviderErrorCode("Rate_Limit.Exceeded")).toBe("rate_limit.exceeded");
