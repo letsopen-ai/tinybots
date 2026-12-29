@@ -20,7 +20,7 @@ import type {
   MachineJsonRpcResponse,
 } from "@tinybots/protocol";
 import type { HubAcquireScreenLeaseResult, RpcMachineInfo } from "../hub-do";
-import type { ScreenWaitStatus } from "../hub/screen-lease";
+import { SCREEN_LEASE_WAIT_TIMEOUT_MS, type ScreenWaitStatus } from "../hub/screen-lease";
 import type {
   BotRecord,
   MachineForBot,
@@ -180,7 +180,7 @@ export const RESERVED_CHAT_RPC_PERMITS = 2;
 const MAX_HISTORY_OUTPUT_CHARS = 2000;
 const MAX_PROMPT_NOTE_CHARS = 1500;
 const MAX_NOTE_LINE_CHARS = 240;
-const BUSY_MAX_WAIT_MS = 5_000;
+const BUSY_MAX_WAIT_MS = 30_000;
 const BUSY_INITIAL_DELAY_MS = 150;
 const BUSY_MAX_DELAY_MS = 750;
 /** A computer says "busy" at once, so a retry still open after this was taken. */
@@ -192,13 +192,15 @@ const LOCAL_DEADLINE_GRACE_MS = 15_000;
 const DEADLINES = {
   screen: 60_000,
   fs: 30_000,
-  // The node's own limits are 10/30 minutes; leave a minute of headroom so
-  // the computer answers with its own timeout first.
-  run: 11 * 60_000,
-  agent: 31 * 60_000,
+  // Only a backstop: the computer's own time limits decide. The extra minute
+  // lets the computer answer with its own timeout first.
+  run: 121 * 60_000,
+  agent: 241 * 60_000,
   other: 30_000,
 } as const;
-const FOLDER_WAIT_TIMEOUT_MS = DEADLINES.agent + 30_000;
+/** How long a Work waits for a busy folder. Not tied to the call deadlines. */
+const FOLDER_WAIT_TIMEOUT_MS = 31 * 60_000 + 30_000;
+const SCREEN_WAIT_MINUTES = Math.round(SCREEN_LEASE_WAIT_TIMEOUT_MS / 60_000);
 
 const IMAGE_MARKER_PREFIX = "[[tinybot-image:";
 const IMAGE_MARKER_SUFFIX = "]]";
@@ -2057,7 +2059,7 @@ export class MachineBroker {
           ? (checkpoint.holderSessionTitle || "another chat")
           : (wake?.holderName || checkpoint.holderBotName || "another bot");
       const waitTimeoutText = (who: string) =>
-        `I waited 10 minutes for the screen on '${targetName}' and did not get it because ${who} is still using it. Do something else or tell the owner.`;
+        `I waited ${SCREEN_WAIT_MINUTES} minutes for the screen on '${targetName}' and did not get it because ${who} is still using it. Do something else or tell the owner.`;
 
       if (wake?.kind === "reacquire") {
         if (wake.reason === "approval_parked") {
@@ -2446,7 +2448,7 @@ export class MachineBroker {
                   : waitHolder.botName || "another bot";
               const text = offline
                 ? `Computer '${target.name}' went offline while waiting for its screen. Nothing was sent.`
-                : `I waited 10 minutes for the screen on '${target.name}' and did not get it because ${holderLabel} is still using it. Do something else or tell the owner.`;
+                : `I waited ${SCREEN_WAIT_MINUTES} minutes for the screen on '${target.name}' and did not get it because ${holderLabel} is still using it. Do something else or tell the owner.`;
               this.#recordFinished(
                 runId,
                 api.callId,

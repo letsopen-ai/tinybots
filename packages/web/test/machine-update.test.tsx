@@ -133,6 +133,23 @@ async function openComputer(server: FakeLiveServer) {
   return { user, detail: await screen.findByRole("dialog", { name: "Studio" }) };
 }
 
+describe("tools a computer offers that were left out", () => {
+  it("says how many, and nothing when all are usable", async () => {
+    const server = new FakeLiveServer();
+    server.machines = [machine({ droppedTools: 3 })];
+    const { detail } = await openComputer(server);
+    expect(detail.textContent).toContain(
+      "3 tools this computer offers were left out, so bots can't use them.",
+    );
+    cleanup();
+
+    const clean = new FakeLiveServer();
+    clean.machines = [machine()];
+    const view = await openComputer(clean);
+    expect(view.detail.textContent).not.toContain("left out");
+  });
+});
+
 describe("updating from the computer screen", () => {
   it("asks first, then starts the update and shows it", async () => {
     const server = new FakeLiveServer();

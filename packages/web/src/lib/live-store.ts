@@ -520,6 +520,7 @@ function mapApiMachine(machine: ApiMachine, now: number): Machine {
     ...(machine.agentUsage && machine.agentUsage.length > 0
       ? { agentUsage: machine.agentUsage }
       : {}),
+    ...(machine.droppedTools ? { droppedTools: machine.droppedTools } : {}),
     botAccess: machine.bots,
     notes: [],
     state: machine.state,

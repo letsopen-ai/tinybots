@@ -274,6 +274,15 @@ export function MachineDetailScreen({ machineId }: { machineId: string }) {
       </div>
       <UsageMarks machineId={machine.id} />
       <MachineUpdateSection machine={machine} />
+      {machine.droppedTools ? (
+        <div className="item">
+          <small>
+            {machine.droppedTools === 1
+              ? "1 tool this computer offers was left out, so bots can't use it."
+              : `${machine.droppedTools} tools this computer offers were left out, so bots can't use them.`}
+          </small>
+        </div>
+      ) : null}
       {!live ? (
         allowed ? (
           <button

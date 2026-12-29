@@ -17,6 +17,7 @@ interface MachineInfoLike {
   createdAt: number;
   updatedAt: number;
   toolsJson: string;
+  droppedTools?: number;
   update?: ApiMachine["update"];
   agentUsage?: ApiMachine["agentUsage"];
 }

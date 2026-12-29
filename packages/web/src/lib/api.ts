@@ -85,6 +85,8 @@ export interface Machine {
   agentIds?: AgentUsageId[];
   /** Latest privacy-safe local agent availability/usage signals for this machine. */
   agentUsage?: ApiMachineAgentUsage[];
+  /** Tools this computer offers that bots cannot use. */
+  droppedTools?: number;
   botAccess: string[] | null;
   notes: MachineNote[];
   state?: "pending" | "active" | "revoked";

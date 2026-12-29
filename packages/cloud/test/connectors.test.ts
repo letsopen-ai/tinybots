@@ -1903,8 +1903,8 @@ describe("connector tool execution and approvals", () => {
     expect(answer).toContain("Full output saved as artifact art_");
     expect(answer).toContain("artifact_read");
     expect(answer).not.toContain("<harness>");
-    // Concise default cap is 8 KiB plus the scripted echo suffix.
-    expect(Buffer.byteLength(answer)).toBeLessThanOrEqual(8 * 1024 + 64);
+    // Concise default cap is 16 KiB plus the scripted echo suffix.
+    expect(Buffer.byteLength(answer)).toBeLessThanOrEqual(16 * 1024 + 64);
   });
 
   it("stops reading a connector response above the size cap instead of buffering it all", async () => {
@@ -2227,7 +2227,7 @@ describe("deferred connector catalog (Stage 1)", () => {
     expect(await lastAnswer(s)).toContain("connector_read only runs read-only tools");
     expect(server.toolCalls.filter((call) => call.name === "write_page")).toHaveLength(1);
 
-    // connector_read runs a read-only tool and caps a large result at 8 KiB
+    // connector_read runs a read-only tool and caps a large result at 16 KiB
     // with an artifact pointer.
     await s.stub.scriptTurns([
       {
@@ -2242,7 +2242,7 @@ describe("deferred connector catalog (Stage 1)", () => {
     const bigAnswer = await lastAnswer(s);
     expect(bigAnswer).toContain("[Output truncated.]");
     expect(bigAnswer).toContain("artifact_read");
-    expect(Buffer.byteLength(bigAnswer)).toBeLessThanOrEqual(8 * 1024 + 64);
+    expect(Buffer.byteLength(bigAnswer)).toBeLessThanOrEqual(16 * 1024 + 64);
     expect(server.toolCalls.at(-1)?.name).toBe("list_items");
   });
 

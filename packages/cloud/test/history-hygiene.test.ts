@@ -80,7 +80,7 @@ describe("concise tool results and artifacts", () => {
     expect(registered).toBeNull();
   });
 
-  it("bounds default results to 8 KiB with a head+tail marker and artifact pointer", () => {
+  it("bounds default results to 16 KiB with a head+tail marker and artifact pointer", () => {
     const head = "HEAD_MARKER_";
     const tail = "_TAIL_MARKER";
     const middle = "M".repeat(20_000);

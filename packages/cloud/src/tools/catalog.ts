@@ -7,6 +7,7 @@ import {
   utf8ByteLength,
 } from "../hub/capabilities";
 import {
+  MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES,
   MAX_MODEL_TOOL_DESCRIPTION_BYTES,
   compactDescription,
   compactInputSchema,
@@ -311,10 +312,6 @@ export function catalogSchemaHash(schema: Record<string, unknown>): string {
   return sha256Hex(canonicalJson(schema)).slice(0, 16);
 }
 
-function descriptionOf(raw: string | undefined): string {
-  return compactDescription(raw, MAX_MODEL_TOOL_DESCRIPTION_BYTES);
-}
-
 export function buildScreenCatalog(
   specs: readonly CatalogMachineToolInput[],
 ): CatalogTool[] {
@@ -329,7 +326,7 @@ export function buildScreenCatalog(
       modelName: spec.name,
       catalogName: spec.name,
       wireName: spec.wireName,
-      description: descriptionOf(spec.description),
+      description: compactDescription(spec.description, MAX_MODEL_TOOL_DESCRIPTION_BYTES),
       inputSchema: spec.inputSchema,
       schemaHash: catalogSchemaHash(spec.inputSchema),
       readonly: spec.readonly,
@@ -357,7 +354,7 @@ export function buildConnectorCatalog(
       modelName: spec.name,
       catalogName: spec.catalogName,
       wireName: spec.wireName,
-      description: descriptionOf(spec.description),
+      description: compactDescription(spec.description, MAX_CONNECTOR_TOOL_DESCRIPTION_BYTES),
       inputSchema: spec.inputSchema,
       schemaHash: catalogSchemaHash(spec.inputSchema),
       readonly: spec.readonly,

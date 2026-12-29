@@ -245,6 +245,16 @@ class FakeNode {
     });
   }
 
+  report(tools: ToolDescriptor[]): void {
+    this.client.send({
+      t: "status",
+      m: this.machineId,
+      paused: false,
+      tools_hash: "sha256:from-node-again",
+      tools,
+    });
+  }
+
   close(): void {
     this.client.close();
   }
@@ -909,6 +919,45 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       ],
     });
     expect(JSON.stringify(inbox)).not.toContain('"x"');
+  });
+
+  it("keeps trying a computer that stays busy for longer than five seconds", async () => {
+    const s = await setupBot("busy-long");
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "mbp.local");
+    let firstAt = 0;
+    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+      firstAt ||= Date.now();
+      if (Date.now() - firstAt < 6_000) {
+        node.result({ id: frame.id, status: "busy", error: "Local concurrency limit reached" });
+      } else {
+        node.ok(frame.id, "accepted after a long wait");
+      }
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_busy_long" },
+      { kind: "text", text: "Waited." },
+    ]);
+    await sendAndWait(s, "Click while busy for a while");
+    const calls = await s.stub.getToolCalls(s.botId);
+    expect(calls.map((call) => call.status)).toEqual(["started", "finished"]);
+    expect(calls.at(-1)?.output).toContain("accepted after a long wait");
+  }, 20_000);
+
+  it("reports how many tools of a computer were left out, and clears it when fixed", async () => {
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "many-tools.local");
+    const extra = Array.from({ length: 103 }, (_, index) => ({
+      ...FS_READ,
+      def: { ...FS_READ.def, name: `extra_${index}` },
+    }));
+    const node = await connectNode(identity, pair.machine_id, { tools: extra }, () => undefined);
+    const hub = hubStub("hub");
+    await waitUntil(async () => (await hub.getMachineInfo(pair.machine_id))?.droppedTools === 3);
+    node.report([FS_READ]);
+    await waitUntil(
+      async () => (await hub.getMachineInfo(pair.machine_id))?.droppedTools === undefined,
+    );
   });
 
   it("says it waits for a busy computer only while the computer says it is busy", async () => {
@@ -1780,8 +1829,8 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const byTool = new Map(node.calls().map((call) => [call.mcp.params.name, call.deadline_ms]));
     expect(byTool.get("fs_read")).toBe(30_000);
     expect(byTool.get("click")).toBe(60_000);
-    expect(byTool.get("run_exec")).toBe(660_000);
-    expect(byTool.get("agent_codex")).toBe(1_860_000);
+    expect(byTool.get("run_exec")).toBe(7_260_000);
+    expect(byTool.get("agent_codex")).toBe(14_460_000);
     expect([...byTool.values()].every((value) => typeof value === "number" && value > 0)).toBe(true);
   });
 
@@ -2154,7 +2203,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
     await waitUntil(async () => callFrame !== null);
-    expect(callFrame!.deadline_ms).toBe(660_000);
+    expect(callFrame!.deadline_ms).toBe(7_260_000);
     await waitUntil(async () => {
       const state = await s.stub.getDebugState(s.botId);
       return (state.asyncJobs?.length ?? 0) === 1;
@@ -2214,7 +2263,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     });
     expect(result.accepted).toBe(true);
     await waitUntil(async () => callFrame !== null);
-    expect(callFrame!.deadline_ms).toBe(1_860_000);
+    expect(callFrame!.deadline_ms).toBe(14_460_000);
     await waitUntil(async () => (await s.hub.listUsageMarks(pair.machine_id)).length === 1);
     await s.stub.stop(s.botId, s.sessionId);
     await waitUntil(async () => node.cancels().some((cancel) => cancel.id === callFrame!.id));
@@ -2490,7 +2539,20 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     const node = await connectNode(identity, pair.machine_id, { tools: [RUN_EXEC] }, (frame) => {
-      node.ok(frame.id, "x".repeat(200_000) + "\n[tail]");
+      // Quotes and new lines grow when stored as JSON, and must still be kept.
+      node.result({
+        id: frame.id,
+        status: "ok",
+        mcp: {
+          jsonrpc: "2.0",
+          id: frame.id,
+          result: {
+            content: [{ type: "text", text: `START ${'"\n'.repeat(120_000)}` }],
+            structuredContent: { copy: "y".repeat(300_000) },
+            isError: true,
+          },
+        },
+      });
     });
     const callId = "run_cap:call_bound";
     const dispatched = await s.hub.dispatchMachineCall({
@@ -2522,10 +2584,16 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         )
         .toArray()[0]?.result_json ?? "",
     );
-    expect(new TextEncoder().encode(stored).byteLength).toBeLessThanOrEqual(64 * 1024);
+    const storedBytes = new TextEncoder().encode(stored).byteLength;
+    expect(storedBytes).toBeLessThanOrEqual(256 * 1024);
+    expect(storedBytes).toBeGreaterThan(200 * 1024);
     const parsed = JSON.parse(stored) as any;
-    const text = parsed?.mcp?.result?.content?.[0]?.text ?? parsed?.error ?? "";
-    expect(parsed.status === "too_large" || text.includes("64 KiB result limit")).toBe(true);
+    expect(parsed.status).toBe("ok");
+    const text = parsed.mcp.result.content[0].text as string;
+    expect(text.startsWith("START ")).toBe(true);
+    expect(text).toContain("256 KiB result limit");
+    expect(parsed.mcp.result.isError).toBe(true);
+    expect(parsed.mcp.result.structuredContent).toBeUndefined();
     await s.hub.ackMachineCallResult(callId);
     const cleared = await runInDurableObject(s.hub, (_instance, state) =>
       state.storage.sql
@@ -4358,13 +4426,13 @@ describe("cache-safe conversation prefixes (integration)", () => {
 });
 
 describe("truncated tool results and run-scoped artifacts (integration)", () => {
-  it("caps results at 8 KiB, serves full output via artifact_read, and drops it after the run", async () => {
+  it("caps results at 16 KiB, serves full output via artifact_read, and drops it after the run", async () => {
     const s = await setupCustomImageBot("artifact-flow");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "artifact-mac");
     const huge =
-      `HEAD_MARK_${"a".repeat(5000)}_MIDDLE_SECRET_XYZ_` +
-      `${"m".repeat(3000)}_DEEP_SECRET_NEVER_READ_${"b".repeat(6000)}_TAIL_MARK`;
+      `HEAD_MARK_${"a".repeat(12_000)}_MIDDLE_SECRET_XYZ_` +
+      `${"m".repeat(3000)}_DEEP_SECRET_NEVER_READ_${"b".repeat(9000)}_TAIL_MARK`;
     const node = await connectNode(identity, pair.machine_id, { tools: [FS_READ] }, (frame) => {
       node.ok(frame.id, huge);
     });
@@ -4407,7 +4475,7 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
           {
             id: "call_artifact_read",
             name: "artifact_read",
-            args: JSON.stringify({ id, offset: 4500, limit: 1200 }),
+            args: JSON.stringify({ id, offset: 11_500, limit: 1200 }),
           },
         ]);
       }
@@ -4426,7 +4494,7 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
           {
             id: "bad_limit_high",
             name: "artifact_read",
-            args: JSON.stringify({ id: savedArtifactId, limit: 9000 }),
+            args: JSON.stringify({ id: savedArtifactId, limit: 33_000 }),
           },
           {
             id: "bad_offset_far",
@@ -4445,7 +4513,8 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
         .filter((message) => message.role === "tool")
         .map((message) => String(message.content))
         .join("\n"));
-    expect(new TextEncoder().encode(firstToolText).length).toBeLessThanOrEqual(8 * 1024);
+    expect(new TextEncoder().encode(firstToolText).length).toBeLessThanOrEqual(16 * 1024);
+    expect(new TextEncoder().encode(firstToolText).length).toBeGreaterThan(12 * 1024);
     expect(firstToolText).toContain("[Output truncated.]");
     expect(firstToolText).toContain("artifact_read");
     expect(firstToolText).toContain("HEAD_MARK_");
@@ -4471,8 +4540,8 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
       .slice(-4)
       .map((message) => String(message.content));
     expect(invalidResults[0]).toContain("non-negative integer");
-    expect(invalidResults[1]).toContain("limit must be an integer from 1 to 8192");
-    expect(invalidResults[2]).toContain("limit must be an integer from 1 to 8192");
+    expect(invalidResults[1]).toContain("limit must be an integer from 1 to 32768");
+    expect(invalidResults[2]).toContain("limit must be an integer from 1 to 32768");
     expect(invalidResults[3]).toContain("beyond the artifact's");
 
     // The full output only lived in the run's in-memory artifact cache; the
@@ -4499,8 +4568,8 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
     const s = await setupCustomImageBot("history-clear");
     await runInDurableObject(s.rawStub as never, async (bot: BotDO) => {
       await bot.setHistoryHygieneForTests({
-        highWaterTokens: 8000,
-        minClearTokens: 4000,
+        highWaterTokens: 16_000,
+        minClearTokens: 8000,
         keepRecentToolPairs: 6,
       });
     });
@@ -4510,7 +4579,7 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
     const node = await connectNode(identity, pair.machine_id, { tools: [FS_READ] }, (frame) => {
       fsCalls += 1;
       const path = String(frame.mcp.params.arguments?.path ?? fsCalls);
-      node.ok(frame.id, `START_${path}_${"p".repeat(16_000)}_END`);
+      node.ok(frame.id, `START_${path}_${"p".repeat(32_000)}_END`);
     });
     const bodies: Array<Record<string, unknown>> = [];
     let requestCount = 0;
@@ -4602,13 +4671,13 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
     expect(String(thirdToolMessages[10]!.content).startsWith("[Output truncated.]")).toBe(true);
   });
 
-  it("caps list_computers output at 8 KiB with an artifact pointer", async () => {
+  it("caps list_computers output at 16 KiB with an artifact pointer", async () => {
     const s = await setupCustomImageBot("list-cap");
     await runInDurableObject(s.hub as never, async (_instance, state) => {
       const now = 1000;
-      for (let index = 0; index < 80; index += 1) {
+      for (let index = 0; index < 160; index += 1) {
         const id = `m_list_${index}`;
-        const name = `list-mac-${String(index).padStart(2, "0")}`;
+        const name = `list-mac-${String(index).padStart(3, "0")}`;
         state.storage.sql.exec(
           `INSERT INTO machines
              (id, name, state, pubkey, platform, bots, tools_hash, paused,
@@ -4646,7 +4715,7 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
       .filter((message) => message.role === "tool")
       .map((message) => String(message.content))
       .join("\n");
-    expect(new TextEncoder().encode(toolText).length).toBeLessThanOrEqual(8 * 1024);
+    expect(new TextEncoder().encode(toolText).length).toBeLessThanOrEqual(16 * 1024);
     expect(toolText).toContain("[Output truncated.]");
     expect(toolText).toContain("artifact_read");
     expect(toolText).toMatch(/artifact art_/);

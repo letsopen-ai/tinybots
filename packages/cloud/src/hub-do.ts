@@ -211,7 +211,7 @@ const BOT_ERASE_TIMEOUT_MS = 20_000;
 const ALARM_RETRY_BASE_MS = 30_000;
 const ALARM_RETRY_MAX_MS = 60 * 60_000;
 const MACHINE_CALL_FALLBACK_DEADLINE_MS = 60_000;
-const MAX_MACHINE_RESULT_BYTES = 64 * 1024;
+const MAX_MACHINE_RESULT_BYTES = 256 * 1024;
 const MACHINE_CALL_RETENTION_MS = 24 * 60 * 60 * 1000;
 const RUN_NOTIFICATION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const NODE_HANDSHAKE_TIMEOUT_MS = 15_000;
@@ -240,6 +240,8 @@ interface NodeWsAttachment {
   nodeVersion?: string;
   /** The node accepts `bot_avatar` on `call`. */
   botAvatar?: boolean;
+  /** Tools of the last report that the Hub left out. */
+  droppedTools?: number;
   /** The node advertises `agent-usage` and accepts `hub_features.agent_usage`. */
   agentUsage?: boolean;
 }
@@ -323,6 +325,8 @@ export interface RpcMachineInfo {
   bots: string[] | null;
   toolsHash: string | null;
   toolsJson: string;
+  /** Reported tools the Hub left out. Known only while connected. */
+  droppedTools?: number;
   paused: boolean;
   nodeVersion: string | null;
   online: boolean;
@@ -3517,9 +3521,10 @@ export class HubDO extends DurableObject<Env> {
   private getMachinePresence(
     machine: MachineRecord,
     now = Date.now(),
-  ): { online: boolean; lastSeen: number | null } {
+  ): { online: boolean; lastSeen: number | null; droppedTools: number } {
     let lastSeen = machine.lastSeen;
     let online = false;
+    let droppedTools = 0;
     for (const ws of this.ctx.getWebSockets("node")) {
       const att = this.getAttachment(ws);
       if (att.stage !== "authenticated" || att.machineId !== machine.id) {
@@ -3534,6 +3539,7 @@ export class HubDO extends DurableObject<Env> {
       }
       if (now - heardAt < MACHINE_ONLINE_WINDOW_MS) {
         online = true;
+        droppedTools = att.droppedTools ?? 0;
       }
     }
     if (lastSeen !== null && (machine.lastSeen === null || lastSeen > machine.lastSeen)) {
@@ -3543,7 +3549,7 @@ export class HubDO extends DurableObject<Env> {
         // Machine row disappeared; presence is still reported.
       }
     }
-    return { online, lastSeen };
+    return { online, lastSeen, droppedTools };
   }
 
   /**
@@ -3575,6 +3581,7 @@ export class HubDO extends DurableObject<Env> {
       bots: machine.bots,
       toolsHash: machine.toolsHash,
       toolsJson: JSON.stringify(toolSet?.tools ?? []),
+      ...(presence.droppedTools > 0 ? { droppedTools: presence.droppedTools } : {}),
       paused: machine.paused,
       nodeVersion: machine.nodeVersion,
       online: presence.online,
@@ -3755,73 +3762,58 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
+  /** Keeps a stored result within its limit: cut with a marker, never dropped. */
   private capResultForStorage(result: MachineCallResult): MachineCallResult {
     const encoder = new TextEncoder();
+    // Escaping can make stored text much longer, so always measure the JSON.
+    const size = (value: unknown) => encoder.encode(JSON.stringify(value)).length;
     const limit = MAX_MACHINE_RESULT_BYTES;
-    if (encoder.encode(JSON.stringify(result)).length <= limit) return result;
-    const fallback: MachineCallResult = result.ok
-      ? {
-          ok: true,
-          machineId: result.machineId,
-          callId: result.callId,
-          status: "too_large",
-          ms: result.ms,
-        }
-      : {
-          ok: false,
-          machineId: result.machineId,
-          callId: result.callId,
-          code: result.code,
-          error: "Result was too large to store (over 64 KiB).",
-        };
-    if (!result.ok || !result.mcp) return fallback;
-    try {
-      const mcp = result.mcp;
-      const rawResult = mcp.result as unknown;
-      if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) {
-        return fallback;
+    if (size(result) <= limit) return result;
+    const limitKiB = limit / 1024;
+    const marker = `\n[Output truncated to fit the ${limitKiB} KiB result limit.]`;
+    const fit = (text: string, build: (text: string) => MachineCallResult): MachineCallResult => {
+      let kept = text;
+      let capped = build(`${kept}${marker}`);
+      for (let bytes = size(capped); bytes > limit && kept.length > 0; bytes = size(capped)) {
+        kept = kept.slice(0, Math.floor(kept.length * Math.min(0.95, limit / bytes)));
+        // Never leave half of a surrogate pair at the cut.
+        if (/[\uD800-\uDBFF]$/.test(kept)) kept = kept.slice(0, -1);
+        capped = build(`${kept}${marker}`);
       }
-      const record = rawResult as Record<string, unknown>;
-      const content = Array.isArray(record.content) ? record.content : null;
-      if (!content) return fallback;
-      const texts: string[] = [];
-      for (const block of content) {
-        if (!block || typeof block !== "object") continue;
-        const item = block as Record<string, unknown>;
-        if (item.type === "text" && typeof item.text === "string") {
-          texts.push(item.text);
-        } else if (item.type === "image") {
-          texts.push("[image omitted: result exceeded the 64 KiB storage limit]");
-        }
-      }
-      const base: MachineCallResult = {
-        ...result,
-        mcp: { ...mcp, result: { ...record, content: [] } } as unknown as MachineJsonRpcResponse,
-      };
-      const baseBytes = encoder.encode(JSON.stringify(base)).length;
-      const budget = Math.max(0, limit - baseBytes - 128);
-      const marker = "\n[Output truncated to fit the 64 KiB result limit.]";
-      let bounded = `${texts.join("\n")}${marker}`;
-      while (encoder.encode(bounded).length > budget && bounded.length > marker.length) {
-        const ratio = budget / encoder.encode(bounded).length;
-        const nextLength = Math.max(0, Math.floor(bounded.length * ratio * 0.9) - marker.length);
-        if (nextLength <= 0) {
-          bounded = marker.trim();
-          break;
-        }
-        bounded = `${bounded.slice(0, nextLength)}${marker}`;
-      }
-      const capped: MachineCallResult = {
-        ...result,
-        mcp: {
-          ...mcp,
-          result: { ...record, content: [{ type: "text", text: bounded }] },
-        } as unknown as MachineJsonRpcResponse,
-      };
-      return encoder.encode(JSON.stringify(capped)).length <= limit ? capped : fallback;
-    } catch {
-      return fallback;
-    }
+      return capped;
+    };
+    if (!result.ok) return fit(result.error, (error) => ({ ...result, error }));
+    const { mcp, error, ...rest } = result;
+    if (!mcp) return fit(error ?? "", (text) => ({ ...rest, error: text }));
+    const raw = mcp.result as unknown;
+    const record =
+      raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    const text = Array.isArray(record?.content)
+      ? record.content
+          .map((block) => {
+            const item = (block ?? {}) as Record<string, unknown>;
+            if (item.type === "text" && typeof item.text === "string") return item.text;
+            if (item.type === "image") {
+              return `[image omitted: result exceeded the ${limitKiB} KiB storage limit]`;
+            }
+            return "";
+          })
+          .filter(Boolean)
+          .join("\n")
+      : JSON.stringify(raw ?? mcp.error ?? null);
+    // Keep small extra fields; a big one (such as structuredContent) repeats the text.
+    const { content: _content, ...extra } = record ?? {};
+    const kept = size(extra) <= limit / 8 ? extra : record?.isError === true ? { isError: true } : {};
+    const failed = raw === undefined && mcp.error !== undefined ? { isError: true } : {};
+    return fit(text, (cut) => ({
+      ...rest,
+      ...(error !== undefined && size(error) <= limit / 8 ? { error } : {}),
+      mcp: {
+        jsonrpc: mcp.jsonrpc,
+        id: mcp.id,
+        result: { ...kept, ...failed, content: [{ type: "text", text: cut }] },
+      } as unknown as MachineJsonRpcResponse,
+    }));
   }
 
   private storeResultJson(result: MachineCallResult): string {
@@ -5224,7 +5216,19 @@ export class HubDO extends DurableObject<Env> {
     switch (frame.t) {
       case "status": {
         try {
-          this.store.reportMachineTools(boundMachineId, frame.tools_hash, frame.tools);
+          const { toolSet } = this.store.reportMachineTools(
+            boundMachineId,
+            frame.tools_hash,
+            frame.tools,
+          );
+          if (toolSet.droppedCount !== (att.droppedTools ?? 0)) {
+            this.setAttachment(ws, { ...updatedAtt, droppedTools: toolSet.droppedCount });
+            if (toolSet.droppedCount > 0) {
+              console.warn(
+                `Left out ${toolSet.droppedCount} of ${toolSet.inputCount} tools one computer reported.`,
+              );
+            }
+          }
           this.store.updateMachineRuntime(boundMachineId, {
             paused: frame.paused,
             lastSeen: now,
