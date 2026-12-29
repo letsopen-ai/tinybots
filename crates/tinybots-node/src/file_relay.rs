@@ -492,6 +492,7 @@ impl FileRelayTransfers {
             let started = Instant::now();
             let cancel_for_select = cancel.clone();
             let outcome = tokio::select! {
+                biased;
                 () = cancel_for_select.cancelled() => {
                     let bytes_sent = bytes_sent_counter.load(Ordering::Relaxed);
                     let (mime, total_size) = {

@@ -396,13 +396,18 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                     return;
                 }
                 if path.starts_with("/upload/slow") {
-                    let _ = slow_started.send(());
-                    // Wait until cancelled or peer closes instead of replying quickly.
+                    // Wait until at least one body byte arrives before signalling start,
+                    // so cancel never lands at 0 bytes before the R3 bytes_sent > 0 check.
                     let content_len = headers
                         .get("content-length")
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(0);
                     let mut got = body.len();
+                    let mut sent_started = false;
+                    if got > 0 {
+                        let _ = slow_started.send(());
+                        sent_started = true;
+                    }
                     let mut buf = [0u8; 8192];
                     let res = tokio::time::timeout(Duration::from_secs(3), async {
                         while got < content_len {
@@ -413,6 +418,10 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                                 }
                                 Ok(n) => {
                                     got += n;
+                                    if !sent_started && got > 0 {
+                                        let _ = slow_started.send(());
+                                        sent_started = true;
+                                    }
                                     // Slow down so cancel reliably arrives mid-stream.
                                     tokio::time::sleep(Duration::from_millis(25)).await;
                                 }
@@ -427,7 +436,7 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
                     if res.is_err() || got < content_len {
                         slow_aborted.store(true, Ordering::SeqCst);
                     }
-                    slow_release.notify_waiters();
+                    slow_release.notify_one();
                     let _ = stream
                         .write_all(b"HTTP/1.1 499 Cancelled\r\nContent-Length: 0\r\n\r\n")
                         .await;
