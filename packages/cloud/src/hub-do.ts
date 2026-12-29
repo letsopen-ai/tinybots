@@ -169,7 +169,7 @@ import {
   type DreamCommit,
   type MemoryBatchRecord,
 } from "./hub/store";
-import { DREAM_INTENT_KIND } from "./memory/dream";
+import { DREAM_INTENT_KIND, type DreamSoulEdit } from "./memory/dream";
 import type { Env } from "./env";
 import { isValidTimeZone } from "./routines/schedule";
 import {
@@ -354,6 +354,10 @@ export type AccessChangeOptionsResult =
   | { mode: "free" }
   | { mode: "passkey"; options: RequestOptions }
   | { mode: "delegation"; challenge: string; changeDigest: string };
+
+/** The run id of a Dream's soul change. The same for a second try, so it is made once. */
+const dreamSoulRun = (botId: string, fromMessage: string): string =>
+  `dream:${botId}:${fromMessage}`;
 
 /**
  * Singleton Hub Durable Object (v7 §3, addendum 2026-12-16).
@@ -1984,8 +1988,43 @@ export class HubDO extends DurableObject<Env> {
     return this.store.findDreamBatch(botId, fromMessage);
   }
 
-  async commitDream(input: Parameters<HubStore["commitDream"]>[0]): Promise<DreamCommit> {
-    return this.store.commitDream(input);
+  /** The soul change of the Dream that read on from this message, unless it was undone. */
+  async findDreamSoul(botId: string, fromMessage: string): Promise<SoulChange | null> {
+    const found = this.deck.soulChangeOfRun(botId, dreamSoulRun(botId, fromMessage));
+    return found?.change.undoneAt === null ? found : null;
+  }
+
+  /**
+   * Saves what a Dream changed in memory and in the soul, or nothing when either
+   * is not what the Dream read. A soul change that breaks a rule is left out.
+   */
+  async commitDream(
+    input: Parameters<HubStore["commitDream"]>[0] & {
+      soul?: (DreamSoulEdit & { baseVersion: number; baseHash: string }) | null;
+    },
+  ): Promise<DreamCommit & { soul?: SoulChange }> {
+    const { soul, ...memory } = input;
+    const { botId } = input;
+    return this.ctx.storage.transactionSync(() => {
+      if (soul && this.store.getBot(botId)?.soulVersion !== soul.baseVersion) {
+        return { status: "stale" as const };
+      }
+      const result = this.store.commitDream(memory);
+      if (!soul || result.status === "stale") return result;
+      const said = soul.evidence.filter((item) => "at" in item).sort((a, b) => b.at - a.at)[0];
+      if (!said || this.store.wasForgotten(botId, soul.line)) return result;
+      const changed = this.deck.applySoulChange({
+        botId,
+        sessionId: said.sessionId,
+        runId: dreamSoulRun(botId, input.fromMessage),
+        callId: "dream",
+        soul: soul.soul,
+        baseHash: soul.baseHash,
+        baseVersion: soul.baseVersion,
+        evidence: soul.evidence,
+      });
+      return changed.ok ? { ...result, soul: changed.value } : result;
+    });
   }
 
   async listMemoryBatches(botId: string): Promise<MemoryBatchRecord[]> {

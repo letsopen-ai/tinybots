@@ -576,7 +576,7 @@ describe("the commit", () => {
     expect(await commit(small, [drop(ids[0]!)])).toEqual({ status: "empty" });
   });
 
-  it("C2 never touches the owner's, shared or another bot's memories, or the soul", async () => {
+  it("C2 never touches the owner's, shared or another bot's memories, and a memory change leaves the soul alone", async () => {
     const s = await setupBot("dream_c2");
     const other = await setupBot("dream_c2b");
     for (let i = 0; i < 20; i += 1) await save(s, `Padding ${"abcdefghijklmnopqrst"[i]}`);

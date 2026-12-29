@@ -52,6 +52,7 @@ Enforced by code:
 - The 4,000 and 300 character limits, the secret filter, and no `<soul>` tags.
 - A change drafted from an older soul is refused. Each soul has a version, so a replayed older event never replaces newer text, and the soul editor refuses to save over a newer soul.
 - No soul change in a scheduled run, or while automatic memory is off.
+- While the owner is away, a Dream tidies memory and may change one soul line at a time. The bar is higher than for memory: the owner must have said it on two occasions, in different chats or on different days, since they last touched the soul. Anything less goes to memory. `soul_changes.evidence_json` records where they said it.
 - Text copied from a tool result in the same chat is refused: eight words in a row, sixteen characters in a script without spaces, or all of a shorter text. It is allowed when the owner wrote the same words. What counts as the owner's words: messages they typed, text they typed into a form, and routine prompts they wrote or edited. A tapped button, a form's labels, untouched defaults and options (even when picked), and a routine prompt the bot wrote do not count. Such a prompt is also treated like a tool result in its own run.
 
 Only guidance in the prompt:

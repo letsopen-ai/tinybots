@@ -7,6 +7,7 @@ import type {
   ApiLearnedItem,
   ApiLearnedPage,
   ApiLearnedSoul,
+  ApiMemoryEvidence,
   ApiMemoryScope,
   ApiSecretField,
   ApiSecretRequest,
@@ -28,6 +29,7 @@ import { newId } from "../hub/store";
 import type { StoredSecretTarget } from "../secrets/store";
 import { type DeckCursor, clampPageSize, pageOf } from "./cursor";
 import { addedLines } from "./provenance";
+import type { DreamSoulEvidence } from "../memory/dream";
 import { soulChangeText, soulHash, triesToChangePolicy, withLockedSections } from "./soul";
 import { sha256Hex } from "../hub/capabilities";
 
@@ -102,6 +104,7 @@ type SoulRow = {
   created_at: number;
   undone_at: number | null;
   undone_version: number | null;
+  evidence_json: string | null;
   session_title: string | null;
 };
 
@@ -564,6 +567,7 @@ export class DeckStore {
         row.undone_at === null &&
         row.soul === currentSoul &&
         this.#latestAppliedSoulChange(row.bot_id) === row.id,
+      ...(row.evidence_json === null ? {} : { evidence: messageEvidence(row.evidence_json) }),
     };
   }
 
@@ -600,6 +604,12 @@ export class DeckStore {
     const id = this.#latestAppliedSoulChange(botId);
     const result = id ? this.#soulResult(id) : null;
     return result?.soulVersion === this.hub.getBot(botId)?.soulVersion ? result : null;
+  }
+
+  /** The change a run made, or null. */
+  soulChangeOfRun(botId: string, runId: string): SoulChange | null {
+    const change = this.#soulChange("c.bot_id = ? AND c.run_id = ?", botId, runId);
+    return change && this.#soulResult(change.id);
   }
 
   /**
@@ -699,6 +709,8 @@ export class DeckStore {
     baseHash: string;
     /** Its version. An edit and its undo give the same hash but not the same version. */
     baseVersion: number;
+    /** What a Dream based it on. */
+    evidence?: readonly DreamSoulEvidence[];
   }): DeckResult<SoulChange & { replayed: boolean }> {
     return this.tx(() => {
       // Some providers reuse call ids in a run, so a replay is the same edit of the same soul.
@@ -774,8 +786,8 @@ export class DeckStore {
       this.sql.exec(
         `INSERT INTO soul_changes
            (id, bot_id, session_id, run_id, call_id, previous_soul, soul, soul_version, created_at,
-            undone_at, undone_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+            undone_at, undone_version, evidence_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
         id,
         input.botId,
         input.sessionId,
@@ -785,6 +797,7 @@ export class DeckStore {
         soul,
         soulVersion,
         this.now(),
+        input.evidence ? JSON.stringify(input.evidence) : null,
       );
       return {
         ok: true as const,
@@ -823,6 +836,15 @@ export class DeckStore {
       return { ok: true as const, value: this.#soulResult(id) };
     });
   }
+}
+
+/** The owner's messages behind a change. Memories stay out: they have their own list. */
+function messageEvidence(json: string): ApiMemoryEvidence[] {
+  return (JSON.parse(json) as DreamSoulEvidence[]).flatMap((item) =>
+    "memoryId" in item
+      ? []
+      : [{ sessionId: item.sessionId, messageId: item.messageId, start: item.start, end: item.end }],
+  );
 }
 
 /** Same order as the SQL pages: newest first, then by id in code-unit order. */

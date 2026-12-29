@@ -5,7 +5,7 @@
  */
 import type { ArtifactKind } from "./artifact";
 import type { StepKind } from "./ask-first";
-import type { ApiMemoryScope } from "./memory";
+import type { ApiMemoryEvidence, ApiMemoryScope } from "./memory";
 import type { ApiSecretRequest } from "./secrets";
 
 /** Page sizes shared by every Deck list. */
@@ -222,6 +222,8 @@ export interface ApiLearnedSoul extends ApiLearnedBase {
   undoneAt: number | null;
   /** True while the bot's soul is still exactly this version. */
   canUndo: boolean;
+  /** Where the owner said it, when the bot changed its soul while they were away. */
+  evidence?: ApiMemoryEvidence[];
 }
 
 /** Changes to the bot's memory made together. `id` is the batch id, `text` counts them. */

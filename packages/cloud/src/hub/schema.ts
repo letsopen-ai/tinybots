@@ -1915,6 +1915,15 @@ export function initializeSchema(
     });
   }
 
+  // v38: where the owner said what a Dream changed in the soul. Message ranges
+  // and memory ids, never their text. Null for a change made in a chat.
+  if (!applied.has(38)) {
+    transaction(() => {
+      sql.exec("ALTER TABLE soul_changes ADD COLUMN evidence_json TEXT");
+      recordMigration(38, "soul_change_evidence");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,
