@@ -88,7 +88,7 @@ function AppView() {
     );
   }, [theme.hex]);
 
-  // The next loading or sign-in page shows this bot's character.
+  // The next sign-in page shows this bot's character.
   useEffect(() => {
     if (state.mode === "live" && state.auth === "ready" && bot.id) saveLastBotId(theme.id);
   }, [state.mode, state.auth, bot.id, theme.id]);

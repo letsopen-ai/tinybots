@@ -1,7 +1,7 @@
 /**
- * Remembers which character was last on screen, so the loading and sign-in
- * pages can show it before anything has been fetched. Only the avatar id is
- * stored, and anything unexpected falls back to Mint Deep.
+ * Character helpers for gate screens shown before any bot has been fetched.
+ * Sign-in remembers the last active bot (defaulting to Mint Deep); boot loading
+ * picks one of the six color IDs uniformly at random on each fresh load.
  */
 import {
   BOT_IDS,
@@ -10,6 +10,13 @@ import {
 } from "../../../../crates/tinybots-node/ui/bot-actor.js";
 
 const KEY = "tinybots.lastBotAvatar";
+
+export function pickRandomBotId(random: () => number = Math.random): BotActorId {
+  const value = random();
+  if (!Number.isFinite(value)) return DEFAULT_BOT_ID;
+  const index = Math.min(BOT_IDS.length - 1, Math.max(0, Math.floor(value * BOT_IDS.length)));
+  return BOT_IDS[index] ?? DEFAULT_BOT_ID;
+}
 
 export function readLastBotId(): BotActorId {
   try {
