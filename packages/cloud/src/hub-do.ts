@@ -11,11 +11,15 @@ import {
   type CancelFrame,
   type ChallengeFrame,
   type ApiMachineUpdate,
+  type FileCancelFrame,
+  type FileFetchFrame,
+  type FileRange,
   type Frame,
   type HubFeaturesFrame,
   type UpdateFrame,
   type MachineCallInput,
   NODE_CAP_AGENT_USAGE,
+  NODE_CAP_FILE_RELAY,
   NODE_CAP_KEEP_CALLS,
   NODE_CAP_BOT_AVATAR,
   NODE_CAPS_HEADER,
@@ -95,6 +99,7 @@ import type {
   ApiUnknownDecision,
 } from "@tinybots/protocol";
 import { toApiBot, toApiMachine } from "./api-shapes";
+import type { StartFileFetchResult } from "./file-relay";
 import {
   callOutcomeOf,
   type DeckResult,
@@ -246,6 +251,10 @@ interface NodeWsAttachment {
   droppedTools?: number;
   /** The node advertises `agent-usage` and accepts `hub_features.agent_usage`. */
   agentUsage?: boolean;
+  /** The node advertises `file-relay` and accepts `hub_features.file_relay`. */
+  fileRelay?: boolean;
+  /** True once this socket sent its first `status` frame (survives hibernation). */
+  seenFileRelayStatus?: boolean;
 }
 
 /**
@@ -413,6 +422,10 @@ export class HubDO extends DurableObject<Env> {
   private appWatchRpcDelayMs = 0;
   private machineDeadlineGraceMs = DEADLINE_GRACE_MS;
   private readonly pendingCalls = new Map<string, PendingCall>();
+  private readonly activeFileFetches = new Map<
+    string,
+    { machineId: string; fileId: string; connectionId: string; createdAt: number }
+  >();
   private readonly appStates = new Map<string, AppSocketState>();
   private schemaInfo: InitializeSchemaResult = {
     version: 0,
@@ -933,6 +946,7 @@ export class HubDO extends DurableObject<Env> {
         stage: "awaiting_hello",
         ...(caps.includes(NODE_CAP_BOT_AVATAR) ? { botAvatar: true } : {}),
         ...(caps.includes(NODE_CAP_AGENT_USAGE) ? { agentUsage: true } : {}),
+        ...(caps.includes(NODE_CAP_FILE_RELAY) ? { fileRelay: true } : {}),
         connectionId: `${caps.includes(NODE_CAP_KEEP_CALLS) ? KEEPS_CALLS_PREFIX : ""}${crypto.randomUUID()}`,
         connectedAt: now,
         lastHeartbeatAt: now,
@@ -4744,6 +4758,110 @@ export class HubDO extends DurableObject<Env> {
     return promise;
   }
 
+  async getMachineFileRelayStatus(
+    machineId: string,
+  ): Promise<{ online: boolean; fileRelay: boolean }> {
+    const socket = this.findOnlineSocket(machineId);
+    if (!socket) {
+      return { online: false, fileRelay: false };
+    }
+    return { online: true, fileRelay: socket.att.fileRelay === true };
+  }
+
+  /**
+   * Starts an outbound computer-to-Hub file relay transfer over control WSS.
+   * Active request state is kept strictly in memory (never persisted in SQLite).
+   */
+  async startFileFetch(input: {
+    machineId: string;
+    reqId: string;
+    fileId: string;
+    uploadUrl: string;
+    token: string;
+    range?: FileRange;
+  }): Promise<StartFileFetchResult> {
+    const machine = this.store.getMachine(input.machineId);
+    if (!machine || machine.state !== "active") {
+      return {
+        ok: false,
+        status: 404,
+        code: "machine_not_found",
+        error: "computer does not exist",
+      };
+    }
+    const socket = this.findOnlineSocket(input.machineId);
+    if (!socket) {
+      return {
+        ok: false,
+        status: 503,
+        code: "machine_offline",
+        error: "This computer is offline.",
+      };
+    }
+    if (socket.att.fileRelay !== true) {
+      return {
+        ok: false,
+        status: 501,
+        code: "node_upgrade_required",
+        error: "Update the tinybots app on this computer to view shared files.",
+      };
+    }
+    const frame: FileFetchFrame = {
+      t: "file_fetch",
+      req_id: input.reqId,
+      file_id: input.fileId,
+      upload_url: input.uploadUrl,
+      token: input.token,
+      ...(input.range ? { range: input.range } : {}),
+    };
+    this.activeFileFetches.set(input.reqId, {
+      machineId: input.machineId,
+      fileId: input.fileId,
+      connectionId: socket.att.connectionId,
+      createdAt: this.now(),
+    });
+    try {
+      socket.ws.send(serializeFrame(frame));
+    } catch {
+      this.activeFileFetches.delete(input.reqId);
+      return {
+        ok: false,
+        status: 503,
+        code: "machine_offline",
+        error: "This computer is offline.",
+      };
+    }
+    return { ok: true };
+  }
+
+  /** Removes a completed `file_fetch` from memory without sending `file_cancel`. */
+  async finishFileFetch(reqId: string): Promise<void> {
+    this.activeFileFetches.delete(reqId);
+  }
+
+  /** Best-effort cancel of an in-flight `file_fetch` transfer. */
+  async cancelFileFetch(reqId: string): Promise<void> {
+    const entry = this.activeFileFetches.get(reqId);
+    if (!entry) return;
+    this.activeFileFetches.delete(reqId);
+    for (const ws of this.ctx.getWebSockets("node")) {
+      const att = this.getAttachment(ws);
+      if (att.stage !== "authenticated" || att.connectionId !== entry.connectionId) {
+        continue;
+      }
+      if (ws.readyState !== 1) {
+        continue;
+      }
+      const frame: FileCancelFrame = { t: "file_cancel", req_id: reqId };
+      try {
+        ws.send(serializeFrame(frame));
+      } catch {
+        // Socket may already be closing.
+      }
+      return;
+    }
+  }
+
   async cancelMachineCall(machineId: string, callId: string): Promise<MachineCancelResult> {
     const row = this.ctx.storage.sql
       .exec<{ status: string; connection_id: string }>(
@@ -5354,6 +5472,7 @@ export class HubDO extends DurableObject<Env> {
         hubId: att.hubId,
         ...(att.botAvatar ? { botAvatar: true } : {}),
         ...(att.agentUsage ? { agentUsage: true } : {}),
+        ...(att.fileRelay ? { fileRelay: true } : {}),
       });
       const nodeVersion = att.nodeVersion ?? current.nodeVersion;
       this.store.updateMachineRuntime(machine.id, {
@@ -5377,6 +5496,7 @@ export class HubDO extends DurableObject<Env> {
         remote_update: true,
         ...(att.agentUsage ? { agent_usage: true } : {}),
         ...(att.connectionId.startsWith(KEEPS_CALLS_PREFIX) ? { open_calls: openCalls } : {}),
+        ...(att.fileRelay ? { file_relay: true } : {}),
       };
       ws.send(serializeFrame(features));
       if (!wasOnline) {
@@ -5412,13 +5532,30 @@ export class HubDO extends DurableObject<Env> {
     switch (frame.t) {
       case "status": {
         try {
+          let reportedTools = frame.tools;
+          let nextAtt = updatedAtt;
+          if (att.fileRelay && !att.seenFileRelayStatus) {
+            nextAtt = { ...updatedAtt, seenFileRelayStatus: true };
+            this.setAttachment(ws, nextAtt);
+            // PR #217 nodes send an initial status frame before `hub_features`
+            // arrives (so `share_file` is momentarily absent); preserve any
+            // previously stored `share_file` descriptor until the second frame.
+            if (!reportedTools.some((t) => t.def.name === "share_file")) {
+              const machine = this.store.getMachine(boundMachineId);
+              const prevToolSet = machine?.toolsHash ? this.store.getToolSet(machine.toolsHash) : null;
+              const prevShareFile = prevToolSet?.tools.find((t) => t.def.name === "share_file");
+              if (prevShareFile) {
+                reportedTools = [...reportedTools, prevShareFile];
+              }
+            }
+          }
           const { toolSet } = this.store.reportMachineTools(
             boundMachineId,
             frame.tools_hash,
-            frame.tools,
+            reportedTools,
           );
           if (toolSet.droppedCount !== (att.droppedTools ?? 0)) {
-            this.setAttachment(ws, { ...updatedAtt, droppedTools: toolSet.droppedCount });
+            this.setAttachment(ws, { ...nextAtt, droppedTools: toolSet.droppedCount });
             if (toolSet.droppedCount > 0) {
               console.warn(
                 `Left out ${toolSet.droppedCount} of ${toolSet.inputCount} tools one computer reported.`,
@@ -5657,6 +5794,24 @@ export class HubDO extends DurableObject<Env> {
         }
         return;
       }
+      case "file_error": {
+        // Deliberately NEVER calls `refreshAlarm()` so idle Hubs stay alarm-free.
+        const entry = this.activeFileFetches.get(frame.req_id);
+        if (!entry || entry.machineId !== boundMachineId) {
+          return;
+        }
+        this.activeFileFetches.delete(frame.req_id);
+        const relay = this.env.FILE_RELAY.get(this.env.FILE_RELAY.idFromName(frame.req_id));
+        this.ctx.waitUntil(
+          relay
+            .handleFileError({
+              code: frame.code,
+              ...(frame.size !== undefined ? { size: frame.size } : {}),
+            })
+            .catch(() => undefined),
+        );
+        return;
+      }
       case "hello":
       case "auth": {
         ws.close(1008, "already_authenticated");
@@ -5685,6 +5840,12 @@ export class HubDO extends DurableObject<Env> {
       // Machine may have been removed.
     }
     this.holdOrFailCallsForConnection(att.connectionId, callFailure);
+    for (const [reqId, entry] of this.activeFileFetches) {
+      if (entry.connectionId !== att.connectionId) continue;
+      this.activeFileFetches.delete(reqId);
+      const relay = this.env.FILE_RELAY.get(this.env.FILE_RELAY.idFromName(reqId));
+      this.ctx.waitUntil(relay.handleFileError({ code: "io_error" }).catch(() => undefined));
+    }
     try {
       const record = this.store.getMachine(machineId);
       if (record) {

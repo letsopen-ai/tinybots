@@ -82,6 +82,7 @@ describe("cloudflare.config.ts", () => {
     expect(worker.exports).toEqual({
       HubDO: { type: "durable-object", storage: "sqlite" },
       BotDO: { type: "durable-object", storage: "sqlite" },
+      FileRelayDO: { type: "durable-object", storage: "sqlite" },
     });
     expect(worker.env.HUB).toEqual({
       type: "durable-object",
@@ -93,6 +94,11 @@ describe("cloudflare.config.ts", () => {
       worker: "tinybots-cloud",
       exportName: "BotDO",
     });
+    expect(worker.env.FILE_RELAY).toEqual({
+      type: "durable-object",
+      worker: "tinybots-cloud",
+      exportName: "FileRelayDO",
+    });
     expect(worker.env.AI).toEqual({ type: "ai" });
     expect(worker.env.ASSETS).toEqual({ type: "assets" });
     expect(worker.env.SESSION_SIGNING_KEY).toEqual({ type: "secret" });
@@ -102,6 +108,7 @@ describe("cloudflare.config.ts", () => {
     const allowedEnv = new Set([
       "HUB",
       "BOT",
+      "FILE_RELAY",
       "AI",
       "ASSETS",
       "SESSION_SIGNING_KEY",

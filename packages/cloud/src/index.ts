@@ -4,6 +4,8 @@ import { authenticateRequest } from "./auth/session";
 import { handleAuthRequest } from "./auth/routes";
 import { BotDO } from "./bot-do";
 import type { Env } from "./env";
+import { FileRelayDO } from "./file-relay-do";
+import { handleRelayUploadPublic } from "./file-relay";
 import { HubDO } from "./hub-do";
 import {
   checkHostAndOrigin,
@@ -15,7 +17,7 @@ import { renderPasskeyResetPage, renderSetupPage } from "./http/setup-page";
 import { handleMachineApi, handleMachinePublic } from "./machines";
 import { handleOAuthPublic } from "./connectors/oauth";
 
-export { BotDO, HubDO };
+export { BotDO, FileRelayDO, HubDO };
 export type { Env };
 
 export function createHealthResponse(): Response {
@@ -41,6 +43,12 @@ function isSetupPagePath(pathname: string): boolean {
 
 function isPasskeyResetPath(pathname: string): boolean {
   return pathname === "/reset-passkeys" || pathname === "/reset-passkeys/";
+}
+
+const FILE_RELAY_PATH = /^\/api\/bots\/[^/]+\/files\/[^/]+$/;
+
+function isFileRelayPath(pathname: string): boolean {
+  return FILE_RELAY_PATH.test(pathname);
 }
 
 function isApiPath(pathname: string): boolean {
@@ -132,6 +140,11 @@ const worker: ExportedHandler<Env> = {
       return withSecurityHeaders(publicMachineResponse);
     }
 
+    const relayUploadResponse = await handleRelayUploadPublic(request, env);
+    if (relayUploadResponse) {
+      return relayUploadResponse;
+    }
+
     if (isApiPath(url.pathname)) {
       if (isAuthPath(url.pathname)) {
         return withSecurityHeaders(await handleAuthRequest(request, env, url));
@@ -163,8 +176,16 @@ const worker: ExportedHandler<Env> = {
       const response = await handleApi(request, env, ctx, {
         deviceId: authenticated.device.id,
       });
+      const isPdfInline =
+        response.ok &&
+        isFileRelayPath(url.pathname) &&
+        url.searchParams.get("download") !== "1" &&
+        response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ===
+          "application/pdf" &&
+        (response.headers.get("content-disposition")?.toLowerCase().startsWith("inline") ?? false);
       return withSecurityHeaders(response, {
         artifactFrame: response.ok && isArtifactFramePath(url.pathname),
+        allowSameOriginFrame: isPdfInline,
       });
     }
 

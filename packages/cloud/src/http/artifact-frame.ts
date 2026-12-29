@@ -15,10 +15,11 @@ import { LOCKDOWN_CSP, LOCKDOWN_SCRIPT, stripBlockedTags } from "./artifact-lock
 export const MERMAID_ASSET_PATH = "/vendor/mermaid.min.js";
 
 const FRAME_PATH = /^\/api\/bots\/[^/]+\/artifacts\/[^/]+$/;
+const FILE_PREVIEW_PATH = /^\/api\/bots\/[^/]+\/files\/[^/]+\/preview$/;
 
-/** The only route whose successful response may be framed, and only by this app. */
+/** Routes whose successful responses may be framed in an opaque sandbox, only by this app. */
 export function isArtifactFramePath(pathname: string): boolean {
-  return FRAME_PATH.test(pathname);
+  return FRAME_PATH.test(pathname) || FILE_PREVIEW_PATH.test(pathname);
 }
 
 /**
@@ -44,7 +45,7 @@ export function buildArtifactCsp(kind: ArtifactKind, nonce: string): string {
   ].join("; ");
 }
 
-const PERMISSIONS_POLICY = [
+export const PERMISSIONS_POLICY = [
   "accelerometer",
   "autoplay",
   "camera",

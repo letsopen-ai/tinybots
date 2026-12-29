@@ -1,4 +1,5 @@
 import type { BotDO } from "./bot-do";
+import type { FileRelayDO } from "./file-relay-do";
 import type { HubDO } from "./hub-do";
 
 /**
@@ -8,6 +9,7 @@ import type { HubDO } from "./hub-do";
 export interface Env {
   HUB: DurableObjectNamespace<HubDO>;
   BOT: DurableObjectNamespace<BotDO>;
+  FILE_RELAY: DurableObjectNamespace<FileRelayDO>;
   ASSETS?: Fetcher;
   AI?: Ai;
   SESSION_SIGNING_KEY?: string;
@@ -33,6 +35,7 @@ declare global {
     interface Env {
       HUB: DurableObjectNamespace<HubDO>;
       BOT: DurableObjectNamespace<BotDO>;
+      FILE_RELAY: DurableObjectNamespace<FileRelayDO>;
       ASSETS?: Fetcher;
       AI?: Ai;
       SESSION_SIGNING_KEY?: string;

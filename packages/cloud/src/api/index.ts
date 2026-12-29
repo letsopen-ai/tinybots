@@ -41,7 +41,8 @@ import {
   type WorkMessageMode,
 } from "@tinybots/protocol";
 import type { Env } from "../env";
-import { getHub } from "../auth/session";
+import { HUB_INSTANCE_NAME, getHub } from "../auth/session";
+import { streamSharedFile, streamSharedFilePreview } from "../file-relay";
 import type {
   BotRecord,
   MemoryBatchRecord,
@@ -93,6 +94,7 @@ import { handlePushApi } from "../push/api";
 import { createExportResponse } from "../export";
 import { artifactFrameResponse } from "../http/artifact-frame";
 import type { StoredArtifact } from "../bot/stored-artifacts";
+import type { StoredSharedFile } from "../bot/stored-files";
 
 /**
  * The authenticated API surface. The Worker authenticates the device first and
@@ -135,6 +137,7 @@ interface BotRpc {
   ): Promise<void>;
   getShownImage(botId: string, imageId: string): Promise<ShownImageBytes | null>;
   getArtifact(botId: string, artifactId: string): Promise<StoredArtifact | null>;
+  getSharedFile(botId: string, fileId: string): Promise<StoredSharedFile | null>;
   ensureSession(botId: string, sessionId: string, title: string): Promise<void>;
   getHistory(botId: string, session: SessionRecord): Promise<ApiHistory>;
   renameSession(botId: string, sessionId: string, title: string): Promise<void>;
@@ -1358,6 +1361,96 @@ export async function handleApi(
           // run scripts, forms or plugins.
           "content-security-policy": "default-src 'none'; sandbox",
         },
+      });
+    }
+
+    // /api/bots/:botId/files/:fileId[/meta|/preview]
+    if (
+      parts[1] === "bots" &&
+      parts[3] === "files" &&
+      (parts.length === 5 ||
+        (parts.length === 6 && (parts[5] === "meta" || parts[5] === "preview")))
+    ) {
+      const botId = parts[2]!;
+      let fileId: string;
+      try {
+        fileId = decodeURIComponent(parts[4]!);
+      } catch {
+        return json(errorBody("invalid_file_id", "invalid file id"), 400);
+      }
+      if (!fileId) {
+        return json(errorBody("invalid_file_id", "invalid file id"), 400);
+      }
+      const subpath = parts.length === 6 ? parts[5]! : null;
+
+      if (subpath === "meta") {
+        if (method !== "GET") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        await getBotOrThrow(hub, botId);
+        const file = await botStub(env, botId).getSharedFile(botId, fileId);
+        if (!file) {
+          return json(errorBody("file_not_found", "file not found"), 404);
+        }
+        const status = await hub.getMachineFileRelayStatus(file.machineId);
+        return json({
+          fileId: file.fileId,
+          name: file.name,
+          mime: file.mime,
+          size: file.size,
+          kind: file.kind,
+          mtimeMs: file.mtimeMs,
+          durationMs: file.durationMs,
+          online: status.online,
+          fileRelay: status.fileRelay,
+        });
+      }
+
+      if (subpath === "preview") {
+        if (method !== "GET") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        // Opened directly in a top-level tab, untrusted HTML must not render here.
+        const destination = request.headers.get("sec-fetch-dest");
+        if (destination !== null && destination !== "iframe") {
+          return json(errorBody("frame_only", "open this preview from its chat"), 403);
+        }
+        await getBotOrThrow(hub, botId);
+        const file = await botStub(env, botId).getSharedFile(botId, fileId);
+        if (!file) {
+          return json(errorBody("file_not_found", "file not found"), 404);
+        }
+        return streamSharedFilePreview({
+          request,
+          env,
+          ctx,
+          hub,
+          hubId: HUB_INSTANCE_NAME,
+          botId,
+          file,
+        });
+      }
+
+      if (method !== "GET" && method !== "HEAD") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      await getBotOrThrow(hub, botId);
+      const file = await botStub(env, botId).getSharedFile(botId, fileId);
+      if (!file) {
+        return json(errorBody("file_not_found", "file not found"), 404);
+      }
+      return streamSharedFile({
+        request,
+        env,
+        ctx,
+        hub,
+        hubId: HUB_INSTANCE_NAME,
+        botId,
+        file,
+        method,
+        rawRangeHeader: request.headers.get("range"),
+        rawIfRangeHeader: request.headers.get("if-range"),
+        forceDownload: url.searchParams.get("download") === "1",
       });
     }
 

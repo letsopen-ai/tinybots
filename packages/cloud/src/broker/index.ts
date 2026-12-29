@@ -36,6 +36,7 @@ import {
   ScreenLeaseSignal,
   type ToolDeps,
 } from "../bot/tools";
+import { parseSharedFileMetadata } from "../bot/stored-files";
 import {
   SCREEN_TOOL_PREFIX,
   assembleMachineTools,
@@ -2700,7 +2701,14 @@ export class MachineBroker {
         }
       }
 
-      const formatted = await this.#formatResult(prepared, target, result, deadlineMs, control.aborted);
+      const formatted = await this.#formatResult(
+        prepared,
+        target,
+        result,
+        deadlineMs,
+        control.aborted,
+        spec.wireName,
+      );
       const lost = lostResultReason(result);
       if (lost && !spec.readonly && !control.aborted) {
         this.#recordUnknown(runId, api.callId, spec, target, lost);
@@ -3026,7 +3034,14 @@ export class MachineBroker {
       await this.#deps.afterAsyncDispatch?.();
       if (!dispatched.ok) {
         this.#deps.clearAsyncJob(toolKey);
-        const formatted = await this.#formatResult(prepared, target, dispatched, deadlineMs, false);
+        const formatted = await this.#formatResult(
+          prepared,
+          target,
+          dispatched,
+          deadlineMs,
+          false,
+          spec.wireName,
+        );
         if (localAgent) {
           // The job was recorded before it was sent, so close it here too.
           await this.#deps
@@ -3506,6 +3521,7 @@ export class MachineBroker {
     result: MachineCallResult,
     deadlineMs: number,
     runCancelled: boolean,
+    wireToolName?: string,
   ): Promise<{ output: (TextContent | ImageContent)[]; isError: boolean }> {
     const fail = (text: string, isError = true) => ({
       output: [{ type: "text" as const, text }],
@@ -3559,6 +3575,34 @@ export class MachineBroker {
         const parsed = parseMcpResult(result.mcp);
         let text = parsed.text;
         let isError = parsed.isError;
+        if (wireToolName === "share_file" && !isError) {
+          const metadata = text.length > 0 ? parseSharedFileMetadata(text) : null;
+          if (!metadata || !this.#deps.saveSharedFile) {
+            return fail("Computer returned invalid shared file metadata.");
+          }
+          const saved = this.#deps.saveSharedFile({
+            chatId: prepared.sessionId,
+            runId: prepared.runId,
+            machineId: target.id,
+            metadata,
+          });
+          if (!saved) {
+            return fail("Shared file could not be registered for this bot.");
+          }
+          const hint =
+            saved.kind === "audio"
+              ? "Ready to play or download. Call show_audio with this file_id to surface it for playback."
+              : "Ready to display or download using this file_id.";
+          return {
+            output: [
+              {
+                type: "text",
+                text: `Shared file registered from '${target.name}': file_id=${saved.fileId}, name=${saved.name}, mime=${saved.mime}, size=${saved.size}, kind=${saved.kind}. ${hint}`,
+              },
+            ],
+            isError: false,
+          };
+        }
         if (text.length === 0 && parsed.images.length === 0) {
           if (result.error) {
             text = result.error;
@@ -3855,7 +3899,14 @@ export class MachineBroker {
   ): Promise<ToolExecutionResult> {
     const toolName = spec.name;
     const run = this.#deps.currentRunById(runId);
-    const formatted = await this.#formatResult(prepared, target, result, deadlineMs, false);
+    const formatted = await this.#formatResult(
+      prepared,
+      target,
+      result,
+      deadlineMs,
+      false,
+      spec.wireName,
+    );
     const lost = lostResultReason(result);
     if (lost) this.#recordUnknown(runId, toolCallId, spec, target, lost);
     const skippedOffline =

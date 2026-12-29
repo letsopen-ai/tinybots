@@ -54,6 +54,12 @@ const IMAGE_GUIDE = [
   "Never say an image was sent or shown unless show_image succeeded. If an image id is no longer available, take a new screenshot instead of using an old id.",
 ].join(" ");
 
+const FILE_GUIDE = [
+  "When the user asks for a file from a computer (audio, PDF, HTML report, document, archive, etc.), call share_file on that computer to register a file_id without copying bytes into context.",
+  "For an audio file returned by share_file, call show_audio with its file_id and optional short title to surface it for playback.",
+  "Never claim a file or audio clip is ready to play or download unless share_file succeeded.",
+].join(" ");
+
 const ASK_FIRST_GUIDE = [
   "Ask before spending, sending or deleting: right before the last step of paying or booking, sending or posting to other people, deleting something that cannot be restored, or changing an account or its security, call ask_owner_first.",
   "Even when the owner just told you in exact words to pay, send, delete or change an account, still ask first with one question covering all key facts (amount, recipient, item, computer and button/command).",
@@ -290,7 +296,7 @@ function buildPrompt(input: PromptParts, volatile: {
   if (volatile?.routineLine) {
     lines.push(volatile.routineLine, "");
   }
-  lines.push(ASK_FIRST_GUIDE, "", IMAGE_GUIDE, "", REPLY_GUIDE);
+  lines.push(ASK_FIRST_GUIDE, "", IMAGE_GUIDE, "", FILE_GUIDE, "", REPLY_GUIDE);
   return lines.join("\n");
 }
 

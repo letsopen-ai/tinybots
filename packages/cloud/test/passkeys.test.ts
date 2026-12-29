@@ -31,6 +31,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
   return {
     HUB: env.HUB,
     BOT: env.BOT,
+    FILE_RELAY: env.FILE_RELAY,
     ASSETS: env.ASSETS,
     PUBLIC_HOST,
     SESSION_SIGNING_KEY: "test-passkey-session-signing-key",
