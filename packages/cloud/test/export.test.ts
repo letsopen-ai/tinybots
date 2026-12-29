@@ -6,13 +6,28 @@ import { saveArtifacts } from "../src/bot/stored-artifacts";
 import worker from "../src/index";
 import type { Env } from "../src/env";
 import { safeFileName } from "../src/export/index";
-import { hubStub, addActiveMachine, realAccessProof } from "./helpers";
+import { hubStub, addActiveMachine, realAccessProof, setRequirePasskey } from "./helpers";
 
 async function api(path: string): Promise<Response> {
   const request = new Request(`https://tinybot.test${path}`, {
     headers: { "content-type": "application/json" },
   });
   return handleApi(request, env, createExecutionContext(), { deviceId: "dev_export" });
+}
+
+/** The passkey check has its own tests; these are about what is in the file. */
+async function downloadExport(): Promise<Response> {
+  const hub = hubStub("hub");
+  await setRequirePasskey(hub, false);
+  if (!(await hub.getDevice("dev_export"))) {
+    await hub.createDevice({ id: "dev_export", label: "Mac", tokenHash: "hash_dev_export" });
+  }
+  return handleApi(
+    new Request("https://tinybot.test/api/export", { method: "POST" }),
+    env,
+    createExecutionContext(),
+    { deviceId: "dev_export" },
+  );
 }
 
 function unzipStore(bytes: Uint8Array): Map<string, string> {
@@ -102,7 +117,6 @@ describe("owner data export", () => {
     const machine = await addActiveMachine(hub, {
       id: "m_export",
       name: "export-mac",
-      bots: null,
     });
     await hub.createBot({
       id: botId,
@@ -169,7 +183,7 @@ describe("owner data export", () => {
       );
     });
 
-    const response = await api("/api/export");
+    const response = await downloadExport();
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/zip");
     expect(response.headers.get("content-disposition")).toMatch(/filename="tinybots-export-\d{4}-\d{2}-\d{2}\.zip"/);
@@ -294,7 +308,7 @@ describe("owner data export", () => {
     await runInDurableObject(rawBot as never, async (bot: BotDO) => {
       await bot.failNextMessagesPages(1);
     });
-    const retried = await api("/api/export");
+    const retried = await downloadExport();
     expect(retried.status).toBe(200);
     const retriedFiles = unzipStore(new Uint8Array(await retried.arrayBuffer()));
     const chatFile = [...retriedFiles.keys()].find(
@@ -313,7 +327,7 @@ describe("owner data export", () => {
     await runInDurableObject(rawBot as never, async (bot: BotDO) => {
       await bot.failNextMessagesPages(2);
     });
-    const failed = await api("/api/export");
+    const failed = await downloadExport();
     expect(failed.status).toBe(200);
     await expect(failed.arrayBuffer()).rejects.toThrow();
   });

@@ -300,7 +300,9 @@ export interface LiveTransport {
   getChatGptDeviceLoginStatus(): Promise<ApiChatGptDeviceLogin>;
   cancelChatGptDeviceLogin(): Promise<ApiChatGptDeviceLogin>;
   getDevices(): Promise<{ devices: LiveDevice[] }>;
-  createInvite(): Promise<LiveInvite>;
+  createInvite(proof?: ApiAccessChangeProof): Promise<LiveInvite>;
+  /** The whole export as one file, with the name the server gave it. */
+  downloadExport(proof?: ApiAccessChangeProof): Promise<{ blob: Blob; fileName: string }>;
   revokeDevice(
     deviceId: string,
     choice?: LiveDeviceRemovalChoice,
@@ -327,6 +329,8 @@ export interface LiveTransport {
     change: LivePasskeyChange,
     response: AuthenticationResponseJSON,
   ): Promise<LivePasskeyChangeResult>;
+  /** Asking for the passkey more often, which needs no passkey. */
+  shortenApprovalWindow(window: ApprovalWindowChoice): Promise<{ device: ApiApprovalDevice }>;
   dismissPasskeyNotice(noticeId: string): Promise<{ dismissed: true }>;
   deletePasskey(
     passkeyId: string,
@@ -550,6 +554,15 @@ export class LiveClient implements LiveTransport {
     init: RequestInit = {},
     tolerateStatuses: readonly number[] = [],
   ): Promise<T> {
+    return (await (await this.send(path, init, tolerateStatuses)).json()) as T;
+  }
+
+  /** Sends a request and turns every refusal into a `LiveApiError`. */
+  private async send(
+    path: string,
+    init: RequestInit = {},
+    tolerateStatuses: readonly number[] = [],
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     if (init.body !== undefined && !headers.has("content-type")) {
       headers.set("content-type", "application/json");
@@ -587,7 +600,7 @@ export class LiveClient implements LiveTransport {
       }
       throw new LiveApiError(response.status, code, message);
     }
-    return (await response.json()) as T;
+    return response;
   }
 
   private jsonBody(body: unknown): string {
@@ -885,8 +898,24 @@ export class LiveClient implements LiveTransport {
     return this.request("/api/auth/devices");
   }
 
-  createInvite(): Promise<LiveInvite> {
-    return this.request("/api/auth/invites", { method: "POST" });
+  createInvite(proof?: ApiAccessChangeProof): Promise<LiveInvite> {
+    return this.request("/api/auth/invites", {
+      method: "POST",
+      ...(proof ? { body: this.jsonBody({ proof }) } : {}),
+    });
+  }
+
+  async downloadExport(proof?: ApiAccessChangeProof): Promise<{ blob: Blob; fileName: string }> {
+    const response = await this.send("/api/export", {
+      method: "POST",
+      ...(proof ? { body: this.jsonBody({ proof }) } : {}),
+    });
+    const named = /filename="([^"/\\]+)"/.exec(response.headers.get("content-disposition") ?? "");
+    try {
+      return { blob: await response.blob(), fileName: named?.[1] ?? "tinybots-export.zip" };
+    } catch {
+      throw new LiveApiError(0, "network_error", "The download stopped before it was complete.");
+    }
   }
 
   revokeDevice(
@@ -963,6 +992,13 @@ export class LiveClient implements LiveTransport {
     return this.request("/api/auth/passkey-changes", {
       method: "POST",
       body: this.jsonBody({ change, response }),
+    });
+  }
+
+  shortenApprovalWindow(window: ApprovalWindowChoice): Promise<{ device: ApiApprovalDevice }> {
+    return this.request("/api/auth/approval-window/shorten", {
+      method: "POST",
+      body: this.jsonBody({ window }),
     });
   }
 

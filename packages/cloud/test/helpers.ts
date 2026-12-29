@@ -97,7 +97,6 @@ export async function addActiveMachine(
     name: string;
     codeHash?: string;
     platform?: Platform;
-    bots?: readonly string[] | null;
     pubkey?: string;
     createdAt?: number;
   },
@@ -122,10 +121,21 @@ export async function addActiveMachine(
     name: input.name,
     pubkey: input.pubkey ?? `pubkey_${input.id}`,
     platform: input.platform ?? "macos",
-    bots: input.bots,
     now,
   });
   return stub.approveMachine(input.id);
+}
+
+/** Sets the "Require passkey" switch directly; the switch has its own tests. */
+export async function setRequirePasskey(stub: HubStub, enabled: boolean): Promise<void> {
+  await stub.listDevices();
+  await runInDurableObject(stub, (_hub, state) => {
+    state.storage.sql.exec(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('require_passkey', ?, 1)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      JSON.stringify(enabled),
+    );
+  });
 }
 
 /**

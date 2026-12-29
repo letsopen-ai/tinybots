@@ -88,7 +88,9 @@ that setup link. It works once.
 ### Add your passkey
 
 The next screen is **Add your passkey**. Your bots ask before they spend, send
-or delete, and your passkey is how you say yes. This step cannot be skipped.
+or delete, and your passkey is how you say yes. **Later** opens tinybots without
+one: you can chat and say no, but not yes. The step comes back the next time you
+open the app.
 
 1. Click **Add passkey** and approve the screen lock, passkey manager or
    security key prompt.
@@ -125,7 +127,8 @@ it, check again**.
   4:32**. Reloading the page ends it early.
 - Change this for each device under **Settings → Sign-in & security → Ask for
   my passkey on this Mac**: **Every time**, **Once every 5 minutes** or **Once
-  every 15 minutes**. Changing it asks for your passkey.
+  every 15 minutes**. Asking less often needs your passkey; asking more often
+  does not.
 - During those minutes, anyone using that unlocked page can approve. Choose
   **Every time** on a shared computer.
 - If you close the passkey prompt, nothing is allowed and the card keeps
@@ -151,6 +154,11 @@ Open **Settings → Sign-in & security**.
   also says when a passkey may be on devices that never signed in here. Signing
   out the device you are holding needs no passkey.
 
+Making an invite link and downloading your data need your passkey too, while
+**Require passkey** is on. If you have no passkey yet, both work without one.
+An invite is not the way back if you lost every passkey: see
+[below](#if-you-lose-every-passkey).
+
 A device you invite asks you to check a passkey you already have, for example
 from your passkey manager or by scanning the QR code with your phone. After that
 you can add one on that device too.
@@ -158,7 +166,8 @@ you can add one on that device too.
 ### When a passkey changes
 
 Every signed-in device tells you when a passkey is added, removed or restored,
-and when someone signs in with a setup link or an invite. A device that was off shows it the
+when someone signs in with a setup link or an invite, and when your data is
+exported. A device that was off shows it the
 next time you open tinybots. With notifications on, you get one of those too.
 
 - **Undo** reverses it, after a check with a different passkey than the one in

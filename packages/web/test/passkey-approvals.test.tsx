@@ -521,17 +521,31 @@ describe("the passkey step after signing in", () => {
     return { server, store, user };
   }
 
-  it("comes before the first bot, cannot be skipped, and says what is next", async () => {
+  it("comes before the first bot and says what is next", async () => {
     const { server, user } = start("add", false);
     await screen.findByRole("heading", { name: "Add your passkey" });
     expect(screen.queryByText("Name your first bot")).toBeNull();
-    expect(screen.queryByRole("button", { name: /later|skip|not now|anyway/i })).toBeNull();
     await user.click(await screen.findByRole("button", { name: "Add passkey with Touch ID" }));
     await screen.findByRole("heading", { name: "Passkey added" });
     expect(screen.getByText("You can approve from any device that has it.")).toBeTruthy();
     expect(server.passkeys).toHaveLength(1);
     await user.click(screen.getByRole("button", { name: "Create your first bot" }));
     await screen.findByText("Name your first bot");
+  });
+
+  it("can wait until later, says what that means, and does not come back by itself", async () => {
+    const { store, user } = start("add");
+    await user.click(await screen.findByRole("button", { name: "Later" }));
+    await screen.findByRole("button", { name: /App settings/ });
+    await act(() => store.loadPasskeys());
+    expect(store.getState().passkeyStep).toBeNull();
+    // A pairing code needs the passkey now, so the step is the answer.
+    vi.spyOn(FakeLiveServer.prototype, "beginAccessChange").mockRejectedValueOnce(
+      new LiveApiError(409, "no_passkey", "no_passkey"),
+    );
+    store.startPairing();
+    await screen.findByRole("heading", { name: "Add your passkey" });
+    expect(screen.getByText(/you can chat and say no to your bots, but not yes/)).toBeTruthy();
   });
 
   it("meets an owner who already has bots on their next open", async () => {
@@ -567,6 +581,9 @@ describe("the passkey step after signing in", () => {
     vi.mocked(browserSupportsWebAuthn).mockReturnValue(false);
     const { user } = start("check");
     await screen.findByRole("heading", { name: "This browser can’t use passkeys" });
+    // A link needs a passkey now, so whoever lost theirs gets the way that works.
+    expect(screen.queryByRole("button", { name: "Get a link for another device" })).toBeNull();
+    expect(screen.getByText("pnpm run deploy -- --reset-passkeys")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Open tinybots" }));
     await screen.findByRole("button", { name: /App settings/ });
   });
@@ -611,7 +628,7 @@ describe("the setting for this device", () => {
     return { store, user, group };
   }
 
-  it("offers four choices and changes only after a passkey check", async () => {
+  it("offers four choices, and only asking less often needs a passkey", async () => {
     const server = setup(5, []);
     const { store, user, group } = await openSettings(server);
     expect(within(group).getAllByRole("radio")).toHaveLength(4);
@@ -619,7 +636,7 @@ describe("the setting for this device", () => {
     expect(choice("Once every 5 minutes").checked).toBe(true);
 
     closePromptOnce();
-    await user.click(choice("Every time"));
+    await user.click(choice("Once every 15 minutes"));
     expect((await screen.findByRole("alert")).textContent).toContain("Nothing changed.");
     expect(choice("Once every 5 minutes").checked).toBe(true);
     expect(calls(server, "applyPasskeyChange")).toEqual([]);
@@ -630,6 +647,13 @@ describe("the setting for this device", () => {
     expect(calls(server, "beginPasskeyChange").at(-1)).toEqual([
       { kind: "approval-window", minutes: 15 },
     ]);
+
+    const before = prompts();
+    await user.click(choice("Every time"));
+    await waitFor(() => expect(choice("Every time").checked).toBe(true));
+    expect(prompts()).toBe(before);
+    expect(calls(server, "shortenApprovalWindow")).toEqual([[0]]);
+    expect(store.getState().approvalDevice?.approvalWindowMinutes).toBe(0);
   });
 
   it("adds a second passkey only after an existing one says yes", async () => {

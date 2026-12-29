@@ -345,7 +345,6 @@ describe("authenticated /api surface", () => {
     const machine = await addActiveMachine(hubStub("hub"), {
       id: "m_api_pin",
       name: "mbp-pin",
-      bots: null,
     });
     const pinned = await api(`/api/bots/${botId}`, {
       method: "PATCH",
@@ -389,7 +388,6 @@ describe("authenticated /api surface", () => {
     const machine = await addActiveMachine(hubStub("hub"), {
       id: "m_api_no_computer",
       name: "no-pc",
-      bots: null,
     });
     const initial = await json<{ bot: { computerMode: string; pinnedMachineId: string | null } }>(
       await api(`/api/bots/${botId}`),

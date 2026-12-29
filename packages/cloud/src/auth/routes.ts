@@ -26,6 +26,7 @@ import {
 import {
   handlePasskeyAuthenticatedRequest,
   handlePasskeyPublicRequest,
+  hubFailure,
 } from "./passkey-routes";
 
 const MAX_CODE_LENGTH = 512;
@@ -137,17 +138,19 @@ async function handleCreateInvite(
   env: Env,
   deviceId: string,
 ): Promise<Response> {
+  const optional = await readOptionalJsonBody(request);
+  if (optional.body === null) {
+    return jsonError(400, "invalid_request");
+  }
   const now = Date.now();
   const code = randomBase64Url(32);
   const codeHash = await sha256Hex(code);
   const expiresAt = now + INVITE_TTL_MS;
-  const hub = getHub(env);
-  await hub.createDeviceInvite({
-    codeHash,
-    createdByDeviceId: deviceId,
-    expiresAt,
-    createdAt: now,
-  });
+  const created = await getHub(env).createDeviceInvite(
+    { codeHash, createdByDeviceId: deviceId, expiresAt, createdAt: now },
+    { proof: optional.body.proof, site: resolveWebAuthnConfig(request, env) },
+  );
+  if (!created.ok) return hubFailure(created.code);
   const requestUrl = new URL(request.url);
   const publicHost = env.PUBLIC_HOST?.trim();
   const host = publicHost || requestUrl.host;

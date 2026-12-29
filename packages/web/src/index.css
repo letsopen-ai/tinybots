@@ -3959,13 +3959,6 @@ ol.mdList {
     font-size: 15px;
   }
 }
-.exportDownload {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  text-decoration: none;
-}
-
 /* Images the bot chooses to show in a reply. */
 .botImageGallery {
   display: flex;

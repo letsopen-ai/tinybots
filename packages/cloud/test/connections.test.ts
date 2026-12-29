@@ -1649,7 +1649,6 @@ describe("model connections", () => {
           pairingId: null,
           pubkey: "p",
           platform: "macos",
-          bots: null,
           toolsHash: "h",
           lastSeen: NOW,
           paused: false,

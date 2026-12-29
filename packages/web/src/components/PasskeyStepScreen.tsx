@@ -10,6 +10,7 @@ import { deviceNoun, passkeyDeviceLabel, screenLockName } from "@/lib/passkey-la
 import { ChromeIcon } from "./Art";
 import { BrandMark, Wordmark } from "./Brand";
 import { CopyButton } from "./CopyButton";
+import { ResetPasskeysHelp } from "./ResetPasskeysHelp";
 
 type Step = NonNullable<AppState["passkeyStep"]>;
 
@@ -30,7 +31,7 @@ function useScreenLock(): string | null {
   return name;
 }
 
-/** One-time link to finish on a phone or in another browser. */
+/** One-time link to finish elsewhere. Only for the first passkey, when it is free. */
 function OtherDevice() {
   const state = useAppState();
   const store = useAppStore();
@@ -49,9 +50,9 @@ function OtherDevice() {
 }
 
 /**
- * The step between signing in and the app. With no passkey yet there is no way
- * to skip it, but there is always a way to do it somewhere else. The Hub
- * refuses approvals without a passkey whatever this screen shows.
+ * The step between signing in and the app. The owner can leave it for later or
+ * do it somewhere else. The Hub refuses approvals without a passkey whatever
+ * this screen shows.
  */
 export function PasskeyStepScreen({ step }: { step: Step }) {
   const state = useAppState();
@@ -97,6 +98,13 @@ export function PasskeyStepScreen({ step }: { step: Step }) {
   const open = () => store.closePasskeyStep();
   const openLabel = state.bots.length === 0 ? "Create your first bot" : "Open tinybots";
 
+  const later = (
+    <>
+      {other("Later", open)}
+      <p className="passkeyStepNote">Until then you can chat and say no to your bots, but not yes.</p>
+    </>
+  );
+
   let title: string;
   let text: string;
   let actions: ReactNode;
@@ -126,6 +134,7 @@ export function PasskeyStepScreen({ step }: { step: Step }) {
       <>
         <OtherDevice />
         {other("I added it, check again", () => store.refresh())}
+        {later}
       </>
     );
   } else if (!supported) {
@@ -135,7 +144,8 @@ export function PasskeyStepScreen({ step }: { step: Step }) {
     actions = (
       <>
         {main(openLabel, open)}
-        <OtherDevice />
+        <p className="passkeyStepNote">Lost every passkey?</p>
+        <ResetPasskeysHelp />
       </>
     );
   } else if (step === "check" || (step === "recover" && checkInstead)) {
@@ -182,6 +192,7 @@ export function PasskeyStepScreen({ step }: { step: Step }) {
             <OtherDevice />
           </>
         ) : null}
+        {step === "add" ? later : null}
       </>
     );
   }

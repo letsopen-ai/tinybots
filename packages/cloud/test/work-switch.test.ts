@@ -312,10 +312,8 @@ describe("switching the agent of a Work", () => {
       s.hubSql((q) => q.exec(`UPDATE machines SET ${set} WHERE id = ?`, s.machineId));
     const bot = (set: string) => () =>
       s.hubSql((q) => q.exec(`UPDATE bots SET ${set} WHERE id = ?`, s.botId));
-    const mine = `bots = '["${s.botId}"]'`;
     const noAccess = "This bot can't use that computer now.";
     const cases: [string, () => Promise<unknown>, () => Promise<unknown>][] = [
-      [noAccess, machine(`bots = '["bot_else"]'`), machine(mine)],
       [noAccess, machine("state = 'revoked'"), machine("state = 'active'")],
       [noAccess, bot("computer_mode = 'none'"), bot("computer_mode = 'auto'")],
       [noAccess, bot("work_enabled = 0"), bot("work_enabled = 1")],

@@ -41,13 +41,21 @@ export function checkSignInRateLimit(
   }
   bucket.count += 1;
   if (bucket.count > SIGN_IN_MAX_ATTEMPTS) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.max(
-        1,
-        Math.ceil((bucket.windowStart + SIGN_IN_WINDOW_MS - now) / 1000),
-      ),
-    };
+    return { allowed: false, retryAfterSeconds: secondsLeft(bucket, now) };
   }
   return { allowed: true, retryAfterSeconds: 0 };
+}
+
+function secondsLeft(bucket: RateBucket, now: number): number {
+  return Math.max(1, Math.ceil((bucket.windowStart + SIGN_IN_WINDOW_MS - now) / 1000));
+}
+
+/**
+ * Seconds this client IP still has to wait, or 0. It counts nothing itself: the
+ * caller adds a try with `checkSignInRateLimit` only when that try was wrong.
+ */
+export function failedAttemptWait(request: Request, scope: string, now = Date.now()): number {
+  const bucket = rateBuckets.get(`${scope}:${clientKey(request)}`);
+  if (!bucket || now - bucket.windowStart >= SIGN_IN_WINDOW_MS) return 0;
+  return bucket.count >= SIGN_IN_MAX_ATTEMPTS ? secondsLeft(bucket, now) : 0;
 }

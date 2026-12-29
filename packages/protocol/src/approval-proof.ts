@@ -29,6 +29,16 @@ export function isApprovalWindowChoice(value: unknown): value is ApprovalWindowC
   return (APPROVAL_WINDOW_CHOICES as readonly unknown[]).includes(value);
 }
 
+/** True only when `next` asks for the passkey more often than `current` does. */
+export function isShorterApprovalWindow(
+  next: ApprovalWindowChoice,
+  current: ApprovalWindowChoice,
+): boolean {
+  const minutes = (choice: ApprovalWindowChoice) =>
+    choice === APPROVAL_WINDOW_SESSION ? Number.POSITIVE_INFINITY : choice;
+  return isApprovalWindowChoice(next) && minutes(next) < minutes(current);
+}
+
 /** JSON with sorted keys, so equal data always gives equal text. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -167,6 +177,7 @@ export interface ApiApprovalDelegation {
  * - `setup-signin`: a sign-in with the one-time setup link.
  * - `invite-signin`: a sign-in with an invite from another device.
  * - `upgrade`: passkeys from before they could approve can approve now.
+ * - `data-export`: a device downloaded a full copy of the owner's data.
  */
 export type ApiPasskeyNoticeKind =
   | "added"
@@ -176,7 +187,8 @@ export type ApiPasskeyNoticeKind =
   | "invite-signin"
   | "upgrade"
   | "require-passkey-off"
-  | "require-passkey-on";
+  | "require-passkey-on"
+  | "data-export";
 
 /**
  * Whether this change can still be undone, and if not, why.
@@ -199,7 +211,7 @@ export interface ApiPasskeyNotice {
   kind: ApiPasskeyNoticeKind;
   /**
    * Set when one line stands for several: passkeys one device added and
-   * removed again, or devices that signed in with an invite.
+   * removed again, devices that signed in with an invite, or exports.
    */
   count?: number;
   at: number;

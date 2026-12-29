@@ -1,6 +1,22 @@
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { useAppStore } from "@/lib/AppContext";
+import { usePasskeyPromptOpen } from "@/lib/passkey-prompt";
 import { Icon } from "../Icon";
 
 export function ExportScreen() {
+  const store = useAppStore();
+  const promptOpen = usePasskeyPromptOpen();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function download(): Promise<void> {
+    setBusy(true);
+    setError("");
+    setError((await store.exportData()) ?? "");
+    setBusy(false);
+  }
+
   return (
     <>
       <h3>What is in the file</h3>
@@ -25,10 +41,19 @@ export function ExportScreen() {
         </ul>
         <p>Secrets, device data, connection keys and tokens are never included.</p>
       </div>
-      <a className="pill primary wide exportDownload" href="/api/export" download>
+      <Button
+        className="pill primary wide"
+        onPress={() => void download()}
+        isDisabled={busy}
+      >
         <Icon name="up" size={17} />
-        Download export
-      </a>
+        {!busy ? "Download export" : promptOpen ? "Waiting for your passkey…" : "Preparing your file…"}
+      </Button>
+      {error ? (
+        <p className="passkeyError" role="alert">
+          {error}
+        </p>
+      ) : null}
     </>
   );
 }

@@ -34,7 +34,9 @@ self-check.
 
 ## Export before you upgrade
 
-In the web app open **Settings → Export data** and click **Download export**.
+In the web app open **Settings → Data & export** and click **Download export**.
+It asks for your passkey while **Require passkey** is on. A page that was open
+since before the upgrade has to be reloaded first.
 The browser downloads a file named like
 `tinybots-export-YYYY-MM-DD.zip`. The screen also lists what is in it.
 
@@ -207,10 +209,8 @@ Worker and web app now issue 12-character pairing codes and a single
 during the rollout by entering the new 12-character code with the Hub address
 (its code field accepts letters); it cannot paste the new link yet. The new
 Mac app validates the 12-character format locally, so it cannot pair against
-an older Worker that only issues six-digit codes. For outstanding codes issued
-just before the deploy, the new Worker keeps a 10-minute compatibility window
-that still redeems legacy six-digit codes until they expire; no new six-digit
-codes are issued.
+an older Worker that only issues six-digit codes. Six-digit codes no longer
+work: make a new code in the web app.
 
 ## Upgrade the Mac app
 

@@ -14,6 +14,7 @@ import {
   decideWithPasskey,
   envWithHost,
   ownerSession,
+  proveOwnerAction,
   rawHub,
   resetOwners,
   type OwnerSession,
@@ -51,6 +52,16 @@ function visit(
 
 function post(session: OwnerSession, path: string, body: unknown = {}): Promise<Response> {
   return session.send(path, { method: "POST", body: JSON.stringify(body) });
+}
+
+/** `signer` answers the passkey check, as a phone or a synced passkey would. */
+async function makeInvite(
+  by: Pick<OwnerSession, "send">,
+  signer: OwnerSession,
+  passkey?: TestAuthenticator,
+): Promise<Response> {
+  const proof = await proveOwnerAction(by, signer, "device-invite", passkey);
+  return by.send("/api/auth/invites", { method: "POST", body: JSON.stringify({ proof }) });
 }
 
 async function errorOf(response: Response): Promise<string> {
@@ -223,11 +234,12 @@ describe("the owner wins with a reset link", () => {
     const [one, two] = await Promise.all([recover("One"), recover("Two")]);
     // The thief acts at the same moment. Whatever lands first, nothing stays.
     const code = await makeResetLink();
+    const proof = await proveOwnerAction(one.session, one.session, "device-invite", one.passkey);
     const [reset] = await Promise.all([
       useResetLink(code),
       apply(one.session, removalOf(two.id), one.passkey),
       one.session.addPasskey(one.passkey).catch(() => null),
-      post(one.session, "/api/auth/invites"),
+      post(one.session, "/api/auth/invites", { proof }),
     ]);
     expect(reset.status).toBe(200);
     expect(await rawHub().countPasskeys()).toBe(0);
@@ -242,7 +254,7 @@ describe("the owner wins with a reset link", () => {
     const mac = await ownerSession(HOST, "Owner Mac");
     const second = await mac.addPasskey();
     expect((await apply(mac, removalOf((await idOf(second))!))).status).toBe(200);
-    const invite = (await (await post(mac, "/api/auth/invites")).json()) as { code: string };
+    const invite = (await (await makeInvite(mac, mac)).json()) as { code: string };
     await post(mac, "/api/auth/passkey-changes/options", { change: { kind: "check" } });
     await visit("/api/auth/passkey/signin/options", { body: {} });
 
@@ -501,26 +513,31 @@ describe("the reset link itself", () => {
 });
 
 describe("devices let in by an invite", () => {
-  async function invite(by: Pick<OwnerSession, "send">, label: string) {
-    const made = await by.send("/api/auth/invites", { method: "POST", body: "{}" });
+  async function invite(
+    by: Pick<OwnerSession, "send">,
+    label: string,
+    signer: OwnerSession,
+    passkey?: TestAuthenticator,
+  ) {
+    const made = await makeInvite(by, signer, passkey);
     const { code } = (await made.json()) as { code: string };
     const joined = await visit("/api/auth/invite", { body: { code, label } });
     expect(joined.status).toBe(200);
     const cookie = joined.headers.get("set-cookie")!.split(";")[0]!;
     const { device } = (await joined.json()) as { device: { id: string } };
     const send: OwnerSession["send"] = (path, init = {}) =>
-      visit(path, { method: init.method, cookie, body: init.body ? {} : undefined });
+      visit(path, { method: init.method, cookie, body: init.body ? JSON.parse(String(init.body)) : undefined });
     return { id: device.id, send };
   }
 
   it("go with the device that invited them, down the whole chain", async () => {
     const mac = await ownerSession(HOST, "Owner Mac");
-    const phone = await invite(mac, "Owner's phone");
+    const phone = await invite(mac, "Owner's phone", mac);
     const thief = await recover("Thief");
-    const first = await invite(thief.session, "First");
-    const second = await invite(first, "Second");
+    const first = await invite(thief.session, "First", thief.session, thief.passkey);
+    const second = await invite(first, "Second", thief.session, thief.passkey);
     const open = (await (
-      await second.send("/api/auth/invites", { method: "POST", body: "{}" })
+      await makeInvite(second, thief.session, thief.passkey)
     ).json()) as { code: string };
 
     // Leaving in the middle does not cut the chain.
@@ -542,7 +559,7 @@ describe("devices let in by an invite", () => {
 
   it("are announced with a way to Devices and no Undo", async () => {
     const mac = await ownerSession(HOST, "Owner Mac");
-    const phone = await invite(mac, "Phone");
+    const phone = await invite(mac, "Phone", mac);
     const [shown] = await notices(mac);
     expect(shown).toMatchObject({
       kind: "invite-signin",
@@ -555,7 +572,7 @@ describe("devices let in by an invite", () => {
     // The new device knows, and several of them share one line.
     const own = await phone.send("/api/auth/passkeys");
     expect(((await own.json()) as { notices: unknown[] }).notices).toEqual([]);
-    await invite(mac, "Tablet");
+    await invite(mac, "Tablet", mac);
     expect(await notices(mac)).toMatchObject([
       { kind: "invite-signin", count: 2, device: { label: "Tablet" } },
     ]);

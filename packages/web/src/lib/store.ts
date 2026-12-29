@@ -252,6 +252,8 @@ export interface AppActions {
   ): Promise<FormSubmitResult>;
   loadDevices(): Promise<boolean>;
   createInvite(): void;
+  /** Downloads everything. Resolves to what went wrong, or null. */
+  exportData(): Promise<string | null>;
   revokeDevice(
     deviceId: string,
     choice?: LiveDeviceRemovalChoice,
@@ -1972,6 +1974,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
 
     createInvite() {
       // Device invites are available in the live app.
+    },
+
+    exportData() {
+      return Promise.resolve("Exports are available in the live app.");
     },
 
     revokeDevice() {

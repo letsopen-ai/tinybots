@@ -4,7 +4,11 @@ import {
   verifyRegistrationResponse,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import type { ApiApprovalDelegation, ApiApprovalDevice } from "@tinybots/protocol";
+import {
+  isApprovalWindowChoice,
+  type ApiApprovalDelegation,
+  type ApiApprovalDevice,
+} from "@tinybots/protocol";
 import type { Env } from "../env";
 import {
   PASSKEY_RECOVERY_HOLD_MS,
@@ -316,7 +320,7 @@ const CONFLICTS = new Set([
 ]);
 
 /** Plain codes for the settings and onboarding screens. */
-function hubFailure(code: string): Response {
+export function hubFailure(code: string): Response {
   const status = code.endsWith("_not_found")
     ? 404
     : CONFLICTS.has(code)
@@ -374,6 +378,18 @@ async function handleChange(
     },
     signedOutHere ? { headers: { "set-cookie": clearDeviceCookie() } } : {},
   );
+}
+
+/** Asking for the passkey more often. A longer window goes through handleChange. */
+async function handleShortenWindow(
+  request: Request,
+  env: Env,
+  deviceId: string,
+): Promise<Response> {
+  const window = (await readJsonBody(request))?.window;
+  if (!isApprovalWindowChoice(window)) return jsonError(400, "invalid_request");
+  const saved = await getHub(env).shortenApprovalWindow(deviceId, window);
+  return saved.ok ? jsonResponse({ device: approvalDevice(saved.result) }) : hubFailure(saved.code);
 }
 
 async function handleApprovalDelegation(
@@ -575,8 +591,9 @@ export async function handlePasskeyPublicRequest(
  * - `first`: saves the very first passkey or a setup-link recovery; the Hub
  *   turns anything else into a challenge for an existing passkey.
  * - `checked`: refused unless the body carries a fresh passkey check.
+ * - `tighten`: only ever asks for the passkey more often; the Hub refuses the rest.
  */
-export type PasskeyRouteAccess = "read" | "begin" | "first" | "checked" | "setting";
+export type PasskeyRouteAccess = "read" | "begin" | "first" | "checked" | "setting" | "tighten";
 
 interface PasskeyRoute {
   method: "GET" | "POST" | "DELETE";
@@ -614,6 +631,12 @@ export const PASSKEY_ROUTES: readonly PasskeyRoute[] = [
     path: "/api/auth/passkey-changes",
     access: "checked",
     handle: handleChange,
+  },
+  {
+    method: "POST",
+    path: "/api/auth/approval-window/shorten",
+    access: "tighten",
+    handle: handleShortenWindow,
   },
   {
     method: "POST",

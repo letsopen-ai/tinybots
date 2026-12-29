@@ -174,7 +174,7 @@ describe("Scoped per-run Bot DO → Hub DO RPC tokens", () => {
   it("persists its signing key in Hub SQLite and works across service instances and HubDO RPC", async () => {
     const stub = hubStub("rpc-token-persistence");
     await stub.createBot({ id: "bot_a", name: "A" });
-    await addActiveMachine(stub, { id: "m_1", name: "mac-one", bots: ["bot_a"] });
+    await addActiveMachine(stub, { id: "m_1", name: "mac-one" });
     let issued = "";
 
     const base = Date.now();
@@ -249,7 +249,6 @@ describe("Scoped per-run Bot DO → Hub DO RPC tokens", () => {
     await addActiveMachine(stub, {
       id: "m_1",
       name: "mac-one",
-      bots: ["bot_a"],
     });
 
     const token = await stub.issueRunToken({
@@ -269,7 +268,7 @@ describe("Scoped per-run Bot DO → Hub DO RPC tokens", () => {
     ).resolves.toMatchObject({ runId: "run_live" });
 
     // Removing the bot's access invalidates live machine-scoped checks.
-    await stub.setMachineAllowedBots("m_1", []);
+    await stub.updateBot("bot_a", { computerMode: "none" });
     await expectHubError(
       stub,
       (hub) =>
@@ -282,7 +281,7 @@ describe("Scoped per-run Bot DO → Hub DO RPC tokens", () => {
     );
 
     // Restoring access makes the unexpired token usable again.
-    await stub.setMachineAllowedBots("m_1", ["bot_a"]);
+    await stub.updateBot("bot_a", { computerMode: "auto" });
     await expect(
       stub.verifyRunToken(token, { requiredBotId: "bot_a", machineId: "m_1" }),
     ).resolves.toMatchObject({ runId: "run_live" });

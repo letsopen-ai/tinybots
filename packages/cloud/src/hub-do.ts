@@ -34,6 +34,7 @@ import {
   type RevokedFrame,
   type ToolDescriptor,
   type ApiStepRule,
+  type ApprovalWindowChoice,
   type StepKind,
 } from "@tinybots/protocol";
 import {
@@ -136,7 +137,9 @@ import {
   normalizeTrimmedField,
   pairingCodeSpec,
   type ConnectorCreateInput,
+  ownerActionSpec,
   type ConnectorUpdatePatch,
+  type OwnerActionKind,
 } from "./approvals/access-change";
 import { PasskeyProofService, type RequestOptions } from "./approvals/proofs";
 import type { WebAuthnConfig } from "./auth/webauthn";
@@ -177,6 +180,7 @@ import {
   type UsageRecord,
   type UsageReservationRecord,
   type UsageSummary,
+  type VerifiedAccessProof,
   type DreamBase,
   type DreamCommit,
   type MemoryBatchRecord,
@@ -211,9 +215,6 @@ export const DEFAULT_HUB_ID = "hub_main";
 export const AUTO_PING_REQUEST = '{"t":"ping"}';
 export const AUTO_PONG_RESPONSE = '{"t":"pong"}';
 
-const PAIRING_ATTEMPTS_KEY = "__pairing_attempts";
-const MAX_PAIRING_FAILURES = 10;
-const PAIRING_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const DEADLINE_GRACE_MS = 10_000;
 const ALARM_FAILURES_KEY = "hub_alarm_failures";
 /** Shorter than the lease, so a slow bot is retried by plan and not taken over. */
@@ -1389,21 +1390,6 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
-  async setMachineAllowedBots(
-    machineId: string,
-    botIds: readonly string[] | null,
-  ): Promise<{ machine: MachineRecord; clearedPins: Array<{ botId: string; machineId: string }> }> {
-    const result = this.store.setMachineAllowedBots(machineId, botIds);
-    if (result.machine.bots !== null) {
-      this.broadcastScreenLeaseChanges(
-        this.screenLeases.revokeDisallowedBots(machineId, result.machine.bots),
-      );
-      this.scheduleScreenWakeups();
-      void this.refreshAlarm().catch(() => undefined);
-    }
-    return result;
-  }
-
   async hasMachineAccess(machineId: string, botId: string): Promise<boolean> {
     return this.store.hasMachineAccess(machineId, botId);
   }
@@ -1834,8 +1820,41 @@ export class HubDO extends DurableObject<Env> {
 
   async createDeviceInvite(
     input: Parameters<HubStore["createDeviceInvite"]>[0],
-  ): Promise<DeviceInviteRecord> {
-    return this.store.createDeviceInvite(input);
+    auth: Pick<AccessProofInput, "proof" | "site">,
+  ): Promise<HubOutcome<DeviceInviteRecord>> {
+    return this.outcome(async () => {
+      const { proof, digest } = await this.proveOwnerAction("device-invite", {
+        ...auth,
+        deviceId: input.createdByDeviceId,
+      });
+      return this.store.createDeviceInvite(input, proof, digest);
+    });
+  }
+
+  /** Lets one export start, and tells every device about it. */
+  async startDataExport(auth: AccessProofInput): Promise<HubOutcome<null>> {
+    return this.outcome(async () => {
+      const { proof, digest } = await this.proveOwnerAction("data-export", auth);
+      const record = this.store.startDataExport(auth.deviceId, proof, digest);
+      this.broadcastPasskeysChanged();
+      this.push.schedulePasskeyEvents([{ id: record.id, kind: "data-export" }]);
+      return null;
+    });
+  }
+
+  /** Checks the passkey answer; the store checks it again as it writes. */
+  private async proveOwnerAction(
+    kind: OwnerActionKind,
+    auth: AccessProofInput,
+  ): Promise<{ proof: VerifiedAccessProof | null; digest: string }> {
+    const digest = await accessChangeDigest(ownerActionSpec(kind));
+    if (!this.store.ownerActionNeedsPasskey()) return { proof: null, digest };
+    const proof = await this.proofs.verifyAccessChange({
+      ...auth,
+      proof: auth.proof,
+      changeDigest: digest,
+    });
+    return { proof, digest };
   }
 
   async consumeDeviceInvite(codeHash: string, at?: number): Promise<DeviceInviteRecord> {
@@ -1902,6 +1921,18 @@ export class HubDO extends DurableObject<Env> {
       }
     }
     return applied;
+  }
+
+  /** Free: this device only asks for the passkey more often from now on. */
+  async shortenApprovalWindow(
+    deviceId: string,
+    choice: ApprovalWindowChoice,
+  ): Promise<HubOutcome<DeviceRecord>> {
+    return this.outcome(() => {
+      const device = this.store.shortenApprovalWindow(deviceId, choice);
+      this.broadcastPasskeysChanged();
+      return device;
+    });
   }
 
   /**
@@ -2576,6 +2607,10 @@ export class HubDO extends DurableObject<Env> {
     switch (raw.kind) {
       case "pairing-code":
         return { widens: true, digest: await accessChangeDigest(pairingCodeSpec()) };
+      case "device-invite":
+      case "data-export":
+        if (!this.store.ownerActionNeedsPasskey()) return { widens: false };
+        return { widens: true, digest: await accessChangeDigest(ownerActionSpec(raw.kind)) };
       case "connector-create": {
         const token = normalizeConnectorToken(raw);
         const enableBotId = normalizeTrimmedField(raw.enableBotId);
@@ -3495,25 +3530,14 @@ export class HubDO extends DurableObject<Env> {
 
   async redeemPairingCode(input: PairingRedeemInput): Promise<PairingRedeemResult> {
     const now = Date.now();
-    const attempts = this.readPairingAttempts(now);
-    if (attempts.failures >= MAX_PAIRING_FAILURES) {
-      return {
-        ok: false,
-        code: "pairing_rate_limited",
-        error: "too many wrong pairing attempts; try again later",
-      };
-    }
     const record = this.store.getPairingCode(input.codeHash);
     if (!record) {
-      this.recordPairingFailure(now);
       return { ok: false, code: "pairing_code_not_found", error: "pairing code is invalid" };
     }
     if (record.usedAt !== null) {
-      this.recordPairingFailure(now);
       return { ok: false, code: "pairing_code_used", error: "pairing code was already used" };
     }
     if (record.expiresAt <= now) {
-      this.recordPairingFailure(now);
       return { ok: false, code: "pairing_code_expired", error: "pairing code has expired" };
     }
 
@@ -3533,7 +3557,6 @@ export class HubDO extends DurableObject<Env> {
         now,
       });
       const machine = this.store.approveMachine(paired.id);
-      this.writePairingAttempts(now, 0, now);
       this.broadcastAppEvent({ type: "machines.changed", at: this.now() });
       return { ok: true, machine };
     } catch (error) {
@@ -3542,66 +3565,18 @@ export class HubDO extends DurableObject<Env> {
           return { ok: false, code: "machine_name_taken", error: error.message };
         }
         if (error.code === "pairing_code_used") {
-          this.recordPairingFailure(now);
-          return { ok: false, code: "pairing_code_used", error: "pairing code was already used" };
+              return { ok: false, code: "pairing_code_used", error: "pairing code was already used" };
         }
         if (error.code === "pairing_code_expired") {
-          this.recordPairingFailure(now);
-          return { ok: false, code: "pairing_code_expired", error: "pairing code has expired" };
+              return { ok: false, code: "pairing_code_expired", error: "pairing code has expired" };
         }
         if (error.code === "pairing_code_not_found") {
-          this.recordPairingFailure(now);
-          return { ok: false, code: "pairing_code_not_found", error: "pairing code is invalid" };
+              return { ok: false, code: "pairing_code_not_found", error: "pairing code is invalid" };
         }
         return { ok: false, code: "invalid_request", error: error.message };
       }
       throw error;
     }
-  }
-
-  private readPairingAttempts(now: number): { windowStart: number; failures: number } {
-    const row = this.ctx.storage.sql
-      .exec<{ value_json: string }>(
-        "SELECT value_json FROM hub_settings WHERE key = ?",
-        PAIRING_ATTEMPTS_KEY,
-      )
-      .toArray()[0];
-    if (row) {
-      try {
-        const parsed = JSON.parse(row.value_json) as {
-          windowStart?: unknown;
-          failures?: unknown;
-        };
-        if (
-          typeof parsed.windowStart === "number" &&
-          typeof parsed.failures === "number" &&
-          now >= parsed.windowStart &&
-          now - parsed.windowStart < PAIRING_ATTEMPT_WINDOW_MS
-        ) {
-          return { windowStart: parsed.windowStart, failures: parsed.failures };
-        }
-      } catch {
-        // Corrupt internal counter: start a fresh window.
-      }
-    }
-    return { windowStart: now, failures: 0 };
-  }
-
-  private writePairingAttempts(windowStart: number, failures: number, now: number): void {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET
-         value_json = excluded.value_json,
-         updated_at = excluded.updated_at`,
-      PAIRING_ATTEMPTS_KEY,
-      JSON.stringify({ windowStart, failures }),
-      now,
-    );
-  }
-
-  private recordPairingFailure(now: number): void {
-    const current = this.readPairingAttempts(now);
-    this.writePairingAttempts(current.windowStart, current.failures + 1, now);
   }
 
   private getAppAttachment(ws: WebSocket): AppWsAttachment | null {
@@ -3736,7 +3711,7 @@ export class HubDO extends DurableObject<Env> {
       state: machine.state,
       pairingId: machine.pairingId,
       platform: machine.platform,
-      bots: machine.bots,
+      bots: null,
       toolsHash: machine.toolsHash,
       toolsJson: JSON.stringify(toolSet?.tools ?? []),
       ...(presence.droppedTools > 0 ? { droppedTools: presence.droppedTools } : {}),

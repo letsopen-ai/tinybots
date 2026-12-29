@@ -1,4 +1,7 @@
+import { isShorterApprovalWindow } from "@tinybots/protocol";
 import type {
+  ApiAccessChangeProof,
+  ApprovalWindowChoice,
   ApiStepRule,
   ApiFormSubmitRequest,
   ApiInboxItem,
@@ -501,6 +504,7 @@ export class FakeLiveServer implements LiveTransport {
     /** The bot can no longer find the exact call of an unknown result. */
     callsAreGone: false,
     failPasskey: false,
+    failExport: false,
     /** What the Hub answers a passkey check with, by its stable code. */
     passkeyProofError: null as { status: number; code: string } | null,
     passkeyAvailableError: null as number | null,
@@ -1542,9 +1546,51 @@ export class FakeLiveServer implements LiveTransport {
     return { devices: this.devices.map((device) => ({ ...device })) };
   }
 
-  async createInvite(): Promise<LiveInvite> {
-    this.record("createInvite");
+  /** Invites and exports, as the Hub guards them. */
+  private requireOwnerProof(proof: ApiAccessChangeProof | undefined): void {
     this.requireAuth();
+    if (this.requirePasskey && this.passkeys.length > 0 && !proof) {
+      throw new LiveApiError(403, "passkey_proof_required", "passkey_proof_required");
+    }
+  }
+
+  async downloadExport(proof?: ApiAccessChangeProof): Promise<{ blob: Blob; fileName: string }> {
+    this.record("downloadExport", proof);
+    this.requireOwnerProof(proof);
+    if (this.config.failExport) {
+      throw new LiveApiError(0, "network_error", "The download stopped before it was complete.");
+    }
+    return { blob: new Blob(["zip"]), fileName: "tinybots-export-2026-12-18.zip" };
+  }
+
+  private saveApprovalWindow(next: ApprovalWindowChoice): void {
+    const id = this.approvalDevice?.id ?? "dev_self";
+    this.approvalDevice = {
+      id,
+      approvalWindowMinutes: next === "session" ? 0 : next,
+      approvalWindow: next,
+    };
+    this.devices = this.devices.map((device) =>
+      device.id === id ? { ...device, trusted: next === "session" } : device,
+    );
+  }
+
+  async shortenApprovalWindow(
+    window: ApprovalWindowChoice,
+  ): Promise<{ device: ApiApprovalDevice }> {
+    this.record("shortenApprovalWindow", window);
+    this.requireAuth();
+    const current = this.approvalDevice?.approvalWindow ?? this.approvalDevice?.approvalWindowMinutes ?? 5;
+    if (!isShorterApprovalWindow(window, current)) {
+      throw new LiveApiError(403, "passkey_proof_required", "passkey_proof_required");
+    }
+    this.saveApprovalWindow(window);
+    return { device: this.approvalDevice! };
+  }
+
+  async createInvite(proof?: ApiAccessChangeProof): Promise<LiveInvite> {
+    this.record("createInvite", proof);
+    this.requireOwnerProof(proof);
     const invite: LiveInvite = {
       code: "invite-code",
       url: "https://hub.example.test/invite#invite-code",
@@ -1678,17 +1724,7 @@ export class FakeLiveServer implements LiveTransport {
     this.requireProof(response);
     this.approvalDevice ??= { id: "dev_self", approvalWindowMinutes: 5, approvalWindow: 5 };
     if (change.kind === "approval-window") {
-      const next = "window" in change ? change.window : change.minutes;
-      this.approvalDevice = {
-        ...this.approvalDevice,
-        approvalWindowMinutes: next === "session" ? 0 : next,
-        approvalWindow: next,
-      };
-      this.devices = this.devices.map((device) =>
-        device.id === this.approvalDevice!.id
-          ? { ...device, trusted: next === "session" }
-          : device,
-      );
+      this.saveApprovalWindow("window" in change ? change.window : change.minutes);
     }
     if (change.kind === "undo") {
       this.passkeyNotices = this.passkeyNotices.filter(({ id }) => id !== change.noticeId);
