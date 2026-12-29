@@ -324,8 +324,9 @@ export function createLiveDeck(deps: LiveDeckDeps) {
             if (bot) putSoul(bot, event.soul, event.soulVersion);
             if (event.action === "undone") markSoulUndone(draft, event.change.id);
             else {
-              const session = draft.sessions.find((candidate) => candidate.id === event.sessionId);
-              if (session) {
+              const chats = [event.sessionId, ...(event.change.evidence ?? []).map((item) => item.sessionId)];
+              for (const session of draft.sessions) {
+                if (!chats.includes(session.id)) continue;
                 putSoulReceipt(session, {
                   changeId: event.change.id,
                   ...(event.messageId ? { messageId: event.messageId } : {}),

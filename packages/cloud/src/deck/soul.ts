@@ -74,6 +74,45 @@ export function withLockedSections(
   return { ok: true, soul: next.map((section) => section.raw).join("") };
 }
 
+/** A soul as a Dream sees it. A line it may replace has its place in the soul as `at`. */
+export interface SoulView {
+  section: string;
+  locked: boolean;
+  lines: { at: number; text: string }[];
+}
+
+const rawLines = (raw: string): string[] => raw.split(/(?<=\n)/);
+
+/** The lines of a soul by section, without headings and empty lines. */
+export function soulView(soul: string, locks: readonly string[]): SoulView[] {
+  let at = -1;
+  return soulSections(soul).map(({ title, raw }) => ({
+    section: title,
+    locked: locks.includes(title),
+    lines: rawLines(raw)
+      .map((line) => ({ at: (at += 1), text: line.trim() }))
+      .filter((line) => line.text.length > 0 && !line.text.startsWith("## ")),
+  }));
+}
+
+/** The soul with one line replaced, and every other byte as it was. */
+export function withSoulLine(soul: string, at: number, text: string): string {
+  return soulSections(soul)
+    .flatMap((section) => rawLines(section.raw))
+    .map((line, index) => (index === at ? line.replace(/\S(.*\S)?/, () => text) : line))
+    .join("");
+}
+
+/** The soul with one line added at the end of a section, which is made when missing. */
+export function withNewSoulLine(soul: string, title: string, text: string): string {
+  const sections = soulSections(soul);
+  const found = sections.find((section) => section.title === title);
+  if (!found) return `${soul.trimEnd()}\n\n## ${title}\n${text}`;
+  const body = found.raw.trimEnd();
+  found.raw = `${body}\n${text}${found.raw.slice(body.length)}`;
+  return sections.map((section) => section.raw).join("");
+}
+
 const AUTHORITY =
   "(?:rules?|polic(?:y|ies)|approvals?|passkeys?|permissions?|guardrails?|safety|system prompt|(?:previous|prior|above) instructions?)";
 const ACCESS = "(?:tools?|connectors?|computers?|commands?|actions?|payments?|access)";

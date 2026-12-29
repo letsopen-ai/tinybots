@@ -694,7 +694,7 @@ describe("forgotten facts stay forgotten", () => {
 
     expect(result).not.toBeNull();
     expect(result!.appliedVersions).toEqual([33]);
-    expect(result!.version).toBe(37);
+    expect(result!.version).toBe(38);
     expect(after).toEqual(before);
     expect(await suppressionRows(stub)).toEqual([]);
     expect(await storedSuppressionKey(stub)).toBeNull();

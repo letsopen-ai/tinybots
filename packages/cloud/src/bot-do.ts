@@ -242,8 +242,10 @@ import {
   memoriesForDream,
   pendingDream,
   readDreamDraft,
+  readDreamSoul,
   type DreamCursor,
   type DreamMessage,
+  type DreamSoul,
   type DreamState,
 } from "./memory/dream";
 import { MAX_BOT_SOUL_CHARS } from "./bot/soul";
@@ -5136,7 +5138,9 @@ export class BotDO extends DurableObject<Env> {
          FROM bot_events e
          WHERE e.event_type = 'soul.changed'
            AND json_extract(e.data_json, '$.action') = 'learned'
-           AND json_extract(e.data_json, '$.sessionId') = ?
+           AND (json_extract(e.data_json, '$.sessionId') = ?1
+                OR EXISTS (SELECT 1 FROM json_each(e.data_json, '$.change.evidence')
+                            WHERE json_extract(value, '$.sessionId') = ?1))
          ORDER BY e.seq ASC`,
         sessionId,
       )
@@ -10931,7 +10935,7 @@ export class BotDO extends DurableObject<Env> {
   }
 
   // -------------------------------------------------------------------------
-  // Dream: tidy this bot's own memory while the owner is quiet
+  // Dream: tidy this bot's own memory, and rarely its soul, while the owner is quiet
   // -------------------------------------------------------------------------
 
   #dreamState(): DreamState {
@@ -11048,6 +11052,8 @@ export class BotDO extends DurableObject<Env> {
 
     const earlier = await hub.findDreamBatch(this.botId, cursor.id);
     if (earlier) this.#emitMemoryTidied(earlier);
+    const earlierSoul = await hub.findDreamSoul(this.botId, cursor.id);
+    if (earlierSoul) this.#emitSoulChanged("learned", earlierSoul);
     if (earlier) return finish(earlier.through, false, 0, earlier.changes.length);
     const base = await hub.readDreamBase(this.botId);
     if (!base) {
@@ -11060,10 +11066,13 @@ export class BotDO extends DurableObject<Env> {
     if (messages.length === 0) return finish(through, false, 0, 0);
 
     const memories = memoriesForDream(base.memories);
-    const answer = await this.#askDreamModel(messages, memories);
+    // One soul change for each time, also when the answer to the first try was lost.
+    const soul = earlierSoul ? null : base.soul;
+    const answer = await this.#askDreamModel(messages, memories, soul);
     const ops = readDreamDraft(answer.text, messages, memories) ?? [];
+    const edit = soul && readDreamSoul(answer.text, messages, memories, soul);
     let changed = 0;
-    if (ops.length > 0) {
+    if (ops.length > 0 || edit) {
       const result = await hub.commitDream({
         botId: this.botId,
         version: base.version,
@@ -11072,11 +11081,20 @@ export class BotDO extends DurableObject<Env> {
         messageCount: messages.length,
         modelId: answer.modelId,
         ops,
+        soul: edit && {
+          ...edit,
+          baseVersion: base.soul.version,
+          baseHash: soulHash(base.soul.text),
+        },
       });
-      if (result.status === "stale") throw new Error("memory changed meanwhile");
+      if (result.status === "stale") throw new Error("memory or soul changed meanwhile");
       if (result.status === "committed") {
         changed = result.batch.changes.length;
         this.#emitMemoryTidied(result.batch);
+      }
+      if (result.soul) {
+        changed += 1;
+        this.#emitSoulChanged("learned", result.soul);
       }
     }
     return finish(through, more, messages.length, changed);
@@ -11163,6 +11181,7 @@ export class BotDO extends DurableObject<Env> {
   async #askDreamModel(
     messages: readonly DreamMessage[],
     memories: readonly MemoryRecord[],
+    soul: DreamSoul | null,
   ): Promise<{ text: string; modelId: string }> {
     const hub = this.#hub();
     const bot = await hub.getBot(this.botId);
@@ -11182,7 +11201,7 @@ export class BotDO extends DurableObject<Env> {
         {
           systemPrompt: DREAM_SYSTEM_PROMPT,
           messages: [
-            { role: "user", content: dreamPrompt(messages, memories), timestamp: this.#now() },
+            { role: "user", content: dreamPrompt(messages, memories, soul), timestamp: this.#now() },
           ],
         },
         {

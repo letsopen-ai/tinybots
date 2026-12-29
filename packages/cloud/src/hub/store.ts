@@ -55,7 +55,7 @@ import type { VerifiedAssertion } from "../auth/assertion";
 import { hasMemoriesFts, type SqlDatabase } from "./schema";
 import { knownPasskeyUse, sameDeviceIds } from "./passkey-usage";
 import { filterMemoryText } from "../memory/filter";
-import type { DreamCursor, DreamEvidence, DreamOp } from "../memory/dream";
+import type { DreamCursor, DreamEvidence, DreamOp, DreamSoul } from "../memory/dream";
 import {
   PROMPT_MEMORY_TOKEN_BUDGET,
   estimateMemoryTokens,
@@ -1249,8 +1249,9 @@ export interface MemoryBatchRecord {
   changes: MemoryBatchChange[];
 }
 
-/** What a Dream starts from. `version` changes when any of it does. */
+/** What a Dream starts from. `version` changes when a memory does. */
 export interface DreamBase {
+  soul: DreamSoul;
   memories: MemoryRecord[];
   version: string;
   /** When the owner or the bot last forgot something this bot could see. 0 for never. */
@@ -5705,8 +5706,15 @@ export class HubStore {
 
   /** What a Dream may read, or null when this bot does not learn. */
   readDreamBase(botId: string): DreamBase | null {
-    if (!this.getBot(botId)?.autoMemory) return null;
+    const bot = this.getBot(botId);
+    if (!bot?.autoMemory) return null;
     const memories = this.listMemories({ scope: "bot", botId });
+    const settledAt = this.sql
+      .exec<{ at: number | null }>(
+        "SELECT MAX(created_at) AS at FROM soul_versions WHERE bot_id = ? AND author = 'owner'",
+        botId,
+      )
+      .one().at;
     const forgottenAt = this.sql
       .exec<{ at: number | null }>(
         "SELECT MAX(created_at) AS at FROM memory_suppressions WHERE scope_key IN ('global', ?)",
@@ -5714,6 +5722,12 @@ export class HubStore {
       )
       .one().at;
     return {
+      soul: {
+        text: bot.soul,
+        version: bot.soulVersion,
+        locks: bot.soulLocks,
+        settledAt: settledAt ?? 0,
+      },
       memories,
       forgottenAt: forgottenAt ?? 0,
       version: createHash("sha256")
@@ -5726,6 +5740,15 @@ export class HubStore {
         )
         .digest("hex"),
     };
+  }
+
+  /** Whether the owner had exactly this text forgotten, for this bot or for all. */
+  wasForgotten(botId: string, text: string): boolean {
+    return this.isMemorySuppressed(
+      normalizeCanonicalMemory(text),
+      ["global", `bot:${botId}`],
+      null,
+    );
   }
 
   /** The batch that already read on from this message, when its answer was lost. */

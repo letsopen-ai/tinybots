@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { SOUL_TEMPLATES, type ApiSoulVersion } from "@tinybots/protocol";
+import { SOUL_TEMPLATES, type ApiMemoryEvidence, type ApiSoulVersion } from "@tinybots/protocol";
 import App from "../src/App";
 import {
   editSection,
@@ -92,7 +92,7 @@ const learn = (
   id: string,
   text: string,
   soulVersion: number,
-  extra: { action?: "learned" | "undone"; messageId?: string; sessionId?: string } = {},
+  extra: { action?: "learned" | "undone"; messageId?: string; sessionId?: string; evidence?: ApiMemoryEvidence[] } = {},
 ) => {
   const sessionId = extra.sessionId ?? "sess_1";
   const soul = `Soul ${soulVersion}.`;
@@ -109,6 +109,7 @@ const learn = (
     soul,
     undoneAt: null,
     canUndo: true,
+    ...(extra.evidence ? { evidence: extra.evidence } : {}),
   };
   server.learned = [change, ...server.learned.filter((item) => item.id !== id)];
   return server.emit("bot_1", {
@@ -339,5 +340,20 @@ describe("soul line in the chat", () => {
     );
     const lines = [...document.querySelectorAll(".soulNotice")].map((entry) => entry.textContent);
     expect(lines).toEqual(["Soul updated EarlyView", "Soul updated LateUndoView"]);
+  });
+
+  it("N4 shows a change made while the owner was away in every chat it came from", async () => {
+    const server = liveServer();
+    const chat = (id: string) => ({
+      id, botId: "bot_1", title: id, lastOpenedAt: 0, createdAt: 1, updatedAt: 1,
+    });
+    server.sessions.get("bot_1")!.push(chat("sess_2"), chat("sess_3"));
+    const { store } = open(server);
+    await screen.findByText("I will.");
+    const evidence = ["sess_1", "sess_2"].map((sessionId) => ({ sessionId, messageId: "m_1", start: 0, end: 3 }));
+    act(() => void learn(server, "soul_1", "Uses fewer words", 4, { sessionId: "sess_2", evidence }));
+    expect(line().textContent).toBe("Soul updated Uses fewer wordsUndoView");
+    const shown = store.getState().sessions.map((session) => [session.id, session.soulReceipts?.length ?? 0]);
+    expect(shown).toEqual(expect.arrayContaining([["sess_1", 1], ["sess_2", 1], ["sess_3", 0]]));
   });
 });
