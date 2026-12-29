@@ -119,6 +119,7 @@ import {
   connectorBotEnableSpec,
   connectorCreateChangeSpec,
   connectorSignInSpec,
+  connectorReadToolsSpec,
   connectorToolPolicySpec,
   evaluateConnectorUpdate,
   normalizeConnectorToken,
@@ -2582,7 +2583,25 @@ export class HubDO extends DurableObject<Env> {
         }
         return {
           widens: true,
-          digest: await accessChangeDigest(connectorBotEnableSpec(connectorId, botId)),
+          digest: await accessChangeDigest(
+            connectorBotEnableSpec(
+              connectorId,
+              botId,
+              this.connectors.readToolNames(connectorId, raw.readTools),
+            ),
+          ),
+        };
+      }
+      case "connector-read-tools": {
+        const connectorId = typeof raw.connectorId === "string" ? raw.connectorId : "";
+        const botId = typeof raw.botId === "string" ? raw.botId : "";
+        const checked = this.readToolsChange(connectorId, botId, raw.readTools);
+        if (!checked.widens) return { widens: false };
+        return {
+          widens: true,
+          digest: await accessChangeDigest(
+            connectorReadToolsSpec(connectorId, botId, checked.readTools),
+          ),
         };
       }
       case "connector-tool-policy": {
@@ -2768,11 +2787,56 @@ export class HubDO extends DurableObject<Env> {
     return this.connectors.signOut(id);
   }
 
+  private readToolsChange(
+    connectorId: string,
+    botId: string,
+    raw: unknown,
+  ): { widens: boolean; readTools: string[] } {
+    if (!this.connectorStore.getConnector(connectorId)) {
+      throw new HubError("connector_not_found", `connector ${connectorId} does not exist`);
+    }
+    if (!this.connectorStore.botExists(botId)) {
+      throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+    }
+    const readTools = this.connectors.readToolNames(connectorId, raw);
+    return {
+      readTools,
+      widens: readTools.some(
+        (name) =>
+          this.connectorStore.getBotConnectorToolPolicy(connectorId, botId, name) === "ask",
+      ),
+    };
+  }
+
+  /** "Allow all read-only tools" for a connector that a bot already uses. */
+  async allowConnectorReadTools(
+    connectorId: string,
+    botId: string,
+    rawReadTools: unknown,
+    auth: AccessProofInput,
+  ): Promise<HubOutcome<ReturnType<ConnectorService["allowReadTools"]>>> {
+    return this.outcome(async () => {
+      const { widens, readTools } = this.readToolsChange(connectorId, botId, rawReadTools);
+      if (!widens) return this.connectors.getConnector(connectorId);
+      const expectedDigest = await accessChangeDigest(
+        connectorReadToolsSpec(connectorId, botId, readTools),
+      );
+      const proof = await this.proofs.verifyAccessChange({
+        deviceId: auth.deviceId,
+        changeDigest: expectedDigest,
+        proof: auth.proof,
+        site: auth.site,
+      });
+      return this.connectors.allowReadTools(connectorId, botId, readTools, proof, expectedDigest);
+    });
+  }
+
   async setConnectorBotEnabled(
     connectorId: string,
     botId: string,
     enabled: boolean,
     auth: AccessProofInput,
+    rawReadTools?: unknown,
   ): Promise<HubOutcome<ReturnType<ConnectorService["setBotEnabled"]>>> {
     return this.outcome(async () => {
       if (!this.connectorStore.getConnector(connectorId)) {
@@ -2785,8 +2849,9 @@ export class HubDO extends DurableObject<Env> {
       if (!enabled || wasEnabled) {
         return this.connectors.setBotEnabled(connectorId, botId, enabled, null, null);
       }
+      const readTools = this.connectors.readToolNames(connectorId, rawReadTools);
       const expectedDigest = await accessChangeDigest(
-        connectorBotEnableSpec(connectorId, botId),
+        connectorBotEnableSpec(connectorId, botId, readTools),
       );
       const proof = await this.proofs.verifyAccessChange({
         deviceId: auth.deviceId,
@@ -2794,7 +2859,14 @@ export class HubDO extends DurableObject<Env> {
         proof: auth.proof,
         site: auth.site,
       });
-      return this.connectors.setBotEnabled(connectorId, botId, enabled, proof, expectedDigest);
+      return this.connectors.setBotEnabled(
+        connectorId,
+        botId,
+        enabled,
+        proof,
+        expectedDigest,
+        readTools,
+      );
     });
   }
 

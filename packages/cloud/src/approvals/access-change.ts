@@ -44,6 +44,14 @@ export type AccessChangeSpec =
       connectorId: string;
       botId: string;
       enabled: true;
+      /** Read-only tools that start as Allow. Absent when there are none. */
+      readTools?: string[];
+    }
+  | {
+      kind: "connector-read-tools";
+      connectorId: string;
+      botId: string;
+      readTools: string[];
     }
   | {
       kind: "connector-tool-policy";
@@ -321,11 +329,33 @@ export async function evaluateConnectorUpdate(
   };
 }
 
-export function connectorBotEnableSpec(connectorId: string, botId: string): AccessChangeSpec {
+export function connectorBotEnableSpec(
+  connectorId: string,
+  botId: string,
+  readTools: readonly string[] = [],
+): AccessChangeSpec {
   if (!validId(connectorId) || !validId(botId)) {
     throw new HubError("connector_invalid", "invalid connector or bot id");
   }
-  return { kind: "connector-bot-enable", connectorId, botId, enabled: true };
+  return {
+    kind: "connector-bot-enable",
+    connectorId,
+    botId,
+    enabled: true,
+    ...(readTools.length > 0 ? { readTools: [...readTools] } : {}),
+  };
+}
+
+/** One approval for exactly these read-only tools. */
+export function connectorReadToolsSpec(
+  connectorId: string,
+  botId: string,
+  readTools: readonly string[],
+): AccessChangeSpec {
+  if (!validId(connectorId) || !validId(botId) || readTools.length === 0) {
+    throw new HubError("connector_invalid", "invalid connector, bot or tool list");
+  }
+  return { kind: "connector-read-tools", connectorId, botId, readTools: [...readTools] };
 }
 
 export function connectorToolPolicySpec(

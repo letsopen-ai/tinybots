@@ -85,7 +85,13 @@ export interface ChatGptSecret {
   accountId?: string;
 }
 
-export type ConnectionConfig = GatewayConfig & CustomConfig & ChatGptConfig;
+/** Sizes the owner set for this connection. */
+export interface WindowConfig {
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+export type ConnectionConfig = GatewayConfig & CustomConfig & ChatGptConfig & WindowConfig;
 
 const CHATGPT_CONNECTION_ID = "chatgpt_legacy";
 
@@ -543,6 +549,32 @@ export function parseConnectionConfig(record: ModelConnectionRecord): Connection
   }
 }
 
+/** The owner's own sizes, or nothing. */
+export function windowOf(config: WindowConfig): WindowConfig {
+  return {
+    ...(config.contextWindow ? { contextWindow: config.contextWindow } : {}),
+    ...(config.maxTokens ? { maxTokens: config.maxTokens } : {}),
+  };
+}
+
+/**
+ * Puts the owner's sizes on a model. A reply can not be as long as the whole
+ * context, so a small context alone also shortens the reply.
+ */
+function withWindow<T extends { contextWindow: number; maxTokens: number }>(
+  model: T,
+  config: WindowConfig,
+): T {
+  const contextWindow = config.contextWindow ?? model.contextWindow;
+  const maxTokens = config.maxTokens ?? model.maxTokens;
+  if (contextWindow === model.contextWindow && maxTokens === model.maxTokens) return model;
+  return {
+    ...model,
+    contextWindow,
+    maxTokens: maxTokens < contextWindow ? maxTokens : Math.floor(contextWindow / 4),
+  };
+}
+
 export function describeConnection(record: ModelConnectionRecord): ApiConnection {
   const config = parseConnectionConfig(record);
   return {
@@ -557,6 +589,7 @@ export function describeConnection(record: ModelConnectionRecord): ApiConnection
       ...(config.keySource ? { keySource: config.keySource } : {}),
       ...(config.accountId ? { accountId: config.accountId } : {}),
       ...(config.expiresAt ? { expiresAt: config.expiresAt } : {}),
+      ...windowOf(config),
     },
     hasSecret: record.hasSecret,
     updatedAt: record.updatedAt,
@@ -1341,7 +1374,7 @@ export function createModelRuntime(
     const modelId = effectiveModelId(config, options)!;
     const gatewayId = effectiveGatewayId(config, env);
     const ai = createAI({ binding: env.AI, id: gatewayId });
-    const model = ai(modelId);
+    const model = withWindow(ai(modelId), config);
     // The SDK's provider lists only its bundled catalog. Register the runtime
     // model built for this connection too, so models newer than the bundle
     // still resolve through runtime.models.getModel().
@@ -1406,7 +1439,7 @@ export function createModelRuntime(
           "HTTP-Referer": OPENROUTER_REFERER,
           "X-Title": "tinybots",
         };
-    const model = openAICompatibleModel({
+    const model = withWindow(openAICompatibleModel({
       provider: providerId,
       modelId,
       name: meta.name,
@@ -1425,7 +1458,7 @@ export function createModelRuntime(
             },
           }
         : {}),
-    });
+    }), config);
     const fallbackOpenCodeSession = `tinybots-${record.id}-${modelId}`;
     const withOpenCodeSession = <
       T extends { sessionId?: string; headers?: Record<string, string | null> },
@@ -1509,12 +1542,15 @@ export function createModelRuntime(
         },
       },
       models: [
-        openAICompatibleModel({
-          provider: "custom",
-          modelId,
-          baseUrl,
-          api: "openai-completions",
-        }),
+        withWindow(
+          openAICompatibleModel({
+            provider: "custom",
+            modelId,
+            baseUrl,
+            api: "openai-completions",
+          }),
+          config,
+        ),
       ],
       api: {
         "openai-completions": {
@@ -1722,11 +1758,14 @@ export function createModelRuntime(
       },
     },
     models: [
-      buildChatGptLegacyModel(modelId, baseUrl, {
-        "user-agent": CHATGPT_CODEX_USER_AGENT,
-        originator: CHATGPT_CODEX_ORIGINATOR,
-        version: CHATGPT_CODEX_CLIENT_VERSION,
-      }),
+      withWindow(
+        buildChatGptLegacyModel(modelId, baseUrl, {
+          "user-agent": CHATGPT_CODEX_USER_AGENT,
+          originator: CHATGPT_CODEX_ORIGINATOR,
+          version: CHATGPT_CODEX_CLIENT_VERSION,
+        }),
+        config,
+      ),
     ],
     api: {
       "openai-codex-responses": {

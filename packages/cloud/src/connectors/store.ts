@@ -1,4 +1,5 @@
 import type {
+  ApiConnectorToolNotes,
   ConnectorAuthKind,
   ConnectorStatus,
   ConnectorToolPolicy,
@@ -84,6 +85,9 @@ export interface ConnectorToolAccess {
   tool: StoredConnectorTool;
   policy: ConnectorToolPolicy;
 }
+
+/** The Hub's settings table keeps what the last tool list left out. */
+const toolNotesKey = (connectorId: string) => `__connector_tool_notes:${connectorId}`;
 
 export function newConnectorId(): string {
   return `conn_${crypto.randomUUID()}`;
@@ -273,6 +277,7 @@ export class ConnectorStore {
   deleteConnector(id: string): boolean {
     if (!this.getConnector(id)) return false;
     return this.#tx(() => {
+      this.#setToolNotes(id, null);
       this.sql.exec("DELETE FROM connector_tools WHERE connector_id = ?", id);
       this.sql.exec("DELETE FROM bot_connectors WHERE connector_id = ?", id);
       this.sql.exec("DELETE FROM bot_connector_tools WHERE connector_id = ?", id);
@@ -282,8 +287,35 @@ export class ConnectorStore {
     });
   }
 
+  #setToolNotes(connectorId: string, notes: ApiConnectorToolNotes | null): void {
+    if (!notes || (notes.leftOut === 0 && notes.withoutInputs === 0)) {
+      this.sql.exec("DELETE FROM hub_settings WHERE key = ?", toolNotesKey(connectorId));
+      return;
+    }
+    this.sql.exec(
+      `INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      toolNotesKey(connectorId),
+      JSON.stringify(notes),
+      this.#now(),
+    );
+  }
+
+  /** Null when the whole tool list was taken over. */
+  getConnectorToolNotes(connectorId: string): ApiConnectorToolNotes | null {
+    const row = this.sql
+      .exec<{ value_json: string }>(
+        "SELECT value_json FROM hub_settings WHERE key = ?",
+        toolNotesKey(connectorId),
+      )
+      .toArray()[0];
+    return row ? (JSON.parse(row.value_json) as ApiConnectorToolNotes) : null;
+  }
+
   clearConnectorTools(id: string, status: ConnectorStatus = "untested"): void {
     this.#tx(() => {
+      this.#setToolNotes(id, null);
       this.sql.exec("DELETE FROM connector_tools WHERE connector_id = ?", id);
       this.sql.exec("DELETE FROM bot_connector_tools WHERE connector_id = ?", id);
       this.sql.exec(
@@ -298,15 +330,33 @@ export class ConnectorStore {
   replaceConnectorTools(
     connectorId: string,
     tools: readonly StoredConnectorTool[],
-    result: { status: ConnectorStatus; lastError: string | null },
+    result: {
+      status: ConnectorStatus;
+      lastError: string | null;
+      notes?: ApiConnectorToolNotes;
+    },
   ): void {
     const now = this.#now();
     this.#tx(() => {
+      const wasReadonly = new Set(
+        this.getConnectorTools(connectorId)
+          .filter((tool) => tool.readonly)
+          .map((tool) => tool.name),
+      );
+      this.#setToolNotes(connectorId, result.notes ?? null);
       this.sql.exec("DELETE FROM connector_tools WHERE connector_id = ?", connectorId);
       const kept = new Set<string>();
       for (let index = 0; index < tools.length; index += 1) {
         const tool = tools[index]!;
         kept.add(tool.name);
+        // It was allowed as a tool that only reads. Now it can change things, so ask again.
+        if (!tool.readonly && wasReadonly.has(tool.name)) {
+          this.sql.exec(
+            "DELETE FROM bot_connector_tools WHERE connector_id = ? AND tool_name = ? AND policy = 'allow'",
+            connectorId,
+            tool.name,
+          );
+        }
         this.sql.exec(
           `INSERT INTO connector_tools
              (connector_id, name, description, input_schema_json, readonly, ordinal)
@@ -542,6 +592,32 @@ export class ConnectorStore {
       toolName,
       policy,
     );
+  }
+
+  /**
+   * Allows the listed tools for one bot. A tool the owner turned off stays off.
+   * With `onlyUnset`, every tool that the owner chose a policy for keeps it.
+   */
+  allowReadTools(
+    connectorId: string,
+    botId: string,
+    toolNames: readonly string[],
+    options: { onlyUnset: boolean },
+  ): void {
+    for (const toolName of toolNames) {
+      this.sql.exec(
+        `INSERT INTO bot_connector_tools (connector_id, bot_id, tool_name, policy)
+         VALUES (?, ?, ?, 'allow')
+         ON CONFLICT(connector_id, bot_id, tool_name) ${
+           options.onlyUnset
+             ? "DO NOTHING"
+             : "DO UPDATE SET policy = excluded.policy WHERE policy <> 'off'"
+         }`,
+        connectorId,
+        botId,
+        toolName,
+      );
+    }
   }
 
   getBotConnectorToolPolicy(

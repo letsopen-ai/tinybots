@@ -6130,6 +6130,14 @@ html:where([data-scheme="dark"]),
   font-weight: 750;
   color: var(--tiny-grey);
 }
+.readTools {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+.readTools small {
+  overflow-wrap: anywhere;
+}
 .botPageTool {
   display: flex;
   flex-wrap: wrap;

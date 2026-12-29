@@ -13,7 +13,11 @@ import {
   assembleConnectorTools,
   type ConnectorToolsForBot,
 } from "../src/connectors/model";
-import { MAX_CONNECTOR_RESPONSE_BYTES, setConnectorFetchForTests } from "../src/connectors/client";
+import {
+  CONNECTOR_CALL_MS,
+  MAX_CONNECTOR_RESPONSE_BYTES,
+  setConnectorFetchForTests,
+} from "../src/connectors/client";
 import { decryptSecret } from "../src/models/crypto";
 import { computeBoundaryFingerprint } from "../src/bot/prefix";
 import {
@@ -379,6 +383,16 @@ function accessChangeForConnectorApi(
       kind: "connector-bot-enable",
       connectorId: decodeURIComponent(bot[1]!),
       botId: decodeURIComponent(bot[2]!),
+      ...(Array.isArray(body.readTools) ? { readTools: body.readTools } : {}),
+    };
+  }
+  const read = /^\/api\/connectors\/([^/]+)\/bots\/([^/]+)\/read-tools$/.exec(path);
+  if (read && m === "PUT") {
+    return {
+      kind: "connector-read-tools",
+      connectorId: decodeURIComponent(read[1]!),
+      botId: decodeURIComponent(read[2]!),
+      readTools: body.readTools,
     };
   }
   const tool = /^\/api\/connectors\/([^/]+)\/bots\/([^/]+)\/tools\/([^/]+)$/.exec(path);
@@ -641,8 +655,8 @@ describe("remote connectors in the Hub", () => {
   it("pages through tools/list, bounds lists and descriptions, and explains refused tokens, OAuth and unreachable servers", async () => {
     const server = new FakeMcpServer();
     server.token = "token-for-paging";
-    server.pageSize = 30;
-    server.tools = Array.from({ length: 120 }, (_, index) => ({
+    server.pageSize = 130;
+    server.tools = Array.from({ length: 520 }, (_, index) => ({
       name: `tool_${index}`,
       description: `description ${index} ${"x".repeat(2000)}`,
       annotations: index === 0 ? { readOnlyHint: true } : undefined,
@@ -651,13 +665,14 @@ describe("remote connectors in the Hub", () => {
     const created = await createConnector(server, { token: "token-for-paging" });
     const tested = await testConnector(created.id);
     expect(tested.status).toBe("ready");
-    expect(tested.tools).toHaveLength(100);
+    expect(tested.tools).toHaveLength(500);
+    expect(tested.toolNotes).toEqual({ leftOut: 20, withoutInputs: 0 });
     expect(tested.tools[0]?.name).toBe("tool_0");
     expect(tested.tools[0]?.readonly).toBe(true);
     expect(new TextEncoder().encode(tested.tools[0]!.description).length).toBeLessThanOrEqual(1024);
     const listMethods = server.requests.filter((request) => request.method === "tools/list");
     expect(listMethods.length).toBe(4);
-    expect(listMethods[1]?.params.cursor).toBe("30");
+    expect(listMethods[1]?.params.cursor).toBe("130");
     expect(server.requests[0]?.method).toBe("initialize");
     expect(server.requests[0]?.headers.authorization).toBe("Bearer token-for-paging");
     expect(server.requests.some((request) => request.method === "notifications/initialized")).toBe(
@@ -2012,6 +2027,132 @@ describe("connector images", () => {
   });
 });
 
+describe("read-only tools start at Allow", () => {
+  const tool = (name: string, readonly: boolean): FakeTool => ({
+    name,
+    description: `${name} docs`,
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: readonly },
+  });
+  const put = (path: string, body: Record<string, unknown>) =>
+    api(path, { method: "PUT", body: JSON.stringify(body) });
+  const policiesOf = (connector: ApiConnector, botId: string) =>
+    connector.bots.find((entry) => entry.botId === botId)!.tools;
+
+  async function readSetup(name: string) {
+    const server = new FakeMcpServer();
+    const s = await setupBot(name);
+    server.tools = [tool("read_a", true), tool("read_b", true), tool("read_c", true), tool("write_x", false)];
+    setConnectorFetchForTests(server.fetch);
+    const created = await createConnector(server, { authKind: "none" });
+    await testConnector(created.id);
+    const path = `/api/connectors/${created.id}/bots/${s.botId}`;
+    return { server, s, id: created.id, path };
+  }
+
+  it("allows the listed tools with the switch, and keeps what the owner chose", async () => {
+    const { s, id, path } = await readSetup("read-enable");
+    await setPolicy(id, s.botId, "read_b", "off");
+    await setPolicy(id, s.botId, "read_c", "ask");
+    const response = await put(path, {
+      enabled: true,
+      readTools: ["read_a", "read_b", "read_c"],
+    });
+    expect(response.status).toBe(200);
+    const { connector } = await json<{ connector: ApiConnector }>(response);
+    expect(policiesOf(connector, s.botId)).toEqual({
+      read_a: "allow",
+      read_b: "off",
+      read_c: "ask",
+      write_x: "ask",
+    });
+  });
+
+  it("refuses a tool that can change things or is not in the list, and changes nothing", async () => {
+    const { s, path } = await readSetup("read-refuse");
+    for (const readTools of [["read_a", "write_x"], ["missing"], [7]]) {
+      const refused = await handleApi(
+        new Request(`https://tinybot.test${path}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled: true, readTools }),
+        }),
+        envWithHost("tinybot.test"),
+        createExecutionContext(),
+        { deviceId: "dev_test" },
+      );
+      expect(refused.status).toBe(409);
+      expect(JSON.stringify(await refused.json())).toContain("connector_tools_changed");
+    }
+    expect(await s.hub.listConnectorToolsForBot(s.botId)).toEqual([]);
+  });
+
+  it("does not allow anything on the free path of a connector that is already on", async () => {
+    const { s, id, path } = await readSetup("read-free");
+    await enableBot(id, s.botId);
+    const response = await handleApi(
+      new Request(`https://tinybot.test${path}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: true, readTools: ["read_a"] }),
+      }),
+      envWithHost("tinybot.test"),
+      createExecutionContext(),
+      { deviceId: "dev_test" },
+    );
+    expect(response.status).toBe(200);
+    const { connector } = await json<{ connector: ApiConnector }>(response);
+    expect(policiesOf(connector, s.botId).read_a).toBe("ask");
+  });
+
+  it("allows them later with one approval, except a tool that is Off", async () => {
+    const { s, id, path } = await readSetup("read-button");
+    await enableBot(id, s.botId);
+    await setPolicy(id, s.botId, "read_b", "off");
+    const response = await put(`${path}/read-tools`, { readTools: ["read_a", "read_b", "read_c"] });
+    expect(response.status).toBe(200);
+    const { connector } = await json<{ connector: ApiConnector }>(response);
+    expect(policiesOf(connector, s.botId)).toEqual({
+      read_a: "allow",
+      read_b: "off",
+      read_c: "allow",
+      write_x: "ask",
+    });
+  });
+
+  it("asks for new tools, and asks again when an allowed tool starts changing things", async () => {
+    const { server, s, id, path } = await readSetup("read-refresh");
+    await put(path, { enabled: true, readTools: ["read_a", "read_b"] });
+    await setPolicy(id, s.botId, "write_x", "allow");
+    server.tools = [tool("read_a", false), tool("read_b", true), tool("read_new", true), tool("write_x", false)];
+    const refreshed = await testConnector(id);
+    expect(policiesOf(refreshed, s.botId)).toEqual({
+      read_a: "ask",
+      read_b: "allow",
+      read_new: "ask",
+      // Always could change things, and the owner allowed it knowing that.
+      write_x: "allow",
+    });
+  });
+
+  it("counts tools that lost their inputs, and clears the note when they fit again", async () => {
+    const { server, id } = await readSetup("read-notes");
+    server.tools = [
+      { ...tool("huge", true), inputSchema: { type: "object", description: "x".repeat(70_000) } },
+      tool("small", true),
+    ];
+    const noted = await testConnector(id);
+    expect(noted.tools.map((entry) => entry.name)).toEqual(["huge", "small"]);
+    expect(noted.toolNotes).toEqual({ leftOut: 0, withoutInputs: 1 });
+    server.tools = [tool("small", true)];
+    expect((await testConnector(id)).toolNotes).toBeUndefined();
+  });
+
+  it("gives one call three minutes", () => {
+    expect(CONNECTOR_CALL_MS).toBe(180_000);
+  });
+});
+
 describe("deferred connector catalog (Stage 1)", () => {
   const filler = (index: number): FakeTool => ({
     name: `read_${index}`,
@@ -2064,7 +2205,7 @@ describe("deferred connector catalog (Stage 1)", () => {
         required: ["id"],
       },
     },
-    ...Array.from({ length: 8 }, (_, index) => filler(index)),
+    ...Array.from({ length: 32 }, (_, index) => filler(index)),
   ];
 
   async function largeConnectorSetup(name: string, patch: Record<string, unknown> = {}) {
@@ -2108,7 +2249,7 @@ describe("deferred connector catalog (Stage 1)", () => {
 
   it("defers a large connector set and reaches it through search, describe and call", async () => {
     const { server, s, specs, connector } = await largeConnectorSetup("deferred-connectors");
-    expect(specs).toHaveLength(12);
+    expect(specs).toHaveLength(36);
     const writePage = catalogName(specs, "write_page");
     const listItems = catalogName(specs, "list_items");
     expect(writePage).toContain("__");

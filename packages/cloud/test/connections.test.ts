@@ -154,6 +154,31 @@ describe("model connections", () => {
     await expect(decryptSecret(ciphertext, "wrong-key")).rejects.toBeTruthy();
   });
 
+  it("puts the owner's own sizes on the model, and leaves a model without them alone", async () => {
+    const run = async (config: Record<string, unknown>) => {
+      const connection = record("ai_gateway", {
+        gatewayId: "gateway-prod",
+        modelId: "@cf/example/future-model-2099",
+        ...config,
+      });
+      const checked = await checkConnection(connection, { AI: fakeAi }, null, { testMode: false });
+      if (!checked.ok) throw new Error("not usable");
+      const runtime = createModelRuntime(checked.connection, { AI: fakeAi });
+      return runtime.models.getModel(runtime.model.provider, runtime.model.id)!;
+    };
+    const known = await run({});
+    expect(await run({ contextWindow: 500_000, maxTokens: 64_000 })).toMatchObject({
+      contextWindow: 500_000,
+      maxTokens: 64_000,
+    });
+    expect(await run({ contextWindow: 500_000 })).toMatchObject({
+      contextWindow: 500_000,
+      maxTokens: known.maxTokens,
+    });
+    // A reply can not be as long as a small context.
+    expect((await run({ contextWindow: 8_000 })).maxTokens).toBeLessThan(8_000);
+  });
+
   it("accepts an AI Gateway @cf model through env.AI.run", async () => {
     const connection = record("ai_gateway", {
       gatewayId: "gateway-prod",

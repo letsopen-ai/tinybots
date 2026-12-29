@@ -304,6 +304,8 @@ describe("unified tool catalog: eager core and deferred tail", () => {
 describe("connector catalog scaling", () => {
   function connectorSpecs(policies: Array<"allow" | "ask" | "off"> = []) {
     const connectors = mcpConnectors();
+    // One more tool than a set that still goes to the model in full.
+    connectors[0]!.tools.push({ ...connectors[0]!.tools[0]!, name: "one_more" });
     for (const connector of connectors) {
       connector.tools = connector.tools.map((tool, index) => ({
         ...tool,
@@ -315,11 +317,11 @@ describe("connector catalog scaling", () => {
 
   it("auto-defers a multi-server MCP set above the threshold", () => {
     const specs = connectorSpecs();
-    expect(specs).toHaveLength(30);
+    expect(specs).toHaveLength(31);
     const catalog = buildConnectorCatalog(specs);
     const exposure = selectCatalogExposure(catalog);
     expect(exposure.connectorsDeferred).toBe(true);
-    expect(exposure.deferred).toHaveLength(30);
+    expect(exposure.deferred).toHaveLength(31);
     expect(exposure.eager).toHaveLength(0);
     expect(catalog.length).toBeGreaterThan(CONNECTOR_DEFER_TOOL_THRESHOLD);
     // Search/describe/read/call are the fixed access path.
@@ -372,7 +374,7 @@ describe("connector catalog scaling", () => {
     const exposure = selectCatalogExposure(buildConnectorCatalog(specs));
     expect(exposure.connectorsDeferred).toBe(true);
     expect(exposure.eager.map((tool) => tool.catalogName)).toEqual([pinned.catalogName]);
-    expect(exposure.deferred).toHaveLength(29);
+    expect(exposure.deferred).toHaveLength(30);
   });
 
   it("namespaces connector tools by server and keeps wireName and policy intact", () => {

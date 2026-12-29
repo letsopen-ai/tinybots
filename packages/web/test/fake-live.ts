@@ -1267,6 +1267,22 @@ export class FakeLiveServer implements LiveTransport {
     return { connection };
   }
 
+  async saveModelWindow(
+    id: string,
+    input: { contextWindow: number | null; maxTokens: number | null },
+  ): Promise<{ connection: ApiConnection }> {
+    this.record("saveModelWindow", id, input);
+    this.requireAuth();
+    const connection = this.connections.find((item) => item.id === id)!;
+    const { contextWindow: _context, maxTokens: _reply, ...config } = connection.config;
+    connection.config = {
+      ...config,
+      ...(input.contextWindow === null ? {} : { contextWindow: input.contextWindow }),
+      ...(input.maxTokens === null ? {} : { maxTokens: input.maxTokens }),
+    };
+    return { connection: structuredClone(connection) };
+  }
+
   async putConnection(id: string, body: Record<string, unknown>): Promise<{ connection: ApiConnection }> {
     this.record("putConnection", id, body);
     this.requireAuth();
@@ -2177,8 +2193,16 @@ export class FakeLiveServer implements LiveTransport {
     connectorId: string,
     botId: string,
     enabled: boolean,
+    _proof?: unknown,
+    readTools: readonly string[] = [],
   ): Promise<{ connector: ApiConnector }> {
-    this.record("setConnectorBotEnabled", connectorId, botId, enabled);
+    this.record(
+      "setConnectorBotEnabled",
+      connectorId,
+      botId,
+      enabled,
+      ...(readTools.length > 0 ? [readTools] : []),
+    );
     this.requireAuth();
     const connector = this.connectors.find((item) => item.id === connectorId);
     if (!connector) throw new LiveApiError(404, "connector_not_found", "connector not found");
@@ -2188,10 +2212,25 @@ export class FakeLiveServer implements LiveTransport {
       connector.bots.push(setting);
     }
     setting.enabled = enabled;
+    for (const name of readTools) setting.tools[name] = "allow";
     for (const tool of connector.tools) {
       if (!setting.tools[tool.name]) setting.tools[tool.name] = "ask";
     }
     connector.updatedAt = Date.now();
+    return { connector: structuredClone(connector) };
+  }
+
+  async allowConnectorReadTools(
+    connectorId: string,
+    botId: string,
+    readTools: readonly string[],
+  ): Promise<{ connector: ApiConnector }> {
+    this.record("allowConnectorReadTools", connectorId, botId, readTools);
+    this.requireAuth();
+    const connector = this.connectors.find((item) => item.id === connectorId);
+    const setting = connector?.bots.find((entry) => entry.botId === botId);
+    if (!connector || !setting) throw new LiveApiError(404, "bot_not_found", "bot not found");
+    for (const name of readTools) setting.tools[name] = "allow";
     return { connector: structuredClone(connector) };
   }
 

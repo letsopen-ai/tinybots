@@ -68,6 +68,7 @@ import type {
   RegisterRunArtifactInput,
   RegisterRunArtifactResult,
 } from "../bot/artifacts";
+import { CONNECTOR_CALL_MS } from "./client";
 import type { ConnectorCallResult } from "./service";
 
 export const CONNECTOR_EXTENSION_NAME = "tinybot-connectors";
@@ -82,7 +83,6 @@ export function isConnectorExtensionName(name: string): boolean {
 }
 
 const MAX_HISTORY_OUTPUT_CHARS = 2000;
-const DEFAULT_DEADLINE_MS = 60_000;
 
 const IMAGE_MARKER_PREFIX = "[[tinybot-image:";
 const IMAGE_MARKER_SUFFIX = "]]";
@@ -1118,7 +1118,7 @@ export class ConnectorRuntime {
           arguments: args,
           callId: callKey,
           approvalId,
-          deadlineMs: this.deps.connectorDeadlineMs?.() ?? DEFAULT_DEADLINE_MS,
+          deadlineMs: this.deps.connectorDeadlineMs?.() ?? CONNECTOR_CALL_MS,
         });
       } catch {
         lost = "disconnected";

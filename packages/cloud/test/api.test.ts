@@ -233,6 +233,31 @@ describe("authenticated /api surface", () => {
     expect(customBody.connection.status).toBe("key_stored");
     expect(customBody.connection.config.baseUrl).toBe("https://llm.example.com/v1");
 
+    const window = (body: unknown) =>
+      api("/api/model/connections/custom_openai/window", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      });
+    const sized = await window({ contextWindow: 256_000, maxTokens: 32_000 });
+    expect(sized.status).toBe(200);
+    expect((await json<{ connection: { config: unknown } }>(sized)).connection.config).toMatchObject({
+      baseUrl: "https://llm.example.com/v1",
+      contextWindow: 256_000,
+      maxTokens: 32_000,
+    });
+    for (const wrong of [
+      { contextWindow: 10 },
+      { contextWindow: "256000" },
+      { maxTokens: 1.5 },
+      { contextWindow: 8_000, maxTokens: 8_000 },
+    ]) {
+      expect((await window(wrong)).status).toBe(400);
+    }
+    const automatic = await window({ contextWindow: null, maxTokens: null });
+    const { config } = (await json<{ connection: { config: object } }>(automatic)).connection;
+    expect(config).not.toHaveProperty("contextWindow");
+    expect(config).not.toHaveProperty("maxTokens");
+
     const insecure = await api("/api/model/connections/custom_openai", {
       method: "PUT",
       body: JSON.stringify({ baseUrl: "http://llm.example.com/v1", modelId: "sample-model" }),

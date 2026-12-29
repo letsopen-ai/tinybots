@@ -1,4 +1,8 @@
-import type { ConnectorToolPolicy } from "@tinybots/protocol";
+import {
+  MAX_CONNECTOR_TOOLS,
+  type ApiConnectorToolNotes,
+  type ConnectorToolPolicy,
+} from "@tinybots/protocol";
 import {
   truncateUtf8,
   utf8ByteLength,
@@ -12,9 +16,11 @@ import {
 } from "../tools/compact-schema";
 import { connectorCatalogNameBase } from "../tools/catalog";
 
-export const MAX_CONNECTOR_TOOLS = 100;
+export { MAX_CONNECTOR_TOOLS };
 export const MAX_CONNECTOR_DESCRIPTION_BYTES = 1024;
 export const MAX_CONNECTOR_SCHEMA_BYTES = 64 * 1024;
+/** All input schemas of one connector together, so 500 big tools stay in memory. */
+export const MAX_CONNECTOR_SCHEMAS_BYTES = 4 * 1024 * 1024;
 export const MAX_MODEL_TOOL_NAME = 64;
 export const MODEL_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -75,10 +81,20 @@ function cloneSchema(schema: Record<string, unknown>): Record<string, unknown> {
   }
 }
 
-/** Bounds the untrusted tools/list result: 100 tools, 1 KB descriptions. */
+/** Bounds the untrusted tools/list result: 500 tools, 1 KB descriptions. */
 export function sanitizeConnectorTools(input: readonly unknown[]): StoredConnectorTool[] {
+  return readConnectorTools(input).tools;
+}
+
+/** The tools to keep, and how many were left out or lost their inputs. */
+export function readConnectorTools(input: readonly unknown[]): {
+  tools: StoredConnectorTool[];
+  notes: ApiConnectorToolNotes;
+} {
   const out: StoredConnectorTool[] = [];
   const seen = new Set<string>();
+  let withoutInputs = 0;
+  let schemaBytes = 0;
   for (const raw of input) {
     if (out.length >= MAX_CONNECTOR_TOOLS) break;
     if (!isPlainObject(raw)) continue;
@@ -95,10 +111,18 @@ export function sanitizeConnectorTools(input: readonly unknown[]): StoredConnect
     let schema: Record<string, unknown> = { type: "object", properties: {} };
     if (isPlainObject(raw.inputSchema)) {
       try {
-        if (utf8ByteLength(JSON.stringify(raw.inputSchema)) <= MAX_CONNECTOR_SCHEMA_BYTES) {
+        const bytes = utf8ByteLength(JSON.stringify(raw.inputSchema));
+        if (
+          bytes <= MAX_CONNECTOR_SCHEMA_BYTES &&
+          schemaBytes + bytes <= MAX_CONNECTOR_SCHEMAS_BYTES
+        ) {
           schema = raw.inputSchema;
+          schemaBytes += bytes;
+        } else {
+          withoutInputs += 1;
         }
       } catch {
+        withoutInputs += 1;
         schema = { type: "object", properties: {} };
       }
     }
@@ -110,7 +134,7 @@ export function sanitizeConnectorTools(input: readonly unknown[]): StoredConnect
     seen.add(name);
     out.push({ name, description, inputSchema: cloneSchema(schema), readonly });
   }
-  return out;
+  return { tools: out, notes: { leftOut: input.length - out.length, withoutInputs } };
 }
 
 function uniqueConnectorToolName(

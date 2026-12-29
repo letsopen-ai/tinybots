@@ -128,7 +128,8 @@ servers, and the temporary localhost port).
    the node and verify it reconnects by itself without pairing again.
 7. Create a routine, run it, see the result in its chat and see its tokens on
    the Usage screen.
-8. Add a connector to the fake local MCP server and enable it with Ask. Check
+8. Add a connector to the fake local MCP server and enable it. Check that its
+   read-only tool runs without a card and that its other tools ask. Check
    that the cookie alone cannot allow a call, approve one with the passkey and
    deny another. A reload asks for the passkey again, and the
    next card counts down the time without one. Then allow one from the Inbox on
