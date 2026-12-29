@@ -8694,22 +8694,6 @@ export class HubStore {
     return true;
   }
 
-  getDailySoftBudgetUsd(): number | null {
-    const value = this.getSetting("daily_soft_budget_usd");
-    return typeof value === "number" && Number.isFinite(value) ? value : null;
-  }
-
-  setDailySoftBudgetUsd(amount: number | null): void {
-    if (amount === null) {
-      this.deleteSetting("daily_soft_budget_usd");
-      return;
-    }
-    if (!Number.isFinite(amount) || amount < 0) {
-      throw new HubError("invalid_setting", "daily soft budget must be a non-negative number");
-    }
-    this.setSetting("daily_soft_budget_usd", amount);
-  }
-
   /**
    * Convenience helper mirroring deriveMachineCapabilities for callers that
    * already hold a tool list (used by system-prompt + Computers UI paths).

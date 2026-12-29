@@ -3323,14 +3323,6 @@ export class HubDO extends DurableObject<Env> {
     return this.store.deleteSetting(key);
   }
 
-  async getDailySoftBudgetUsd(): Promise<number | null> {
-    return this.store.getDailySoftBudgetUsd();
-  }
-
-  async setDailySoftBudgetUsd(amount: number | null): Promise<void> {
-    this.store.setDailySoftBudgetUsd(amount);
-  }
-
   // -------------------------------------------------------------------------
   // Machine pairing, presence and WSS node connection
   // -------------------------------------------------------------------------

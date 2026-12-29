@@ -189,13 +189,6 @@ describe("HubStore: devices, invites, model connections and settings", () => {
     expect(await stub.deleteSetting("bootstrap")).toBe(true);
     expect(await stub.getSetting("bootstrap")).toBeNull();
     expect(await stub.deleteSetting("bootstrap")).toBe(false);
-
-    expect(await stub.getDailySoftBudgetUsd()).toBeNull();
-    await stub.setDailySoftBudgetUsd(5.5);
-    expect(await stub.getDailySoftBudgetUsd()).toBe(5.5);
-    await stub.setDailySoftBudgetUsd(null);
-    expect(await stub.getDailySoftBudgetUsd()).toBeNull();
-    await expectHubError(stub, (hub) => hub.setDailySoftBudgetUsd(-1), /non-negative/);
   });
 });
 

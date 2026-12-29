@@ -207,7 +207,6 @@ export interface LiveTransport {
     maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
-    routineCaps?: boolean;
     workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }>;
   updateBot(
@@ -229,7 +228,6 @@ export interface LiveTransport {
       maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      routineCaps?: boolean;
       workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }>;
@@ -595,7 +593,6 @@ export class LiveClient implements LiveTransport {
     maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
-    routineCaps?: boolean;
     workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }> {
     return this.request("/api/bots", { method: "POST", body: this.jsonBody(input) });
@@ -620,7 +617,6 @@ export class LiveClient implements LiveTransport {
       maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      routineCaps?: boolean;
       workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }> {

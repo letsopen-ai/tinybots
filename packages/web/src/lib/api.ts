@@ -116,7 +116,6 @@ export interface Bot {
   maxTurns?: number | null;
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
-  routineCaps?: boolean;
   /** First-class background Work runtime switch for this bot. */
   workEnabled?: boolean;
   delegateToCodex: boolean;

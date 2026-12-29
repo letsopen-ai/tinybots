@@ -168,7 +168,6 @@ export interface AppActions {
       maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      routineCaps?: boolean;
     },
   ): Promise<string | null>;
   setRunNotifications(enabled: boolean): Promise<string | null>;
@@ -1375,7 +1374,6 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         if (patch.runMoneyLimitUsd !== undefined) {
           bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;
         }
-        if (patch.routineCaps !== undefined) bot.routineCaps = patch.routineCaps;
       });
       return Promise.resolve(null);
     },

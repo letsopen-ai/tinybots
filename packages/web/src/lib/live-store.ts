@@ -358,7 +358,6 @@ function mapApiBot(
     maxTurns: bot.maxTurns ?? null,
     runTokenLimit: bot.runTokenLimit ?? null,
     runMoneyLimitUsd: bot.runMoneyLimitUsd ?? null,
-    routineCaps: bot.routineCaps !== false,
     workEnabled: bot.workEnabled === true,
     delegateToCodex: false,
     pin: bot.pinnedMachineId,
@@ -2462,7 +2461,6 @@ export function createLiveStore(
       maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      routineCaps?: boolean;
     },
   ): Promise<string | null> {
     try {
@@ -2475,7 +2473,6 @@ export function createLiveStore(
         if (patch.runMoneyLimitUsd !== undefined) {
           bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;
         }
-        if (patch.routineCaps !== undefined) bot.routineCaps = patch.routineCaps;
       });
       return null;
     } catch (error) {
