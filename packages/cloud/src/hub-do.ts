@@ -206,6 +206,8 @@ const DEADLINE_GRACE_MS = 10_000;
 const ALARM_FAILURES_KEY = "hub_alarm_failures";
 /** Shorter than the lease, so a slow bot is retried by plan and not taken over. */
 const DUE_INTENT_TIMEOUT_MS = 20_000;
+/** Longer than a bot waits for its own runs to stop. */
+const BOT_ERASE_TIMEOUT_MS = 20_000;
 const ALARM_RETRY_BASE_MS = 30_000;
 const ALARM_RETRY_MAX_MS = 60 * 60_000;
 const MACHINE_CALL_FALLBACK_DEADLINE_MS = 60_000;
@@ -478,6 +480,8 @@ export class HubDO extends DurableObject<Env> {
       await this.refreshAlarm();
       this.scheduleScreenWakeups();
       if (oldSoulApprovals.length > 0) ctx.waitUntil(this.announceClosedApprovals(oldSoulApprovals));
+      // Not awaited: a Bot object asks the Hub something as it starts.
+      ctx.waitUntil(this.eraseDeletedBots());
     });
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(AUTO_PING_REQUEST, AUTO_PONG_RESPONSE),
@@ -993,21 +997,47 @@ export class HubDO extends DurableObject<Env> {
       this.broadcastScreenLeaseChanges(this.screenLeases.releaseForBot(botId));
       this.scheduleScreenWakeups();
       this.broadcastAppEvent({ type: "bot.deleted", at: this.now(), botId });
-      try {
-        const bot = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
-          deleteAllImages(botId: string): Promise<void>;
-          setAppWatch(enabled: boolean): Promise<void>;
-        };
-        await bot.deleteAllImages(botId);
-        this.ctx.waitUntil(bot.setAppWatch(false).catch(() => undefined));
-        this.reconcileBotWatch(botId);
-      } catch {
-        // The Hub row is gone even if the Bot DO was already evicted; its
-        // storage is orphaned and cannot be reached by the API again.
-      }
+      await this.eraseBot(botId);
     }
     await this.refreshAlarm();
     return deleted;
+  }
+
+  /** A Bot object asks this when it starts, so a deleted bot never runs again. */
+  async isBotDeleted(botId: string): Promise<boolean> {
+    return this.store.isBotDeleted(botId);
+  }
+
+  /**
+   * Has a deleted bot's own object erase everything it holds. Never throws and
+   * sets no alarm: what fails stays listed, and the next Hub start tries again.
+   */
+  private async eraseBot(botId: string): Promise<void> {
+    const bot = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
+      eraseStorage(): Promise<void>;
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        bot.eraseStorage(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("erase timed out")), BOT_ERASE_TIMEOUT_MS);
+        }),
+      ]);
+      this.store.markBotErased(botId);
+    } catch {
+      console.error({ event: "bot_erase_failed" });
+    } finally {
+      clearTimeout(timer);
+    }
+    // A run may have asked for a screen again before it was stopped.
+    this.broadcastScreenLeaseChanges(this.screenLeases.releaseForBot(botId));
+    this.scheduleScreenWakeups();
+  }
+
+  /** Bots deleted earlier, one at a time. Usually there are none. */
+  private async eraseDeletedBots(): Promise<void> {
+    for (const botId of this.store.listBotsToErase()) await this.eraseBot(botId);
   }
 
   async createSession(input: Parameters<HubStore["createSession"]>[0]): Promise<SessionRecord> {

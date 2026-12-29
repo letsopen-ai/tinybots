@@ -6876,8 +6876,40 @@ export class HubStore {
         `${MEMORY_EPOCH_SETTING_PREFIX}bot:${botId}`,
       );
       this.sql.exec("DELETE FROM bots WHERE id = ?", botId);
+      // Kept, so the Bot object can still be found and erased if this stops here.
+      this.sql.exec(
+        `INSERT INTO deleted_bots (bot_id, deleted_at) VALUES (?, ?)
+         ON CONFLICT (bot_id) DO UPDATE SET deleted_at = excluded.deleted_at, erased_at = NULL`,
+        botId,
+        this.now(),
+      );
     });
     return true;
+  }
+
+  /** False for a bot that exists, whatever `deleted_bots` says. */
+  isBotDeleted(botId: string): boolean {
+    return (
+      this.getBot(botId) === null &&
+      this.sql.exec("SELECT 1 FROM deleted_bots WHERE bot_id = ?", botId).toArray().length > 0
+    );
+  }
+
+  /** Deleted bots whose own storage is not known to be erased yet. */
+  listBotsToErase(): string[] {
+    return this.sql
+      .exec<{ bot_id: string }>(
+        `SELECT bot_id FROM deleted_bots
+          WHERE erased_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM bots WHERE bots.id = deleted_bots.bot_id)
+          ORDER BY deleted_at, bot_id`,
+      )
+      .toArray()
+      .map((row) => row.bot_id);
+  }
+
+  markBotErased(botId: string): void {
+    this.sql.exec("UPDATE deleted_bots SET erased_at = ? WHERE bot_id = ?", this.now(), botId);
   }
 
   getRoutineOccurrence(occurrenceKey: string): RoutineOccurrenceRecord | null {
