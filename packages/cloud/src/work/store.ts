@@ -17,15 +17,13 @@ import type {
 import { resultLine } from "../deck/result";
 
 /** Active Work execution cap per bot (proven safe under DO 128 MB RSS limit). */
-export const DEFAULT_MAX_ACTIVE_WORKS = 2;
+export const DEFAULT_MAX_ACTIVE_WORKS = 4;
 /** Maximum queued Works per bot. */
-export const MAX_QUEUED_WORKS = 10;
-/** Maximum Works a single chat turn may create. */
-export const MAX_WORKS_PER_TURN = 3;
-/** Runaway-loop safety guard per Work across its runs (not a spending cap). */
-export const DEFAULT_WORK_MAX_TOOL_ROUNDS = 100;
+export const MAX_QUEUED_WORKS = 50;
+/** One log line, and a note in the Work, each time it did this many more tool rounds without the owner. */
+export const WORK_ROUNDS_NOTE_EVERY = 500;
 /** Maximum continuation-wake chain depth before stopping auto-wakes. */
-export const MAX_WORK_CHAIN_DEPTH = 3;
+export const MAX_WORK_CHAIN_DEPTH = 10;
 export const MAX_WORK_TITLE_CHARS = 120;
 export const MAX_WORK_BRIEF_CHARS = 16_000;
 export const MAX_WORK_QUESTION_CHARS = 4_000;
@@ -359,6 +357,32 @@ export function formatWorkResultNote(note: Pick<WorkNoteRow, "work_id" | "title"
   const header = `[Work update: ${note.title} (${note.work_id}) — ${note.state}]`;
   const body = note.summary.trim() || `Work ended with state: ${note.state}.`;
   return `${header}\n${body}`;
+}
+
+/** Longest part of a result shown in the chat. The Work has all of it. */
+const MAX_CHAT_RESULT_CHARS = 8_000;
+
+/** What the chat shows when the bot will not pick a finished Work up by itself. */
+export function workResultForChat(
+  note: Pick<WorkNoteRow, "title" | "summary">,
+  why: "depth" | "late" | "missed",
+): string {
+  const summary = [...note.summary.trim()];
+  const body =
+    summary.length > MAX_CHAT_RESULT_CHARS
+      ? `${summary.slice(0, MAX_CHAT_RESULT_CHARS).join("")}\n\n[Cut here. Open the Work to read the rest.]`
+      : summary.join("");
+  return [
+    `Background Work finished: ${note.title}`,
+    body,
+    why === "depth"
+      ? `I stopped following up on my own after ${MAX_WORK_CHAIN_DEPTH} follow-ups in a row. Send a message if I should go on.`
+      : why === "late"
+        ? "I could not follow up on this yet. Send a message if I should go on now."
+        : "I could not follow up on this by myself in time. Send a message if I should go on.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export function formatBatchedWorkWakeMessage(notes: readonly WorkNoteRow[]): string {

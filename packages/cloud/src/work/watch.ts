@@ -3,13 +3,17 @@ import type { DueIntentInput, DueIntentKind } from "../hub/due-intents";
 
 /** How long a Work may wait in each state before the owner should hear of it. */
 export const WORK_STALL_MS: Record<WorkStallReason, number> = {
-  question: 24 * 60 * 60_000,
+  question: 60 * 60_000,
+  approval: 60 * 60_000,
+  secret: 60 * 60_000,
   no_run: 10 * 60_000,
 };
-const KIND = { question: "work.question", no_run: "work.no_run" } as const satisfies Record<
-  WorkStallReason,
-  DueIntentKind
->;
+const KIND = {
+  question: "work.question",
+  approval: "work.approval",
+  secret: "work.secret",
+  no_run: "work.no_run",
+} as const satisfies Record<WorkStallReason, DueIntentKind>;
 export const WORK_INTENT_KINDS: readonly DueIntentKind[] = Object.values(KIND);
 
 interface WatchRow extends Record<string, SqlStorageValue> {
@@ -23,7 +27,7 @@ interface WatchRow extends Record<string, SqlStorageValue> {
 
 /** Why Work `w` may be stuck right now, or NULL. */
 const REASON = `CASE
-  WHEN w.state = 'needs_you' AND w.needs = 'question' THEN 'question'
+  WHEN w.state = 'needs_you' AND w.needs IN ('question', 'approval', 'secret') THEN w.needs
   WHEN w.state = 'running' AND NOT EXISTS (
     SELECT 1 FROM bot_runs r
      WHERE r.work_id = w.id AND r.status IN ('running', 'paused', 'stopping')

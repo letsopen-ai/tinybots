@@ -96,13 +96,13 @@ const button = () => screen.queryByRole("button", { name: "Switch agent" });
 const panel = () => screen.findByRole("region", { name: "Switch agent" });
 
 describe("switching the agent of a Work", () => {
-  it("V1 offers it only on a paused or stopped Work", async () => {
-    for (const state of ["paused", "stopped"] as const) {
+  it("V1 offers it unless the Work waits for the owner or has finished", async () => {
+    for (const state of ["queued", "running", "paused", "stopped"] as const) {
       await open({ state });
       expect(button()).toBeTruthy();
       cleanup();
     }
-    for (const state of ["queued", "running", "needs_you", "done", "failed"] as const) {
+    for (const state of ["needs_you", "done", "failed"] as const) {
       await open({ state });
       expect([state, button()]).toEqual([state, null]);
       cleanup();
@@ -156,7 +156,6 @@ describe("switching the agent of a Work", () => {
     const drawer = document.querySelector<HTMLElement>(".wkDrawer")!;
     expect(within(drawer).getByText("Queued")).toBeTruthy();
     expect(within(drawer).getByText("Switched from Codex")).toBeTruthy();
-    expect(button()).toBeNull();
     expect(screen.queryByRole("region", { name: "Switch agent" })).toBeNull();
   });
 

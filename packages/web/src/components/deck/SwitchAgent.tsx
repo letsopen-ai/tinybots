@@ -18,7 +18,7 @@ function blockedText(
     : "Limit reached";
 }
 
-/** Lets the owner give a paused or stopped Work to another agent on its computer. */
+/** Lets the owner give a Work to another agent on its computer. */
 export function SwitchAgent({
   work,
   now,
@@ -69,7 +69,10 @@ export function SwitchAgent({
       </div>
       {options && !options.problem ? (
         <>
-          <p>It gets the work so far and starts right away.</p>
+          <p>
+            {work.state === "running" ? "The current agent stops. The new one" : "It"} gets the work so
+            far and starts right away.
+          </p>
           <div className="wkSwitchAgents">
             {options.agents.map((item) => {
               const why = blockedText(item, now);

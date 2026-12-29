@@ -188,8 +188,9 @@ import {
 } from "./work/executor";
 import {
   DEFAULT_MAX_ACTIVE_WORKS,
-  DEFAULT_WORK_MAX_TOOL_ROUNDS,
   formatBatchedWorkWakeMessage,
+  workResultForChat,
+  WORK_ROUNDS_NOTE_EVERY,
   formatLiveWorksContext,
   formatWorkFollowUpPrompt,
   formatWorkGuidance,
@@ -201,7 +202,6 @@ import {
   MAX_WORK_CHAIN_DEPTH,
   MAX_WORK_QUESTION_CHARS,
   MAX_WORK_TITLE_CHARS,
-  MAX_WORKS_PER_TURN,
   rowToApiWorkJob,
   rowToApiWorkMessage,
   rowToApiWorkV2,
@@ -333,7 +333,8 @@ const MODEL_RETRY = {
 };
 
 interface RunCaps {
-  maxTurns: number;
+  /** Null for a Work, which has no turn limit. */
+  maxTurns: number | null;
   tokenLimit: number | null;
   moneyLimitUsd: number | null;
   connectionKind: ApiConnectionKind;
@@ -802,6 +803,9 @@ export class BotDO extends DurableObject<Env> {
   readonly #providerSessionByRun = new Map<string, string>();
   readonly #runByProviderSession = new Map<string, string>();
   readonly #runCaps = new Map<string, RunCaps>();
+  readonly #runToolRounds = new Map<string, number>();
+  /** Results the chat already shows because the Hub did not answer. */
+  readonly #lateWorkNotes = new Set<string>();
   readonly #ceilingReasons = new Map<string, string>();
   readonly #mainChatBudgets = new Map<string, MainChatBudgetState>();
   readonly #ceilingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -2785,12 +2789,58 @@ export class BotDO extends DurableObject<Env> {
     return Number.isFinite(value) && value >= 1 ? Math.floor(value) : DEFAULT_MAX_ACTIVE_WORKS;
   }
 
-  #workMaxToolRounds(): number {
-    const raw = this.#getKv("test_work_max_tool_rounds");
+  #workRoundsNoteEvery(): number {
+    const raw = this.#getKv("test_work_rounds_note_every");
     const value = raw ? Number(raw) : NaN;
-    return Number.isFinite(value) && value >= 1
-      ? Math.floor(value)
-      : DEFAULT_WORK_MAX_TOOL_ROUNDS;
+    return Number.isFinite(value) && value >= 1 ? Math.floor(value) : WORK_ROUNDS_NOTE_EVERY;
+  }
+
+  /** Tool rounds of one Work since the owner last wrote to it. */
+  #workRounds(workId: string): { owner: number; before: number; noted: number } {
+    const owner =
+      this.ctx.storage.sql
+        .exec<{ at: number | null }>(
+          "SELECT MAX(created_at) AS at FROM bot_work_messages WHERE work_id = ? AND author = 'owner'",
+          workId,
+        )
+        .one().at ?? 0;
+    const raw = this.#getKv(`work_rounds:${workId}`);
+    const stored = raw ? (JSON.parse(raw) as { owner: number; before: number; noted: number }) : null;
+    return stored?.owner === owner ? stored : { owner, before: 0, noted: 0 };
+  }
+
+  /**
+   * Records how long a Work goes on without the owner. It never stops, pauses
+   * or limits anything. Returns true when a new mark was reached.
+   */
+  #noteWorkRounds(run: RunRow, entries: readonly EntryRecord[], finished: boolean): boolean {
+    const workId = run.work_id;
+    if (!workId) return false;
+    const inRun = assistantToolTurnCount(entries, run.started_at);
+    // Watch updates come many times a second, and most add no round.
+    if (!finished && this.#runToolRounds.get(run.id) === inRun) return false;
+    this.#runToolRounds.set(run.id, inRun);
+    const rounds = this.#workRounds(workId);
+    const total =
+      rounds.before +
+      (rounds.owner > run.started_at ? assistantToolTurnCount(entries, rounds.owner) : inRun);
+    const every = this.#workRoundsNoteEvery();
+    const mark = Math.floor(total / every) * every;
+    const reached = mark > rounds.noted;
+    if (reached) {
+      console.log({ event: "work_rounds_without_owner", workId, runId: run.id, rounds: mark });
+    }
+    if (reached || finished) {
+      this.#setKv(
+        `work_rounds:${workId}`,
+        JSON.stringify({
+          owner: rounds.owner,
+          before: finished ? total : rounds.before,
+          noted: reached ? mark : rounds.noted,
+        }),
+      );
+    }
+    return reached;
   }
 
   #mainChatMaxExternalRounds(): number {
@@ -2812,7 +2862,7 @@ export class BotDO extends DurableObject<Env> {
   setWorkLimitsForTests(input: {
     maxConcurrentRuns?: number | null;
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
     mainChatMaxExternalRounds?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): void {
@@ -2829,9 +2879,14 @@ export class BotDO extends DurableObject<Env> {
       if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
       else this.#setKv("test_max_active_works", String(Math.max(1, Math.floor(input.maxActiveWorks))));
     }
-    if (input.maxToolRounds !== undefined) {
-      if (input.maxToolRounds === null) this.#deleteKv("test_work_max_tool_rounds");
-      else this.#setKv("test_work_max_tool_rounds", String(Math.max(1, Math.floor(input.maxToolRounds))));
+    if (input.roundsNoteEvery !== undefined) {
+      if (input.roundsNoteEvery === null) this.#deleteKv("test_work_rounds_note_every");
+      else {
+        this.#setKv(
+          "test_work_rounds_note_every",
+          String(Math.max(1, Math.floor(input.roundsNoteEvery))),
+        );
+      }
     }
     if (input.mainChatMaxExternalRounds !== undefined) {
       if (input.mainChatMaxExternalRounds === null) {
@@ -3372,13 +3427,10 @@ export class BotDO extends DurableObject<Env> {
     workId?: string | null,
   ): RunCaps {
     if (workId) {
-      const work = this.#workRow(workId);
-      const maxRounds = this.#workMaxToolRounds();
-      const remainingRounds = Math.max(1, maxRounds - (work?.tool_rounds ?? 0));
       return {
-        // The bot's turn limit is for chats. A Work has its own round guard, and
-        // the owner's token and cost limits still apply to it.
-        maxTurns: remainingRounds + 1,
+        // The bot's turn limit is for chats. The owner's token and cost limits
+        // still apply to a Work.
+        maxTurns: null,
         tokenLimit: bot.runTokenLimit ?? null,
         moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
         connectionKind,
@@ -3461,17 +3513,7 @@ export class BotDO extends DurableObject<Env> {
     const costUsd = reported > 0 ? reported : priced;
 
     let reason: string | null = null;
-    if (run.work_id) {
-      const work = this.#workRow(run.work_id);
-      const maxRounds = this.#workMaxToolRounds();
-      const piSession = this.#piSession(run.session_id);
-      const entries = piSession ? await piSession.messages().catch(() => []) : [];
-      const currentRounds = assistantToolTurnCount(entries, run.started_at);
-      if ((work?.tool_rounds ?? 0) + currentRounds > maxRounds) {
-        reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
-      }
-    }
-    if (!reason && caps.tokenLimit !== null && tokens >= caps.tokenLimit) {
+    if (caps.tokenLimit !== null && tokens >= caps.tokenLimit) {
       const limit = new Intl.NumberFormat("en-US").format(caps.tokenLimit);
       reason = `This run stopped at the per-run token limit (${limit} tokens). You can change limits in Settings → Limits.`;
     } else if (
@@ -6354,13 +6396,8 @@ export class BotDO extends DurableObject<Env> {
     const modelTools = prefix.toolOrder
       .map((name) => byName.get(name))
       .filter((tool) => tool !== undefined);
-    const workRow = workId ? this.#workRow(workId) : null;
-    const maxTurns = workRow
-      ? (() => {
-          const remainingRounds = Math.max(1, this.#workMaxToolRounds() - workRow.tool_rounds);
-          return remainingRounds + 1;
-        })()
-      : (bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS);
+    // Null means no limit: rounds never end a Work.
+    const maxTurns = workId ? null : (bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS);
     const selectedExtensions = [
       this.#tools.extension,
       this.#registry.snapshot().extension(brokerExtensionName(runId)),
@@ -7852,6 +7889,7 @@ export class BotDO extends DurableObject<Env> {
     if (providerSessionId) this.#runByProviderSession.delete(providerSessionId);
     this.#providerSessionByRun.delete(runId);
     this.#runCaps.delete(runId);
+    this.#runToolRounds.delete(runId);
     this.#ceilingReasons.delete(runId);
     this.#ceilingRerun.delete(runId);
     this.#mainChatBudgets.delete(runId);
@@ -7927,6 +7965,7 @@ export class BotDO extends DurableObject<Env> {
             }
           }
           this.#scheduleCeilingCheck(run.id);
+          if (this.#noteWorkRounds(run, call.value.entries, false)) this.#emitWorkV2(run.work_id!);
           const completed = assistantTurnTexts(call.value.entries, run.started_at).join("\n\n");
           const combined = joinAssistantText(
             completed,
@@ -8340,7 +8379,7 @@ export class BotDO extends DurableObject<Env> {
       result.status === "unanswered" &&
       result.reason === "turn_limit";
     const turnLimitMessage = run.work_id
-      ? `This Work stopped at the runaway-loop safety limit (${this.#workMaxToolRounds()} tool rounds).`
+      ? "This Work stopped at a turn limit it no longer has. Send it a message to go on."
       : `This run stopped at the turn limit (${maxTurns} turns). You can change limits in Settings → Limits.`;
     const provisionalStatus: "done" | "stopped" | "failed" = stopped
       ? "stopped"
@@ -8360,12 +8399,14 @@ export class BotDO extends DurableObject<Env> {
     let saveFailed = false;
     let doneReply: { validated: ReturnType<typeof validateReply>; streamed: string } | null = null;
     let runToolRounds = 0;
+    let runEntries: readonly EntryRecord[] = [];
     const isWorkThread = Boolean(run.work_id) || this.#isWorkSession(run.session_id);
     if (status === "done") {
       try {
         const piSession = this.#piSession(run.session_id);
         const entries = piSession ? await piSession.messages() : [];
         if (run.work_id) {
+          runEntries = entries;
           runToolRounds = assistantToolTurnCount(entries, run.started_at);
         }
         const turns = assistantTurnTexts(entries, run.started_at);
@@ -8381,8 +8422,8 @@ export class BotDO extends DurableObject<Env> {
       }
     } else if (run.work_id) {
       const piSession = this.#piSession(run.session_id);
-      const entries = piSession ? await piSession.messages().catch(() => []) : [];
-      runToolRounds = assistantToolTurnCount(entries, run.started_at);
+      runEntries = piSession ? await piSession.messages().catch(() => []) : [];
+      runToolRounds = assistantToolTurnCount(runEntries, run.started_at);
     }
     const hasPendingSecret =
       run.work_id && status === "done"
@@ -8525,6 +8566,7 @@ export class BotDO extends DurableObject<Env> {
         const work = this.#workRow(run.work_id);
         if (work) {
           const nextRounds = (work.tool_rounds ?? 0) + runToolRounds;
+          this.#noteWorkRounds(run, runEntries, true);
           if (status === "done" && run.pending_question) {
             workStillOpen = true;
             this.ctx.storage.sql.exec(
@@ -8586,13 +8628,10 @@ export class BotDO extends DurableObject<Env> {
             }
             if (shouldReport && work.origin_session_id) {
               // Failed and stopped Works never auto-retry or auto-wake;
-              // completed Works with when_done='continue' wake when chain_depth < 3.
+              // completed Works with when_done='continue' wake their chat, which
+              // is told the result instead when it followed up too often already.
               const needsWake =
-                nextWorkState === "done" &&
-                work.when_done === "continue" &&
-                (work.chain_depth ?? 0) < MAX_WORK_CHAIN_DEPTH
-                  ? 1
-                  : 0;
+                nextWorkState === "done" && work.when_done === "continue" ? 1 : 0;
               this.ctx.storage.sql.exec(
                 `INSERT OR REPLACE INTO bot_work_notes
                    (work_id, origin_session_id, title, state, summary, chain_depth, needs_wake, created_at, delivered_at)
@@ -9297,20 +9336,6 @@ export class BotDO extends DurableObject<Env> {
           executor_locked: existing.executor_locked === 1,
           when_done: existing.when_done,
         }),
-      };
-    }
-
-    const perTurnCount =
-      this.ctx.storage.sql
-        .exec<{ count: number }>(
-          "SELECT COUNT(*) AS count FROM bot_work WHERE origin_run_id = ?",
-          input.runId,
-        )
-        .toArray()[0]?.count ?? 0;
-    if (perTurnCount >= MAX_WORKS_PER_TURN) {
-      return {
-        ok: false,
-        text: `You can start at most ${MAX_WORKS_PER_TURN} Works in one turn.`,
       };
     }
 
@@ -10114,62 +10139,10 @@ export class BotDO extends DurableObject<Env> {
           error: `Work '${workId}' is not paused (current state: '${row.state}').`,
         };
       }
-      if (row.current_run_id) {
-        const activeRun = this.#runRow(row.current_run_id);
-        if (activeRun && activeRun.status === "paused") {
-          if (!this.#canAdmitWorkRun(true)) {
-            return {
-              ok: false,
-              error: `Cannot resume Work '${workId}' while ${this.#maxActiveWorks()} Works are already active. Wait for one to finish or pause/stop it first.`,
-            };
-          }
-          const now = this.#now();
-          this.ctx.storage.transactionSync(() => {
-            this.ctx.storage.sql.exec(
-              `UPDATE bot_runs SET status = 'running', paused = 0, updated_at = ?,
-                 clock_started_at = COALESCE(clock_started_at, ?)
-               WHERE id = ? AND status = 'paused'`,
-              now,
-              now,
-              activeRun.id,
-            );
-            this.ctx.storage.sql.exec(
-              "UPDATE bot_work SET state = 'running' WHERE id = ? AND state = 'paused'",
-              workId,
-            );
-          });
-          this.#setKv("pause_next_tool", "0");
-          await this.#broker.setUsageState(activeRun.id, "working").catch(() => undefined);
-          // Deliver any guidance queued while the Work was paused before unparking.
-          const piSession = this.#piSession(row.thread_session_id);
-          if (piSession) {
-            const waitingMsgs = this.#waitingWorkMessages(workId, { unsubmittedOnly: true });
-            for (const msg of waitingMsgs) {
-              try {
-                await piSession.submit(
-                  formatWorkGuidance({
-                    author: msg.author as WorkMessageAuthor,
-                    text: msg.text,
-                    mode: msg.mode as WorkMessageMode,
-                  }),
-                  {
-                    operationId: msg.id,
-                    whenBusy: "steer",
-                    whenIdle: "reject",
-                  },
-                );
-                this.ctx.storage.sql.exec(
-                  "UPDATE bot_work_messages SET submitted_run_id = ? WHERE id = ? AND status = 'waiting'",
-                  activeRun.id,
-                  msg.id,
-                );
-              } catch {
-                // If Pi is already idle, the message stays waiting for the next run.
-              }
-            }
-          }
-          await this.#signalParked(activeRun.id);
-          this.#emitWorkV2(workId);
+      if (this.#pausedRunOfWork(row)) {
+        // With no free place it waits in the queue, and its run stays paused.
+        if (this.#canAdmitWorkRun(true)) {
+          await this.#resumePausedWorkRun(row);
           return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
         }
       }
@@ -10230,6 +10203,66 @@ export class BotDO extends DurableObject<Env> {
     return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
   }
 
+  /** The run a Work was paused in, when it can go on. */
+  #pausedRunOfWork(row: WorkRow): RunRow | null {
+    const run = row.current_run_id ? this.#runRow(row.current_run_id) : null;
+    return run?.status === "paused" ? run : null;
+  }
+
+  /** Lets a paused run go on where it was. The caller checked for a free place. */
+  async #resumePausedWorkRun(row: WorkRow): Promise<void> {
+    const workId = row.id;
+    const activeRun = this.#pausedRunOfWork(row);
+    if (!activeRun) return;
+    const now = this.#now();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE bot_runs SET status = 'running', paused = 0, updated_at = ?,
+           clock_started_at = COALESCE(clock_started_at, ?)
+         WHERE id = ? AND status = 'paused'`,
+        now,
+        now,
+        activeRun.id,
+      );
+      this.ctx.storage.sql.exec(
+        "UPDATE bot_work SET state = 'running' WHERE id = ? AND state IN ('paused', 'queued')",
+        workId,
+      );
+    });
+    this.#setKv("pause_next_tool", "0");
+    await this.#broker.setUsageState(activeRun.id, "working").catch(() => undefined);
+    // Deliver any guidance queued while the Work was paused before unparking.
+    const piSession = this.#piSession(row.thread_session_id);
+    if (piSession) {
+      const waitingMsgs = this.#waitingWorkMessages(workId, { unsubmittedOnly: true });
+      for (const msg of waitingMsgs) {
+        try {
+          await piSession.submit(
+            formatWorkGuidance({
+              author: msg.author as WorkMessageAuthor,
+              text: msg.text,
+              mode: msg.mode as WorkMessageMode,
+            }),
+            {
+              operationId: msg.id,
+              whenBusy: "steer",
+              whenIdle: "reject",
+            },
+          );
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work_messages SET submitted_run_id = ? WHERE id = ? AND status = 'waiting'",
+            activeRun.id,
+            msg.id,
+          );
+        } catch {
+          // If Pi is already idle, the message stays waiting for the next run.
+        }
+      }
+    }
+    await this.#signalParked(activeRun.id);
+    this.#emitWorkV2(workId);
+  }
+
   #scheduleWorkDispatch(): void {
     if (this.#workDispatching) {
       this.#workDispatchAgain = true;
@@ -10257,6 +10290,11 @@ export class BotDO extends DurableObject<Env> {
           .toArray();
         for (const next of queued) {
           if (!this.#canAdmitWorkRun(true)) break;
+          const waiting = this.#workRow(next.id);
+          if (waiting?.state === "queued" && this.#pausedRunOfWork(waiting)) {
+            await this.#resumePausedWorkRun(waiting);
+            continue;
+          }
           if (this.#activeRunRowForSession(next.thread_session_id)) continue;
           const outcome = await this.#startWorkRun(next, bot);
           if (outcome.status === "busy" && !this.#canAdmitWorkRun(true)) break;
@@ -10297,44 +10335,6 @@ export class BotDO extends DurableObject<Env> {
     if (!fresh || fresh.state !== "queued") return { status: "skip" };
     if (!this.#canAdmitWorkRun(bot.workEnabled)) return { status: "busy" };
     if (this.#activeRunRowForSession(fresh.thread_session_id)) return { status: "busy" };
-
-    const maxRounds = this.#workMaxToolRounds();
-    if ((fresh.tool_rounds ?? 0) >= maxRounds) {
-      const finishedAt = this.#now();
-      const reason = `This Work stopped at the runaway-loop safety limit (${maxRounds} tool rounds).`;
-      let event: ApiEvent | null = null;
-      this.ctx.storage.transactionSync(() => {
-        this.ctx.storage.sql.exec(
-          `UPDATE bot_work
-              SET state = 'failed', needs = NULL, current_run_id = NULL,
-                  result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
-            WHERE id = ? AND state = 'queued'`,
-          reason,
-          finishedAt,
-          finishedAt,
-          fresh.id,
-        );
-        event = this.#insertWorkV2Event(fresh.id);
-      });
-      if (event) this.#publishEvent(event);
-      if (
-        !options.fromSchedule &&
-        fresh.source === "schedule" &&
-        fresh.routine_id &&
-        fresh.occurrence_key
-      ) {
-        const routine = await this.#hub()
-          .recordRoutineOutcome({
-            occurrenceKey: fresh.occurrence_key,
-            routineId: fresh.routine_id,
-            status: "failed",
-            reason,
-          })
-          .catch(() => null);
-        if (routine) this.#emitRoutineChangedEvent("updated", routine);
-      }
-      return { status: "failed", reason };
-    }
 
     const pendingSecrets = this.#pendingSecretNotes(fresh.thread_session_id);
     const waitingMessages = this.#waitingWorkMessages(fresh.id, { unsubmittedOnly: true });
@@ -10517,6 +10517,36 @@ export class BotDO extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Shows results in the chat that the bot will not pick up by itself, so none
+   * gets lost silently. They still go to the bot with the owner's next message.
+   */
+  #postWorkResultsInChat(
+    originSessionId: string,
+    notes: readonly WorkNoteRow[],
+    why: "depth" | "late" | "missed",
+  ): void {
+    const events: ApiEvent[] = [];
+    this.ctx.storage.transactionSync(() => {
+      for (const note of notes) {
+        // A late one may still wake the chat when the Hub answers again.
+        if (why !== "late") {
+          this.ctx.storage.sql.exec(
+            "UPDATE bot_work_notes SET needs_wake = 0 WHERE work_id = ?",
+            note.work_id,
+          );
+        }
+        const message = this.#insertMessage({
+          sessionId: originSessionId,
+          role: "assistant",
+          text: workResultForChat(note, why),
+        });
+        events.push(this.#insertEventRow("session.message", { sessionId: originSessionId, message }));
+      }
+    });
+    for (const event of events) this.#publishEvent(event);
+  }
+
   #scheduleWorkWakeRetry(): void {
     if (this.#workWakeRetryTimer !== null) return;
     if (this.#workWakeRetryAttempts >= WORK_WAKE_MAX_RETRY_ATTEMPTS) return;
@@ -10536,10 +10566,9 @@ export class BotDO extends DurableObject<Env> {
     const origins = this.ctx.storage.sql
       .exec<{ origin_session_id: string }>(
         `SELECT origin_session_id FROM bot_work_notes
-          WHERE needs_wake = 1 AND delivered_at IS NULL AND created_at >= ?
+          WHERE needs_wake = 1 AND delivered_at IS NULL
           GROUP BY origin_session_id
           ORDER BY MIN(created_at) ASC`,
-        this.#now() - WORK_WAKE_MAX_AGE_MS,
       )
       .toArray();
     let lookupError = false;
@@ -10559,7 +10588,7 @@ export class BotDO extends DurableObject<Env> {
     }
     return this.#withSessionLock(originSessionId, async () => {
       const notes = this.#pendingWorkNotes(originSessionId);
-      const wakeNotes = notes.filter((note) => note.needs_wake === 1);
+      let wakeNotes = notes.filter((note) => note.needs_wake === 1);
       if (wakeNotes.length === 0) return true;
       // Wait for main chat to be idle and queue behind any owner messages.
       if (
@@ -10580,25 +10609,31 @@ export class BotDO extends DurableObject<Env> {
           hub.getSession(originSessionId),
         ]);
       } catch {
-        this.#scheduleWorkWakeRetry();
+        if (this.#workWakeRetryAttempts >= WORK_WAKE_MAX_RETRY_ATTEMPTS) {
+          const late = wakeNotes.filter((note) => !this.#lateWorkNotes.has(note.work_id));
+          for (const note of late) this.#lateWorkNotes.add(note.work_id);
+          this.#postWorkResultsInChat(originSessionId, late, "late");
+        } else {
+          this.#scheduleWorkWakeRetry();
+        }
         return false;
       }
-      if (!bot || !bot.workEnabled || !session || session.botId !== this.botId) {
+      if (!bot || !session || session.botId !== this.botId) {
         this.ctx.storage.sql.exec(
           "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
           originSessionId,
         );
         return true;
       }
-      if (!this.#canAdmitChatRun()) return true;
+      const oldest = this.#now() - WORK_WAKE_MAX_AGE_MS;
+      const missed = wakeNotes.filter((note) => !bot.workEnabled || note.created_at < oldest);
+      wakeNotes = wakeNotes.filter((note) => !missed.includes(note));
+      const tooDeep = wakeNotes.filter((note) => (note.chain_depth ?? 0) >= MAX_WORK_CHAIN_DEPTH);
+      wakeNotes = wakeNotes.filter((note) => !tooDeep.includes(note));
+      if (missed.length > 0) this.#postWorkResultsInChat(originSessionId, missed, "missed");
+      if (tooDeep.length > 0) this.#postWorkResultsInChat(originSessionId, tooDeep, "depth");
+      if (wakeNotes.length === 0 || !this.#canAdmitChatRun()) return true;
       const nextChainDepth = Math.max(...wakeNotes.map((note) => note.chain_depth ?? 0)) + 1;
-      if (nextChainDepth > MAX_WORK_CHAIN_DEPTH) {
-        this.ctx.storage.sql.exec(
-          "UPDATE bot_work_notes SET needs_wake = 0 WHERE origin_session_id = ? AND delivered_at IS NULL",
-          originSessionId,
-        );
-        return true;
-      }
       const lastOriginRun = this.ctx.storage.sql
         .exec<{ timezone: string }>(
           "SELECT timezone FROM bot_runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
@@ -10871,8 +10906,10 @@ export class BotDO extends DurableObject<Env> {
     const work = rowToApiWorkV2(this.botId, row);
     const switchedFrom = row.switched_from ?? this.#switchedFromForWork(row.id, row.executor);
     const stalled = workStall(this.ctx.storage.sql, row.id);
+    const { noted } = this.#workRounds(row.id);
     return {
       ...work,
+      ...(noted > 0 ? { roundsWithoutOwner: noted } : {}),
       ...(switchedFrom ? { switchedFrom } : {}),
       ...(stalled ? { stalled } : {}),
     };
@@ -11412,8 +11449,8 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /**
-   * Moves a paused or stopped Work to another agent on the same computer, and
-   * starts it. The next agent call gets the background of the earlier ones as
+   * Moves a Work to another agent on the same computer, and starts it. A run
+   * that is still going is stopped first. The next agent call gets the background of the earlier ones as
    * usual. This gives no access: the new run and its calls are checked like any other.
    */
   async switchWorkAgent(
@@ -11431,7 +11468,7 @@ export class BotDO extends DurableObject<Env> {
       // Read after the wait: the owner may have resumed it meanwhile.
       const row = this.#workRow(workId);
       if (!row) return null;
-      if (!isSwitchableWork(row.state)) return refuse("Pause or stop this Work first.");
+      if (!isSwitchableWork(row.state)) return refuse("This Work can't change its agent now.");
       if (options.problem) return refuse(options.problem);
       const target = options.agents.find((item) => item.agent === agent);
       if (!target || target.blocked) {
@@ -11544,6 +11581,7 @@ export class BotDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM bot_work_watch WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE work_id = ?", workId);
       this.ctx.storage.sql.exec("DELETE FROM bot_work WHERE id = ?", workId);
+      this.#deleteKv(`work_rounds:${workId}`);
       this.ctx.storage.sql.exec(
         "DELETE FROM bot_events WHERE event_type = 'work.changed' AND call_id = ?",
         workId,

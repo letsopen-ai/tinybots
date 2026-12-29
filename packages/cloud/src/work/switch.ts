@@ -2,8 +2,9 @@ import type { ApiWorkSwitchOptions, WorkExecutor, WorkLocalAgent } from "@tinybo
 import type { WorkRow } from "./store";
 import { localAgentStates, type RoutingMachineCapabilities } from "./executor";
 
+/** A running Work is stopped first, and starts again with the new agent. */
 export const isSwitchableWork = (state: string): boolean =>
-  state === "paused" || state === "stopped";
+  state === "queued" || state === "running" || state === "paused" || state === "stopped";
 
 /** The computer that has this Work's files: where its last agent ran, or was going to. */
 export function workComputerId(

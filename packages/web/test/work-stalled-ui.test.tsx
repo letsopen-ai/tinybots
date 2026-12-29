@@ -126,6 +126,29 @@ describe("stalled Work", () => {
     ).toEqual(["Update guide", "Plan launch", "Other"]);
   });
 
+  it("U1b shows a Work that waits long for an approval or a secret, without Resume", async () => {
+    const since = Date.now() - 2 * 60 * MIN;
+    await open(
+      [
+        makeWork("Send mail", { state: "needs_you", needs: "approval", stalled: { reason: "approval", since } }),
+        makeWork("Sign in", { state: "needs_you", needs: "secret", stalled: { reason: "secret", since } }),
+      ],
+      "deck",
+    );
+    const approval = await screen.findByRole("article", { name: "Needs approval: Send mail" });
+    expect(within(approval).getByText("Waiting for your approval · 2h ago")).toBeTruthy();
+    expect(names(approval)).toEqual(["Open", "Dismiss"]);
+    const secret = screen.getByRole("article", { name: "Needs secret: Sign in" });
+    expect(within(secret).getByText("Waiting for a secret · 2h ago")).toBeTruthy();
+    expect(names(secret)).toEqual(["Open", "Dismiss"]);
+  });
+
+  it("U1c shows how long a Work has gone on without the owner", async () => {
+    await open([makeWork("Long job", { toolRounds: 1234, roundsWithoutOwner: 1000 })], "deck");
+    expect(await screen.findByText("1000+ rounds since you last wrote")).toBeTruthy();
+    expect(screen.queryByText("1234 rounds")).toBeNull();
+  });
+
   it("U2 resumes from the Deck, and the card becomes a normal row", async () => {
     const { server, user } = await open([lost()], "deck");
     await user.click(await screen.findByRole("button", { name: "Resume Update guide" }));

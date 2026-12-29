@@ -14,7 +14,7 @@ interface BotRpc {
   setWorkLimitsForTests(input: {
     maxConcurrentRuns?: number | null;
     maxActiveWorks?: number | null;
-    maxToolRounds?: number | null;
+    roundsNoteEvery?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -285,6 +285,12 @@ describe("Work wake delivery", () => {
     expect(pending[0]!.needs_wake).toBe(1);
     expect(pending[0]!.delivered_at).toBeNull();
     expect((await assistantTexts(s.botId, s.sessionId)).some((text) => text.includes("Origin wake"))).toBe(false);
+    // The owner sees the result once meanwhile.
+    const late = (await assistantTexts(s.botId, s.sessionId)).filter((text) =>
+      text.includes("Faulty wake result."),
+    );
+    expect(late).toHaveLength(1);
+    expect(late[0]).toContain("I could not follow up on this yet.");
 
     await withBot(s.botId, (bot) => {
       bot.failWorkWakeLookupForTests(0);
@@ -571,8 +577,15 @@ describe("Work wake delivery", () => {
     await sleep(200);
     expect((await assistantTexts(s.botId, s.sessionId)).filter((text) => text.includes("Owner reply"))).toHaveLength(0);
     const pending = await workNotes(s.botId);
-    expect(pending[0]!.needs_wake).toBe(1);
+    expect(pending[0]!.needs_wake).toBe(0);
     expect(pending[0]!.delivered_at).toBeNull();
+    // The chat shows the result instead of dropping it silently, and only once.
+    const shown = (await assistantTexts(s.botId, s.sessionId)).filter((text) =>
+      text.startsWith("Background Work finished: Stale task"),
+    );
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toContain("Ancient work result detail.");
+    expect(shown[0]).toContain("I could not follow up on this by myself in time.");
 
     const owner = await sendChat(s, "Owner follow up");
     expect(owner.accepted).toBe(true);
