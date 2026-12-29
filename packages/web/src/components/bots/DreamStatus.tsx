@@ -23,6 +23,7 @@ const REFUSED: Record<ApiDreamRefusal, string> = {
   secret: "that looked like a secret",
   too_long: "too long",
   protected: "to a memory only you can change",
+  policy: "to your bot's soul about approvals or access",
   forgotten: "you had forgotten",
   duplicate: "already saved",
   full: "because memory is full",

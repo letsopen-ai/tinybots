@@ -123,6 +123,7 @@ export const API_DREAM_REFUSALS = [
   "secret",
   "too_long",
   "protected",
+  "policy",
   "forgotten",
   "duplicate",
   "full",

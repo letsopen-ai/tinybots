@@ -1149,7 +1149,8 @@ async function main() {
     });
     await page.fillByAria("Bot personality", PERSONALITY_TEXT);
     await page.fillByAria("Purpose text", SOUL_TEXT);
-    await page.waitFor("document.body.innerText.includes('/ 4000')", {
+    await page.clickByAria("Lock Purpose");
+    await page.waitFor("document.body.innerText.includes('/ 12000')", {
       label: "soul character limit",
     });
     await page.clickByText("Save changes", { exact: true });
@@ -1245,8 +1246,8 @@ async function main() {
     );
     await shot("03-memory-new-session");
 
-    // A bot changes its own soul without approval, but not the text the owner
-    // wrote: that part is locked. The Deck lists the change, and undo puts back
+    // A bot changes its own soul without approval, but not a part that the owner
+    // locked. The Deck lists the change, and undo puts back
     // the exact earlier text.
     const ownSoul = (await api("/api/bots")).data.bots[0]?.soul;
     assert(ownSoul?.includes(SOUL_TEXT), "the bot should have the soul text that the owner saved");
@@ -1264,7 +1265,7 @@ async function main() {
     await waitReply("That part of my soul is locked.");
     assert(
       (await api("/api/bots")).data.bots[0]?.soul === ownSoul,
-      "a bot must not replace soul text that the owner wrote",
+      "a bot must not replace soul text that the owner locked",
     );
     const PROPOSED_SOUL_TEXT = `${ownSoul}\n\n## Bookings\nConfirm the dates before you book.`;
     modelServer.reset();

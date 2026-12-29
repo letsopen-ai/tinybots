@@ -78,11 +78,12 @@ import {
 } from "../memory/selection";
 import {
   DEFAULT_BOT_PERSONALITY,
+  MAX_BOT_NAME_CHARS,
   MAX_BOT_PERSONALITY_CHARS,
   MAX_BOT_SOUL_CHARS,
   DEFAULT_BOT_SOUL,
 } from "../bot/soul";
-import { keptLocks, locksAfterOwnerEdit } from "../deck/soul";
+import { keptLocks, locksAfterRestore } from "../deck/soul";
 import { connectorHostOnly } from "../connectors/address";
 import {
   describeNextRun,
@@ -1916,8 +1917,8 @@ export class HubStore {
     createdAt?: number;
   }): BotRecord {
     const name = input.name.trim();
-    if (name.length === 0 || name.length > 80) {
-      throw new HubError("invalid_bot_name", "bot name must be 1–80 characters");
+    if (name.length === 0 || name.length > MAX_BOT_NAME_CHARS) {
+      throw new HubError("invalid_bot_name", `bot name must be 1–${MAX_BOT_NAME_CHARS} characters`);
     }
     const themeColor = this.validateThemeColor(input.themeColor ?? "mint-deep");
     const avatar = this.validateAvatar(input.avatar ?? "auto");
@@ -1965,7 +1966,7 @@ export class HubStore {
       timestamp,
       timestamp,
     );
-    this.#saveSoul(id, soul, locksAfterOwnerEdit(DEFAULT_BOT_SOUL, soul, []), {
+    this.#saveSoul(id, soul, [], {
       author: input.soul?.trim() ? "owner" : "app",
     });
     return this.getBot(id)!;
@@ -2040,7 +2041,7 @@ export class HubStore {
 
   /**
    * Puts an older soul back as a new version, over the version the owner saw.
-   * It never unlocks anything: sections locked then or now stay locked.
+   * Locks stay as they are now. A section that comes back has the lock it had then.
    */
   restoreSoul(botId: string, version: number, baseVersion: number): BotRecord | null {
     return this.tx(() => {
@@ -2056,7 +2057,8 @@ export class HubStore {
         .toArray()[0];
       if (!row) return null;
       const old = toSoulVersion(row);
-      this.#saveSoul(botId, old.soul, [...old.locks, ...bot.soulLocks], {
+      const locks = locksAfterRestore({ soul: bot.soul, locks: bot.soulLocks }, old);
+      this.#saveSoul(botId, old.soul, locks, {
         author: "owner",
         restoredFrom: version,
       });
@@ -2086,7 +2088,7 @@ export class HubStore {
       soul?: string;
       /** The version the new soul was written from; refused when it is not current. */
       baseSoulVersion?: number;
-      /** Exactly these sections are locked from now on. Absent: what the owner changed is locked too. */
+      /** Exactly these sections are locked from now on. Absent: the locks stay as they are. */
       soulLocks?: readonly string[];
       modelConnectionId?: string | null;
       modelId?: string | null;
@@ -2105,8 +2107,8 @@ export class HubStore {
       throw new HubError("bot_not_found", `bot ${botId} does not exist`);
     }
     const name = patch.name === undefined ? current.name : patch.name.trim();
-    if (name.length === 0 || name.length > 80) {
-      throw new HubError("invalid_bot_name", "bot name must be 1–80 characters");
+    if (name.length === 0 || name.length > MAX_BOT_NAME_CHARS) {
+      throw new HubError("invalid_bot_name", `bot name must be 1–${MAX_BOT_NAME_CHARS} characters`);
     }
     const themeColor =
       patch.themeColor === undefined
@@ -2204,9 +2206,7 @@ export class HubStore {
       botId,
     );
     if (soul !== current.soul || patch.soulLocks !== undefined) {
-      const locks =
-        patch.soulLocks ?? locksAfterOwnerEdit(current.soul, soul, current.soulLocks);
-      this.#saveSoul(botId, soul, locks, { author: "owner" });
+      this.#saveSoul(botId, soul, patch.soulLocks ?? current.soulLocks, { author: "owner" });
     }
     return this.getBot(botId)!;
   }
@@ -5733,12 +5733,14 @@ export class HubStore {
     const bot = this.getBot(botId);
     if (!bot?.autoMemory) return null;
     const memories = this.listMemories({ scope: "bot", botId });
-    const settledAt = this.sql
-      .exec<{ at: number | null }>(
-        "SELECT MAX(created_at) AS at FROM soul_versions WHERE bot_id = ? AND author = 'owner'",
+    const settled = this.sql
+      .exec<{ at: number | null; undone: number | null }>(
+        `SELECT MAX(created_at) AS at,
+                MAX(CASE WHEN restored_from IS NOT NULL THEN created_at END) AS undone
+           FROM soul_versions WHERE bot_id = ? AND author = 'owner'`,
         botId,
       )
-      .one().at;
+      .one();
     const forgottenAt = this.sql
       .exec<{ at: number | null }>(
         "SELECT MAX(created_at) AS at FROM memory_suppressions WHERE scope_key IN ('global', ?)",
@@ -5750,7 +5752,8 @@ export class HubStore {
         text: bot.soul,
         version: bot.soulVersion,
         locks: bot.soulLocks,
-        settledAt: settledAt ?? 0,
+        settledAt: settled.at ?? 0,
+        undoneAt: settled.undone ?? 0,
       },
       memories,
       forgotten: this.forgottenSources(botId),

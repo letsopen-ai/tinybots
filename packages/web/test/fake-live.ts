@@ -818,6 +818,7 @@ export class FakeLiveServer implements LiveTransport {
                 ...(event.messageId ? { messageId: event.messageId } : {}),
                 text: event.change.text,
                 soulVersion: event.soulVersion,
+                ...(event.change.policy ? { policy: true as const } : {}),
                 undone: all.some(
                   (other) =>
                     other.type === "soul.changed" &&

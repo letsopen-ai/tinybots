@@ -87,8 +87,10 @@ export interface DreamSoul {
   text: string;
   version: number;
   locks: string[];
-  /** When the owner last wrote, undid or restored the soul. Older words are settled. */
+  /** When the owner last wrote, undid or restored the soul. Older words may not replace a line. */
   settledAt: number;
+  /** When they last undid a change or restored a version. Older words may not add a line either. */
+  undoneAt: number;
 }
 
 /** What supports a soul change: the owner's words, or a memory that already said it. */
@@ -475,8 +477,9 @@ const sameWords = (a: string, b: string): boolean => {
 /**
  * The one soul change in the model's answer, or null. The bar is higher than for
  * memory: the owner must have said it on two occasions, in different chats or on
- * different days, since they last touched the soul. A preference or convention
- * the bot already remembered counts as an earlier occasion.
+ * different days. A preference or convention the bot already remembered counts as
+ * an earlier occasion. To replace a line, both must be newer than the owner's last
+ * change of the soul. To add one, newer than their last undo or restore.
  */
 export function readDreamSoul(
   answer: string,
@@ -490,7 +493,8 @@ export function readDreamSoul(
   if (!Array.isArray(change.evidence) || change.evidence.length > 3) return null;
   const isMemory = (item: unknown) => typeof item === "object" && item !== null && "memory" in item;
   const cited = readEvidence(change.evidence.filter((item) => !isMemory(item)), messages);
-  if (!cited || cited.some(({ ref }) => ref.at <= soul.settledAt)) return null;
+  const settledAt = change.line === undefined ? soul.undoneAt : soul.settledAt;
+  if (!cited || cited.some(({ ref }) => ref.at <= settledAt)) return null;
   const last = cited.reduce((a, b) => (b.ref.at > a.ref.at ? b : a));
   const { timeZone } = messages.find((message) => message.id === last.ref.messageId)!;
   const occasions = new Set(cited.map(({ ref, day }) => `${ref.sessionId}|${day}`));
@@ -500,7 +504,7 @@ export function readDreamSoul(
     const memory = memories[refIndex(item.memory, "k")];
     if (!memory || memory.kind === "fact") return null;
     // Saved from the quoted message itself, it would count the same words twice.
-    if (memory.createdAt <= soul.settledAt || memory.createdAt >= last.ref.at) return null;
+    if (memory.createdAt <= settledAt || memory.createdAt >= last.ref.at) return null;
     const day = localDay(memory.createdAt, timeZone);
     occasions.add(`${memory.sourceSessionId}|${day}`);
     evidence.push({ memoryId: memory.id });

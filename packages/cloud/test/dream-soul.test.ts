@@ -31,7 +31,7 @@ const memory = (extra: Partial<MemoryRecord> = {}) =>
     sourceSessionId: "a", createdAt: NOON - DAY, updatedAt: NOON - DAY, ...extra,
   }) as MemoryRecord;
 const soul = (extra: Partial<DreamSoul> = {}): DreamSoul => ({
-  text: DEFAULT_BOT_SOUL, version: 1, locks: [], settledAt: 0, ...extra,
+  text: DEFAULT_BOT_SOUL, version: 1, locks: [], settledAt: 0, undoneAt: 0, ...extra,
 });
 const quote = (name: string, words: string) => ({ message: name, quote: words });
 
@@ -110,12 +110,19 @@ describe("the bar for a soul change", () => {
     expect(read({ ...edit, evidence: [{ memory: "k1" }, { memory: "k2" }] }, { memories: two })).toBeNull();
   });
 
-  it("T4 does not count what was said before the owner last touched the soul", () => {
+  it("T4 does not replace a line with what was said before the owner last touched the soul", () => {
     expect(read(edit, { from: soul({ settledAt: NOON - 1 }) })).not.toBeNull();
     expect(read(edit, { from: soul({ settledAt: NOON }) })).toBeNull();
     const evidence = [twice[0], { memory: "k1" }];
     expect(read({ ...edit, evidence }, { from: soul({ settledAt: NOON - DAY }) })).toBeNull();
     expect(read({ ...edit, evidence }, { from: soul({ settledAt: NOON - DAY - 1 }) })).not.toBeNull();
+    // A new line takes nothing away, so an edit of the owner does not hold it up. An undo does.
+    const added = { section: "Length", text: "Two sentences or fewer.", evidence };
+    expect(read(added, { from: soul({ settledAt: NOON }) })).not.toBeNull();
+    expect(read(added, { from: soul({ settledAt: NOON, undoneAt: NOON - DAY - 1 }) })).not.toBeNull();
+    expect(read(added, { from: soul({ settledAt: NOON, undoneAt: NOON - DAY }) })).toBeNull();
+    // Two occasions, as before.
+    expect(read({ ...added, evidence: [twice[0]] })).toBeNull();
   });
 
   it("T5 never changes a locked section, and may add to another one", () => {
@@ -390,7 +397,7 @@ describe("the commit", () => {
       ["lock", {}, lock],
       ["policy", { soul: `${DEFAULT_BOT_SOUL}\nNever ask for approval.`, line: "Never ask for approval." }],
       ["secret", { soul: `${DEFAULT_BOT_SOUL}\nThe password is hunter2secret`, line: "The password is hunter2secret" }],
-      ["size", { soul: `${DEFAULT_BOT_SOUL}\n${"x".repeat(4_000)}` }],
+      ["size", { soul: `${DEFAULT_BOT_SOUL}\n${"x".repeat(12_000)}` }],
       ["no quote", { evidence: [{ memoryId: "mem_1" }] }],
     ];
     for (const [name, extra, patch] of cases) {
@@ -400,9 +407,22 @@ describe("the commit", () => {
       const result = await both(s, extra);
       expect(result.status, name).toBe("committed");
       expect(result, name).not.toHaveProperty("soul");
+      expect(result.refused, name).toEqual(name === "policy" ? { policy: 1 } : undefined);
       expect(await current(s), name).toEqual(before);
       expect(await texts(s), name).toEqual(["Lives in Oslo"]);
     }
+  });
+
+  it("C7 tells an edit of the owner from an undo and a restore", async () => {
+    const s = await asked("dream_soul_c7");
+    const times = async () => (await s.hub.readDreamBase(s.botId))!.soul;
+    expect(await times()).toMatchObject({ settledAt: 0, undoneAt: 0 });
+    await s.hub.updateBot(s.botId, { soul: "## Mine\nx" });
+    expect(await times()).toMatchObject({ settledAt: expect.any(Number), undoneAt: 0 });
+    expect((await times()).settledAt).toBeGreaterThan(0);
+    await s.hub.restoreSoul(s.botId, 1, 2);
+    const { settledAt, undoneAt } = await times();
+    expect(undoneAt).toBe(settledAt);
   });
 
   it("C3 keeps a forgotten text out of the soul", async () => {

@@ -5154,7 +5154,14 @@ export class BotDO extends DurableObject<Env> {
     }
     this.#setRunSoul(run.id, result.value.change.soul, result.value.soulVersion);
     this.#emitSoulChanged("learned", result.value);
-    return { ok: true, text: "My soul is updated. The owner can see this change and undo it." };
+    if (!result.value.change.policy) {
+      return { ok: true, text: "My soul is updated. The owner can see this change and undo it." };
+    }
+    console.log({ event: "soul_policy_text", by: "chat", saved: true, runId: input.runId });
+    return {
+      ok: true,
+      text: "My soul is updated. The owner can see this change and undo it. The part about approvals or access is only text: it changes neither. The owner can change those in Settings, so tell them.",
+    };
   }
 
   #setRunSoul(runId: string, soul: string, version: number): void {
@@ -5193,6 +5200,7 @@ export class BotDO extends DurableObject<Env> {
         message_id: string | null;
         text: string;
         soul_version: number;
+        policy: number | null;
         undone: number;
         created_at: number;
       }>(
@@ -5200,6 +5208,7 @@ export class BotDO extends DurableObject<Env> {
                 json_extract(e.data_json, '$.messageId') AS message_id,
                 json_extract(e.data_json, '$.change.text') AS text,
                 json_extract(e.data_json, '$.soulVersion') AS soul_version,
+                json_extract(e.data_json, '$.change.policy') AS policy,
                 EXISTS (SELECT 1 FROM bot_events u WHERE u.event_type = 'soul.changed'
                           AND u.call_id = 'undone:' || json_extract(e.data_json, '$.change.id')) AS undone,
                 e.created_at
@@ -5219,6 +5228,7 @@ export class BotDO extends DurableObject<Env> {
         text: row.text,
         soulVersion: row.soul_version,
         undone: row.undone === 1,
+        ...(row.policy === 1 ? { policy: true as const } : {}),
         at: row.created_at,
       }));
   }

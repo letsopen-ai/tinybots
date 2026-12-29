@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MAX_BOT_PERSONALITY_CHARS, MAX_BOT_SOUL_CHARS } from "@tinybots/protocol";
 import App from "../src/App";
 import { REPLY_ACTION } from "../src/lib/json-render";
 import type { BotSettingsPage } from "../src/lib/api";
@@ -432,13 +433,13 @@ describe("live app: memory, model, devices and computers", () => {
     await waitReady();
     const sheet = openBotPage(store, "bot_1", "Sunny", "identity");
     const soulEditor = within(sheet).getByLabelText("Soul instructions") as HTMLTextAreaElement;
-    fireEvent.change(soulEditor, { target: { value: "😀".repeat(4001) } });
-    expect([...soulEditor.value].length).toBe(4000);
-    expect(soulEditor.value.length).toBe(8000);
+    fireEvent.change(soulEditor, { target: { value: "😀".repeat(MAX_BOT_SOUL_CHARS + 1) } });
+    expect([...soulEditor.value].length).toBe(MAX_BOT_SOUL_CHARS);
+    expect(soulEditor.value.length).toBe(MAX_BOT_SOUL_CHARS * 2);
     const personality = within(sheet).getByLabelText("Bot personality") as HTMLInputElement;
-    fireEvent.change(personality, { target: { value: "😀".repeat(201) } });
-    expect([...personality.value].length).toBe(200);
-    expect(personality.value.length).toBe(400);
+    fireEvent.change(personality, { target: { value: "😀".repeat(MAX_BOT_PERSONALITY_CHARS + 1) } });
+    expect([...personality.value].length).toBe(MAX_BOT_PERSONALITY_CHARS);
+    expect(personality.value.length).toBe(MAX_BOT_PERSONALITY_CHARS * 2);
   });
 
   it("saves real model settings with readable results and never shows saved tokens or asks for CUSTOM_API_KEY", async () => {

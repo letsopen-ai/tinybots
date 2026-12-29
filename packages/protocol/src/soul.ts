@@ -1,8 +1,9 @@
 /**
  * Per-bot identity limits and defaults, shared by the cloud Worker and web app.
  */
-export const MAX_BOT_PERSONALITY_CHARS = 200;
-export const MAX_BOT_SOUL_CHARS = 4000;
+export const MAX_BOT_NAME_CHARS = 80;
+export const MAX_BOT_PERSONALITY_CHARS = 500;
+export const MAX_BOT_SOUL_CHARS = 12_000;
 export const DEFAULT_BOT_PERSONALITY = "Warm, curious and concise.";
 
 

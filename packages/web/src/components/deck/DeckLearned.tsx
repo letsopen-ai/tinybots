@@ -5,6 +5,7 @@ import type { Bot } from "@/lib/api";
 import { selectDeckRead, selectLearned, serverNow } from "@/lib/deck";
 import { agoLabel } from "@/lib/when";
 import { Icon } from "../Icon";
+import { POLICY_NOTE } from "../SoulNotice";
 import { keptText, MemoryChanges, undoNote } from "../MemoryBatch";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
 
@@ -122,6 +123,7 @@ export function DeckLearned({ bot, announce }: { bot: Bot; announce: (text: stri
                   ) : (
                     <>
                       {item.type === "soul" ? <span className="dkTag">Soul</span> : null}
+                      {item.type === "soul" && item.policy ? `${POLICY_NOTE} ` : null}
                       {[
                         item.type === "batch" ? item.text : null,
                         agoLabel(item.at, serverNow(state, now)),

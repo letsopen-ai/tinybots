@@ -1042,12 +1042,12 @@ describe("per-bot soul and memory isolation", () => {
     expect(created.soul).toBe(DEFAULT_BOT_SOUL);
     await expectHubError(
       stub,
-      (hub) => hub.updateBot("bot_soul_default", { soul: "x".repeat(4001) }),
+      (hub) => hub.updateBot("bot_soul_default", { soul: "x".repeat(12_001) }),
       /bot soul must/,
     );
     await expectHubError(
       stub,
-      (hub) => hub.updateBot("bot_soul_default", { personality: "x".repeat(201) }),
+      (hub) => hub.updateBot("bot_soul_default", { personality: "x".repeat(501) }),
       /bot personality must/,
     );
     const renamed = await stub.updateBot("bot_soul_default", { name: "Nova Prime" });
