@@ -1,5 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write as _;
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: no pointers and no shared state; a failure means there is
+    // no parent console, which the caller handles.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // The installer and uninstaller use this to ask a running tinybots to quit
@@ -9,18 +24,16 @@ fn main() {
         let requested = tinybots_node::single_instance::request_quit(&path);
         std::process::exit(if requested { 0 } else { 2 });
     }
+    if tinybots_node::tauri_app::is_version_flag(&args) {
+        attach_parent_console();
+        println!("tinybots {}", tinybots_node::NODE_VERSION);
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
+    }
     if let Some(out) = tinybots_node::selfcheck::from_args(&args) {
         // A GUI-subsystem Windows build has no console of its own. Attaching to
         // the parent console is best effort; `--self-check-out` always works.
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-            // SAFETY: no pointers and no shared state; a failure means there is
-            // no parent console, which the report handles.
-            unsafe {
-                AttachConsole(ATTACH_PARENT_PROCESS);
-            }
-        }
+        attach_parent_console();
         std::process::exit(tinybots_node::selfcheck::run_and_write(out.as_deref()));
     }
     tinybots_node::run();
