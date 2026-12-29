@@ -109,6 +109,7 @@ export function createApp(options = {}) {
   let updateView = null;
   let updateSignature = "";
   let updateBusy = false;
+  let keydownBound = false;
 
   function runWindowAction(command) {
     try {
@@ -242,13 +243,18 @@ export function createApp(options = {}) {
   function updateActionButtons() {
     const paired = Boolean(state && state.paired);
     const paused = Boolean(state && state.paused);
+    const stopDisabled = !state || paused || stopping || (!paired && !busy);
     for (const button of $("panelActions").querySelectorAll("button[data-action]")) {
       const action = button.dataset.action;
       if (action === "stop") {
-        button.disabled = !state || paused || stopping || (!paired && !busy);
+        button.disabled = stopDisabled;
       } else {
         button.disabled = busy;
       }
+    }
+    const updateStop = $("updateStopBtn");
+    if (updateStop && !updateStop.hidden) {
+      updateStop.disabled = stopDisabled;
     }
   }
 
@@ -260,6 +266,7 @@ export function createApp(options = {}) {
       "showNoticesBtn",
       "notNowFdaBtn",
       "reopenFdaStepBtn",
+      "reloadSettingsBtn",
     ];
     for (const id of ids) {
       const el = $(id);
@@ -376,6 +383,9 @@ export function createApp(options = {}) {
       renderFda();
       renderPair();
       updateControls();
+      if (updateView && updateView.status === "waiting") {
+        renderUpdateDialog(updateView);
+      }
     });
   }
 
@@ -553,6 +563,7 @@ export function createApp(options = {}) {
     const damaged = Boolean(state && state.settings_damaged);
     const problem = broken || Boolean(state && state.settings_error);
     $("brokenBanner").hidden = !problem;
+    const reloadBtn = $("reloadSettingsBtn");
     if (problem) {
       setText(
         $("brokenTitle"),
@@ -564,8 +575,15 @@ export function createApp(options = {}) {
       );
       const reason = (state && state.settings_error) || "The file is invalid.";
       $("brokenReason").textContent = hasPeriod(reason) ? reason : `${reason}.`;
+      if (reloadBtn) {
+        const panelHasReload = panelState(state, { busy, stopping }).actions.some(
+          (action) => action.id === "reload_settings"
+        );
+        reloadBtn.hidden = panelHasReload;
+      }
     } else {
       $("brokenReason").textContent = "";
+      if (reloadBtn) reloadBtn.hidden = true;
     }
     setText($("activityNote"), `Kept on ${computerNoun(state)} and never uploaded.`);
   }
@@ -595,6 +613,21 @@ export function createApp(options = {}) {
         return row;
       })
     );
+  }
+
+  function appendBreakableText(el, text) {
+    const raw = String(text);
+    const parts = raw.split(/([/\\])/);
+    let offset = 0;
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) continue;
+      el.appendChild(doc.createTextNode(part));
+      offset += part.length;
+      if ((part === "/" || part === "\\") && offset > 1 && offset < raw.length) {
+        el.appendChild(doc.createElement("wbr"));
+      }
+    }
   }
 
   function renderActivity(items) {
@@ -647,7 +680,10 @@ export function createApp(options = {}) {
               for (const entry of detailEntries) {
                 const pair = doc.createElement("div");
                 pair.appendChild(make("dt", "", entry.label));
-                pair.appendChild(make("dd", entry.mono ? "actMono" : "", entry.value));
+                const dd = make("dd", entry.mono ? "actMono" : "");
+                if (entry.mono) appendBreakableText(dd, entry.value);
+                else dd.textContent = entry.value;
+                pair.appendChild(dd);
                 dl.appendChild(pair);
               }
               details.appendChild(dl);
@@ -1092,15 +1128,13 @@ export function createApp(options = {}) {
 
   function agentRow(name, key, found) {
     const noun = computerNoun(state);
-    const dl = make("dl", "rows agentRows");
     const row = doc.createElement("div");
     row.appendChild(make("dt", "", name));
     const dd = make("dd");
     dd.appendChild(make("span", "", found ? `Found on ${noun}` : `Not found on ${noun}`));
     dd.appendChild(createSwitch(key, name));
     row.appendChild(dd);
-    dl.appendChild(row);
-    return dl;
+    return row;
   }
 
   function renderAgentsDetail(body) {
@@ -1111,9 +1145,11 @@ export function createApp(options = {}) {
         `Bots can hand work to local coding CLIs on ${computerNoun(state)}. Each agent uses your own subscription and quota; tinybots never reads or stores your login. Agents run in any folder that isn’t denied and can still read files you can read.`
       )
     );
+    const list = make("dl", "rows agentRows");
     for (const agent of LOCAL_AGENTS) {
-      body.appendChild(agentRow(agent.label, agent.key, state && state[agent.foundKey]));
+      list.appendChild(agentRow(agent.label, agent.key, state && state[agent.foundKey]));
     }
+    body.appendChild(list);
     const waiting = LOCAL_AGENTS.filter(
       (agent) => state[agent.foundKey] && !settingValue(state, agent.key)
     );
@@ -1233,11 +1269,17 @@ export function createApp(options = {}) {
     const error = $("updateError");
     const progressWrap = $("updateProgressWrap");
     const progressBar = $("updateProgressBar");
+    const actions = $("updateActions");
+    const stopBtn = $("updateStopBtn");
     const later = $("updateLaterBtn");
     const install = $("updateInstallBtn");
     const ok = $("updateOkBtn");
 
     const showProgress = mode === "progress";
+    const showStop =
+      mode === "progress" &&
+      status === "waiting" &&
+      Boolean(state && !state.paused && (state.paired || busy));
     const showButtons = ["available", "error", "info", "current"].includes(mode);
     const showLater = mode === "available";
     const showInstall = mode === "available";
@@ -1296,9 +1338,14 @@ export function createApp(options = {}) {
     progressWrap.hidden = !showProgress;
     progressWrap.setAttribute("aria-valuenow", String(view.progress ?? 0));
     progressBar.style.width = `${Math.max(0, Math.min(100, Number(view.progress) || 0))}%`;
+    if (stopBtn) {
+      stopBtn.hidden = !showStop;
+      stopBtn.disabled = !state || Boolean(state.paused) || stopping || (!state.paired && !busy);
+    }
     later.hidden = !showLater;
     install.hidden = !showInstall;
     ok.hidden = !showOk;
+    if (actions) actions.hidden = !(showButtons || showStop);
     if (showButtons) {
       later.disabled = updateBusy;
       install.disabled = updateBusy || !view.supported;
@@ -1699,7 +1746,34 @@ export function createApp(options = {}) {
     }, POLL_MS);
   }
 
+  function hasOpenDialog() {
+    return [...doc.querySelectorAll("dialog")].some((dialog) => Boolean(dialog.open));
+  }
+
+  function onKeyDown(event) {
+    if (event.defaultPrevented || hasOpenDialog()) return;
+    if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (TILE_KEYS.includes(currentView) || currentView === "settings") {
+        event.preventDefault();
+        backFromDetail();
+      }
+      return;
+    }
+    if (event.key === "," && !event.altKey && !event.shiftKey) {
+      const macos = state ? isMacos(state) : doc.documentElement.classList.contains("mac");
+      const matchesPlatform = macos ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!matchesPlatform) return;
+      if (!state || !state.paired || state.show_full_disk_access_step) return;
+      event.preventDefault();
+      if (currentView !== "settings") openSettings(true);
+    }
+  }
+
   function bindEvents() {
+    if (!keydownBound) {
+      doc.addEventListener("keydown", onKeyDown);
+      keydownBound = true;
+    }
     doc.addEventListener("mousedown", (event) => {
       if (event.button !== 0) return;
       if (!canStartWindowDrag(event.target, { clientX: event.clientX, clientY: event.clientY })) {
@@ -1787,7 +1861,8 @@ export function createApp(options = {}) {
       void withBusy(async () => {
         const updated = await call("dismiss_full_disk_access_step");
         applyState(updated);
-        $("hubAddress").focus();
+        const link = $("pairingLink");
+        if (link) link.focus();
       });
     });
 
@@ -1795,6 +1870,14 @@ export function createApp(options = {}) {
       void withBusy(async () => {
         await call("reopen_app");
       }, $("fdaStepMessage"));
+    });
+
+    $("dismissGlobalErrorBtn").addEventListener("click", () => {
+      clearGlobalError();
+    });
+
+    $("reloadSettingsBtn").addEventListener("click", () => {
+      runAction("reload_settings");
     });
 
     $("dismissConversionBtn").addEventListener("click", () => {
@@ -1816,6 +1899,9 @@ export function createApp(options = {}) {
 
     $("checkUpdatesBtn").addEventListener("click", () => {
       void checkForUpdates();
+    });
+    $("updateStopBtn").addEventListener("click", () => {
+      stopAll();
     });
     $("updateLaterBtn").addEventListener("click", () => {
       void dismissUpdate();
@@ -1861,6 +1947,7 @@ export function createApp(options = {}) {
     }
     putIcon($("backBtn"), "back", 20);
     putIcon($("settingsBackBtn"), "back", 20);
+    putIcon($("updateStopIcon"), "stop", 14);
     bindEvents();
     showViews();
     renderPanel();
@@ -1877,6 +1964,10 @@ export function createApp(options = {}) {
     if (pollTimer) clearInterval(pollTimer);
     if (presenceTimer) clearInterval(presenceTimer);
     if (statusTimer) clearTimeout(statusTimer);
+    if (keydownBound) {
+      doc.removeEventListener("keydown", onKeyDown);
+      keydownBound = false;
+    }
     presenceTimer = null;
     pollTimer = null;
     statusTimer = null;

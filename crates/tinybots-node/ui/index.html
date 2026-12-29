@@ -98,6 +98,7 @@
 
             <div id="brokenBanner" class="brokenBanner" role="alert" data-window-drag="false" hidden>
               <p><strong id="brokenTitle">settings.toml could not be read.</strong> <span id="brokenReason"></span></p>
+              <button id="reloadSettingsBtn" class="btn sm" type="button" hidden>Reload</button>
             </div>
 
             <div id="backgroundBox" class="backgroundBox" data-window-drag="false" hidden>
@@ -291,6 +292,14 @@
         <div id="messages" class="messages">
           <div id="globalMessage" class="toast error" role="alert" hidden>
             <span id="globalMessageText"></span>
+            <button
+              id="dismissGlobalErrorBtn"
+              class="toastClose toastCloseIcon"
+              type="button"
+              aria-label="Dismiss message"
+            >
+              ×
+            </button>
           </div>
           <div id="statusMessage" class="toast info" role="status" hidden>
             <span id="statusMessageText"></span>
@@ -346,7 +355,11 @@
         >
           <i id="updateProgressBar"></i>
         </div>
-        <div class="confirmActions">
+        <div id="updateActions" class="confirmActions">
+          <button id="updateStopBtn" class="btn danger" type="button" hidden>
+            <span id="updateStopIcon" class="btnIcon" aria-hidden="true"></span>
+            <span>Stop all bots</span>
+          </button>
           <button id="updateLaterBtn" class="btn" type="button">Later</button>
           <button id="updateInstallBtn" class="btn primary" type="button">Install and restart</button>
           <button id="updateOkBtn" class="btn primary" type="button" hidden>OK</button>

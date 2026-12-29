@@ -78,7 +78,7 @@ function setup(initialState, initialActivity = [], options = {}) {
       case "reopen_app":
         return undefined;
       case "reload_settings":
-        state = { ...state, settings_broken: false, settings_error: null };
+        state = { ...state, settings_broken: false, settings_damaged: false, settings_error: null };
         return state;
       case "dismiss_full_disk_access_step":
         state = { ...state, show_full_disk_access_step: false };
@@ -923,14 +923,35 @@ describe("desktop window", () => {
     app.stop();
     const broken = setup(snapshot({ settings_broken: true }));
     await tick();
-    expect(document.getElementById("brokenBanner").querySelector("button")).toBeNull();
+    expect(document.getElementById("reloadSettingsBtn").hidden).toBe(true);
     expect(
       document.querySelector('#panelActions [data-action="reload_settings"]')
     ).toBeTruthy();
     broken.app.stop();
   });
 
-  it("shows the pairing form after Not now", async () => {
+  it("shows a Reload button inside #brokenBanner when damaged settings lack a panel Reload", async () => {
+    const { calls } = setup(
+      snapshot({
+        settings_damaged: true,
+        settings_error: "Commands are off: the section is damaged",
+      })
+    );
+    await tick();
+    const banner = document.getElementById("brokenBanner");
+    const reloadBtn = document.getElementById("reloadSettingsBtn");
+    expect(banner.hidden).toBe(false);
+    expect(reloadBtn.hidden).toBe(false);
+    expect(reloadBtn.textContent).toBe("Reload");
+    reloadBtn.click();
+    await tick();
+    await tick();
+    expect(calls.some((call) => call.command === "reload_settings")).toBe(true);
+    expect(banner.hidden).toBe(true);
+    expect(document.getElementById("statusMessageText").textContent).toBe("Reloaded settings.toml.");
+  });
+
+  it("shows the pairing form after Not now and focuses #pairingLink", async () => {
     const { calls } = setup(
       snapshot({ paired: false, show_full_disk_access_step: true })
     );
@@ -942,6 +963,124 @@ describe("desktop window", () => {
     );
     expect(document.getElementById("pairView").hidden).toBe(false);
     expect(document.getElementById("fdaView").hidden).toBe(true);
+    expect(document.activeElement.id).toBe("pairingLink");
+  });
+
+  it("dismisses #globalMessage via its close button", async () => {
+    setup(snapshot({ notice: "Could not read folder." }));
+    await tick();
+    const toast = document.getElementById("globalMessage");
+    const dismiss = document.getElementById("dismissGlobalErrorBtn");
+    expect(toast.hidden).toBe(false);
+    expect(document.getElementById("globalMessageText").textContent).toBe("Could not read folder.");
+    expect(dismiss.getAttribute("aria-label")).toBe("Dismiss message");
+    dismiss.click();
+    expect(toast.hidden).toBe(true);
+    expect(document.getElementById("globalMessageText").textContent).toBe("");
+  });
+
+  it("groups all 5 agents inside one <dl class='rows agentRows'> with unified OpenCode casing", async () => {
+    const { app } = setup(snapshot());
+    await tick();
+    app.openDetail("agents");
+    const lists = [...document.querySelectorAll("#detailBody dl.rows.agentRows")];
+    // First <dl> holds all 5 local agents; second holds "Use my own setup".
+    expect(lists).toHaveLength(2);
+    const agentNames = [...lists[0].querySelectorAll("dt")].map((dt) => dt.textContent);
+    expect(agentNames).toEqual(["Codex", "Claude", "Antigravity", "OpenCode", "Pi"]);
+    expect(document.getElementById("detailBody").textContent).not.toContain("opencode");
+  });
+
+  it("exits detailView and settingsView on Escape unless a dialog is open", async () => {
+    const { app } = setup(snapshot());
+    await tick();
+    document.getElementById("tile-commands").click();
+    expect(document.getElementById("detailView").hidden).toBe(false);
+
+    // Escape does nothing when confirmDialog is open.
+    const confirmDialog = document.getElementById("confirmDialog");
+    confirmDialog.showModal();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(document.getElementById("detailView").hidden).toBe(false);
+    confirmDialog.close();
+
+    // Escape leaves detailView back to mainView and restores focus to its tile.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(document.getElementById("detailView").hidden).toBe(true);
+    expect(document.getElementById("mainView").hidden).toBe(false);
+    expect(document.activeElement.id).toBe("tile-commands");
+
+    // Escape leaves settingsView back to mainView and restores focus to settingsBtn.
+    app.openSettings();
+    expect(document.getElementById("settingsView").hidden).toBe(false);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(true);
+    expect(document.getElementById("mainView").hidden).toBe(false);
+    expect(document.activeElement.id).toBe("settingsBtn");
+  });
+
+  it("opens Settings with Cmd+, on macOS and Ctrl+, on Linux/Windows only when paired and no dialog is open", async () => {
+    // macOS paired: Cmd+, opens Settings; Ctrl+, does not.
+    const mac = setup(snapshot({ platform: "macos", is_macos: true, paired: true }));
+    await tick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(true);
+
+    // Blocked while a modal dialog is open.
+    const confirmDialog = document.getElementById("confirmDialog");
+    confirmDialog.showModal();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(true);
+    confirmDialog.close();
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(false);
+    mac.app.stop();
+
+    // Linux paired: Ctrl+, opens Settings; Cmd+, does not.
+    const linux = setup(snapshot({ platform: "linux", is_macos: false, paired: true }));
+    await tick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(true);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(false);
+    linux.app.stop();
+
+    // Unpaired: shortcut does not open Settings.
+    const unpaired = setup(snapshot({ platform: "macos", is_macos: true, paired: false }));
+    await tick();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: ",", metaKey: true, bubbles: true, cancelable: true }));
+    expect(document.getElementById("settingsView").hidden).toBe(true);
+    unpaired.app.stop();
+  });
+
+  it("inserts <wbr> break opportunities after internal slashes in expanded activity paths", async () => {
+    const now = Date.now();
+    const fullPath = "/Users/cnie/GitHub/tinybots/packages/cloud/src/index.ts";
+    const { app, setActivity } = setup(snapshot());
+    await tick();
+    setActivity([
+      {
+        call_id: "c_path",
+        timestamp_ms: now,
+        bot: "nauty",
+        origin: "chat",
+        tool: "fs_read",
+        result: "ok",
+        duration_ms: 8,
+        error: null,
+        count: 1,
+        detail: { path: fullPath },
+      },
+    ]);
+    await app.refresh();
+    await tick();
+    document.querySelector(".actMore").click();
+    const mono = document.querySelector(".actMeta dd.actMono");
+    expect(mono).toBeTruthy();
+    expect(mono.textContent).toBe(fullPath);
+    // 7 internal slashes after leading '/': Users/, cnie/, GitHub/, tinybots/, packages/, cloud/, src/
+    expect(mono.querySelectorAll("wbr")).toHaveLength(7);
   });
 });
 
@@ -1002,7 +1141,7 @@ describe("updates", () => {
     expect(dialog().open).toBeFalsy();
   });
 
-  it("says that an update was started from the web, without buttons", async () => {
+  it("says that an update was started from the web, without install buttons, and keeps Stop all bots reachable while waiting", async () => {
     const context = await startWith(
       view({ status: "waiting", available_version: "0.3.0", from_web: true }),
     );
@@ -1010,6 +1149,13 @@ describe("updates", () => {
     expect(dialog().textContent).toContain("Started from the tinybots web app.");
     expect(dialog().textContent).toContain("Waiting for bot work to finish");
     expect(document.getElementById("updateInstallBtn").hidden).toBe(true);
+
+    const stopBtn = document.getElementById("updateStopBtn");
+    expect(stopBtn.hidden).toBe(false);
+    expect(stopBtn.disabled).toBe(false);
+    expect(stopBtn.textContent).toContain("Stop all bots");
+
+    // Transitions away from waiting hide Stop all bots.
     context.current.view = view({
       status: "restarting",
       available_version: "0.3.0",
@@ -1017,6 +1163,20 @@ describe("updates", () => {
     });
     await context.app.refresh();
     expect(dialog().textContent).toContain("Restarting tinybots");
+    expect(stopBtn.hidden).toBe(true);
+  });
+
+  it("wires the updateDialog Stop all bots button to stop during waiting state", async () => {
+    const context = await startWith(
+      view({ status: "waiting", available_version: "0.3.0", from_web: true }),
+    );
+    const stopBtn = document.getElementById("updateStopBtn");
+    expect(stopBtn.hidden).toBe(false);
+    stopBtn.click();
+    await tick();
+    await tick();
+    expect(context.calls.some((call) => call.command === "stop")).toBe(true);
+    expect(stopBtn.hidden).toBe(true);
   });
 });
 
