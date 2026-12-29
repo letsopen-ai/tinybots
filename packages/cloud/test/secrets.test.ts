@@ -213,6 +213,8 @@ async function setup() {
     name: "Asker",
     modelConnectionId: "custom_openai",
     modelId: "bot-model",
+    // These tests are about routines that run as a plain chat turn, so Work is off.
+    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const raw = env.BOT.get(env.BOT.idFromName(botId));

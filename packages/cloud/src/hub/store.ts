@@ -1975,7 +1975,8 @@ export class HubStore {
     const runTokenLimit = normalizeRunTokenLimit(input.runTokenLimit);
     const runMoneyLimitUsd = normalizeRunMoneyLimit(input.runMoneyLimitUsd);
     const routineCaps = input.routineCaps !== false;
-    const workEnabled = input.workEnabled === true;
+    // The column itself defaults to 0, so only bots made here start with it on.
+    const workEnabled = input.workEnabled !== false;
     const id = input.id ?? newId("bot_");
     const timestamp = input.createdAt ?? this.now();
     this.sql.exec(

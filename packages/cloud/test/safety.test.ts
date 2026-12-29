@@ -80,6 +80,8 @@ async function setupBot(name: string, patch: Record<string, unknown> = {}): Prom
     name: `Safe ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
+    // These tests are about routines that run as a plain chat turn, so Work is off.
+    workEnabled: false,
   });
   if (Object.keys(patch).length > 0) await hub.updateBot(botId, patch);
   await hub.createSession({ id: sessionId, botId, title: "Chat" });

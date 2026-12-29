@@ -271,6 +271,35 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
   );
 }
 
+/** For bots made before Work was on by default. They may never have had the choice. */
+function TurnOnWork({
+  bot,
+  problem,
+  onTurnOn,
+}: {
+  bot: Bot;
+  problem: string | null;
+  onTurnOn: () => void;
+}) {
+  const offline = useOffline();
+  return (
+    <div className="dkRow wkTurnOn">
+      <span className="grow">
+        <b>Let {bot.name} work in the background</b>
+        <small>Longer tasks run on their own, and the chat stays free.</small>
+        {problem ? (
+          <small className="dkError" role="alert">
+            {problem}
+          </small>
+        ) : null}
+      </span>
+      <button type="button" className="pill primary" disabled={offline} onClick={onTurnOn}>
+        Turn on
+      </button>
+    </div>
+  );
+}
+
 export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string) => void }) {
   const state = useAppState();
   const store = useAppStore();
@@ -281,6 +310,15 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
   const { shown, button } = useMore(work.finished, FINISHED_ROWS, work.hasMore, () =>
     store.loadMoreDeck(bot.id, "work"),
   );
+
+  // Kept here: the row itself is gone while the change is being saved.
+  const [problem, setProblem] = useState<{ botId: string; text: string } | null>(null);
+  async function turnOn(): Promise<void> {
+    setProblem(null);
+    const failure = await store.setWorkEnabled(bot.id, true);
+    if (failure !== null) return setProblem({ botId: bot.id, text: failure });
+    announce(`${bot.name} can work in the background now`);
+  }
 
   if (bot.workEnabled) {
     return <DeckWorkV2 bot={bot} announce={announce} />;
@@ -357,6 +395,11 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
       note={running > 1 ? `${running} at once` : undefined}
       sectionRef={root}
     >
+      <TurnOnWork
+        bot={bot}
+        problem={problem?.botId === bot.id ? problem.text : null}
+        onTurnOn={() => void turnOn()}
+      />
       <DeckBody
         read={selectDeckRead(state, bot.id, "work")}
         botId={bot.id}

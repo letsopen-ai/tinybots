@@ -167,6 +167,8 @@ async function setupCustomBot(botId: string, sessionId: string) {
     name: "Usage Bot",
     modelConnectionId: "custom_openai",
     modelId: "test-model",
+    // These tests are about routines that run as a plain chat turn, so Work is off.
+    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const raw = env.BOT.get(env.BOT.idFromName(botId));
