@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { zstdDecompressSync } from "node:zlib";
 import { streamSimple as codexStreamSimple } from "@earendil-works/pi-ai/api/openai-codex-responses";
+import { createAI } from "agents/models/pi-ai";
 import type { ModelConnectionRecord } from "../src/hub/store";
 import {
   checkConnection,
@@ -165,6 +166,40 @@ describe("model connections", () => {
     expect(runtime.kind).toBe("ai_gateway");
     expect(runtime.model.id).toBe("@cf/deepseek-ai/deepseek-v4.1-flash-1214");
     expect(runtime.models.getProvider("cloudflare")).toBeDefined();
+    expect(
+      runtime.models.getModel(runtime.model.provider, runtime.model.id),
+    ).toMatchObject({ provider: "cloudflare", id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214" });
+  });
+
+  it("registers an AI Gateway model absent from the bundled SDK catalog", async () => {
+    const bundled = new Set(
+      createAI({ binding: fakeAi, id: "gateway-prod" })
+        .provider.getModels()
+        .map((model) => model.id),
+    );
+    expect(bundled.has("@cf/deepseek-ai/deepseek-v4.1-flash-1214")).toBe(true);
+    expect(bundled.has("@cf/example/future-model-2099")).toBe(false);
+    for (const modelId of [
+      "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+      "@cf/example/future-model-2099",
+    ]) {
+      const connection = record("ai_gateway", { gatewayId: "gateway-prod", modelId });
+      const checked = await checkConnection(connection, { AI: fakeAi }, null, {
+        testMode: false,
+      });
+      expect(checked.ok).toBe(true);
+      if (!checked.ok) return;
+      const runtime = createModelRuntime(checked.connection, { AI: fakeAi });
+      expect(runtime.model).toEqual({ provider: "cloudflare", id: modelId });
+      const registered = runtime.models.getModel(runtime.model.provider, runtime.model.id);
+      expect(registered).toBeDefined();
+      expect(registered).toMatchObject({ provider: "cloudflare", id: modelId });
+      // Existing bundled Workers AI and gateway models stay registered.
+      expect(
+        runtime.models.getModel("cloudflare", "@cf/deepseek-ai/deepseek-v4.1-flash-1017"),
+      ).toBeDefined();
+      expect(runtime.models.getModel("cloudflare", "anthropic/claude-opus-4.8")).toBeDefined();
+    }
   });
 
   it("treats an empty or unset AI Gateway ID as the default gateway", async () => {

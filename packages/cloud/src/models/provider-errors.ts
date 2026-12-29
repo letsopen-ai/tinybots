@@ -10,6 +10,7 @@
 export type ProviderErrorReason =
   | "auth"
   | "usage_limit"
+  | "no_model"
   | "model_not_found"
   | "rate_limit"
   | "request_rejected"
@@ -27,6 +28,7 @@ export type ProviderErrorReason =
 const PROVIDER_ERROR_REASONS: readonly ProviderErrorReason[] = [
   "auth",
   "usage_limit",
+  "no_model",
   "model_not_found",
   "rate_limit",
   "request_rejected",
@@ -83,6 +85,8 @@ export interface ProviderErrorEvent extends ProviderErrorDetails {
   providerSessionId?: string | null;
 }
 
+const MISSING_MODEL_PATTERN =
+  /\bno[\s_-]?model\b|\bmodel(?:\s+\S+)?\s+is(?:n't| not) available\b/i;
 const PROVIDER_CODE_PATTERN = /^[a-z0-9_.-]{1,64}$/;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9._:/@+-]{1,160}$/;
@@ -339,6 +343,7 @@ export function classifyProviderError(
   ) {
     return "usage_limit";
   }
+  if (MISSING_MODEL_PATTERN.test(text)) return "no_model";
   if (status === 404 || /model_not_found|unknown_model|no_such_model/.test(text)) {
     return "model_not_found";
   }
@@ -412,6 +417,18 @@ export function providerRequestIdFromHeaders(headers: Headers): string | null {
   return null;
 }
 
+/** Safe fixed reason for logging a failed run, or null when none applies. */
+export function safeRunFailureReason(
+  raw: string | undefined,
+  structured?: ProviderErrorDetails | null,
+): ProviderErrorReason | null {
+  if (structured) return safeProviderErrorReason(structured.reason);
+  const text = (raw ?? "").trim();
+  if (!text) return null;
+  const reason = classifyProviderError(text, null, null);
+  return reason === "unknown" ? null : reason;
+}
+
 /**
  * Turn a provider failure into short, fixed owner-facing copy. Upstream
  * message text is never shown; raw text only contributes an anchored status
@@ -438,6 +455,9 @@ export function providerFailureText(
   }
   if (reason === "refresh_failed") {
     return "Couldn't refresh ChatGPT sign-in. Try again.";
+  }
+  if (reason === "no_model" || (!hasStructured && MISSING_MODEL_PATTERN.test(rawText))) {
+    return "This model isn't available on this connection. Choose another model.";
   }
   if (!hasStructured && status === null && !/^(?:provider finish_reason|the stream ended without|the model returned an empty)/i.test(rawText)) {
     return "The model could not complete the reply.";

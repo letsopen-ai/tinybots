@@ -12,7 +12,9 @@ import {
   safeProviderContentType,
   safeProviderErrorCode,
   safeProviderErrorParam,
+  safeProviderErrorReason,
   safeProviderRequestId,
+  safeRunFailureReason,
   type ProviderErrorEvent,
 } from "../src/models/provider-errors";
 import { checkConnection } from "../src/models/connections";
@@ -53,6 +55,44 @@ describe("provider error safety", () => {
     expect(classifyProviderError("Could not refresh ChatGPT sign-in. Try again.", 401, null)).toBe(
       "refresh_failed",
     );
+  });
+
+  it("maps missing model failures to no_model with clear user copy", () => {
+    const missing = "Model cloudflare/@cf/deepseek-ai/deepseek-v4.1-flash-1214 is not available";
+    expect(classifyProviderError(missing, null, null)).toBe("no_model");
+    expect(classifyProviderError("No model is configured", null, null)).toBe("no_model");
+    expect(safeProviderErrorReason("no_model")).toBe("no_model");
+    expect(providerFailureText(missing)).toBe(
+      "This model isn't available on this connection. Choose another model.",
+    );
+    expect(
+      providerFailureText("", {
+        provider: "cloudflare",
+        model: "@cf/example/future-model-2099",
+        status: null,
+        code: null,
+        param: null,
+        reason: "no_model",
+        requestId: null,
+      }),
+    ).toBe("This model isn't available on this connection. Choose another model.");
+    expect(
+      providerFailureText("Model cloudflare/@cf/example/future-model-2099 is not available"),
+    ).not.toContain("future-model-2099");
+    expect(safeRunFailureReason(missing)).toBe("no_model");
+    expect(safeRunFailureReason("no_model")).toBe("no_model");
+    expect(
+      safeRunFailureReason(undefined, {
+        provider: "cloudflare",
+        model: "@cf/example/future-model-2099",
+        status: null,
+        code: null,
+        param: null,
+        reason: "no_model",
+        requestId: null,
+      }),
+    ).toBe("no_model");
+    expect(safeRunFailureReason("database connection failed while saving memory")).toBeNull();
   });
 
   it("validates codes and request ids to strict allowlists", () => {
