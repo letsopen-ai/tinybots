@@ -1595,6 +1595,7 @@ fn handle_call(
     let request = ExecutionRequest {
         call_id: id.clone(),
         bot: bot.clone(),
+        bot_name: bot_display.clone(),
         origin,
         tool_name: tool_name.clone(),
         arguments,

@@ -543,6 +543,74 @@ async fn run_exec_timeout_kills_the_process_tree() {
 }
 
 #[tokio::test]
+async fn a_background_command_runs_on_until_it_is_stopped() {
+    let fixture = Fixture::new("background");
+    fixture.write_settings(&fixture.default_settings());
+    let sleeper = process_tree_sleeper();
+    let pid_file = fixture.temp.path().join("background.pids");
+    let engine = fixture.engine();
+    let local = Arc::new(LocalExecutor::from_engine_with_search_path(
+        &engine,
+        fixture.test_search_path(),
+    ));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local.clone()).await;
+
+    let frame = call_tool(
+        &mut node,
+        "c:background",
+        "run_exec",
+        json!({
+            "cmd": fixture.abs(sleeper),
+            "args": ["--pid-file", fixture.abs(&pid_file)],
+            "cwd": fixture.abs(&fixture.proj),
+            "background": true,
+        }),
+    )
+    .await;
+    assert_eq!(result_status(&frame), ResultStatus::Ok, "{frame:?}");
+    let text = result_text(&frame);
+    let (parent, child) = wait_for_process_pair(&pid_file).await;
+    assert!(text.contains(&format!("pid: {parent}")), "{text}");
+    assert!(process_alive(parent) && process_alive(child));
+    assert_eq!(local.background_commands().len(), 1);
+
+    local.stop_background_commands();
+    assert!(local.background_commands().is_empty());
+    wait_until_gone(parent).await;
+    wait_until_gone(child).await;
+    node.handle.shutdown().await;
+    local.remove_background_logs();
+}
+
+#[tokio::test]
+async fn the_answer_names_what_a_command_left_running() {
+    let fixture = Fixture::new("left");
+    fixture.write_settings(&fixture.default_settings());
+    let engine = fixture.engine();
+    let local = Arc::new(LocalExecutor::from_engine_with_search_path(
+        &engine,
+        fixture.test_search_path(),
+    ));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local).await;
+    let frame = call_tool(
+        &mut node,
+        "c:left",
+        "run_exec",
+        json!({
+            "cmd": "cmd.exe",
+            "args": ["/C", "start", "/b", "ping", "-n", "60", "127.0.0.1"],
+        }),
+    )
+    .await;
+    assert_eq!(result_status(&frame), ResultStatus::Ok, "{frame:?}");
+    let text = result_text(&frame).to_ascii_lowercase();
+    assert!(text.contains("stopped: ping.exe (pid "), "{text}");
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn local_stop_ends_the_whole_process_tree() {
     let fixture = Fixture::new("stop");
     let settings = fixture.default_settings();

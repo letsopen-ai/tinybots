@@ -6,6 +6,7 @@
 //! settings file as `PermissionEngine`) so edits apply to the next call.
 
 mod agents;
+mod background;
 mod commands;
 mod folders;
 #[cfg(target_os = "macos")]
@@ -37,6 +38,9 @@ use crate::permissions::tools::{
     FS_WRITE, RUN_EXEC,
 };
 
+use background::BackgroundCommands;
+
+pub use background::BackgroundCommand;
 pub use path_env::ProgramResolver;
 
 /// Tool names implemented by the native local executor (v7 §5.2).
@@ -63,6 +67,7 @@ pub struct LocalExecutor {
     home_dir: Option<PathBuf>,
     resolver: ProgramResolver,
     agent_usage: Option<Arc<AgentUsageLink>>,
+    background: Arc<BackgroundCommands>,
 }
 
 impl LocalExecutor {
@@ -74,6 +79,7 @@ impl LocalExecutor {
             home_dir: default_home_dir(),
             resolver,
             agent_usage: None,
+            background: Arc::default(),
         }
     }
 
@@ -87,6 +93,7 @@ impl LocalExecutor {
             home_dir: default_home_dir(),
             resolver: ProgramResolver::explicit(path.into()),
             agent_usage: None,
+            background: Arc::default(),
         }
     }
 
@@ -99,6 +106,7 @@ impl LocalExecutor {
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver,
             agent_usage: None,
+            background: Arc::default(),
         }
     }
 
@@ -112,12 +120,32 @@ impl LocalExecutor {
             home_dir: engine.home_dir().map(PathBuf::from),
             resolver: ProgramResolver::explicit(path.into()),
             agent_usage: None,
+            background: Arc::default(),
         }
     }
 
     pub fn with_agent_usage(mut self, link: Arc<AgentUsageLink>) -> Self {
         self.agent_usage = Some(link);
         self
+    }
+
+    /// Commands that run on after their call, oldest first.
+    pub fn background_commands(&self) -> Vec<BackgroundCommand> {
+        self.background.list()
+    }
+
+    /// Stops all background commands now.
+    pub fn stop_background_commands(&self) {
+        self.background.stop_all();
+    }
+
+    /// Stops all background commands now and starts none until resumed.
+    pub fn set_paused(&self, paused: bool) {
+        self.background.set_paused(paused);
+    }
+
+    pub fn remove_background_logs(&self) {
+        self.background.remove_logs();
     }
 
     pub fn with_home_dir(mut self, home_dir: Option<PathBuf>) -> Self {
@@ -148,6 +176,7 @@ impl ToolExecutor for LocalExecutor {
         let home_dir = self.home_dir.clone();
         let resolver = self.resolver.clone();
         let agent_usage = self.agent_usage.clone();
+        let background = Arc::clone(&self.background);
         Box::pin(async move {
             let config_dir = settings_path
                 .parent()
@@ -180,8 +209,15 @@ impl ToolExecutor for LocalExecutor {
                     }
                 }
                 RUN_EXEC => {
-                    commands::execute(&request, &settings, home, config_dir.as_deref(), &resolver)
-                        .await
+                    commands::execute(
+                        &request,
+                        &settings,
+                        home,
+                        config_dir.as_deref(),
+                        &resolver,
+                        &background,
+                    )
+                    .await
                 }
                 AGENT_CODEX | AGENT_CLAUDE | AGENT_ANTIGRAVITY | AGENT_OPENCODE | AGENT_PI => {
                     agents::execute(
@@ -307,6 +343,7 @@ pub(crate) fn test_request(tool_name: &str, arguments: Value) -> ExecutionReques
     ExecutionRequest {
         call_id: "call:test".to_string(),
         bot: "bot_test".to_string(),
+        bot_name: "Test bot".to_string(),
         origin: Origin::Chat,
         tool_name: tool_name.to_string(),
         arguments: Some(arguments.clone()),

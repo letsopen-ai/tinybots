@@ -56,6 +56,8 @@ impl CancelToken {
 pub struct ExecutionRequest {
     pub call_id: String,
     pub bot: String,
+    /// The name to show the user on this computer.
+    pub bot_name: String,
     pub origin: Origin,
     pub tool_name: String,
     pub arguments: Option<Map<String, Value>>,

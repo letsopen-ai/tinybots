@@ -9,6 +9,7 @@ export function snapshot(overrides = {}) {
     connected: true,
     paused: false,
     working_bots: [],
+    background_commands: [],
     tray_state: "online",
     tray_text: "Online",
     tray_detail: null,

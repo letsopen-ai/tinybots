@@ -1141,6 +1141,71 @@ async fn pause_survives_restart_reports_status_and_only_resume_clears_it() {
 }
 
 #[tokio::test]
+async fn background_commands_are_listed_and_stop_and_quit_end_them() {
+    let (_temp, paths, home, _project, fake_bin, control_dir) = create_paths("background");
+    let key_store = Arc::new(FileKeyStore::new(paths.config_dir.join("node.key")));
+    write_script(&fake_bin.join("devserver"), "#!/bin/sh\nsleep 60 &\nwait\n");
+    write_settings_atomic(&paths.settings_path, &Settings::default()).expect("write settings");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let ws_port = listener.local_addr().expect("addr").port();
+    write_pairing(
+        &paths,
+        &key_store,
+        format!("ws://127.0.0.1:{ws_port}/ws/node"),
+    );
+    let app = DesktopApp::new(test_config(
+        paths.clone(),
+        key_store,
+        home,
+        FakeRequester::granted(),
+        FakeAutostart::new(),
+        FakePicker::new(),
+        Some(default_search_path(&fake_bin)),
+        ScreenHostConfig::new(None, "ai.letsopen.tinybots.test")
+            .with_isolated_home_dir(control_dir.clone()),
+    ));
+    app.start().await.expect("start");
+    let (mut ws, _status) = accept_handshake(&listener, "m_test", "hub_main", "n_bg").await;
+
+    for (id, quit) in [("run:bg1", false), ("run:bg2", true)] {
+        send_frame(
+            &mut ws,
+            &call_frame_named(
+                "m_test",
+                id,
+                "bot_bg",
+                Some("Sunny"),
+                "run_exec",
+                json!({"cmd": "devserver", "background": true}),
+            ),
+        )
+        .await;
+        let results = wait_for_results(&mut ws, &[id], Duration::from_secs(5)).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, ResultStatus::Ok, "{results:?}");
+        let snapshot = app.snapshot().await;
+        assert!(snapshot.working_bots.is_empty(), "the call itself is over");
+        assert_eq!(snapshot.background_commands.len(), 1);
+        let command = &snapshot.background_commands[0];
+        assert_eq!(command.bot, "Sunny");
+        assert_eq!(command.program, "devserver");
+        let pid = command.pid as i32;
+        assert!(pid_alive(pid));
+        if quit {
+            app.shutdown().await;
+        } else {
+            app.stop().await.expect("stop");
+        }
+        assert!(app.snapshot().await.background_commands.is_empty());
+        wait_pid_dead(pid, "background command").await;
+        if !quit {
+            app.resume().await.expect("resume");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn stop_kills_running_command_agent_and_fake_screen_driver_then_resume_restarts_driver() {
     let (temp, paths, home, project, fake_bin, control_dir) = create_paths("stop");
     let key_store = Arc::new(FileKeyStore::new(paths.config_dir.join("node.key")));

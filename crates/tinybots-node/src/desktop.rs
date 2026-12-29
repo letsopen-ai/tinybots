@@ -23,7 +23,7 @@ use crate::client::BotPresence;
 use crate::client::NodeMetrics;
 use crate::clock::{Clock, SystemClock};
 use crate::executor::ToolExecutor;
-use crate::executors::{AppExecutor, LocalExecutor};
+use crate::executors::{AppExecutor, BackgroundCommand, LocalExecutor};
 use crate::hub_open::{UrlOpener, safe_hub_url, system_url_opener};
 #[cfg(not(feature = "e2e-isolation"))]
 use crate::identity::system_key_store;
@@ -236,6 +236,7 @@ pub struct AppSnapshot {
     pub connected: bool,
     pub paused: bool,
     pub working_bots: Vec<String>,
+    pub background_commands: Vec<BackgroundCommand>,
     pub tray_state: String,
     pub tray_text: String,
     pub tray_detail: Option<String>,
@@ -629,9 +630,12 @@ impl DesktopApp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.take()
         };
+        // At once, and again for a call that was just starting one.
+        self.native.stop_background_commands();
         if let Some(handle) = handle {
             handle.stop().await;
         }
+        self.native.stop_background_commands();
     }
 
     /// Pair from the Hub address and one-time code shown in the web app, save
@@ -736,12 +740,13 @@ impl DesktopApp {
         }
     }
 
-    /// Stop: kill everything running on this computer at once (commands,
-    /// Codex, Claude and the screen driver) and pause until Resume. The pause
+    /// Stop: kill everything running on this computer at once (commands, also
+    /// those in the background, Codex, Claude and the screen driver) and pause until Resume. The pause
     /// state is saved afterwards so a save failure never leaves work running.
     pub async fn stop(&self) -> Result<(), String> {
         self.paused.store(true, Ordering::SeqCst);
         self.set_node_paused(true);
+        self.native.set_paused(true);
         self.screen_host.stop_now();
         write_paused_file(&self.paths.paused_path, true).map_err(|err| {
             format!(
@@ -759,6 +764,7 @@ impl DesktopApp {
         })?;
         self.paused.store(false, Ordering::SeqCst);
         self.set_node_paused(false);
+        self.native.set_paused(false);
         self.screen_host.set_paused(false);
         Ok(())
     }
@@ -1056,6 +1062,7 @@ impl DesktopApp {
             connected,
             paused,
             working_bots,
+            background_commands: self.native.background_commands(),
             tray_state: tray.state.key().to_string(),
             tray_text: tray.status_text,
             tray_detail: tray.detail_text,
@@ -1124,6 +1131,7 @@ impl DesktopApp {
         // Give cancelled executor futures their reaper grace so a running
         // command or agent child is killed and dropped before the process exits.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        self.native.remove_background_logs();
     }
 }
 

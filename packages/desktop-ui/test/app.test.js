@@ -574,6 +574,31 @@ describe("desktop window", () => {
   });
 
 
+  it("lists background commands while they run", async () => {
+    const command = {
+      pid: 4242,
+      bot: "Atlas",
+      program: "npm",
+      folder: "/work/site",
+      started_ms: Date.now(),
+    };
+    const { app, setState } = setup(snapshot({ background_commands: [command] }));
+    await tick();
+    const box = document.getElementById("backgroundBox");
+    expect(box.hidden).toBe(false);
+    expect(box.querySelectorAll("li")).toHaveLength(1);
+    expect(box.textContent).toContain("npm");
+    expect(box.textContent).toContain("Atlas, in /work/site, process 4242");
+    expect(document.getElementById("panelBody").textContent).toBe(
+      "1 command is running in the background."
+    );
+    setState(snapshot());
+    await app.refresh();
+    await tick();
+    expect(box.hidden).toBe(true);
+    expect(document.getElementById("panelBody").textContent).toBe("Nothing is running right now.");
+  });
+
   it("keeps activity focus and expanded details across a poll", async () => {
     const now = Date.now();
     const stopped = {

@@ -11,6 +11,7 @@ import {
   activityIcon,
   activityRowTitle,
   activityView,
+  backgroundDetail,
   actorScene,
   canStartWindowDrag,
   denyList,
@@ -93,6 +94,7 @@ export function createApp(options = {}) {
   let panelActionsSignature = "";
   let announceSignature = "";
   let activitySignature = "";
+  let backgroundSignature = "";
   let activityDay = "";
   const expandedActivity = new Set();
   const permissionsSentToSettings = new Set();
@@ -531,6 +533,7 @@ export function createApp(options = {}) {
   }
 
   function renderMain() {
+    renderBackground();
     for (const key of TILE_KEYS) {
       const tile = $(`tile-${key}`);
       if (!tile) continue;
@@ -564,6 +567,26 @@ export function createApp(options = {}) {
       hour: "numeric",
       minute: "2-digit",
     });
+  }
+
+  function renderBackground() {
+    const list = (state && state.background_commands) || [];
+    const signature = JSON.stringify(list);
+    if (signature === backgroundSignature) return;
+    backgroundSignature = signature;
+    $("backgroundBox").hidden = list.length === 0;
+    $("backgroundList").replaceChildren(
+      ...list.map((command) => {
+        const row = make("li", "actRow");
+        const icon = make("span", "actIcon");
+        icon.appendChild(createIcon(doc, activityIcon("run_exec"), 16));
+        const main = make("span", "actMain");
+        main.appendChild(make("b", "actTitle", command.program));
+        main.appendChild(make("small", "actBot", backgroundDetail(command)));
+        row.append(icon, main, make("span", "actTime", formatTime(command.started_ms)));
+        return row;
+      })
+    );
   }
 
   function renderActivity(items) {

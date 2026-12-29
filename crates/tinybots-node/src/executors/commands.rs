@@ -1,19 +1,22 @@
 //! `run_exec`: run any command found on PATH or an absolute path directly (no
-//! shell) with an optional working folder and a process-tree timeout. Denied
+//! shell) with an optional working folder and a process-tree timeout, or in the
+//! background with a log file. Denied
 //! commands, arguments pointing inside denied folders, and denied words or
 //! paths inside shell/env wrappers are refused before spawn.
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tinybots_protocol::ResultStatus;
 
 use crate::executor::{ExecutionOutcome, ExecutionRequest};
+use crate::executors::background::{BackgroundCommands, Started};
 use crate::executors::path_env::ProgramResolver;
 use crate::executors::process::{
-    DEFAULT_MAX_OUTPUT_BYTES, ProcessError, ProcessOutcome, ProcessSpec, run_process,
+    LeftProcess, ProcessError, ProcessOutcome, ProcessSpec, cut_middle, run_process,
 };
 use crate::executors::{respond, tool_error};
 use crate::permissions::commands::{
@@ -24,12 +27,19 @@ use crate::permissions::folders::{
 };
 use crate::permissions::settings::Settings;
 
-pub async fn execute(
+/// Per stream. A little under the Hub's 64 KiB, so the Hub does not cut the same
+/// output a second time.
+const MAX_OUTPUT_BYTES: usize = 60 * 1024;
+/// The share for the start of long output, the same as in the Hub.
+const KEEP_START_BYTES: usize = MAX_OUTPUT_BYTES / 10 * 7;
+
+pub(super) async fn execute(
     request: &ExecutionRequest,
     settings: &Settings,
     home_dir: Option<&Path>,
     config_dir: Option<&Path>,
     resolver: &ProgramResolver,
+    background: &Arc<BackgroundCommands>,
 ) -> ExecutionOutcome {
     if !settings.commands.enabled {
         return tool_error(request, "Commands are turned off on this computer");
@@ -45,6 +55,10 @@ pub async fn execute(
     let cwd = match optional_cwd(request) {
         Ok(Some(cwd)) => cwd,
         Ok(None) => "~".to_string(),
+        Err(reason) => return tool_error(request, reason),
+    };
+    let in_background = match optional_bool(request, "background") {
+        Ok(value) => value.unwrap_or(false),
         Err(reason) => return tool_error(request, reason),
     };
     if let Err(reason) = validate_command_argument(&cmd) {
@@ -143,6 +157,18 @@ pub async fn execute(
     }
 
     let path_env = resolver.path_env();
+    if in_background {
+        return run_in_background(
+            request,
+            &cmd,
+            program,
+            args,
+            resolved_cwd,
+            path_env,
+            background,
+        )
+        .await;
+    }
     let timeout_min = settings.commands.timeout_min.max(1);
     let timeout = Duration::from_secs(u64::from(timeout_min) * 60);
     run_exec_with_timeout(
@@ -156,6 +182,85 @@ pub async fn execute(
         timeout_min,
     )
     .await
+}
+
+async fn run_in_background(
+    request: &ExecutionRequest,
+    cmd: &str,
+    program: std::path::PathBuf,
+    args: Vec<String>,
+    cwd: std::path::PathBuf,
+    path_env: OsString,
+    background: &Arc<BackgroundCommands>,
+) -> ExecutionOutcome {
+    let spec = ProcessSpec {
+        program,
+        args,
+        cwd,
+        path_env,
+        stdin_data: None,
+        timeout: Duration::MAX,
+        max_output: MAX_OUTPUT_BYTES,
+        keep_start: KEEP_START_BYTES,
+    };
+    match background
+        .start(spec, request.bot_name.clone(), &request.cancel)
+        .await
+    {
+        Err(err) => tool_error(request, format!("could not start '{cmd}': {err}")),
+        Ok(Started::Cancelled) => {
+            ExecutionOutcome::error(ResultStatus::Cancelled, "command was cancelled and killed")
+        }
+        Ok(Started::Ended { exit_code, log }) => {
+            let output = tokio::fs::read(&log).await.unwrap_or_default();
+            respond(
+                request,
+                format!(
+                    "The command ended at once and is not running.\nexit_code: {}\noutput:\n{}",
+                    exit_code_text(exit_code),
+                    cut_middle(&output, MAX_OUTPUT_BYTES, KEEP_START_BYTES)
+                ),
+                false,
+            )
+        }
+        Ok(Started::Running { pid, log }) => {
+            let stop = if cfg!(windows) {
+                format!("taskkill /PID {pid} /T /F")
+            } else {
+                format!("kill -TERM -- -{pid}")
+            };
+            respond(
+                request,
+                format!(
+                    "Running in the background.\npid: {pid}\nlog: {}\nIt has no time limit. Stop it with: {stop}\nIt also stops when the user presses Stop or quits tinybots on this computer.",
+                    log.display()
+                ),
+                false,
+            )
+        }
+    }
+}
+
+fn exit_code_text(exit_code: Option<i32>) -> String {
+    exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "terminated by signal".to_string())
+}
+
+fn stopped_text(stopped: &[LeftProcess]) -> String {
+    const NAMED: usize = 10;
+    let mut names: Vec<String> = stopped
+        .iter()
+        .take(NAMED)
+        .map(|process| format!("{} (pid {})", process.name, process.pid))
+        .collect();
+    if stopped.len() > NAMED {
+        names.push(format!("{} more", stopped.len() - NAMED));
+    }
+    format!(
+        "stopped: {}. The command left this running, and it was stopped when the command ended. To keep a command running, use background: true.",
+        names.join(", ")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,7 +281,8 @@ async fn run_exec_with_timeout(
         path_env,
         stdin_data: None,
         timeout,
-        max_output: DEFAULT_MAX_OUTPUT_BYTES,
+        max_output: MAX_OUTPUT_BYTES,
+        keep_start: KEEP_START_BYTES,
     };
     match run_process(spec, &request.cancel).await {
         Err(ProcessError::Spawn { source }) => {
@@ -193,16 +299,21 @@ async fn run_exec_with_timeout(
             exit_code,
             stdout,
             stderr,
+            stopped,
         }) => {
-            let code = exit_code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal".to_string());
+            let code = exit_code_text(exit_code);
             let mut text = format!("exit_code: {code}\nstdout:\n{}", stdout.rendered());
             if !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str("stderr:\n");
             text.push_str(&stderr.rendered());
+            if !stopped.is_empty() {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&stopped_text(&stopped));
+            }
             respond(request, text, false)
         }
     }
@@ -221,6 +332,14 @@ fn optional_cwd(request: &ExecutionRequest) -> Result<Option<String>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err("argument 'cwd' must be a string".to_string()),
+    }
+}
+
+fn optional_bool(request: &ExecutionRequest, key: &str) -> Result<Option<bool>, String> {
+    match request.arguments.as_ref().and_then(|args| args.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("argument '{key}' must be true or false")),
     }
 }
 

@@ -307,7 +307,7 @@ fn field_summary(tool: &str, key: &str) -> Option<FieldSummary> {
             _ => None,
         },
         "run_exec" => match key {
-            "cmd" | "cwd" => Some(FieldSummary::Value),
+            "cmd" | "cwd" | "background" => Some(FieldSummary::Value),
             "args" => Some(FieldSummary::Count),
             _ => None,
         },

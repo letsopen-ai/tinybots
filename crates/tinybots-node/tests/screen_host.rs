@@ -252,6 +252,7 @@ fn request(tool: &str, arguments: Value, cancel: CancelToken) -> ExecutionReques
     ExecutionRequest {
         call_id: "call-1".to_string(),
         bot: "bot-1".to_string(),
+        bot_name: "Bot 1".to_string(),
         origin: Origin::Chat,
         tool_name: tool.to_string(),
         arguments: arguments.clone(),

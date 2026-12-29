@@ -105,13 +105,14 @@ fn fs_write_tool() -> ToolDescriptor {
 fn run_exec_tool() -> ToolDescriptor {
     native_tool(
         RUN_EXEC,
-        "Run any command found on PATH or an absolute path directly without a shell. Optional cwd defaults to the home folder. Refused for commands on the user's denied list, arguments pointing inside denied folders, and denied commands or paths inside shell/env wrappers.",
+        "Run any command found on PATH or an absolute path directly without a shell. Optional cwd defaults to the home folder. Refused for commands on the user's denied list, arguments pointing inside denied folders, and denied commands or paths inside shell/env wrappers. What a command leaves running is stopped when it ends; use background: true for a server or a watcher.",
         object_schema(json!({
             "type": "object",
             "properties": {
                 "cmd": { "type": "string", "description": "Command name on PATH or an absolute path." },
                 "args": { "type": "array", "items": { "type": "string" } },
-                "cwd": { "type": "string", "description": "Optional working folder (absolute or ~/ path). Defaults to ~." }
+                "cwd": { "type": "string", "description": "Optional working folder (absolute or ~/ path). Defaults to ~." },
+                "background": { "type": "boolean", "description": "Keep the command running after the call, without a time limit. Returns its process ID and a log file with its output." }
             },
             "required": ["cmd"],
             "additionalProperties": false
