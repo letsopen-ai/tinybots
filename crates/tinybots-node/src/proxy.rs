@@ -221,7 +221,9 @@ pub fn read_system_proxy() -> Option<ScutilProxyInfo> {
     #[cfg(target_os = "windows")]
     {
         let run = |args: &[&str]| -> Option<String> {
-            let out = std::process::Command::new("reg").args(args).output().ok()?;
+            let mut command = std::process::Command::new("reg");
+            crate::configure_background_std_command(&mut command);
+            let out = command.args(args).output().ok()?;
             Some(String::from_utf8_lossy(&out.stdout).to_string())
         };
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";

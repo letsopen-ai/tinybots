@@ -1175,6 +1175,7 @@ async fn start_generation(
     let socket_arg = socket_path.to_string_lossy().into_owned();
 
     let mut daemon_cmd = Command::new(binary);
+    crate::configure_background_tokio_command(&mut daemon_cmd);
     daemon_cmd
         .arg("serve")
         .arg("--embedded")
