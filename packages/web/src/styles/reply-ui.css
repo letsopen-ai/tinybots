@@ -757,6 +757,17 @@
   line-height: 1.4;
   color: var(--chat-bot-muted);
 }
+.replyMediaBanner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: 8px;
+  background: var(--chat-bot-surface);
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
 .replyMediaNoteWarn {
   border-left: 3px solid var(--reply-warn);
   border-radius: 6px;
@@ -770,17 +781,6 @@
   background: color-mix(in srgb, var(--reply-error) 16%, var(--chat-bot-surface));
   color: var(--chat-bot-text);
   padding: 7px 10px;
-}
-.replyMediaBanner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border-radius: 8px;
-  background: var(--chat-bot-surface);
-  padding: 8px 10px;
-  font-size: 12.5px;
 }
 .replyMediaActions {
   display: flex;

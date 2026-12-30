@@ -18,12 +18,20 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
   const nodes: ReactNode[] = [];
   let index = 0;
   let key = 0;
+  let nextCloseBracket = -2;
   const pushText = (value: string) => {
     if (!value) return;
     const lines = value.split("\n");
     lines.forEach((line, lineIndex) => {
       if (lineIndex > 0) nodes.push(<br key={`${keyPrefix}-br-${key++}`} />);
-      if (line) nodes.push(line);
+      if (line) {
+        const last = nodes[nodes.length - 1];
+        if (typeof last === "string") {
+          nodes[nodes.length - 1] = last + line;
+        } else {
+          nodes.push(line);
+        }
+      }
     });
   };
 
@@ -38,28 +46,37 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
       }
     }
     if (ch === "[") {
-      const linkMatch = /^\[([^\]\n]{1,1000})\]\(([^)\s]{1,2000})(?:\s+"[^"\n]{0,500}")?\)/.exec(
-        text.slice(index, index + 3600),
-      );
-      if (linkMatch) {
-        const label = linkMatch[1] ?? "";
-        const href = links ? safeHref(linkMatch[2] ?? "") : null;
-        if (href) {
-          nodes.push(
-            <a
-              key={`${keyPrefix}-link-${key++}`}
-              href={href}
-              target="_blank"
-              rel="noreferrer noopener"
-            >
-              {renderInline(label, `${keyPrefix}-l${key}`)}
-            </a>,
-          );
-        } else {
-          pushText(linkMatch[0]);
+      if (nextCloseBracket !== -1 && nextCloseBracket <= index) {
+        nextCloseBracket = text.indexOf("]", index + 1);
+      }
+      if (
+        nextCloseBracket > index + 1 &&
+        nextCloseBracket - index <= 1001 &&
+        text[nextCloseBracket + 1] === "("
+      ) {
+        const linkMatch = /^\[([^\]]{1,1000})\]\(([^)\s]{1,2000})(?:\s+"[^"\n]{0,500}")?\)/.exec(
+          text.slice(index, index + 3600),
+        );
+        if (linkMatch) {
+          const label = linkMatch[1] ?? "";
+          const href = links ? safeHref(linkMatch[2] ?? "") : null;
+          if (href) {
+            nodes.push(
+              <a
+                key={`${keyPrefix}-link-${key++}`}
+                href={href}
+                target="_blank"
+                rel="noreferrer noopener"
+              >
+                {renderInline(label, `${keyPrefix}-l${key}`)}
+              </a>,
+            );
+          } else {
+            pushText(linkMatch[0]);
+          }
+          index += linkMatch[0].length;
+          continue;
         }
-        index += linkMatch[0].length;
-        continue;
       }
     }
     if ((ch === "*" || ch === "_") && text[index + 1] === ch) {
