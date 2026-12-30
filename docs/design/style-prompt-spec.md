@@ -15,12 +15,15 @@
 
 ---
 
-## 0. 生成工作流铁律（Reference Pairing Rule）
+## 0. 生成工作流铁律（Reference Pairing & Zero Dirty-Ref Rule）
 
-每次生成 **任何** tinybots 角色场景图或道具图，**必须同时传入至少 2 张参考图**：
-1. **角色参考**：对应颜色的原始母图（锁住蛋形/豆袋比例、乱毛质感、眼珠比例、嘴形、固定配饰与鞋靴）。
-2. **材质参考**：`liquid_chrome_ui_icons_sheet_v2_1797727575947.jpg`（锁住所有手持道具、耳机、护目镜、文件夹、光标、四角星、笔记本、放大镜、铃铛、礼盒等 **膨胀圆润液态铬** 的高对比镜面反射与厚实倒角！）。
+每次生成 **任何** tinybots 角色场景图或道具图，**必须同时传入至少 2 张纯净原始参考图**，且 **严禁喂入旧迭代图（`v9 / v10 / v11 / v12` 等多次转手图会叠加黑描边、高反差粗条"面条毛"和 2D 扁平感！）**：
+1. **角色与毛发/神态母版**：**仅限 2026-12-20 原始 Gemini 母图**（`orig-idle-*.jpg` / `orig-work-*.jpg` / `tinybot_shaggy_green_chrome_v2` / `tinybot_obsidian_fuzzball_chrome_keycap` / `tinybot_honey_gold_portrait`），锁住 **超细真实棚拍绒毛纤维、无黑描边柔和接触阴影、蛋形/豆袋比例、水平半垂切黑瞳的 chill 痞神态**。
+2. **液态铬材质母版**：`liquid_chrome_ui_icons_sheet_v2_1797727575947.jpg`（锁住所有手持道具与配件的 **膨胀圆润液态铬** 柔和镜面反射！）。
+3. **鞋靴更新在 Prompt 内精确描述**（不再用旧迭代 `v9/v11` 图传鞋靴，避免把旧图硬描边和粗毛一起传染过来！）。
+4. **渲染与验质铁律**：使用 `codex/gpt-image-2` 原生 RGBA 透明背景 + `Hasselblad medium-format macro studio product photograph, ultra-fine airy feathery individual mohair strands, soft diffused softbox lighting, ZERO black comic outlines, ZERO thick sculpted noodle fur, ZERO cel shading`；**每生成一张必须人工/Agent 逐张 visually inspect 对照 12/20 原版**，出现 2D 感、黑描边、挤眉弄眼或呆萌瞪眼立刻打回重做。
 
+> **为什么 `v11/v12` 毛发退化成了 2D 感**：反复把 `v9 → v11 → v12` 当参考图喂回 `codex/gpt-image-2`，每一轮都在叠加硬轮廓和粗条雕塑毛；一旦拿掉脏参考、直连 12/20 原版，原生透明出图立刻回到棚拍级超细 3D 真毛绒质感。
 > **为什么 v4 道具质感不对**：v4 只传了角色图、没传液态铬图标参考图，也没有写入 `inflated / puffy / mirror-finish / obsidian-black glass recess` 这组原始关键词，导致生成出了偏薄、发灰、像褶皱锡纸或普通拉丝铝的道具。
 
 ---
@@ -41,11 +44,21 @@ Straight-on EYE-LEVEL studio product photograph shot on an 85mm–100mm telephot
 - Tier 2 — High-top boots (anchor = original Dec 20 `mint-deep`/`apricot`/`blossom` slim-shaft chunky boots, ~16–18% height): `mint-deep` matte-black chelsea boots (emerald `#05CA47` sole + chrome toe bumper), `apricot` cream laced boots, `blossom` pink/white mary-jane boots.
 - Tier 3 — Mid-top sneakers (strictly halfway in collar height & overall bulk between Tier 1 and Tier 2, ~14–15% height): `citron` slate-grey & citron-lime sporty sneakers.
 
-FUR MATERIAL:
-Long-pile, naturally parted, flowing shaggy faux-fur mohair matching the original 2026-12-20 Gemini master renders: distinct, silky, softly tapered, slightly wavy hair locks/clumps that drape organically downward and outward with gentle tactile softness (think real premium long-pile plush mohair toy fur — NOT blurry cotton-candy/sheep fleece, NOT fuzzy halo puff, AND NOT crispy wet spiky needles). Soft wrap studio lighting gives gentle velvety sheen across each lock without harsh crunchy edge sharpening.
+FUR MATERIAL (12/20 REAL LIVED-IN TOUSLED MOHAIR — NOT BLOW-DRIED FLUFF, NOT 2D NOODLES):
+Real physical macro studio plush faux-fur mohair matching the original 2026-12-20 Gemini masters: ultra-fine individual fibers that naturally group into **lightly tousled, slightly matted/piecey, organically clumped lived-in bedhead tufts** with delicate stray flyaway wisps around the silhouette (gives effortless street-smart "痞气" grit — think real vintage shaggy plush toy handled every day, NOT freshly blow-dried silky cotton-candy fluff, NOT wet glossy needles, AND NOT thick sculpted 2D cel-shaded clay ropes with black trenches!). Soft diffused studio lighting with natural contact occlusion and zero hard black outlines.
 
-FACE & ATTITUDE:
-Nestled directly inside the wild shaggy fur are two oversized, close-set (nearly touching), glossy convex porcelain-white cartoon eyeballs with bold jet-black pupils and crisp specular catchlights, plus a tiny sculpted glossy matte-black smirk line (witty deadpan internet-culture attitude — NO nursery-baby grin, NO open mouth, NO teeth, NO human eyebrows, NO visible neck, NO separate face patch).
+FACE & ATTITUDE (12/20 ORIGINAL CHILL / SUBTLE-PI / EFFORTLESS WIT):
+Nestled directly inside the wild shaggy fur are two oversized, close-set (nearly touching), glossy convex porcelain-white cartoon eyeballs with compact, sharp jet-black pupils and crisp specular catchlights, plus a tiny sculpted glossy matte-black smirk line (or NO mouth on `obsidian`).
+- **3 GOLDEN PIXEL SECRETS FROM 2026-12-20 MASTERS**:
+  1. **Nearly-horizontal relaxed upper eyelids cutting cleanly across the top edge of the black pupils** (~25–35% relaxed drape, NOT 50% squeezed shut, NOT high wide-eyed staring). That single flat lid-cut across the pupil creates instant chill, unbothered, slightly roguish ("痞") intelligence.
+  2. **Minimal 5–10% asymmetry + casual off-center side-glance pupils** — never forced squinting, never angry scowling, never exaggerated winks ("挤眉弄眼"), never symmetrical straight-ahead baby stares ("傻萌").
+  3. **Tiny, short, flat-ish understated smirk** (sometimes nearly straight horizontal; NO mouth on `obsidian`) — NO big U-shaped sweet smile, NO exaggerated twisted grin.
+- Save big signature moments (e.g., `apricot` wink, `blossom` cross-eye in lineup) for 1–2 special frames only.
+- **CHILL, LOW-EFFORT MOTION & UNHURRIED RHYTHM (NO ANXIETY!)**:
+  - Keep ALL action amplitudes small, casual, and effortless (e.g., `mint-deep` gently nudges/tilts its low-left cursor 15–20° beside the laptop instead of hoisting it overhead; `obsidian` flicks its dangling star lightly near the lap; `citron` lightly taps its headphone rim; `apricot` peeks inside a slightly cracked folder; `honey` gently nudges sunglasses; `blossom` lightly rests chin).
+  - Slow, breathable loop pacing: `Idle` **4.5–6.5s**, `Working` **5.0–6.5s**, `Searching/Waiting/Done` **3.8–5.5s** (even brisk characters stay ≥4.0s — NEVER frantic 1.9s anxious loops!). Long calm rest holds between small gestures.
+- ALWAYS pass the original 2026-12-20 `orig-idle-*.jpg` / `orig-work-*.jpg` (or `tinybot_shaggy_green_chrome_v2` / `tinybot_honey_gold_portrait`) as the expression anchor alongside the current prop/shoe reference.
+- STRICT BAN on: "sweet smile", "wide innocent round eyes", "heavy squint", "scowling", "exaggerated wink", "overhead triumphant lift", frantic fast loops, nursery-baby grin, open mouth, teeth, human eyebrows, visible neck, separate face patch.
 
 LIGHTING & OUTPUT:
 High-contrast editorial gallery studio lighting, dramatic crisp rim light separating every wild shaggy fur strand cleanly, completely transparent background (native RGBA alpha), zero floor, zero ground shadow, generous empty margin all around.
@@ -81,10 +94,10 @@ STRICT AVOID: human eyebrows, open mouth, wide grinning mouth, teeth, tongue, se
 |---|---|---|---|---|
 | `mint-deep`（翡翠绿） | Electric emerald green `#00C84B` / `#05CA47` | 额头 **EXACT original Dec 20 Gemini wraparound ski goggles**（**细利银色镜框 + 清晰拱形鼻桥切口 + 一体式纯液态铬镜面宽曲面护目镜片（严禁黑色玻璃、严禁膨胀气球粗框）+ 同色编织松紧头带**）+ **inflated mirror-chrome 3D mouse cursor arrow** | 半垂眼酷酷斜视、调皮小坏笑 | **Option C 升级款：哑光黑切尔西短靴 + 液态铬镜面圆鞋头/后跟拉环 + 翡翠绿 `#05CA47` 厚底锯齿底边** |
 | `obsidian`（曜石黑） | Jet obsidian black `#0E1010`（加冷灰毛边轮廓高光以便深浅底均清晰） | 双侧歪歪小绒耳 + **puffed mirror-chrome 4-point sparkle star charm**（黑编织细绳环挂 / 掌心悬浮） | 超大瓷白凸面死鱼眼、**光滑瓷白半垂上眼皮（对齐原版主 logo，严禁灰色眼皮！）**、**无嘴（NO mouth）** | Tier 1 原版 compact 霓虹翡翠绿 `#00E055` 低帮圆头鞋（统一尺码基准） |
-| `citron`（青柠） | Acid citron lime `#B8EA32` / `#C0D956` | **inflated mirror-chrome wireless over-ear headphones**（**挂在脖子上**，黑色哑光耳垫，无多余雷达板） | 合照保留俏皮挑眉；单人态双眼自然睁开、灵动斜瞟、极简小坏笑 | Trim, compact slate-grey & citron-lime high-top sporty sneakers（横向尺寸略小于厚底靴，比例统一，+ 液态铬小饰件） |
+| `citron`（青柠） | Acid citron lime `#B8EA32` / `#C0D956` | **inflated mirror-chrome wireless over-ear headphones**（**挂在脖子上**，黑色哑光耳垫，无多余雷达板） | **大多数场景保持左右对称**：补齐两侧对称的松弛毛绒眉脊（柔和自然、不紧皱生气），双眼大小一致、轻松斜瞟 + 极简小坏笑；**仅少数场景**（如 `Done` 比耶 / 合照 / 偶发变体）保留大小眼搞怪表情 | Trim, compact slate-grey & citron-lime high-top sporty sneakers（横向尺寸略小于厚底靴，比例统一，+ 液态铬小饰件） |
 | `apricot`（暖杏） | Vibrant warm apricot `#F69448` / `#F6A35D` | **puffed mirror-chrome rounded folder**（厚实圆角膨胀造型，对齐图标 `files.webp`！贯穿全场景） | 合照与 `Done` 保留活泼单眼 wink；`Idle / Working / Searching / Waiting` **双眼自然对称睁开** | Tier 2 原版细靴筒奶油白系带高帮靴（黑厚底） |
 | `honey`（暖蜜） | Golden honey yellow `#F2C438` / `#E8BE47` | 低架 **glossy matte-black retro sunglasses**（眼皮从镜框上方放松露出） | 慵懒松弛半垂眼、淡定小微笑（眨眼时镜框上方金色眼皮清晰闭合） | **已选定 Option A：奶油白×黑复古德训滑板鞋 + 生胶底 + 液态铬鞋扣/后跟夹（尺寸克制紧凑，略小于厚底靴，与全员鞋比例统一）** |
-| `blossom`（樱花粉） | Soft sakura blossom pink `#FF5FA2` | **完整保留原版**粉白缎面大蝴蝶结 + 小花 + 心形与星形发夹 + 珍珠（**金属星/心小夹保持液态铬镜面质感**） | 紧挨着的大圆瓷白眼 + 俏皮小睫毛 + 甜美小闭嘴笑 | Pink-and-white chunky platform mary-jane boots（原版） |
+| `blossom`（樱花粉） | Soft sakura blossom pink `#FF5FA2` | **完整保留原版**粉白缎面大蝴蝶结 + 小花 + 心形与星形发夹 + 珍珠（**金属星/心小夹保持液态铬镜面质感**） | **黄蓉灵动版**：亮眼高光、清澈灵动、微歪头好奇 + 俏皮小勾笑（**禁用厚重下垂眼皮和斜眼大妈感**；合照微斗鸡眼仅限 1 张） | Pink-and-white chunky platform mary-jane boots（原版） |
 
 ---
 
