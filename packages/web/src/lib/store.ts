@@ -245,6 +245,8 @@ export interface AppActions {
   loadArchiveRetention(): Promise<string | null>;
   saveArchiveRetention(retentionDays: number | null): Promise<string | null>;
   retryMessage(sessionId: string, messageId: string): void;
+  /** Removes a user message bubble that never reached the Hub. */
+  discardFailedMessage(sessionId: string, messageId: string): void;
   clickReply(
     sessionId: string,
     messageId: string,
@@ -1926,6 +1928,14 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message) return;
       actions.sendMessage(message.text, sessionId);
+    },
+
+    discardFailedMessage(sessionId, messageId) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      const index = session?.messages.findIndex(
+        (candidate) => candidate.id === messageId && candidate.delivery === "failed",
+      ) ?? -1;
+      if (session && index >= 0) session.messages.splice(index, 1);
     },
 
     clickReply(sessionId, _messageId, _elementId) {

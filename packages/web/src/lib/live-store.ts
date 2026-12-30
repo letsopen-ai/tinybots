@@ -4344,6 +4344,24 @@ export function createLiveStore(
       void sendToSession(session.botId, session.id, input);
     },
 
+    discardFailedMessage(sessionId, messageId) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      const message = session?.messages.find((candidate) => candidate.id === messageId);
+      if (!session || !message || message.role !== "user" || message.delivery !== "failed") return;
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const index = current?.messages.findIndex(
+          (candidate) =>
+            candidate.id === messageId &&
+            candidate.role === "user" &&
+            candidate.delivery === "failed",
+        ); // only a failed local bubble can be discarded
+        if (current && index !== undefined && index >= 0) current.messages.splice(index, 1);
+      });
+      if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
+      sendProblem = null;
+    },
+
     clickReply(sessionId, messageId, elementId, blockId, option) {
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       if (!session) return;
