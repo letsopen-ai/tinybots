@@ -208,6 +208,52 @@ describe("ReplyAudio", () => {
     expect(screen.getByText("Open in a live chat to play this audio.")).toBeTruthy();
     expect(screen.getByText("Snapshot clip")).toBeTruthy();
   });
+
+  it("recovers cleanly when clicking Try again after a /meta fetch error", async () => {
+    const user = userEvent.setup();
+    fetchMock
+      .mockResolvedValueOnce(new Response("boom", { status: 500 }))
+      .mockResolvedValueOnce(Response.json(makeMeta({ fileId: "fl_retry" })));
+    const { container } = renderMedia(specReply("Audio", { fileId: "fl_retry", title: "Retry clip" }));
+    expect(await screen.findByText("Couldn't check this audio.")).toBeTruthy();
+    expect(container.querySelector("audio")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(container.querySelector("audio")?.getAttribute("src")).toBe(
+        `/api/bots/${BOT_ID}/files/fl_retry`,
+      ),
+    );
+    expect(screen.queryByText("Couldn't check this audio.")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("transitions cleanly from live streaming to finished without glitches", async () => {
+    const store = createAppStore();
+    const blocks = parseReplyText(specReply("Audio", { fileId: "fl_stream", title: "Live clip" })).blocks;
+    const { container, rerender } = render(
+      <AppStoreContext.Provider value={store}>
+        <ReplyBlocks blocks={blocks} artifactHost={HOST} live />
+      </AppStoreContext.Provider>,
+    );
+    expect(screen.getByText("Preparing audio…")).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(container.querySelector("audio")).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(Response.json(makeMeta({ fileId: "fl_stream" })));
+    rerender(
+      <AppStoreContext.Provider value={store}>
+        <ReplyBlocks blocks={blocks} artifactHost={HOST} live={false} />
+      </AppStoreContext.Provider>,
+    );
+    await waitFor(() =>
+      expect(container.querySelector("audio")?.getAttribute("src")).toBe(
+        `/api/bots/${BOT_ID}/files/fl_stream`,
+      ),
+    );
+    expect(screen.queryByText("Preparing audio…")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ReplyFile", () => {
@@ -505,5 +551,46 @@ describe("ReplyFile", () => {
     fetchMock.mockResolvedValueOnce(new Response("gone", { status: 404 }));
     renderMedia(specReply("File", { fileId: "fl_missing", kind: "other" }));
     expect(await screen.findByText("This file is no longer available.")).toBeTruthy();
+  });
+
+  it("recovers cleanly when clicking Try again after a /meta fetch error", async () => {
+    const user = userEvent.setup();
+    fetchMock
+      .mockResolvedValueOnce(new Response("boom", { status: 500 }))
+      .mockResolvedValueOnce(Response.json(makeMeta({ fileId: "fl_fileretry", name: "doc.pdf", kind: "pdf" })));
+    renderMedia(specReply("File", { fileId: "fl_fileretry", name: "doc.pdf", kind: "pdf" }));
+    expect(await screen.findByText("Couldn't check this file.")).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Download" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("link", { name: "Download" })).toBeTruthy();
+    expect(screen.queryByText("Couldn't check this file.")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("transitions cleanly from live streaming to finished without glitches", async () => {
+    const store = createAppStore();
+    const blocks = parseReplyText(
+      specReply("File", { fileId: "fl_filestream", name: "notes.pdf", kind: "pdf" }),
+    ).blocks;
+    const { rerender } = render(
+      <AppStoreContext.Provider value={store}>
+        <ReplyBlocks blocks={blocks} artifactHost={HOST} live />
+      </AppStoreContext.Provider>,
+    );
+    expect(screen.getByText("Preparing file…")).toBeTruthy();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(
+      Response.json(makeMeta({ fileId: "fl_filestream", name: "notes.pdf", kind: "pdf" })),
+    );
+    rerender(
+      <AppStoreContext.Provider value={store}>
+        <ReplyBlocks blocks={blocks} artifactHost={HOST} live={false} />
+      </AppStoreContext.Provider>,
+    );
+    expect(await screen.findByRole("link", { name: "Download" })).toBeTruthy();
+    expect(screen.queryByText("Preparing file…")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

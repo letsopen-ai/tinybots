@@ -52,13 +52,28 @@ describe("safe Markdown replies", () => {
     expect(container.textContent).toContain("javascript:alert(1)");
   });
 
+  it("renders multi-line wrapped link labels as links", () => {
+    const { container } = render(<Markdown text={"[hello\nworld](https://example.com)"} />);
+    const link = container.querySelector("a");
+    expect(link).toBeTruthy();
+    expect(link?.getAttribute("href")).toBe("https://example.com");
+    expect(link?.getAttribute("rel")).toBe("noreferrer noopener");
+    expect(link?.querySelector("br")).toBeTruthy();
+    expect(link?.textContent).toBe("helloworld");
+  });
+
   it("renders repeated unclosed brackets in linear time", () => {
-    const line = "[INFO ".repeat(16_000); // ~96 KB of unclosed '['
-    const start = performance.now();
-    const { container } = render(<Markdown text={line} />);
-    const elapsedMs = performance.now() - start;
-    expect(container.textContent?.length).toBe(line.length);
-    expect(elapsedMs).toBeLessThan(2000);
+    for (const sample of [
+      "[".repeat(512 * 1024), // 512 KB of unclosed '['
+      "[INFO ".repeat(Math.ceil((512 * 1024) / 6)), // ~512 KB of '[INFO '
+    ]) {
+      const start = performance.now();
+      const { container, unmount } = render(<Markdown text={sample} />);
+      const elapsedMs = performance.now() - start;
+      expect(container.textContent?.length).toBe(sample.length);
+      expect(elapsedMs).toBeLessThan(1500);
+      unmount();
+    }
   });
 });
 
