@@ -123,3 +123,4 @@ STRICT AVOID: human eyebrows, open mouth, wide grinning mouth, teeth, tongue, se
 1. **先静态后动效**：本 Prompt 规范经你确认 + 拍板 `honey` 新鞋款后，我们先用这套 **双参考图 + 固定词** 重出 **高质量静态关键帧**（基础立姿 + 工作 A/B + 搜索/等待/完成）。
 2. **禁止统一缩放假动图**：后续制作动图时，严格按每个颜色的性格做**真部位运动**（如：`mint-deep` 抬右脚+举光标、`obsidian` 稳坐动小手与双耳、`citron` 摇脑踩拍+扶耳机、`apricot` 转身翻液态铬文件夹、`honey` 单手打字↔端咖啡推墨镜、`blossom` 托腮想点子+蝴蝶结弹性滞后）。
 3. **机位锁死**：同一角色的 `Working A` 和 `Working B` 必须锁死笔记本角度与坐姿接地点，避免切换时机身跳动。
+4. **v14 A/B 双变体随机轮换规范**：全部 6 色 × 5 态均提供两套同机位（`512×512`、`y=460` 鞋底基准线对齐）的慢节奏无缝动图：Variant A（`{color}/{state}.webp`）与 Variant B（`{color}/{state}-v2.webp`），并同步镜像于 `packages/web/public/assets/bots/` 与 `crates/tinybots-node/ui/assets/bots/`。共享 `bot-actor` 层在角色首次挂载或状态切换时按 50/50 均匀随机抽取 `a`/`b` 变体（仅加载选中变体、同状态下重渲染保持稳定，失败时自动回退至 `{state}.webp`）；静态/减弱动效模式继续统一使用 `{state}-static.webp`。

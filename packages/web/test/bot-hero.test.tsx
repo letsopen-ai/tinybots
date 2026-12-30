@@ -2,6 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BOT_IDS } from "../../../crates/tinybots-node/ui/bot-actor.js";
 import App from "../src/App";
+import { BotActor } from "../src/components/BotActor";
 import { pickRandomBotId, readLastBotId } from "../src/lib/last-bot";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
@@ -148,5 +149,48 @@ describe("bot character on empty states and settings", () => {
     await waitFor(() => expect(preview()).toBe("honey"));
     act(() => view.store.setTheme("bot_1", "obsidian"));
     expect(preview()).toBe("obsidian");
+  });
+});
+
+describe("BotActor A/B variant selection", () => {
+  it("keeps the rolled variant stable across re-renders, re-rolls on state change or fresh mount, and preserves static fallbacks", () => {
+    const rolls = [0.8, 0.2, 0.75];
+    const random = vi.fn(() => rolls.shift() ?? 0.1);
+
+    const view = render(<BotActor botId="mint-deep" mode="idle" random={random} />);
+    const actorEl = () => view.container.querySelector(".botActor");
+    const animSrc = () => view.container.querySelector(".botActor picture img")?.getAttribute("src");
+    const reducedSrc = () =>
+      view.container.querySelector(".botActor picture source")?.getAttribute("srcset");
+    const stillSrc = () => view.container.querySelector(".botActor img.baStill")?.getAttribute("src");
+
+    expect(actorEl()?.getAttribute("data-variant")).toBe("b");
+    expect(animSrc()).toBe("/assets/bots/mint-deep/idle-v2.webp");
+    expect(reducedSrc()).toBe("/assets/bots/mint-deep/idle-static.webp");
+    expect(stillSrc()).toBe("/assets/bots/mint-deep/idle-static.webp");
+    expect(random).toHaveBeenCalledTimes(1);
+
+    // Unrelated re-renders (className / size / inline RNG closure) keep the chosen variant stable.
+    view.rerender(<BotActor botId="mint-deep" mode="idle" size={96} className="extra" random={random} />);
+    expect(actorEl()?.getAttribute("data-variant")).toBe("b");
+    expect(animSrc()).toBe("/assets/bots/mint-deep/idle-v2.webp");
+    expect(random).toHaveBeenCalledTimes(1);
+
+    // Transitioning to a new state rolls a fresh variant.
+    view.rerender(<BotActor botId="mint-deep" mode="working" size={96} className="extra" random={random} />);
+    expect(actorEl()?.getAttribute("data-variant")).toBe("a");
+    expect(animSrc()).toBe("/assets/bots/mint-deep/working.webp");
+    expect(reducedSrc()).toBe("/assets/bots/mint-deep/working-static.webp");
+    expect(stillSrc()).toBe("/assets/bots/mint-deep/working-static.webp");
+    expect(random).toHaveBeenCalledTimes(2);
+
+    // A fresh mount rolls independently.
+    view.unmount();
+    const remount = render(<BotActor botId="mint-deep" mode="working" random={random} />);
+    expect(remount.container.querySelector(".botActor")?.getAttribute("data-variant")).toBe("b");
+    expect(remount.container.querySelector(".botActor picture img")?.getAttribute("src")).toBe(
+      "/assets/bots/mint-deep/working-v2.webp",
+    );
+    expect(random).toHaveBeenCalledTimes(3);
   });
 });

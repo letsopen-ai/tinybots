@@ -3,6 +3,7 @@ import {
   buildBotActor,
   type BotActorId,
   type BotActorMode,
+  type BotActorVariant,
 } from "../../../../crates/tinybots-node/ui/bot-actor.js";
 import "../../../../crates/tinybots-node/ui/bot-actor.css";
 import { cn } from "@/lib/utils";
@@ -16,16 +17,30 @@ export function BotActor({
   mode,
   size,
   className,
+  variant,
+  random,
 }: {
   botId: BotActorId;
   mode: BotActorMode;
   size?: number;
   className?: string;
+  variant?: BotActorVariant;
+  random?: () => number;
 }) {
   const ref = useRef<HTMLSpanElement>(null);
+  const randomRef = useRef(random);
+  randomRef.current = random;
   useLayoutEffect(() => {
-    ref.current?.replaceChildren(buildBotActor(document, { botId, mode, base: "/assets/bots/" }));
-  }, [botId, mode]);
+    ref.current?.replaceChildren(
+      buildBotActor(document, {
+        botId,
+        mode,
+        base: "/assets/bots/",
+        variant,
+        random: randomRef.current,
+      }),
+    );
+  }, [botId, mode, variant]);
   return (
     <span
       ref={ref}
