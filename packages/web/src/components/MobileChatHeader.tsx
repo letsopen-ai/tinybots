@@ -7,7 +7,6 @@ import { avatarForTheme, getBotTheme, onAccentForTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
-import { ArchiveChatButton } from "./ArchiveChatButton";
 import { Icon } from "./Icon";
 import { JumpToSheet } from "./JumpToSheet";
 import { BOT_TILE, MobileBotStrip } from "./MobileBotStrip";
@@ -262,7 +261,6 @@ export function MobileChatHeader() {
             </span>
           </button>
           {activeComputer ? <ActiveComputerBadge computer={activeComputer} compact /> : null}
-          <ArchiveChatButton session={session} />
           <button
             type="button"
             className="mh-jump"

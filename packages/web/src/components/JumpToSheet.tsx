@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { useResolvedScheme } from "@/lib/appearance";
 import { selectInboxCount } from "@/lib/deck";
-import { getActiveBot } from "@/lib/store";
+import { getActiveBot, getActiveSession } from "@/lib/store";
 import { ChromeIcon, type ChromeIconName } from "./Art";
 import { cn } from "@/lib/utils";
 import { Icon } from "./Icon";
@@ -25,6 +25,7 @@ export function JumpToSheet({
   const state = useAppState();
   const store = useAppStore();
   const bot = getActiveBot(state);
+  const session = getActiveSession(state);
   const scheme = useResolvedScheme();
   const waiting = selectInboxCount(state, bot.id);
   const dragStart = useRef<number | null>(null);
@@ -54,6 +55,13 @@ export function JumpToSheet({
       title: "Bots",
       hint: "Shared memory & settings",
       action: () => store.openBots("overview"),
+    },
+    {
+      key: "chatSettings",
+      icon: "chat",
+      title: "Chat settings",
+      hint: `Rename or archive “${session.title}”`,
+      action: () => store.openScreen({ name: "session" }),
     },
     {
       key: "settings",
