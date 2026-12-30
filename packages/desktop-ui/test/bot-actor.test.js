@@ -6,7 +6,9 @@ import {
   BOT_ANIM_MANIFEST,
   BOT_IDS,
   BOT_MODES,
+  BOT_VARIANTS,
   buildBotActor,
+  pickBotVariant,
 } from "../../../crates/tinybots-node/ui/bot-actor.js";
 import { HOLD_MS, IDLE_SCENE, actorScene } from "../../../crates/tinybots-node/ui/state.js";
 
@@ -17,14 +19,21 @@ const webBots = path.join(root, "packages/web/public/assets/bots");
 const bot = (id, extra = {}) => ({ id, name: id, avatar: "mint-deep", busy: true, idle_ms: 0, ...extra });
 
 describe("character manifest", () => {
-  it("has all five animated states and static posters for every bot, identical in web and desktop", () => {
+  it("has all five animated A/B variants and static posters for every bot, identical in web and desktop", () => {
     expect(Object.keys(BOT_ANIM_MANIFEST).sort()).toEqual([...BOT_IDS].sort());
     expect(BOT_MODES).toEqual(["idle", "working", "searching", "waiting", "done"]);
+    expect(BOT_VARIANTS).toEqual(["a", "b"]);
     for (const id of BOT_IDS) {
       const pack = BOT_ANIM_MANIFEST[id];
-      const files = BOT_MODES.flatMap((mode) => [pack[mode].animWebp, pack[mode].staticWebp]);
-      expect(files).toHaveLength(10);
-      for (const file of files) {
+      const files = BOT_MODES.flatMap((mode) => [
+        pack[mode].animWebp,
+        pack[mode].animVariants.a,
+        pack[mode].animVariants.b,
+        pack[mode].staticWebp,
+      ]);
+      const uniqueFiles = [...new Set(files)];
+      expect(uniqueFiles).toHaveLength(15);
+      for (const file of uniqueFiles) {
         const desktop = fs.readFileSync(path.join(ui, "assets/bots", id, file));
         expect(desktop.subarray(8, 12).toString("latin1"), `${id}/${file}`).toBe("WEBP");
         expect(desktop.equals(fs.readFileSync(path.join(webBots, id, file))), `${id}/${file}`).toBe(true);
@@ -32,24 +41,69 @@ describe("character manifest", () => {
     }
   });
 
-  it("wires all five states with reduced-motion and paused static fallbacks", () => {
+  it("picks uniformly between Variant A and Variant B and clamps invalid random values", () => {
+    expect(pickBotVariant(() => 0)).toBe("a");
+    expect(pickBotVariant(() => 0.499999)).toBe("a");
+    expect(pickBotVariant(() => 0.5)).toBe("b");
+    expect(pickBotVariant(() => 0.999999)).toBe("b");
+    expect(pickBotVariant(() => 1)).toBe("b");
+    expect(pickBotVariant(() => -0.5)).toBe("a");
+    expect(pickBotVariant(() => Number.NaN)).toBe("a");
+    expect(pickBotVariant(() => Number.POSITIVE_INFINITY)).toBe("a");
+    for (let i = 0; i < 20; i += 1) {
+      expect(BOT_VARIANTS).toContain(pickBotVariant());
+    }
+  });
+
+  it("wires all five states for both A/B variants with reduced-motion and paused static fallbacks", () => {
     for (const mode of BOT_MODES) {
-      const actor = buildBotActor(document, { botId: "mint-deep", mode });
-      expect(actor.dataset.bot).toBe("mint-deep");
-      expect(actor.dataset.mode).toBe(mode);
-      expect(actor.style.getPropertyValue("--ba-sole")).toBe("89.84%");
-      expect(actor.querySelector("source").getAttribute("srcset")).toBe(
+      const actorA = buildBotActor(document, { botId: "mint-deep", mode, random: () => 0.1 });
+      expect(actorA.dataset.bot).toBe("mint-deep");
+      expect(actorA.dataset.mode).toBe(mode);
+      expect(actorA.dataset.variant).toBe("a");
+      expect(actorA.style.getPropertyValue("--ba-sole")).toBe("89.84%");
+      expect(actorA.querySelector("source").getAttribute("srcset")).toBe(
         `assets/bots/mint-deep/${mode}-static.webp`,
       );
-      expect(actor.querySelector("picture img").getAttribute("src")).toBe(
+      expect(actorA.querySelector("picture img").getAttribute("src")).toBe(
         `assets/bots/mint-deep/${mode}.webp`,
       );
-      expect(actor.querySelector("img.baStill").getAttribute("src")).toBe(
+      expect(actorA.querySelector("img.baStill").getAttribute("src")).toBe(
         `assets/bots/mint-deep/${mode}-static.webp`,
       );
+
+      const actorB = buildBotActor(document, { botId: "mint-deep", mode, random: () => 0.9 });
+      expect(actorB.dataset.bot).toBe("mint-deep");
+      expect(actorB.dataset.mode).toBe(mode);
+      expect(actorB.dataset.variant).toBe("b");
+      expect(actorB.querySelector("source").getAttribute("srcset")).toBe(
+        `assets/bots/mint-deep/${mode}-static.webp`,
+      );
+      expect(actorB.querySelector("picture img").getAttribute("src")).toBe(
+        `assets/bots/mint-deep/${mode}-v2.webp`,
+      );
+      expect(actorB.querySelector("img.baStill").getAttribute("src")).toBe(
+        `assets/bots/mint-deep/${mode}-static.webp`,
+      );
+      // Only the chosen variant is mounted in the DOM (never preloads both variants).
+      expect(actorB.querySelectorAll("picture img")).toHaveLength(1);
     }
     expect(buildBotActor(document, { botId: "something-new" }).dataset.bot).toBe("obsidian");
     expect(buildBotActor(document, { botId: "mint-deep", mode: "unknown" }).dataset.mode).toBe("idle");
+    expect(buildBotActor(document, { botId: "mint-deep", mode: "idle", variant: "b" }).dataset.variant).toBe(
+      "b",
+    );
+  });
+
+  it("falls back cleanly to Variant A if Variant B fails to load", () => {
+    const actor = buildBotActor(document, { botId: "mint-deep", mode: "working", variant: "b" });
+    const img = actor.querySelector("picture img");
+    expect(actor.dataset.variant).toBe("b");
+    expect(img.getAttribute("src")).toBe("assets/bots/mint-deep/working-v2.webp");
+
+    img.dispatchEvent(new Event("error"));
+    expect(actor.dataset.variant).toBe("a");
+    expect(img.getAttribute("src")).toBe("assets/bots/mint-deep/working.webp");
   });
 
   it("starts every bot at its own point in the cycle", () => {
