@@ -451,6 +451,7 @@ fn driver_env(state_home: &Path) -> BTreeMap<String, String> {
 /// never hang on a machine where the driver stalls.
 fn run_driver(binary: &Path, args: &[&str], state_home: &Path) -> Result<Output, String> {
     let mut command = Command::new(binary);
+    crate::configure_background_std_command(&mut command);
     command
         .args(args)
         .env_clear()

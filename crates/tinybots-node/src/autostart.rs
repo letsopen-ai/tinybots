@@ -563,16 +563,22 @@ mod platform {
         }
     }
 
+    fn reg_command() -> Command {
+        let mut command = Command::new("reg");
+        crate::configure_background_std_command(&mut command);
+        command
+    }
+
     impl Autostart for SystemAutostart {
         fn is_enabled(&self) -> Result<bool, String> {
-            let output = Command::new("reg")
+            let output = reg_command()
                 .args(["query", RUN_KEY, "/v", VALUE_NAME])
                 .output()
                 .map_err(|err| format!("could not read the Windows login item: {err}"))?;
             if output.status.success() {
                 Ok(true)
             } else {
-                let legacy = Command::new("reg")
+                let legacy = reg_command()
                     .args(["query", RUN_KEY, "/v", LEGACY_VALUE_NAME])
                     .output()
                     .map_err(|err| format!("could not read the Windows login item: {err}"))?;
@@ -584,14 +590,14 @@ mod platform {
             if enabled {
                 let program = self.program.to_string_lossy();
                 let value = windows_run_value(&program);
-                let status = Command::new("reg")
+                let status = reg_command()
                     .args([
                         "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &value, "/f",
                     ])
                     .status()
                     .map_err(|err| format!("could not write the Windows login item: {err}"))?;
                 if status.success() {
-                    let _ = Command::new("reg")
+                    let _ = reg_command()
                         .args(["delete", RUN_KEY, "/v", LEGACY_VALUE_NAME, "/f"])
                         .status();
                     Ok(())
@@ -599,10 +605,10 @@ mod platform {
                     Err("could not write the Windows login item".to_string())
                 }
             } else {
-                let _ = Command::new("reg")
+                let _ = reg_command()
                     .args(["delete", RUN_KEY, "/v", LEGACY_VALUE_NAME, "/f"])
                     .status();
-                let status = Command::new("reg")
+                let status = reg_command()
                     .args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"])
                     .status()
                     .map_err(|err| format!("could not remove the Windows login item: {err}"))?;

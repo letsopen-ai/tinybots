@@ -208,6 +208,7 @@ pub(super) fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
 #[cfg(not(target_os = "macos"))]
 pub(super) fn spawn_child(spec: &ProcessSpec) -> io::Result<Child> {
     let mut command = Command::new(&spec.program);
+    crate::configure_background_tokio_command(&mut command);
     command
         .args(&spec.args)
         .current_dir(&spec.cwd)

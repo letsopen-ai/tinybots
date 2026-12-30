@@ -86,6 +86,7 @@ impl McpClient {
         child_env: &BTreeMap<String, String>,
     ) -> Result<Arc<Self>, McpError> {
         let mut cmd = Command::new(binary_path);
+        crate::configure_background_tokio_command(&mut cmd);
         cmd.args([
             "mcp",
             "--embedded",
