@@ -75,6 +75,51 @@ describe("safe Markdown replies", () => {
       unmount();
     }
   });
+
+  it("renders fenced code blocks with non-word info strings including unclosed fences", () => {
+    const cases = [
+      { input: "```c++\nint main() {}\n```", language: "c++", code: "int main() {}" },
+      { input: "```objective-c\n@interface Foo\n@end\n```", language: "objective-c", code: "@interface Foo\n@end" },
+      { input: "```c#\nclass Program {}\n```", language: "c#", code: "class Program {}" },
+      { input: "```c++\nint x = 1;", language: "c++", code: "int x = 1;" },
+    ];
+    for (const { input, language, code } of cases) {
+      const { container, unmount } = render(<Markdown text={input} />);
+      const codeEl = container.querySelector("pre code");
+      expect(codeEl?.getAttribute("data-language")).toBe(language);
+      expect(codeEl?.textContent).toBe(code);
+      unmount();
+    }
+  });
+
+  it("renders plain tails in linear time", () => {
+    for (const sample of [
+      "]".repeat(512 * 1024),
+      "plain text ".repeat(Math.ceil((512 * 1024) / 11)),
+    ]) {
+      const start = performance.now();
+      const { container, unmount } = render(<Markdown text={sample} />);
+      const elapsedMs = performance.now() - start;
+      expect(container.textContent?.length).toBe(sample.length);
+      expect(elapsedMs).toBeLessThan(500);
+      unmount();
+    }
+  });
+
+  it("keeps multi-line unsafe links as plain text", () => {
+    const cases = [
+      "[hello\nworld](javascript:alert(1))",
+      "[hello\nworld](data:text/html,<script>)",
+      "[hello\nworld](JaVaScRiPt:alert(1))",
+    ];
+    for (const input of cases) {
+      const { container, unmount } = render(<Markdown text={input} />);
+      expect(container.querySelector("a")).toBeNull();
+      expect(container.querySelector("script")).toBeNull();
+      expect(container.textContent).toBe(input.replace("\n", ""));
+      unmount();
+    }
+  });
 });
 
 describe("Markdown list marker styles", () => {
