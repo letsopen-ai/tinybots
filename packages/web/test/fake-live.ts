@@ -1,4 +1,9 @@
-import { isShorterApprovalWindow } from "@tinybots/protocol";
+import {
+  DEFAULT_ARCHIVE_RETENTION_DAYS,
+  MAX_ARCHIVE_RETENTION_DAYS,
+  MIN_ARCHIVE_RETENTION_DAYS,
+  isShorterApprovalWindow,
+} from "@tinybots/protocol";
 import type {
   ApiAccessChangeProof,
   ApprovalWindowChoice,
@@ -374,6 +379,7 @@ export class FakeLiveServer implements LiveTransport {
   private counter = 0;
   pairingCodeCalls = 0;
   bots: ApiBot[] = [];
+  retentionDays: number | null = DEFAULT_ARCHIVE_RETENTION_DAYS;
   sessions = new Map<string, ApiSession[]>();
   messages = new Map<string, ApiMessage[]>();
   queuedMessages = new Map<string, ApiQueuedMessage[]>();
@@ -722,8 +728,64 @@ export class FakeLiveServer implements LiveTransport {
     this.record("getSessions", botId);
     this.requireAuth();
     return {
-      sessions: (this.sessions.get(botId) ?? []).slice().sort((a, b) => b.lastOpenedAt - a.lastOpenedAt),
+      sessions: (this.sessions.get(botId) ?? [])
+        .filter((session) => session.archivedAt == null)
+        .map((session) => ({ ...session, archivedAt: null }))
+        .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt),
     };
+  }
+
+  async listArchivedSessions(botId: string) {
+    this.record("listArchivedSessions", botId);
+    this.requireAuth();
+    return {
+      sessions: (this.sessions.get(botId) ?? [])
+        .filter((session) => session.archivedAt != null && session.kind !== "work")
+        .map((session) => ({ ...session })),
+    };
+  }
+
+  private setArchivedAt(botId: string, sessionId: string, archivedAt: number | null) {
+    this.requireAuth();
+    const session = this.sessions.get(botId)?.find((item) => item.id === sessionId);
+    if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
+    if (session.kind === "work") {
+      throw new LiveApiError(400, "invalid_session_kind", "Only chats can be archived.");
+    }
+    session.archivedAt = archivedAt === null ? null : session.archivedAt ?? archivedAt;
+    this.activeRuns.delete(sessionId);
+    return { session: { ...session } };
+  }
+
+  async archiveSession(botId: string, sessionId: string) {
+    this.record("archiveSession", botId, sessionId);
+    return this.setArchivedAt(botId, sessionId, Date.now());
+  }
+
+  async restoreSession(botId: string, sessionId: string) {
+    this.record("restoreSession", botId, sessionId);
+    return this.setArchivedAt(botId, sessionId, null);
+  }
+
+  async getArchiveRetention() {
+    this.record("getArchiveRetention");
+    this.requireAuth();
+    return { settings: { retentionDays: this.retentionDays } };
+  }
+
+  async saveArchiveRetention(retentionDays: number | null) {
+    this.record("saveArchiveRetention", retentionDays);
+    this.requireAuth();
+    if (
+      retentionDays !== null &&
+      (!Number.isInteger(retentionDays) ||
+        retentionDays < MIN_ARCHIVE_RETENTION_DAYS ||
+        retentionDays > MAX_ARCHIVE_RETENTION_DAYS)
+    ) {
+      throw new LiveApiError(400, "invalid_setting", "Invalid retention days.");
+    }
+    this.retentionDays = retentionDays;
+    return { settings: { retentionDays } };
   }
 
   async createSession(botId: string, title = "New chat"): Promise<{ session: ApiSession }> {
@@ -740,6 +802,7 @@ export class FakeLiveServer implements LiveTransport {
       id: sessionId,
       botId,
       title,
+      archivedAt: null,
       lastOpenedAt: now,
       createdAt: now,
       updatedAt: now,
@@ -948,6 +1011,11 @@ export class FakeLiveServer implements LiveTransport {
     if (this.config.failSend) {
       throw new LiveApiError(0, "network_error", "Network error. Check your connection.");
     }
+    const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
+    if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
+    if (session.archivedAt != null) {
+      throw new LiveApiError(409, "session_archived", "This chat is archived. Restore it first.");
+    }
     if (this.config.nextBlocked) {
       const blocked = this.config.nextBlocked;
       this.config.nextBlocked = null;
@@ -992,8 +1060,6 @@ export class FakeLiveServer implements LiveTransport {
       };
       return { accepted: false, blocked, draft: body.text };
     }
-    const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
-    if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
     const now = Date.now();
     const runId = this.id("run");
     const userMessage: ApiMessage = {

@@ -980,3 +980,99 @@ describe("live app: memory, model, devices and computers", () => {
     expect(input.value).toBe("");
   });
 });
+
+describe("archived chats", () => {
+  it("archives a sidebar chat without selecting it and closes Chat settings on archive", async () => {
+    const { server, session } = serverWithBot();
+    server.sessions.get(session.botId)!.push({ ...session, id: "other", title: "Notes", lastOpenedAt: 0 });
+    const { user, store } = renderLive(server);
+    await waitReady();
+    const archive = screen.getByRole("button", { name: "Archive chat Notes" });
+    expect(archive.closest(".session")).toBeNull();
+    await user.click(archive);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /^Open Notes with/ })).toBeNull());
+    expect(store.getState().openSessionByBot[session.botId]).toBe(session.id);
+    act(() => store.openScreen({ name: "session" }));
+    const sheet = within(dialog("Chat settings"));
+    expect(sheet.getByLabelText("Chat name")).toBeTruthy();
+    expect(sheet.queryByRole("button", { name: /delete chat/i })).toBeNull();
+    await user.click(sheet.getByRole("button", { name: "Archive chat" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Chat settings" })).toBeNull());
+    expect(store.getState().archivedSessions).toHaveLength(2);
+    expect(server.calls.some((call) => call.method === "deleteSession")).toBe(false);
+  });
+
+  it("orders chats across bots, restores one and requires confirmation for permanent deletion", async () => {
+    const { server, session } = serverWithBot();
+    server.bots.push({ ...server.bots[0]!, id: "bot_2", name: "Pip" });
+    const at = Date.UTC(2026, 11, 20, 12);
+    server.sessions.get(session.botId)!.push({ ...session, id: "old", title: "Notes", archivedAt: at });
+    server.sessions.set("bot_2", [
+      { ...session, botId: "bot_2", id: "active", title: "Active" },
+      { ...session, botId: "bot_2", id: "new", title: "Plans", archivedAt: at + 86400000 },
+    ]);
+    const { user, store } = renderLive(server);
+    await waitReady();
+    expect(screen.queryByRole("button", { name: /Open Notes with/ })).toBeNull();
+    const panel = await openAppPage(user, "Archived chats");
+    const rows = await within(panel).findAllByRole("region", { name: /with (Pip|Sunny)/ });
+    expect(rows.map((item) => item.getAttribute("aria-label"))).toEqual(["Plans with Pip", "Notes with Sunny"]);
+    const newer = within(rows[0]!);
+    expect(newer.getByText(/Pip · Archived .*2026/)).toBeTruthy();
+    expect(newer.getByText(/Auto-deletes .*2027/)).toBeTruthy();
+    await user.click(newer.getByRole("button", { name: "Restore" }));
+    await waitFor(() => expect(within(panel).queryByText("Plans")).toBeNull());
+    expect(store.getState().sessions.some((item) => item.id === "new" && item.botId === "bot_2")).toBe(true);
+    const older = within(rows[1]!);
+    await user.click(older.getByRole("button", { name: "Delete permanently" }));
+    expect(server.calls.some((call) => call.method === "deleteSession")).toBe(false);
+    await user.click(older.getByRole("button", { name: "Confirm deletion" }));
+    expect(await within(panel).findByText("No archived chats.")).toBeTruthy();
+    expect(server.calls).toContainEqual({ method: "deleteSession", args: ["bot_1", "old"] });
+  });
+
+  it("keeps the row available after a failed restore or confirmed delete", async () => {
+    const { server, session } = serverWithBot();
+    server.sessions.get(session.botId)!.push({ ...session, id: "old", archivedAt: Date.now() });
+    vi.spyOn(server, "restoreSession").mockRejectedValueOnce(new Error("Restore unavailable"));
+    vi.spyOn(server, "deleteSession").mockRejectedValueOnce(new Error("Delete unavailable"));
+    const { user } = renderLive(server);
+    await waitReady();
+    const page = within(await openAppPage(user, "Archived chats"));
+    await user.click(await page.findByRole("button", { name: "Restore" }));
+    expect(await page.findByText("Restore unavailable")).toBeTruthy();
+    await user.click(page.getByRole("button", { name: "Delete permanently" }));
+    await user.click(page.getByRole("button", { name: "Confirm deletion" }));
+    expect(await page.findByText("Delete unavailable")).toBeTruthy();
+    await user.click(page.getByRole("button", { name: "Cancel" }));
+    await user.click(page.getByRole("button", { name: "Restore" }));
+    expect(await page.findByText("No archived chats.")).toBeTruthy();
+  });
+
+  it("validates retention, reports server errors and saves custom days and Never", async () => {
+    const { server, session } = serverWithBot();
+    server.sessions.get(session.botId)!.push({ ...session, id: "old", archivedAt: Date.now() });
+    const { user } = renderLive(server);
+    await waitReady();
+    const page = within(await openAppPage(user, "Archived chats"));
+    const days = await page.findByRole("spinbutton", { name: "Days" });
+    expect(days).toHaveProperty("value", "60");
+    const save = page.getByRole("button", { name: "Save retention" });
+    fireEvent.change(days, { target: { value: "3651" } });
+    await user.click(save);
+    expect(await page.findByText(/Enter a whole number/)).toBeTruthy();
+    expect(server.calls.some((call) => call.method === "saveArchiveRetention")).toBe(false);
+    fireEvent.change(days, { target: { value: "42" } });
+    vi.spyOn(server, "saveArchiveRetention").mockRejectedValueOnce(new Error("Invalid archive setting"));
+    await user.click(save);
+    expect(await page.findByText("Invalid archive setting")).toBeTruthy();
+    expect(server.retentionDays).toBe(60);
+    await user.click(save);
+    expect(await page.findByText("Retention saved.")).toBeTruthy();
+    expect(server.retentionDays).toBe(42);
+    await user.click(page.getByRole("button", { name: "Never" }));
+    await user.click(save);
+    expect(await page.findByText("Kept forever")).toBeTruthy();
+    expect(server.retentionDays).toBeNull();
+  });
+});

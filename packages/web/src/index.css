@@ -365,7 +365,37 @@ nav button,
   height: auto;
   font-weight: 700;
 }
-.session + .session {
+.sessionRow {
+  display: flex;
+  align-items: center;
+}
+.sessionRow .session {
+  min-width: 0;
+  flex: 1;
+}
+.archiveChat {
+  flex: none;
+  width: 40px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  color: inherit;
+  background: transparent;
+}
+.selected .archiveChat {
+  color: var(--on-accent, var(--ink));
+}
+.archiveChat:hover,
+.archiveChat:focus-visible {
+  background: var(--frost);
+}
+@media (hover: hover) {
+  .sessionRow:not(:hover, :focus-within) .archiveChat {
+    opacity: 0;
+  }
+}
+.sessionRow + .sessionRow {
   margin-top: 4px;
 }
 .selected .session {
@@ -5614,6 +5644,21 @@ html:where([data-scheme="dark"]),
   width: 3px;
   border-radius: 2px;
   background: var(--accent);
+}
+.archivedChat {
+  overflow-wrap: anywhere;
+}
+.archivedChat small {
+  display: block;
+  color: var(--tiny-grey);
+}
+.archivedChat .choices,
+.archiveRetention .choices {
+  margin-top: 12px;
+}
+.archiveRetention input[type="number"] {
+  width: 100px;
+  margin: 0;
 }
 .appSettingsBody {
   min-width: 0;

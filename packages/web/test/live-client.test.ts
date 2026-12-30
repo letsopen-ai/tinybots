@@ -336,3 +336,30 @@ describe("LiveClient app event stream", () => {
     expect(fetchMock.mock.calls[4]?.[1]?.method).toBe("POST");
   });
 });
+
+it("uses the archive, restore, permanent deletion and retention endpoints", async () => {
+  const request = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({}));
+  vi.stubGlobal("fetch", request);
+  try {
+    const client = new LiveClient();
+    await client.listArchivedSessions("a b");
+    await client.archiveSession("a b", "c/d");
+    await client.restoreSession("a b", "c/d");
+    await client.deleteSession("a b", "c/d");
+    await client.getArchiveRetention();
+    await client.saveArchiveRetention(42);
+    await client.saveArchiveRetention(null);
+    expect(request.mock.calls.map(([url, init]) => [url, init?.method ?? "GET", init?.body])).toEqual([
+      ["/api/bots/a%20b/sessions?archived=1", "GET", undefined],
+      ["/api/bots/a%20b/sessions/c%2Fd/archive", "POST", undefined],
+      ["/api/bots/a%20b/sessions/c%2Fd/unarchive", "POST", undefined],
+      ["/api/bots/a%20b/sessions/c%2Fd", "DELETE", undefined],
+      ["/api/settings/archive-retention", "GET", undefined],
+      ["/api/settings/archive-retention", "PUT", JSON.stringify({ retentionDays: 42 })],
+      ["/api/settings/archive-retention", "PUT", JSON.stringify({ retentionDays: null })],
+    ]);
+    expect(request.mock.calls.every(([, init]) => init?.credentials === "include")).toBe(true);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

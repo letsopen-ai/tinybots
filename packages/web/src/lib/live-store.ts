@@ -42,6 +42,7 @@ import {
   CHATGPT_CONNECTION_LABEL,
   CHATGPT_DEFAULT_MODEL,
   connectionDisplayLabel,
+  sortedSessionsForBot,
   type AppSettingsPage,
   type AppState,
   type Bot,
@@ -393,6 +394,7 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     id: session.id,
     botId: session.botId,
     title: session.title,
+    archivedAt: session.archivedAt ?? null,
     ...(session.kind ? { kind: session.kind } : existing?.kind ? { kind: existing.kind } : {}),
     messages: existing?.messages ?? [],
     draft: existing?.draft ?? draft,
@@ -1052,6 +1054,7 @@ export function createLiveStore(
   let state: AppState = {
     bots: [],
     sessions: [],
+    archivedSessions: [],
     machines: [],
     memories: [],
     cloud: defaultCloud(),
@@ -1096,6 +1099,12 @@ export function createLiveStore(
 
   const listeners = new Set<() => void>();
   const cursorByBot = new Map<string, number>();
+  // History and stream events started before archive may still arrive after it.
+  const closedChats = new Set<string>();
+  const pendingArchives = new Set<string>();
+  // Do not replace a successful mutation with an older Settings response.
+  let archiveRevision = 0;
+
   const includedSeqBySession = new Map<string, number>();
   // Last live event applied per chat, so a history snapshot taken before a
   // race is not applied over newer stream state.
@@ -1250,11 +1259,14 @@ export function createLiveStore(
   function handleAuthError(error: unknown): boolean {
     if (error instanceof LiveApiError && error.status === 401) {
       closeStreams();
+      closedChats.clear();
       forgetPasskeyState();
       setState((draft) => {
         draft.auth = "signin";
         draft.bots = [];
         draft.sessions = [];
+        draft.archivedSessions = [];
+        delete draft.archiveRetention;
         draft.machines = [];
         draft.memories = [];
         draft.activeBotId = "";
@@ -1300,6 +1312,7 @@ export function createLiveStore(
       session = {
         id: sessionId,
         botId,
+        archivedAt: null,
         title: title ?? "New chat",
         ...(isWorkThread ? { kind: "work" as const } : {}),
         messages: [],
@@ -1514,6 +1527,7 @@ export function createLiveStore(
       const { sessions } = await transport.getSessions(botId);
       setState((draft) => {
         for (const apiSession of sessions) {
+          if (closedChats.has(apiSession.id)) continue;
           const existing = draft.sessions.find(
             (candidate) => candidate.id === apiSession.id && candidate.botId === botId,
           );
@@ -1559,6 +1573,8 @@ export function createLiveStore(
     }
     if (event.seq <= cursor) return;
     cursorByBot.set(botId, event.seq);
+    // Late run events must not recreate a closed chat via ensureSession.
+    if (eventSessionId && closedChats.has(eventSessionId)) return;
     if (eventSessionId) {
       lastEventSeqBySession.set(
         eventSessionId,
@@ -2069,6 +2085,7 @@ export function createLiveStore(
     setState((draft) => {
       draft.bots = draft.bots.filter((candidate) => candidate.id !== botId);
       draft.sessions = draft.sessions.filter((session) => session.botId !== botId);
+      draft.archivedSessions = draft.archivedSessions.filter((session) => session.botId !== botId);
       const open = { ...draft.openSessionByBot };
       delete open[botId];
       draft.openSessionByBot = open;
@@ -2333,6 +2350,7 @@ export function createLiveStore(
       const { sessions } = await transport.getSessions(target.botId);
       setState((draft) => {
         for (const apiSession of sessions) {
+          if (closedChats.has(apiSession.id)) continue;
           const existing = draft.sessions.find(
             (candidate) =>
               candidate.id === apiSession.id && candidate.botId === target.botId,
@@ -2615,6 +2633,8 @@ export function createLiveStore(
           draft.memoriesAvailable = false;
           draft.bots = [];
           draft.sessions = [];
+          draft.archivedSessions = [];
+          delete draft.archiveRetention;
           draft.activeBotId = "";
           draft.openSessionByBot = {};
           draft.auth = "ready";
@@ -2626,11 +2646,17 @@ export function createLiveStore(
 
       const details = await Promise.all(
         apiBots.map(async (bot) => {
-          const [detail, sessions] = await Promise.all([
+          const [detail, { sessions }] = await Promise.all([
             transport.getBot(bot.id),
             transport.getSessions(bot.id),
           ]);
-          return { detail: detail.bot, sessions: sessions.sessions };
+          // Archiving the last chat may have succeeded just before a disconnect.
+          // On retry or reload, ensure the bot has an openable chat.
+          if (sessions.length === 0) {
+            const { session } = await transport.createSession(bot.id, "New chat");
+            return { detail: detail.bot, sessions: [session] };
+          }
+          return { detail: detail.bot, sessions };
         }),
       );
 
@@ -2722,6 +2748,7 @@ export function createLiveStore(
       }
       activeBotId = nextState.activeBotId;
       closeStreams();
+      for (const session of nextSessions) closedChats.delete(session.id);
       state = nextState;
       connectAppStream();
       emitChange();
@@ -2753,6 +2780,7 @@ export function createLiveStore(
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
       const history = await transport.getHistory(botId, sessionId);
+      if (closedChats.has(sessionId)) return;
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState:
@@ -3301,11 +3329,14 @@ export function createLiveStore(
       if (current || removed.size > 0) dropApprovalKey();
       if (current) {
         closeStreams();
+        closedChats.clear();
         forgetPasskeyState();
         setState((draft) => {
           draft.auth = "signin";
           draft.bots = [];
           draft.sessions = [];
+          draft.archivedSessions = [];
+          delete draft.archiveRetention;
           draft.devices = [];
           draft.passkeys = [];
           draft.modalStack = [];
@@ -3342,6 +3373,8 @@ export function createLiveStore(
   /** Clears everything a signed-out browser should not show. */
   function endSession(): void {
     closeStreams();
+    closedChats.clear();
+    archiveRevision++;
     forgetPasskeyState();
     cursorByBot.clear();
     includedSeqBySession.clear();
@@ -3351,6 +3384,8 @@ export function createLiveStore(
       draft.auth = "signin";
       draft.bots = [];
       draft.sessions = [];
+      draft.archivedSessions = [];
+      delete draft.archiveRetention;
       draft.machines = [];
       draft.memories = [];
       draft.devices = [];
@@ -4116,6 +4151,11 @@ export function createLiveStore(
       if (handleAuthError(error)) return "Signed out.";
       return error instanceof Error ? error.message : fallback;
     }
+  }
+
+  function archiveError(error: unknown, fallback: string): string {
+    if (handleAuthError(error)) return "Signed out.";
+    return error instanceof Error ? error.message : fallback;
   }
 
   const actions: AppActions = {
@@ -5356,49 +5396,143 @@ export function createLiveStore(
         });
     },
 
-    deleteSession(sessionId) {
-      const session = state.sessions.find((candidate) => candidate.id === sessionId);
-      if (!session) return false;
-      return transport
-        .deleteSession(session.botId, sessionId)
-        .then(async () => {
-          setDraftValue(sessionId, "");
-          const remaining = state.sessions
-            .filter((candidate) => candidate.id !== sessionId && candidate.botId === session.botId)
-            .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-          let nextSessionId = remaining[0]?.id;
-          if (!nextSessionId) {
-            try {
-              const created = await transport.createSession(session.botId, "New chat");
-              nextSessionId = created.session.id;
-              const mapped: Session = { ...mapApiSession(created.session, ""), loaded: true };
-              setState((draft) => {
-                draft.sessions = draft.sessions.filter((candidate) => candidate.id !== sessionId);
-                draft.sessions.push(mapped);
-                draft.openSessionByBot[session.botId] = mapped.id;
-              });
-            } catch {
-              setState((draft) => {
-                draft.sessions = draft.sessions.filter((candidate) => candidate.id !== sessionId);
-              });
-            }
-            return;
+    async archiveSession(sessionId) {
+      const target = state.sessions.find((item) => item.id === sessionId);
+      if (!target || target.kind === "work" || pendingArchives.has(sessionId)) return false;
+      const { botId } = target;
+      pendingArchives.add(sessionId);
+      try {
+        const { session } = await transport.archiveSession(botId, sessionId);
+        if (!state.sessions.some((item) => item.id === sessionId)) return false;
+        closedChats.add(sessionId);
+        archiveRevision++;
+        const next = sortedSessionsForBot(state.sessions, botId).find((item) => item.id !== sessionId);
+        let replacement: Session | undefined;
+        if (!next) {
+          // Keep a usable chat mounted until the replacement is ready.
+          try {
+            const created = await transport.createSession(botId, "New chat");
+            replacement = { ...mapApiSession(created.session, ""), loaded: true };
+          } catch (error) {
+            if (handleAuthError(error)) return false;
+            setState((draft) => {
+              draft.sessions = draft.sessions.filter((item) => item.id !== sessionId);
+              draft.archivedSessions.push(mapApiSession(session, ""));
+              delete draft.openSessionByBot[botId];
+              draft.auth = "error";
+              draft.bootError = "Chat archived. Could not create a new chat.";
+            });
+            return false;
           }
-          setState((draft) => {
-            draft.sessions = draft.sessions.filter((candidate) => candidate.id !== sessionId);
-            if (draft.openSessionByBot[session.botId] === sessionId) {
-              draft.openSessionByBot[session.botId] = nextSessionId;
-            }
-          });
-          const next = state.sessions.find((candidate) => candidate.id === nextSessionId);
-          if (next && !next.loaded) void loadHistory(next.botId, next.id);
-          return;
-        })
-        .then(() => true)
-        .catch((error) => {
-          if (handleAuthError(error)) return false;
-          throw error;
+        }
+        if (!state.bots.some((bot) => bot.id === botId)) return false;
+        const wasOpen = state.openSessionByBot[botId] === sessionId;
+        setState((draft) => {
+          draft.sessions = draft.sessions.filter((item) => item.id !== sessionId);
+          if (replacement && !draft.sessions.some((item) => item.id === replacement.id)) {
+            draft.sessions.push(replacement);
+          }
+          syncBotRun(draft, botId);
+          draft.archivedSessions = draft.archivedSessions.filter((item) => item.id !== sessionId);
+          draft.archivedSessions.unshift(mapApiSession(session, ""));
+          const preferred = next ?? replacement;
+          if (preferred && (wasOpen || !next)) draft.openSessionByBot[botId] = preferred.id;
         });
+        if (wasOpen && next && !next.loaded) void loadHistory(botId, next.id);
+        updateToast("Chat archived", true);
+        return true;
+      } catch (error) {
+        updateToast(archiveError(error, "Could not archive this chat."));
+        return false;
+      } finally {
+        pendingArchives.delete(sessionId);
+      }
+    },
+
+    async restoreSession(sessionId) {
+      const target = state.archivedSessions.find((item) => item.id === sessionId);
+      if (!target) return false;
+      try {
+        const { session } = await transport.restoreSession(target.botId, sessionId);
+        if (!state.bots.some((bot) => bot.id === target.botId)) return false;
+        closedChats.delete(sessionId);
+        archiveRevision++;
+        setState((draft) => {
+          draft.archivedSessions = draft.archivedSessions.filter((item) => item.id !== sessionId);
+          if (!draft.sessions.some((item) => item.id === sessionId)) {
+            draft.sessions.push(mapApiSession(session, draftFor(sessionId)));
+          }
+        });
+        updateToast("Chat restored", true);
+        return true;
+      } catch (error) {
+        updateToast(archiveError(error, "Could not restore this chat."));
+        return false;
+      }
+    },
+
+    async deleteSession(sessionId) {
+      const target = state.archivedSessions.find((item) => item.id === sessionId);
+      if (!target) return false;
+      try {
+        const { deleted } = await transport.deleteSession(target.botId, sessionId);
+        if (!deleted) throw new Error("Could not delete this chat.");
+        setDraftValue(sessionId, "");
+        archiveRevision++;
+        setState((draft) => {
+          draft.archivedSessions = draft.archivedSessions.filter((item) => item.id !== sessionId);
+        });
+        updateToast("Chat permanently deleted", true);
+        return true;
+      } catch (error) {
+        updateToast(archiveError(error, "Could not delete this chat."));
+        return false;
+      }
+    },
+
+    async loadArchivedSessions() {
+      const revision = archiveRevision;
+      try {
+        const lists = await Promise.all(state.bots.map((bot) => transport.listArchivedSessions(bot.id)));
+        if (state.auth !== "ready") return "Signed out.";
+        if (revision !== archiveRevision) return actions.loadArchivedSessions();
+        const archived = lists
+          .flatMap(({ sessions }) => sessions)
+          .filter((session): session is ApiSession & { archivedAt: number } => session.archivedAt != null)
+          .sort((a, b) => b.archivedAt - a.archivedAt);
+        setState((draft) => {
+          draft.archivedSessions = archived.map((session) => mapApiSession(session, ""));
+        });
+        return null;
+      } catch (error) {
+        return archiveError(error, "Could not load archived chats.");
+      }
+    },
+
+    async loadArchiveRetention() {
+      try {
+        const { settings } = await transport.getArchiveRetention();
+        if (state.auth !== "ready") return "Signed out.";
+        setState((draft) => {
+          draft.archiveRetention = settings;
+        });
+        return null;
+      } catch (error) {
+        return archiveError(error, "Could not load archive retention.");
+      }
+    },
+
+    async saveArchiveRetention(retentionDays) {
+      try {
+        const { settings } = await transport.saveArchiveRetention(retentionDays);
+        if (state.auth !== "ready") return "Signed out.";
+        setState((draft) => {
+          draft.archiveRetention = settings;
+        });
+        return null;
+      } catch (error) {
+        return archiveError(error, "Could not save archive retention.");
+      }
     },
 
     loadDevices() {

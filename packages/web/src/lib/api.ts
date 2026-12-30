@@ -1,5 +1,6 @@
 import type {
   AgentUsageId,
+  ApiArchiveRetentionSettings,
   ApiFormRef,
   ApiApproval,
   ApiApprovalDecision,
@@ -201,6 +202,7 @@ export interface Session {
   blocked: boolean;
   blockedResult?: ApiBlocked;
   sample?: boolean;
+  archivedAt: number | null;
   lastOpenedAt: number;
   memoryReceipts: MemoryReceipt[];
   /** Changes the bot made to its own soul in this chat. */
@@ -334,6 +336,7 @@ export type AppSettingsPage =
   | "notifications"
   | "appearance"
   | "usage"
+  | "archive"
   | "export";
 
 export type Screen =
@@ -421,6 +424,8 @@ export interface DeviceInvite {
 export interface AppState {
   bots: Bot[];
   sessions: Session[];
+  archivedSessions: Session[];
+  archiveRetention?: ApiArchiveRetentionSettings;
   machines: Machine[];
   memories: MemoryItem[];
   cloud: Record<CloudConnectionId, ModelConnection>;
@@ -632,6 +637,7 @@ export function withExtraDemoBots(snapshot: AppSnapshot, now: number = Date.now(
       id: `${item.id}-1`,
       botId: item.id,
       title: item.title,
+      archivedAt: null,
       lastOpenedAt: now - 3 * 60_000,
       draft: "",
       blocked: false,
@@ -814,6 +820,7 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       id: "tokyo",
       botId: sunnyId,
       title: "Tokyo flight",
+      archivedAt: null,
       lastOpenedAt: minutesAgo(now, 1),
       draft: "",
       blocked: false,
@@ -850,6 +857,7 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       id: "kyoto",
       botId: sunnyId,
       title: "Hotel in Kyoto",
+      archivedAt: null,
       lastOpenedAt: minutesAgo(now, 2),
       draft: "",
       blocked: false,
@@ -874,6 +882,7 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       id: "passport",
       botId: sunnyId,
       title: "Passport renewal",
+      archivedAt: null,
       lastOpenedAt: minutesAgo(now, 3),
       draft: "",
       blocked: false,
@@ -898,6 +907,7 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       id: "project-notes",
       botId: pipId,
       title: "Project notes",
+      archivedAt: null,
       lastOpenedAt: minutesAgo(now, 1),
       draft: "",
       blocked: false,
@@ -924,6 +934,7 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
       id: "weekly-report",
       botId: pipId,
       title: "Weekly report",
+      archivedAt: null,
       lastOpenedAt: minutesAgo(now, 2),
       draft: "",
       blocked: false,

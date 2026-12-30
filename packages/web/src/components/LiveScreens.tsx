@@ -317,20 +317,12 @@ export function SessionScreen() {
     }
   }
 
-  async function remove(): Promise<void> {
+  async function archive(): Promise<void> {
     setBusy(true);
-    try {
-      const ok = await store.deleteSession(session.id);
-      if (!ok) {
-        setError("Could not delete this chat.");
-        return;
-      }
-      store.closeModal();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not delete this chat.");
-    } finally {
-      setBusy(false);
-    }
+    const ok = await store.archiveSession(session.id);
+    setBusy(false);
+    if (ok) store.closeModal();
+    else setError(store.getState().toast ?? "Could not archive this chat.");
   }
 
   return (
@@ -354,10 +346,13 @@ export function SessionScreen() {
       <Button className="pill primary wide" onPress={() => void save()} isDisabled={busy}>
         Save name
       </Button>
-      <Button className="pill wide danger" onPress={() => void remove()} isDisabled={busy}>
-        Delete chat
+      <Button className="pill wide" onPress={() => void archive()} isDisabled={busy}>
+        Archive chat
       </Button>
-      <p>Delete stops a running task, then removes the chat and its messages from the Hub.</p>
+      <p>
+        Archiving stops any running task. Restore or permanently delete this chat in
+        Settings → Archived chats.
+      </p>
     </>
   );
 }

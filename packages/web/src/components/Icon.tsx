@@ -12,6 +12,7 @@ const paths = {
   chat: "M21.6 11.6A9.6 9.6 0 0 1 8.4 20.5L3 22l1.4-5A9.6 9.6 0 1 1 21.6 11.6ZM8 10h8m-8 4h5",
   screen: "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 18v3m-4 0h8",
   laptop: "M4 17V6q0-2 2-2h12q2 0 2 2v11M1 17h22l-2 3H3z",
+  archive: "M3 4h18v5H3zM5 9v11h14V9m-9 4h4",
   folder: "M2 7q0-2 2-2h5l2 2h9q2 0 2 2v9q0 2-2 2H4q-2 0-2-2zM2 10h20",
   cli: "M4 6l6 6-6 6m9 0h7",
   commands: "M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3z",

@@ -50,6 +50,15 @@ function toggle(): HTMLElement {
 }
 
 describe("mobile chat header", () => {
+  it("offers archive for the current chat from the slim header", async () => {
+    const { store, user, container } = setup();
+    const chat = getActiveSession(store.getState());
+    const archive = vi.spyOn(store, "archiveSession").mockResolvedValue(true);
+    const bar = within(container.querySelector<HTMLElement>(".mh-slim")!);
+    await user.click(bar.getByRole("button", { name: `Archive chat ${chat.title}` }));
+    expect(archive).toHaveBeenCalledWith(chat.id);
+  });
+
   it("renders the slim header collapsed and drops the bottom tabs", () => {
     setup();
     expect(toggle().getAttribute("aria-expanded")).toBe("false");

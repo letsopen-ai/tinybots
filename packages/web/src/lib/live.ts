@@ -10,6 +10,7 @@ import {
   API_EVENT_STREAM_PING,
   API_EVENT_STREAM_PONG,
   type AgentUsageId,
+  type ApiArchiveRetentionSettings,
   type ApiStepRule,
   type ApiAppEvent,
   type ApiAppStreamSync,
@@ -240,6 +241,11 @@ export interface LiveTransport {
   getSessions(botId: string): Promise<{ sessions: ApiSession[] }>;
   createSession(botId: string, title?: string): Promise<{ session: ApiSession }>;
   renameSession(botId: string, sessionId: string, title: string): Promise<{ session: ApiSession }>;
+  listArchivedSessions(botId: string): Promise<{ sessions: ApiSession[] }>;
+  archiveSession(botId: string, sessionId: string): Promise<{ session: ApiSession }>;
+  restoreSession(botId: string, sessionId: string): Promise<{ session: ApiSession }>;
+  getArchiveRetention(): Promise<{ settings: ApiArchiveRetentionSettings }>;
+  saveArchiveRetention(retentionDays: number | null): Promise<{ settings: ApiArchiveRetentionSettings }>;
   deleteSession(botId: string, sessionId: string): Promise<{ deleted: boolean }>;
   getHistory(botId: string, sessionId: string): Promise<ApiHistory>;
   sendMessage(
@@ -688,6 +694,33 @@ export class LiveClient implements LiveTransport {
     return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}`, {
       method: "PATCH",
       body: this.jsonBody({ title }),
+    });
+  }
+
+  listArchivedSessions(botId: string): Promise<{ sessions: ApiSession[] }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions?archived=1`);
+  }
+
+  archiveSession(botId: string, sessionId: string): Promise<{ session: ApiSession }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/archive`, {
+      method: "POST",
+    });
+  }
+
+  restoreSession(botId: string, sessionId: string): Promise<{ session: ApiSession }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/unarchive`, {
+      method: "POST",
+    });
+  }
+
+  getArchiveRetention(): Promise<{ settings: ApiArchiveRetentionSettings }> {
+    return this.request("/api/settings/archive-retention");
+  }
+
+  saveArchiveRetention(retentionDays: number | null): Promise<{ settings: ApiArchiveRetentionSettings }> {
+    return this.request("/api/settings/archive-retention", {
+      method: "PUT",
+      body: this.jsonBody({ retentionDays }),
     });
   }
 

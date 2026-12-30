@@ -238,7 +238,12 @@ export interface AppActions {
   ): boolean | Promise<boolean>;
   createSession(botId: string, title?: string): void;
   renameSession(sessionId: string, title: string): string | null | Promise<string | null>;
-  deleteSession(sessionId: string): boolean | Promise<boolean>;
+  archiveSession(sessionId: string): Promise<boolean>;
+  restoreSession(sessionId: string): Promise<boolean>;
+  deleteSession(sessionId: string): Promise<boolean>;
+  loadArchivedSessions(): Promise<string | null>;
+  loadArchiveRetention(): Promise<string | null>;
+  saveArchiveRetention(retentionDays: number | null): Promise<string | null>;
   retryMessage(sessionId: string, messageId: string): void;
   clickReply(
     sessionId: string,
@@ -754,6 +759,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
   if (fourBots) snapshot = withExtraDemoBots(snapshot, now());
   let state: AppState = {
     ...structuredClone(snapshot),
+    archivedSessions: [],
     ...createDemoDecks(snapshot, now()),
     modalStack: [],
     modalNotice: "",
@@ -1890,8 +1896,29 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       return "Live chats are not connected in the demo.";
     },
 
-    deleteSession() {
+    async archiveSession() {
+      actions.setToast("Archiving chats is available in the live app.");
       return false;
+    },
+
+    async restoreSession() {
+      return false;
+    },
+
+    async deleteSession() {
+      return false;
+    },
+
+    async loadArchivedSessions() {
+      return null;
+    },
+
+    async loadArchiveRetention() {
+      return "Archive retention is available in the live app.";
+    },
+
+    async saveArchiveRetention() {
+      return "Archive retention is available in the live app.";
     },
 
     retryMessage(sessionId, messageId) {
@@ -2367,6 +2394,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
           messages: [],
           draft: "",
           blocked: false,
+          archivedAt: null,
           lastOpenedAt: now(),
           memoryReceipts: [],
           taskReceipts: [],

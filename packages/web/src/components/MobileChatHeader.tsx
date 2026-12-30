@@ -7,6 +7,7 @@ import { avatarForTheme, getBotTheme, onAccentForTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
+import { ArchiveChatButton } from "./ArchiveChatButton";
 import { Icon } from "./Icon";
 import { JumpToSheet } from "./JumpToSheet";
 import { BOT_TILE, MobileBotStrip } from "./MobileBotStrip";
@@ -34,7 +35,9 @@ export function MobileChatHeader() {
   const sessions = sortedSessionsForBot(state.sessions, bot.id);
   // Chip order follows recency; dots and swipe cycling need a stable order so
   // repeated swipes walk every chat instead of bouncing between two.
-  const stableSessions = state.sessions.filter((candidate) => candidate.botId === bot.id);
+  const stableSessions = state.sessions.filter(
+    (candidate) => candidate.botId === bot.id && candidate.kind !== "work",
+  );
   const theme = getBotTheme(bot.theme);
   const [expanded, setExpanded] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
@@ -259,6 +262,7 @@ export function MobileChatHeader() {
             </span>
           </button>
           {activeComputer ? <ActiveComputerBadge computer={activeComputer} compact /> : null}
+          <ArchiveChatButton session={session} />
           <button
             type="button"
             className="mh-jump"
