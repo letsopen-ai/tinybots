@@ -64,6 +64,19 @@ describe("character manifest", () => {
     expect(css).not.toMatch(/gradient|color-mix|backdrop-filter|translate/);
     expect(css).toContain("prefers-reduced-motion: reduce");
   });
+
+  it("blends the sidebar mascot directly onto solid panel blocks with no box frame", () => {
+    const css = fs.readFileSync(path.join(ui, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const frameBlock = css.match(/\.actorFrame\s*\{[^}]*\}/);
+    expect(frameBlock).toBeTruthy();
+    expect(frameBlock[0]).toMatch(/background:\s*transparent/);
+    expect(frameBlock[0]).not.toMatch(/border-radius|var\(--paper\)|border:/);
+    expect(css).not.toMatch(/\.actorFrame:has/);
+    expect(css).not.toMatch(/gradient\(/);
+    for (const surface of ["mint-contrast", "mint-deep", "apricot-deep", "honey-deep", "neutral-lift"]) {
+      expect(css).toContain(`[data-surface="${surface}"]`);
+    }
+  });
 });
 
 describe("who stands in the window", () => {

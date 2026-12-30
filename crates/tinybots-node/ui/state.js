@@ -655,6 +655,29 @@ export function panelState(snapshot, options = {}) {
   );
 }
 
+/**
+ * Picks a solid left-panel surface that keeps the semantic state color while
+ * giving the active plush character clear contrast with no box behind it.
+ */
+export function panelSurface(tone, botId) {
+  const bot = String(botId || "").trim() || "obsidian";
+  if (tone === "mint") {
+    if (bot === "mint-deep") return "mint-contrast";
+    if (bot === "citron") return "mint-deep";
+    return "mint";
+  }
+  if (tone === "honey") {
+    if (bot === "honey" || bot === "citron") return "honey-deep";
+    return "honey";
+  }
+  if (tone === "apricot") {
+    if (bot === "apricot" || bot === "honey") return "apricot-deep";
+    return "apricot";
+  }
+  if (bot === "obsidian") return "neutral-lift";
+  return "neutral";
+}
+
 function backgroundLine(snapshot) {
   const count = (snapshot.background_commands || []).length;
   if (count === 0) return "";

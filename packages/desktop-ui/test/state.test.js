@@ -23,6 +23,7 @@ import {
   localDayStarts,
   missingScreenPermissions,
   panelState,
+  panelSurface,
   platformOf,
   settingValue,
   shortPath,
@@ -371,6 +372,40 @@ describe("left panel state", () => {
       }
     }
     expect(checked).toBe(3840);
+  });
+
+  it("picks a high-contrast solid sidebar surface for every tone and bot", () => {
+    expect(panelSurface("mint", "mint-deep")).toBe("mint-contrast");
+    expect(panelSurface("mint", "citron")).toBe("mint-deep");
+    expect(panelSurface("mint", "obsidian")).toBe("mint");
+    expect(panelSurface("mint", "apricot")).toBe("mint");
+    expect(panelSurface("mint", "honey")).toBe("mint");
+    expect(panelSurface("mint", "blossom")).toBe("mint");
+
+    expect(panelSurface("honey", "honey")).toBe("honey-deep");
+    expect(panelSurface("honey", "citron")).toBe("honey-deep");
+    expect(panelSurface("honey", "mint-deep")).toBe("honey");
+    expect(panelSurface("honey", "obsidian")).toBe("honey");
+    expect(panelSurface("honey", "apricot")).toBe("honey");
+    expect(panelSurface("honey", "blossom")).toBe("honey");
+
+    expect(panelSurface("apricot", "apricot")).toBe("apricot-deep");
+    expect(panelSurface("apricot", "honey")).toBe("apricot-deep");
+    expect(panelSurface("apricot", "mint-deep")).toBe("apricot");
+    expect(panelSurface("apricot", "obsidian")).toBe("apricot");
+    expect(panelSurface("apricot", "citron")).toBe("apricot");
+    expect(panelSurface("apricot", "blossom")).toBe("apricot");
+
+    expect(panelSurface("neutral", "obsidian")).toBe("neutral-lift");
+    expect(panelSurface("neutral", "mint-deep")).toBe("neutral");
+    expect(panelSurface("neutral", "citron")).toBe("neutral");
+    expect(panelSurface("neutral", "apricot")).toBe("neutral");
+    expect(panelSurface("neutral", "honey")).toBe("neutral");
+    expect(panelSurface("neutral", "blossom")).toBe("neutral");
+
+    // Empty or missing bot falls back to obsidian rules.
+    expect(panelSurface("neutral", "")).toBe("neutral-lift");
+    expect(panelSurface("mint", null)).toBe("mint");
   });
 });
 
