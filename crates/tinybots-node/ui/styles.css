@@ -141,7 +141,8 @@ select:focus-visible,
   background: var(--paper);
 }
 
-/* Left panel: colour is the state. */
+/* Left panel: solid colour block is the state, adjusted per active character
+   so the transparent plush always blends directly onto the sidebar. */
 .now {
   --panel-bg: var(--panel-neutral);
   --panel-fg: var(--ink);
@@ -156,6 +157,7 @@ select:focus-visible,
   padding: 28px 24px 24px;
   background: var(--panel-bg);
   color: var(--panel-fg);
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 .now[data-tone="mint"] {
@@ -166,12 +168,40 @@ select:focus-visible,
   --panel-rule: rgb(10 17 12 / 45%);
 }
 
+/* Mint Deep fur and green boot soles blend into #05CA47, so shift the whole
+   sidebar to a soft mint block in light mode and deep forest emerald in dark. */
+.now[data-surface="mint-contrast"] {
+  --panel-bg: #b6f0c8;
+  --panel-fg: #0a110c;
+  --panel-primary-bg: #0a110c;
+  --panel-primary-fg: #ffffff;
+  --panel-rule: rgb(10 17 12 / 42%);
+}
+
+/* Citron's yellow-lime fur clashes with #05CA47; deep forest emerald keeps the
+   online green identity while giving crisp contrast in both schemes. */
+.now[data-surface="mint-deep"] {
+  --panel-bg: #134429;
+  --panel-fg: #f2f5f7;
+  --panel-primary-bg: #ffffff;
+  --panel-primary-fg: #0a110c;
+  --panel-rule: rgb(242 245 247 / 42%);
+}
+
 .now[data-tone="apricot"] {
   --panel-bg: #f6a35d;
   --panel-fg: #10241b;
   --panel-primary-bg: #10241b;
   --panel-primary-fg: #ffffff;
   --panel-rule: rgb(16 36 27 / 45%);
+}
+
+.now[data-surface="apricot-deep"] {
+  --panel-bg: #4a230d;
+  --panel-fg: #fff5ec;
+  --panel-primary-bg: #ffffff;
+  --panel-primary-fg: #241005;
+  --panel-rule: rgb(255 245 236 / 42%);
 }
 
 .now[data-tone="honey"] {
@@ -182,6 +212,34 @@ select:focus-visible,
   --panel-rule: rgb(16 36 27 / 45%);
 }
 
+.now[data-surface="honey-deep"] {
+  --panel-bg: #3d2e0a;
+  --panel-fg: #fff8e6;
+  --panel-primary-bg: #ffffff;
+  --panel-primary-fg: #1d1605;
+  --panel-rule: rgb(255 248 230 / 42%);
+}
+
+@media (prefers-color-scheme: dark) {
+  .now[data-surface="mint-contrast"] {
+    --panel-bg: #134429;
+    --panel-fg: #f2f5f7;
+    --panel-primary-bg: #ffffff;
+    --panel-primary-fg: #0a110c;
+    --panel-rule: rgb(242 245 247 / 42%);
+  }
+
+  /* Obsidian's black fur disappears into dark #2B3239 neutral, so lift the
+     whole neutral sidebar to a mid slate that still clears WCAG AA+. */
+  .now[data-surface="neutral-lift"] {
+    --panel-bg: #586470;
+    --panel-fg: #ffffff;
+    --panel-primary-bg: #ffffff;
+    --panel-primary-fg: #1d2228;
+    --panel-rule: rgb(255 255 255 / 45%);
+  }
+}
+
 .mac .now {
   padding-top: 52px;
 }
@@ -190,8 +248,8 @@ select:focus-visible,
   flex: none;
 }
 
-/* The bot's character between the status copy and the actions, on a solid
-   block so a green bot never sits green on the mint pane. */
+/* Centred plush showcase between the status copy and the actions. The art is
+   alpha-cut out and blends directly onto the solid sidebar background. */
 .panelHero {
   flex: 1 1 auto;
   min-height: 0;
@@ -215,20 +273,11 @@ select:focus-visible,
 .actorFrame {
   width: min(100cqw, 100cqh);
   height: min(100cqw, 100cqh);
-  overflow: hidden;
-  border-radius: 28px;
-  background: var(--paper);
+  background: transparent;
 }
 
 .actorFrame .botActor {
   width: 100%;
-}
-
-/* Obsidian's black fur vanishes into the dark frame, so lift the frame. */
-@media (prefers-color-scheme: dark) {
-  .actorFrame:has(.botActor[data-bot="obsidian"]) {
-    background: #3a424b;
-  }
 }
 
 /* Off the mint pane the character shares the space with more copy and buttons:
@@ -360,8 +409,8 @@ select:focus-visible,
   box-shadow: inset 0 0 0 1.5px var(--panel-rule);
 }
 
-.panelBtn:hover:not(:disabled) {
-  filter: brightness(1.06);
+.panelBtn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--panel-primary-bg) 90%, var(--panel-primary-fg));
 }
 
 .panelBtn.secondary:hover:not(:disabled) {

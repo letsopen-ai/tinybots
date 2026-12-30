@@ -1,7 +1,7 @@
 // The tinybots desktop window. Plain DOM: no framework and no build step.
 // Every user or bot supplied string is written with textContent, never HTML.
 
-import { DEFAULT_BOT_ID, buildBotActor } from "./bot-actor.js";
+import { BOT_IDS, DEFAULT_BOT_ID, buildBotActor } from "./bot-actor.js";
 import { createIcon } from "./icons.js";
 import {
   IDLE_SCENE,
@@ -23,6 +23,7 @@ import {
   localDayKey,
   localDayStarts,
   panelState,
+  panelSurface,
   platformOf,
   settingGroupAndField,
   settingValue,
@@ -467,18 +468,26 @@ export function createApp(options = {}) {
   // character: busy while connecting, calm otherwise.
   function heroPose() {
     const panel = panelState(state, { busy, stopping });
-    if (panel.tone === "mint") return { mode: scene.mode, live: true, still: false };
+    if (panel.tone === "mint") {
+      return { tone: panel.tone, mode: scene.mode, live: true, still: false };
+    }
     if (panel.key === "loading" || panel.key === "offline") {
-      return { mode: "working", live: false, still: false };
+      return { tone: panel.tone, mode: "working", live: false, still: false };
     }
     const still = panel.tone === "apricot" || panel.tone === "honey";
-    return { mode: "idle", live: false, still };
+    return { tone: panel.tone, mode: "idle", live: false, still };
   }
 
   function renderActor() {
-    const { mode, live } = heroPose();
+    const { tone, mode, live } = heroPose();
     const working = live && mode === "working";
-    const botId = working ? scene.avatar || "obsidian" : DEFAULT_BOT_ID;
+    const rawBotId = working ? scene.avatar || "obsidian" : DEFAULT_BOT_ID;
+    const botId = BOT_IDS.includes(rawBotId) ? rawBotId : "obsidian";
+    const panelEl = $("panel");
+    if (panelEl) {
+      panelEl.dataset.bot = botId;
+      panelEl.dataset.surface = panelSurface(tone, botId);
+    }
     const signature = `${mode}:${botId}:${live ? scene.botId || "" : ""}`;
     if (signature !== actorSignature) {
       const actor = buildBotActor(doc, { botId, mode });

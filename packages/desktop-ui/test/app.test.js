@@ -1186,6 +1186,8 @@ describe("the bot character", () => {
     await tick();
     expect(document.querySelector("#actorFrame .botActor").dataset.mode).toBe("idle");
     expect(document.getElementById("actorPill").hidden).toBe(true);
+    expect(document.getElementById("panel").dataset.bot).toBe("mint-deep");
+    expect(document.getElementById("panel").dataset.surface).toBe("mint-contrast");
 
     for (const app of running.splice(0)) app.stop();
     const presence = [
@@ -1197,6 +1199,28 @@ describe("the bot character", () => {
     expect(document.querySelector("#actorFrame .botActor").dataset.mode).toBe("working");
     expect(document.getElementById("actorPillText").textContent).toBe("Working · Sunny");
     expect(document.getElementById("actorPlus").textContent).toBe("+1");
+    expect(document.getElementById("panel").dataset.bot).toBe("mint-deep");
+    expect(document.getElementById("panel").dataset.surface).toBe("mint-contrast");
+  });
+
+  it.each([
+    ["mint-deep", "mint-deep", "mint-contrast"],
+    ["citron", "citron", "mint-deep"],
+    ["obsidian", "obsidian", "mint"],
+    ["apricot", "apricot", "mint"],
+    ["honey", "honey", "mint"],
+    ["blossom", "blossom", "mint"],
+    ["unknown-bot", "obsidian", "mint"],
+  ])("updates sidebar surface for working avatar %s", async (avatar, expectedBot, expectedSurface) => {
+    setup(snapshot({ working_bots: ["Buddy"] }), [], {
+      presence: [{ id: "b1", name: "Buddy", avatar, busy: true, idle_ms: 0 }],
+    });
+    await tick();
+    const panel = document.getElementById("panel");
+    expect(panel.dataset.tone).toBe("mint");
+    expect(panel.dataset.bot).toBe(expectedBot);
+    expect(panel.dataset.surface).toBe(expectedSurface);
+    expect(document.querySelector("#actorFrame .botActor").dataset.bot).toBe(expectedBot);
   });
 });
 
