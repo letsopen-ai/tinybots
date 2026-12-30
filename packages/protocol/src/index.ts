@@ -1,5 +1,6 @@
 export * from "./frames";
 export * from "./api";
+export * from "./archive";
 export * from "./approval-proof";
 export * from "./artifact";
 export * from "./ask-first";

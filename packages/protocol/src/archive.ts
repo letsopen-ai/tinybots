@@ -1,0 +1,11 @@
+export const DEFAULT_ARCHIVE_RETENTION_DAYS = 60;
+export const MIN_ARCHIVE_RETENTION_DAYS = 1;
+export const MAX_ARCHIVE_RETENTION_DAYS = 3650;
+
+export interface ApiArchiveRetentionSettings {
+  /** Days after archival before deletion. Defaults to 60. Null keeps chats forever. */
+  retentionDays: number | null;
+}
+
+/** Both PUT and PATCH require the single retention setting. */
+export type ApiArchiveRetentionPatch = ApiArchiveRetentionSettings;

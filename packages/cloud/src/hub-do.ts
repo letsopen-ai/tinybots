@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  type ApiArchiveRetentionSettings,
   type ApiSoulHistory,
   MACHINE_ONLINE_WINDOW_MS,
   isNodeToHubFrame,
@@ -219,6 +220,9 @@ export const AUTO_PING_REQUEST = '{"t":"ping"}';
 export const AUTO_PONG_RESPONSE = '{"t":"pong"}';
 
 const DEADLINE_GRACE_MS = 10_000;
+const ARCHIVE_SWEEP_LAST_KEY = "hub_archive_sweep_last_at";
+const ARCHIVE_DAY_MS = 24 * 60 * 60 * 1000;
+const ARCHIVE_SWEEP_INTERVAL_MS = ARCHIVE_DAY_MS;
 const ALARM_FAILURES_KEY = "hub_alarm_failures";
 /** Shorter than the lease, so a slow bot is retried by plan and not taken over. */
 const DUE_INTENT_TIMEOUT_MS = 20_000;
@@ -617,6 +621,7 @@ export class HubDO extends DurableObject<Env> {
       }
     });
     await step("due_intents", () => this.runDueIntents());
+    await step("archive_cleanup", () => this.sweepExpiredArchivedSessions());
     const overdueAt = await this.recordAlarmOutcome(failed);
     await this.refreshAlarm(overdueAt);
     await step("screen_schedule", () => this.scheduleScreenWakeups());
@@ -915,6 +920,48 @@ export class HubDO extends DurableObject<Env> {
     return candidates.length > 0 ? Math.min(...candidates) : null;
   }
 
+  private async nextArchiveSweepAt(): Promise<number | null> {
+    const { retentionDays } = this.store.getArchiveRetention();
+    if (retentionDays === null) return null;
+    const earliest = this.store.earliestArchivedAt();
+    if (earliest === null) return null;
+    const earliestExpiry = earliest + retentionDays * ARCHIVE_DAY_MS;
+    const last = await this.ctx.storage.get<number>(ARCHIVE_SWEEP_LAST_KEY);
+    return last === undefined
+      ? earliestExpiry
+      : Math.max(last + ARCHIVE_SWEEP_INTERVAL_MS, earliestExpiry);
+  }
+
+  private async sweepExpiredArchivedSessions(): Promise<void> {
+    const now = this.now();
+    const last = await this.ctx.storage.get<number>(ARCHIVE_SWEEP_LAST_KEY);
+    if (last !== undefined && now - last < ARCHIVE_SWEEP_INTERVAL_MS) return;
+    const { retentionDays } = this.store.getArchiveRetention();
+    if (retentionDays === null) return;
+    await this.ctx.storage.put(ARCHIVE_SWEEP_LAST_KEY, now);
+    const cutoff = now - retentionDays * ARCHIVE_DAY_MS;
+    for (const session of this.store.listExpiredArchivedSessions(cutoff)) {
+      try {
+        const stub = this.env.BOT.get(this.env.BOT.idFromName(session.botId)) as unknown as {
+          stopAndWait(botId: string, sessionId: string): Promise<boolean>;
+          deleteSession(botId: string, sessionId: string): Promise<void>;
+        };
+        if (!(await stub.stopAndWait(session.botId, session.id))) continue;
+        // The owner may have restored the chat or extended retention during the RPC.
+        const currentDays = this.store.getArchiveRetention().retentionDays;
+        if (currentDays === null) break;
+        if (session.archivedAt === null || session.archivedAt > now - currentDays * ARCHIVE_DAY_MS) {
+          continue;
+        }
+        if (this.store.getSession(session.id)?.archivedAt !== session.archivedAt) continue;
+        await this.deleteSession(session.id);
+        await stub.deleteSession(session.botId, session.id);
+      } catch {
+        console.error({ event: "archive_cleanup_failed", sessionId: session.id });
+      }
+    }
+  }
+
   private async recomputeAlarm(overdueAt: number | null = null): Promise<void> {
     const routineAt = this.routines.nextAlarmAt();
     const chatGptAt = this.chatGptDevice.nextAlarmAt();
@@ -934,6 +981,7 @@ export class HubDO extends DurableObject<Env> {
       updateAt,
       screenLeaseAt,
       this.dueIntents.nextDueAt(),
+      await this.nextArchiveSweepAt(),
     ].filter((value): value is number => value !== null);
     if (candidates.length === 0) {
       await this.ctx.storage.deleteAlarm();
@@ -1139,8 +1187,34 @@ export class HubDO extends DurableObject<Env> {
     return this.store.getSession(sessionId);
   }
 
-  async listSessions(botId: string): Promise<SessionRecord[]> {
-    return this.store.listSessions(botId);
+  async listSessions(botId: string, options?: { includeArchived?: boolean }): Promise<SessionRecord[]> {
+    return this.store.listSessions(botId, options);
+  }
+
+  async listArchivedSessions(botId: string): Promise<SessionRecord[]> {
+    return this.store.listArchivedSessions(botId);
+  }
+
+  async archiveSession(sessionId: string): Promise<SessionRecord> {
+    const session = this.store.archiveSession(sessionId);
+    await this.refreshAlarm();
+    return session;
+  }
+
+  async restoreSession(sessionId: string): Promise<SessionRecord> {
+    const session = this.store.restoreSession(sessionId);
+    await this.refreshAlarm();
+    return session;
+  }
+
+  async getArchiveRetention(): Promise<ApiArchiveRetentionSettings> {
+    return this.store.getArchiveRetention();
+  }
+
+  async saveArchiveRetention(input: unknown): Promise<ApiArchiveRetentionSettings> {
+    const settings = this.store.saveArchiveRetention(input);
+    await this.refreshAlarm();
+    return settings;
   }
 
   async touchSession(sessionId: string, at?: number): Promise<SessionRecord> {
@@ -1155,6 +1229,7 @@ export class HubDO extends DurableObject<Env> {
     const botId = this.store.getSession(sessionId)?.botId;
     const deleted = this.store.deleteSession(sessionId);
     if (botId) this.broadcastInbox(botId);
+    await this.refreshAlarm();
     return deleted;
   }
 

@@ -54,7 +54,7 @@ import type {
   RoutineRecord,
   SessionRecord,
 } from "../hub/store";
-import { HubError, MEMORY_SUPPRESSED_MESSAGE, type HubStore } from "../hub/store";
+import { HubError, MEMORY_SUPPRESSED_MESSAGE, normalizeArchiveRetention, type HubStore } from "../hub/store";
 import { toApiMemory, toApiMemoryBatch } from "../memory";
 import { toApiBot } from "../api-shapes";
 import { toApiRoutine } from "../routines/api";
@@ -386,6 +386,7 @@ function toApiSession(session: SessionRecord): ApiSession {
     botId: session.botId,
     title: session.title,
     kind: session.kind,
+    archivedAt: session.archivedAt,
     lastOpenedAt: session.lastOpenedAt,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
@@ -432,6 +433,7 @@ interface HubErrorLike {
 function codeStatus(code: string): number {
   if (code.endsWith("_not_found")) return 404;
   if (
+    code === "session_archived" ||
     code === "memory_duplicate" ||
     code === "memory_suppressed" ||
     code === "soul_stale"
@@ -524,7 +526,7 @@ export function hubErrorFrom(error: unknown): HubErrorLike | null {
   if (/unsupported model connection/i.test(message)) {
     return { code: "invalid_model_connection_kind", message, status: 400 };
   }
-  if (/must be valid JSON/i.test(message)) {
+  if (/retentionDays must be|must be valid JSON/i.test(message)) {
     return { code: "invalid_setting", message, status: 400 };
   }
   return null;
@@ -814,6 +816,15 @@ export async function handleApi(
     // /api/usage[/settings|/notices/ack]
     const usageResponse = await handleUsageApi(request, url, hub, parts);
     if (usageResponse) return usageResponse;
+
+    if (parts[1] === "settings" && parts[2] === "archive-retention" && parts.length === 3) {
+      if (method === "GET") return json({ settings: await hub.getArchiveRetention() });
+      if (method === "PUT" || method === "PATCH") {
+        const body = await readJson<Record<string, unknown>>(request);
+        return json({ settings: await hub.saveArchiveRetention(normalizeArchiveRetention(body)) });
+      }
+      return json(errorBody("method_not_allowed", "method not allowed"), 405);
+    }
 
     // /api/export streams a zip of owner data page by page.
     if (parts[1] === "export" && parts.length === 2) {
@@ -1533,7 +1544,11 @@ export async function handleApi(
       const botId = parts[2]!;
       await getBotOrThrow(hub, botId);
       if (method === "GET") {
-        const sessions = await hub.listSessions(botId);
+        const sessions = url.searchParams.get("archived") === "1"
+          ? await hub.listArchivedSessions(botId)
+          : await hub.listSessions(botId, {
+              includeArchived: url.searchParams.get("includeArchived") === "1",
+            });
         return json({ sessions: sessions.map(toApiSession) });
       }
       if (method === "POST") {
@@ -1581,6 +1596,25 @@ export async function handleApi(
       await getBotOrThrow(hub, botId);
       const session = await getSessionOrThrow(hub, botId, sessionId);
       const stub = botStub(env, botId);
+
+      if (parts.length === 6 && (parts[5] === "archive" || parts[5] === "unarchive")) {
+        if (method !== "POST") {
+          return json(errorBody("method_not_allowed", "method not allowed"), 405);
+        }
+        if (parts[5] === "unarchive") {
+          return json({ session: toApiSession(await hub.restoreSession(sessionId)) });
+        }
+        if (session.kind !== "chat") {
+          return json(errorBody("invalid_session_kind", "only chat sessions can be archived"), 400);
+        }
+        if (!(await stub.stopAndWait(botId, sessionId))) {
+          return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
+        }
+        return json({ session: toApiSession(await hub.archiveSession(sessionId)) });
+      }
+      if (session.archivedAt !== null) {
+        return json(errorBody("session_archived", "this chat is archived; restore it first"), 409);
+      }
 
       if (parts[5] === "messages" && parts.length === 6) {
         if (method === "GET") {
