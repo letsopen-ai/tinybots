@@ -377,6 +377,7 @@ const FAKE_GATEWAY_MODEL_CATALOG: ApiGatewayModelCatalog = {
 
 export class FakeLiveServer implements LiveTransport {
   private counter = 0;
+  private acceptedSends = new Map<string, ApiSendMessageResult>();
   pairingCodeCalls = 0;
   bots: ApiBot[] = [];
   retentionDays: number | null = DEFAULT_ARCHIVE_RETENTION_DAYS;
@@ -1011,6 +1012,8 @@ export class FakeLiveServer implements LiveTransport {
     if (this.config.failSend) {
       throw new LiveApiError(0, "network_error", "Network error. Check your connection.");
     }
+    const previous = body.clientId && this.acceptedSends.get(body.clientId);
+    if (previous) return previous;
     const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
     if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
     if (session.archivedAt != null) {
@@ -1117,7 +1120,9 @@ export class FakeLiveServer implements LiveTransport {
         this.completeReply(botId, sessionId, runId, replyChunks.join(""));
       }, 5);
     }
-    return { accepted: true, message: userMessage, run };
+    const result = { accepted: true, message: userMessage, run } as const;
+    if (body.clientId) this.acceptedSends.set(body.clientId, result);
+    return result;
   }
 
   async clickReply(
@@ -3208,4 +3213,38 @@ export class FakeLiveServer implements LiveTransport {
       listener.handlers.onStatus("open");
     }
   }
+}
+
+export function serverWithBot() {
+  const server = new FakeLiveServer();
+  server.connections[0] = {
+    ...server.connections[0]!,
+    status: "ready",
+    config: { gatewayId: "gw", modelId: "fake-model" },
+  };
+  server.bots.push({
+    id: "bot_1",
+    name: "Sunny",
+    themeColor: "apricot",
+    personality: "Warm and concise.",
+    soul: "You are Sunny, a helpful personal assistant.",
+    modelConnectionId: "ai_gateway",
+    modelId: "fake-model",
+    autoMemory: true,
+    computerMode: "auto",
+    pinnedMachineId: null,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const session = {
+    id: "sess_1",
+    botId: "bot_1",
+    title: "Tokyo flight",
+    lastOpenedAt: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  server.sessions.set("bot_1", [session]);
+  server.messages.set("sess_1", []);
+  return { server, session };
 }

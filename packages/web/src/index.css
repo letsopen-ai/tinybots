@@ -3216,6 +3216,23 @@ body {
   font-size: 12px;
   font-weight: 700;
 }
+.delivery {
+  margin-top: 6px;
+  font-size: 12px;
+  white-space: normal;
+}
+.delivery.sending {
+  opacity: 0.8;
+}
+.delivery.failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.delivery.failed span {
+  flex: 1 1 10rem;
+}
 .outcome {
   display: flex;
   align-items: center;
@@ -3225,6 +3242,7 @@ body {
   font-size: 13px;
   color: var(--secondary);
 }
+.delivery button,
 .outcome button {
   background: var(--paper);
   color: var(--ink);

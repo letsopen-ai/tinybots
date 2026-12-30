@@ -202,7 +202,19 @@ function MessageEntry({
             {streaming?.spec ? <SpecPreview key={message.runId} {...streaming.spec} /> : null}
           </>
         ) : (
-          message.text
+          <>
+            {message.text}
+            {message.delivery === "sending" ? (
+              <div className="delivery sending" role="status">Sending…</div>
+            ) : message.delivery === "failed" ? (
+              <div className="delivery failed">
+                <span>{message.deliveryError || "Not sent."}</span>
+                <Button size="sm" onPress={() => store.retryMessage(sessionId, message.id)}>
+                  Retry
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </div>
       {message.outcome ? (

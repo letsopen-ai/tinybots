@@ -187,6 +187,9 @@ export interface Message {
   images?: ApiImage[];
   ticket?: boolean;
   createdAt: number;
+  /** Local delivery state for user messages awaiting confirmation from the Hub. */
+  delivery?: "sending" | "failed";
+  deliveryError?: string;
   outcome?: ApiMessageOutcome;
   runId?: string;
 }
