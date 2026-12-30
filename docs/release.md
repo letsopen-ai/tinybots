@@ -30,8 +30,8 @@ confirmed after the first dry run. They are final for this pipeline.
   the `.deb`, plus a `SHA256SUMS` file so users can verify the download.
 - **Mobile is the installable PWA built from `packages/web`.** It is not a
   native Tauri iOS or Android app, and no mobile target is built.
-- **The version is semver and is `0.2.0` today.** Releases check for updates on
-  the stable channel only; prereleases are not offered as updates.
+- **The version is semver.** Releases check for updates on the stable channel
+  only; prereleases are not offered as updates.
 
 The pipeline reflects these decisions. It does not add Intel or universal
 macOS builds, a Windows signature, a Linux signature, or mobile targets.
@@ -39,7 +39,7 @@ macOS builds, a Windows signature, a Linux signature, or mobile targets.
 ## Version: one source of truth
 
 `crates/*/tauri.conf.json` is the source of truth. Today that is
-`crates/tinybots-node/tauri.conf.json` with `"version": "0.2.0"`.
+`crates/tinybots-node/tauri.conf.json` (its `"version"` field).
 
 Why the Tauri config and not `package.json`:
 
@@ -70,12 +70,12 @@ working across the `tinybot` → `tinybots` rename.
 pnpm run version:sync     # write the other copies from tauri.conf.json
 pnpm run version:check    # fail (exit 1) if anything differs; writes nothing
 node scripts/sync-version.mjs --print        # print the version
-node scripts/sync-version.mjs --check-tag v0.2.0
+node scripts/sync-version.mjs --check-tag v0.3.0
 ```
 
 `version:check` runs in normal CI (`.github/workflows/ci.yml`) and in the
 release gate. `--check-tag` also runs in the release gate on a tag push, so a
-`v0.2.1` tag on a `0.2.0` tree fails before anything is built.
+`v0.3.1` tag on a `0.3.0` tree fails before anything is built.
 
 Do not edit the generated copies by hand. Edit `tauri.conf.json`, run
 `version:sync`, and commit the result.
@@ -203,7 +203,7 @@ Any failure stops the release before a build starts.
   notarizes and staples the app, builds the dmg, signs it, notarizes and
   staples it, and runs the packaging self-check.
 - After signing and stapling are complete, it archives that final app as
-  `tinybots_0.2.0_aarch64.app.tar.gz` and signs the archive with the updater key
+  `tinybots_<version>_aarch64.app.tar.gz` and signs the archive with the updater key
   (`.app.tar.gz.sig`). The archive therefore contains the signed, notarized and
   stapled app, not the earlier unsigned build.
 - After the build, it verifies the Developer ID authority and timestamp on the
@@ -268,15 +268,15 @@ Any failure stops the release before a build starts.
 ## Where the files land
 
 The exact file names come from the packaging scripts; they carry the product
-name and the version from `tauri.conf.json`. For `0.2.0` they look like this:
+name and the version from `tauri.conf.json`. For `0.3.0` they look like this:
 
 | Platform | Asset |
 | --- | --- |
-| macOS arm64 | `tinybots_0.2.0_aarch64.dmg` |
-| macOS arm64 updater | `tinybots_0.2.0_aarch64.app.tar.gz` and `.sig` |
-| Windows x86_64 | `tinybots_0.2.0_x86_64-setup.exe` and `.sig` |
-| Linux x86_64 | `tinybots_0.2.0_amd64.deb` |
-| Linux x86_64 | `tinybots_0.2.0_x86_64.AppImage` and `.sig` |
+| macOS arm64 | `tinybots_0.3.0_aarch64.dmg` |
+| macOS arm64 updater | `tinybots_0.3.0_aarch64.app.tar.gz` and `.sig` |
+| Windows x86_64 | `tinybots_0.3.0_x86_64-setup.exe` and `.sig` |
+| Linux x86_64 | `tinybots_0.3.0_amd64.deb` |
+| Linux x86_64 | `tinybots_0.3.0_x86_64.AppImage` and `.sig` |
 | All updater | `latest.json` |
 | All | `SHA256SUMS` |
 

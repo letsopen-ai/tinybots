@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ApiWorkV2 } from "@tinybots/protocol";
@@ -127,20 +127,27 @@ describe("stalled Work", () => {
   });
 
   it("U1b shows a Work that waits long for an approval or a secret, without Resume", async () => {
-    const since = Date.now() - 2 * 60 * MIN;
-    await open(
-      [
-        makeWork("Send mail", { state: "needs_you", needs: "approval", stalled: { reason: "approval", since } }),
-        makeWork("Sign in", { state: "needs_you", needs: "secret", stalled: { reason: "secret", since } }),
-      ],
-      "deck",
-    );
-    const approval = await screen.findByRole("article", { name: "Needs approval: Send mail" });
-    expect(within(approval).getByText("Waiting for your approval · 2h ago")).toBeTruthy();
-    expect(names(approval)).toEqual(["Open", "Dismiss"]);
-    const secret = screen.getByRole("article", { name: "Needs secret: Sign in" });
-    expect(within(secret).getByText("Waiting for a secret · 2h ago")).toBeTruthy();
-    expect(names(secret)).toEqual(["Open", "Dismiss"]);
+    const fixedNow = new Date(2026, 11, 30, 12, 0, 0);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(fixedNow);
+    try {
+      const since = Date.now() - 2 * 60 * MIN;
+      await open(
+        [
+          makeWork("Send mail", { state: "needs_you", needs: "approval", stalled: { reason: "approval", since } }),
+          makeWork("Sign in", { state: "needs_you", needs: "secret", stalled: { reason: "secret", since } }),
+        ],
+        "deck",
+      );
+      const approval = await screen.findByRole("article", { name: "Needs approval: Send mail" });
+      expect(within(approval).getByText("Waiting for your approval · 2h ago")).toBeTruthy();
+      expect(names(approval)).toEqual(["Open", "Dismiss"]);
+      const secret = screen.getByRole("article", { name: "Needs secret: Sign in" });
+      expect(within(secret).getByText("Waiting for a secret · 2h ago")).toBeTruthy();
+      expect(names(secret)).toEqual(["Open", "Dismiss"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("U1c shows how long a Work has gone on without the owner", async () => {
