@@ -105,7 +105,11 @@ function renderInline(text: string, keyPrefix: string, links = true): ReactNode[
     }
     const rest = text.slice(index);
     const nextSpecial = /[`[*_\n]/.exec(rest);
-    if (!nextSpecial || nextSpecial.index === 0) {
+    if (!nextSpecial) {
+      pushText(rest);
+      break;
+    }
+    if (nextSpecial.index === 0) {
       pushText(ch ?? "");
       index += 1;
     } else {
@@ -149,9 +153,9 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
       continue;
     }
 
-    const fence = /^```(\w+)?\s*$/.exec(line.trim());
+    const fence = /^```([^`\n]*)$/.exec(line.trim());
     if (fence) {
-      const language = fence[1];
+      const language = fence[1]?.trim().split(/\s+/)[0] || undefined;
       const codeLines: string[] = [];
       index += 1;
       while (index < lines.length && lines[index]?.trim() !== "```") {
@@ -279,12 +283,14 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
     const paragraphLines: string[] = [];
     while (index < lines.length) {
       const current = lines[index] ?? "";
-      if (current.trim() === "") break;
-      if (/^```/.test(current.trim())) break;
-      if (/^(#{1,6})\s+/.test(current)) break;
-      if (/^\s*[-*+]\s+/.test(current)) break;
-      if (/^\s*\d+[.)]\s+/.test(current)) break;
-      if (current.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1] ?? "")) break;
+      if (paragraphLines.length > 0) {
+        if (current.trim() === "") break;
+        if (/^```/.test(current.trim())) break;
+        if (/^(#{1,6})\s+/.test(current)) break;
+        if (/^\s*[-*+]\s+/.test(current)) break;
+        if (/^\s*\d+[.)]\s+/.test(current)) break;
+        if (current.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1] ?? "")) break;
+      }
       paragraphLines.push(current);
       index += 1;
     }
