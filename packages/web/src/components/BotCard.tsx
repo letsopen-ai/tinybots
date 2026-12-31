@@ -1,7 +1,7 @@
 import type { CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
-import { sortedSessionsForBot, type Bot, type Session } from "@/lib/api";
+import { isSessionWorking, sortedSessionsForBot, type Bot } from "@/lib/api";
 import { selectInboxCount } from "@/lib/deck";
 import { sessionAwaitingApproval } from "@/lib/approvals";
 import { getBotTheme, onAccentForTheme } from "@/lib/theme";
@@ -13,11 +13,6 @@ import { Stamp } from "./BotBits";
 
 const TOP_CHATS = 3;
 
-function isWorking(session: Session): boolean {
-  const run = session.run ?? null;
-  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
-}
-
 export function BotCard({ bot }: { bot: Bot }) {
   const store = useAppStore();
   const state = useAppState();
@@ -25,7 +20,9 @@ export function BotCard({ bot }: { bot: Bot }) {
   const onDeck = selected && state.deckOpen === true;
   const recent = sortedSessionsForBot(state.sessions, bot.id);
   // Working chats lead; otherwise the newest stay on top.
-  const sessions = [...recent].sort((a, b) => Number(isWorking(b)) - Number(isWorking(a)));
+  const sessions = [...recent].sort(
+    (a, b) => Number(isSessionWorking(b)) - Number(isSessionWorking(a)),
+  );
   const routineSessions = new Set(
     (state.routines ?? [])
       .map((routine) => routine.sessionId)
@@ -80,7 +77,7 @@ export function BotCard({ bot }: { bot: Bot }) {
           const open = session.id === openSessionId;
           const awaiting = sessionAwaitingApproval(session);
           const sessionRun = session.run ?? null;
-          const working = isWorking(session);
+          const working = isSessionWorking(session);
           const runLabel = sessionRun
             ? sessionRun.retrying
               ? "Retrying…"

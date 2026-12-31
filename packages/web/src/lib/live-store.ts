@@ -4794,6 +4794,15 @@ export function createLiveStore(
       return deck.load(botId);
     },
 
+    loadOutputs(botId) {
+      return deck.loadOutputs(botId);
+    },
+
+    loadWorks(botId) {
+      if (!state.bots.find((bot) => bot.id === botId)?.workEnabled) return Promise.resolve();
+      return deck.loadWorks(botId);
+    },
+
     loadMoreDeck(botId, list) {
       return deck.loadMore(botId, list);
     },

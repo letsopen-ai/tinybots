@@ -144,6 +144,7 @@ function MessageEntry({
     message.richFallback === undefined;
   return (
     <div
+      id={`thread-message-${message.id}`}
       className={`entry${mine ? " mine" : ""}${streaming ? " streamingEntry" : ""}`}
       aria-live={streaming ? "polite" : undefined}
     >

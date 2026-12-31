@@ -6612,9 +6612,7 @@ html:where([data-scheme="dark"]),
 }
 
 /* ------------------------------------------------------------------
-   Mobile chat header (direction A v2). Only rendered at <=800px.
-   Collapsed 56px slim row (48px while composing), expandable bot strip
-   and chat chips. Solid colour blocks only.
+   Mobile chat header, current chat menu and Jump to sheet.
    ------------------------------------------------------------------ */
 @media (max-width: 800px) {
   .frame {
@@ -6631,7 +6629,7 @@ html:where([data-scheme="dark"]),
     background: var(--paper);
     border-bottom: 1px solid var(--line);
     position: relative;
-    z-index: 6;
+    z-index: 42;
   }
   .mh-slim {
     height: 56px;
@@ -6760,122 +6758,124 @@ html:where([data-scheme="dark"]),
   }
   .isKeyboard .mh-jump {
     height: 38px;
-    width: 38px;
-    padding: 0;
-    justify-content: center;
     border-radius: 12px;
   }
-  .isKeyboard .mh-jump span {
-    display: none;
-  }
-  .mh-expand {
-    overflow: hidden;
-    background: var(--paper);
-  }
-  .mh-strip {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 10px 14px 6px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .mh-strip::-webkit-scrollbar,
-  .mh-sessions::-webkit-scrollbar {
-    display: none;
-  }
-  .mh-bot-wrap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    /* Square tiles that share the row evenly, capped so 2-3 bots stay square. */
-    flex: 1 1 0;
-    min-width: 0;
-    max-width: 96px;
-  }
-  .mh-bot-tile {
-    display: block;
-    width: 100%;
-    aspect-ratio: 1;
-    border-radius: 22px;
-    position: relative;
-    overflow: hidden;
-    flex: none;
-  }
-  .mh-bot-wrap.is-active .mh-bot-tile::after {
-    content: "";
-    position: absolute;
+  .mh-scrim {
+    position: fixed;
     inset: 0;
-    border-radius: inherit;
-    box-shadow: inset 0 0 0 3px var(--ink);
+    z-index: 41;
+    background: #0a110c66;
+    touch-action: none;
   }
-  .mh-bot-art {
-    display: block;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-  }
-  .mh-bot-art.mh-cutout {
+  .mh-menu {
     position: absolute;
-    left: 50%;
-    bottom: -9%;
-    transform: translateX(-50%);
-    height: 112%;
-    width: auto;
-    max-width: none;
-    object-fit: contain;
+    inset: 100% 8px auto;
+    max-height: min(60dvh, calc(var(--mobile-vh, 100dvh) - 64px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 20px;
+    background: var(--paper);
+    box-shadow: 0 14px 36px #08101a33;
+    border: 1px solid var(--line);
+    padding: 8px;
   }
-  .mh-bot-name {
+  .mh-menu-title {
+    padding: 6px 10px 10px;
+    overflow-wrap: anywhere;
+  }
+  .mh-menu-title b {
     display: block;
-    font-size: 11.5px;
+  }
+  .mh-menu small,
+  .mh-chats small,
+  .mh-chats p {
+    color: var(--secondary);
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .mh-menu-title small {
+    margin-right: 8px;
+  }
+  .mh-menu h3 {
+    padding: 10px 10px 4px;
+    color: var(--secondary);
+    font-size: 13px;
     font-weight: 800;
-    color: var(--tiny-grey, #6e7781);
-    height: 15px;
-    line-height: 15px;
+    border-top: 1px solid var(--line);
+  }
+  .mh-menu button,
+  .mh-chats button,
+  .mh-create {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 46px;
+    padding: 6px 10px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 700;
+    text-align: left;
+  }
+  .mh-menu button,
+  .mh-chats button {
+    width: 100%;
+  }
+  .mh-menu button:active,
+  .mh-chats button:active,
+  .mh-shortcuts button:active {
+    background: var(--frost);
+  }
+  .mh-title {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .mh-bot-wrap.is-active .mh-bot-name {
-    color: var(--ink);
-  }
-  .mh-sessions {
+  .mh-menu .mh-meta {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 14px 10px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    margin-top: 3px;
   }
-  .mh-session-chip {
-    height: 40px;
-    padding: 0 12px;
-    border-radius: 999px;
-    background: var(--frost);
-    color: var(--secondary);
-    font-size: 12.5px;
-    font-weight: 750;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
+  .mh-menu .mh-meta .wkStateBadge {
+    font-size: 11px;
+  }
+  .mh-menu svg,
+  .mh-menu small,
+  .mh-create svg,
+  .mh-chats .wkStateBadge {
     flex: none;
   }
-  .mh-session-chip.is-active {
-    background: var(--ink);
-    color: var(--paper);
+  .mh-warning,
+  .mh-muted {
+    width: 8px;
+    height: 8px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--secondary);
   }
-  .mh-session-chip.mh-new-chat {
-    background: var(--paper);
-    box-shadow: inset 0 0 0 1.5px var(--line);
-    color: var(--ink);
+  .mh-warning,
+  .mh-archive {
+    color: var(--meta-error);
   }
-  .mh-sheet-content {
+  .mh-warning {
+    background: currentColor;
+  }
+  .mh-actions {
+    border-top: 1px solid var(--line);
+    padding-top: 6px;
     display: flex;
-    flex-direction: column;
-    gap: 8px;
+    gap: 6px;
+  }
+  .mh-actions button {
+    justify-content: center;
+    background: var(--frost);
   }
   .mh-sheet-top {
     touch-action: none;
+    flex: none;
   }
   .mh-sheet-grab {
     display: block;
@@ -6885,26 +6885,58 @@ html:where([data-scheme="dark"]),
     background: var(--mh-dot);
     margin: 10px auto 0;
   }
-  .mh-sheet-row {
+  .mh-create {
+    flex: none;
+    margin: 0 18px 8px;
+    padding-inline: 14px;
+    background: var(--ink);
+    color: var(--paper);
+  }
+  .mh-chats {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0 18px 14px;
+  }
+  .mh-chats section + section {
+    margin-top: 8px;
+    border-top: 1px solid var(--line);
+  }
+  .mh-chats h3 {
     display: flex;
     align-items: center;
-    gap: 12px;
-    min-height: 60px;
-    padding: 10px 14px;
-    border-radius: 18px;
-    background: var(--frost);
-    text-align: left;
-    width: 100%;
+    gap: 9px;
+    padding: 12px 0 4px;
+    font-weight: 800;
   }
-  .mh-sheet-row b {
-    display: block;
-    font-size: 15px;
+  .mh-chats img {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
   }
-  .mh-sheet-row small {
-    display: block;
+  .mh-chats p,
+  .mh-chats button {
+    padding-left: 41px;
+  }
+  .mh-chats p {
+    padding-block: 8px;
+  }
+  .mh-shortcuts {
+    flex: none;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--line);
+  }
+  .mh-shortcuts button {
+    display: grid;
+    justify-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 14px;
     font-size: 12px;
-    color: var(--tiny-grey, #6e7781);
-    font-weight: 700;
+    font-weight: 800;
   }
 }
 @media (max-width: 800px) and (prefers-reduced-motion: reduce) {
@@ -7167,35 +7199,17 @@ html:where([data-scheme="dark"]),
   --mint-surface: #173825;
   --mint-surface-ink: #7fe3a5;
 }
-/* Active chat chip takes the bot accent in dark; ink would be near-white. */
-:where([data-scheme="dark"]) .mh-session-chip.is-active {
-  background: var(--bot-accent);
-  color: var(--on-accent);
-}
 :where([data-scheme="dark"]) .mh-dot.is-active {
   box-shadow: 0 0 0 1.5px #ffffff4d;
 }
 :where([data-scheme="dark"]) .mobileChatHeader {
   background: var(--frost);
 }
-:where([data-scheme="dark"]) .mh-expand {
-  background: var(--paper);
-}
 :where([data-scheme="dark"]) .mh-chev {
   background: var(--chat-bot-code-surface);
   color: var(--ink);
 }
 
-/* ------------------------------------------------------------------
-   The Deck row in Jump to. Solid colours only.
-   ------------------------------------------------------------------ */
-.mh-sheet-row.is-hot {
-  background: var(--ink);
-  color: var(--paper);
-}
-.mh-sheet-row.is-hot small {
-  color: var(--paper);
-}
 /* Computer live-connection status shared by Settings, pickers and details. */
 .computerMeta {
   display: flex;

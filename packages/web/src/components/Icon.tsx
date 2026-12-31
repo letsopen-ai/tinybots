@@ -1,4 +1,5 @@
 const paths = {
+  navigate: "M21 3 14 21l-3-8-8-3z",
   down: "M6 9l6 6 6-6",
   right: "M9 6l6 6-6 6",
   back: "M15 6l-6 6 6 6",
@@ -48,7 +49,7 @@ const paths = {
 
 export type IconName = keyof typeof paths;
 
-const filled = new Set<IconName>(["play", "stop", "plane"]);
+const filled = new Set<IconName>(["play", "stop", "plane", "navigate"]);
 const heavy = new Set<IconName>(["pause", "more"]);
 
 export function Icon({

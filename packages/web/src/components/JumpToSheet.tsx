@@ -1,20 +1,17 @@
 import { useRef } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
-import { useResolvedScheme } from "@/lib/appearance";
-import { selectInboxCount } from "@/lib/deck";
+import { isSessionWorking, sortedSessionsForBot } from "@/lib/api";
+import { sessionAwaitingApproval } from "@/lib/approvals";
+import { serverNow } from "@/lib/deck";
+import { avatarForTheme, BOT_TILE } from "@/lib/theme";
 import { getActiveBot, getActiveSession } from "@/lib/store";
-import { ChromeIcon, type ChromeIconName } from "./Art";
-import { cn } from "@/lib/utils";
+import { ChromeIcon } from "./Art";
+import { useNow } from "./deck/parts";
 import { Icon } from "./Icon";
 import { Sheet } from "./ui/sheet";
 
 const DRAG_CLOSE_PX = 60;
 
-/**
- * Mobile "Jump to" bottom sheet: the low-frequency destinations that used to
- * live in the bottom tabs. Large 60px rows; closes via the close button, the
- * overlay, Escape or by dragging the handle/title down.
- */
 export function JumpToSheet({
   isOpen,
   onOpenChange,
@@ -26,51 +23,14 @@ export function JumpToSheet({
   const store = useAppStore();
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
-  const scheme = useResolvedScheme();
-  const waiting = selectInboxCount(state, bot.id);
+  const now = serverNow(state, useNow(15_000, isOpen));
+  const bots = isOpen ? [bot, ...state.bots.filter((candidate) => candidate.id !== bot.id)] : [];
   const dragStart = useRef<number | null>(null);
 
   function go(action: () => void): void {
     onOpenChange(false);
     action();
   }
-
-  const rows: ReadonlyArray<{
-    key: string;
-    icon: ChromeIconName;
-    title: string;
-    hint?: string;
-    action: () => void;
-  }> = [
-    {
-      key: "deck",
-      icon: "deck",
-      title: `${bot.name}’s Deck`,
-      hint: waiting ? `${waiting} waiting for you` : "All caught up",
-      action: () => store.openDeck(bot.id),
-    },
-    {
-      key: "bots",
-      icon: "bots",
-      title: "Bots",
-      hint: "Shared memory & settings",
-      action: () => store.openBots("overview"),
-    },
-    {
-      key: "chatSettings",
-      icon: "chat",
-      title: "Chat settings",
-      hint: `Rename or archive “${session.title}”`,
-      action: () => store.openScreen({ name: "session" }),
-    },
-    {
-      key: "settings",
-      icon: "settings",
-      title: "Settings",
-      hint: "Providers & devices",
-      action: () => store.openRoot({ name: "appSettings", page: "providers", hub: true }),
-    },
-  ];
 
   return (
     <Sheet isOpen={isOpen} onOpenChange={onOpenChange} className="mobileJumpModal">
@@ -101,28 +61,73 @@ export function JumpToSheet({
           </button>
         </div>
       </div>
-      <div className="content mh-sheet-content">
-        {rows.map((row) => (
-          <button
-            key={row.key}
-            type="button"
-            className={cn("mh-sheet-row", row.key === "deck" && "is-hot")}
-            onClick={() => go(row.action)}
-          >
-            {/* The Deck row is filled with ink, so its icon takes the other tone. */}
-            <ChromeIcon
-              name={row.icon}
-              size={40}
-              tone={row.key === "deck" ? (scheme === "dark" ? "light" : "dark") : undefined}
-            />
-            <span className="grow">
-              <b>{row.title}</b>
-              {row.hint ? <small>{row.hint}</small> : null}
-            </span>
-            <Icon name="right" size={17} />
-          </button>
-        ))}
+      <button
+        type="button"
+        className="mh-create"
+        onClick={() => go(() => store.createSession(bot.id))}
+      >
+        <Icon name="plus" size={19} />
+        <span className="mh-title">New chat with {bot.name}</span>
+      </button>
+      <div className="mh-chats">
+        {bots.map((candidate) => {
+          const current = candidate.id === bot.id;
+          const chats = sortedSessionsForBot(state.sessions, candidate.id).filter(
+            (chat) => chat.id !== session.id,
+          );
+          return (
+            <section key={candidate.id} aria-label={candidate.name}>
+              <h3>
+                <img
+                  src={avatarForTheme(candidate.theme)}
+                  style={{ background: BOT_TILE[candidate.theme] }}
+                  alt=""
+                />
+                <span className="mh-title">{candidate.name}</span>
+                {current ? <small>Other chats</small> : null}
+              </h3>
+              {chats.length === 0 ? (
+                <p>{current ? "No other chats yet" : "No chats yet"}</p>
+              ) : null}
+              {chats.map((chat) => (
+                <button
+                  type="button"
+                  key={chat.id}
+                  onClick={() => go(() => store.selectSession(chat.id))}
+                >
+                  <span className="mh-title">{chat.title}</span>
+                  {sessionAwaitingApproval(chat, now) ? (
+                    <span className="wkStateBadge is-needs_you">Approval needed</span>
+                  ) : isSessionWorking(chat) ? (
+                    <span className="wkStateBadge is-running">Working</span>
+                  ) : null}
+                </button>
+              ))}
+            </section>
+          );
+        })}
       </div>
+      <nav className="mh-shortcuts" aria-label="Shortcuts">
+        <button
+          type="button"
+          aria-label={`${bot.name}’s Deck`}
+          onClick={() => go(() => store.openDeck(bot.id))}
+        >
+          <ChromeIcon name="deck" size={30} />
+          Deck
+        </button>
+        <button type="button" onClick={() => go(() => store.openBots("overview"))}>
+          <ChromeIcon name="bots" size={30} />
+          Bots
+        </button>
+        <button
+          type="button"
+          onClick={() => go(() => store.openRoot({ name: "appSettings", page: "providers", hub: true }))}
+        >
+          <ChromeIcon name="settings" size={30} />
+          Settings
+        </button>
+      </nav>
     </Sheet>
   );
 }

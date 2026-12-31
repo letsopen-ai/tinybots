@@ -426,6 +426,8 @@ export interface AppActions {
   startChat(botId: string, text: string): Promise<string | null>;
   /** Loads one bot's Work, Inbox, Learned and Scheduled; events keep them current. */
   loadDeck(botId: string): Promise<void>;
+  loadOutputs(botId: string): Promise<void>;
+  loadWorks(botId: string): Promise<void>;
   loadMoreDeck(botId: string, list: DeckList): Promise<void>;
   /** The owner's answer about a task the server gave up on. Null when it was saved. */
   resolveTask(botId: string, itemId: string, decision: ApiTaskDecision): Promise<string | null>;
@@ -2417,6 +2419,14 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     },
 
     loadDeck() {
+      return Promise.resolve();
+    },
+
+    loadOutputs() {
+      return Promise.resolve();
+    },
+
+    loadWorks() {
       return Promise.resolve();
     },
 

@@ -1084,6 +1084,17 @@ export function hasCliAccess(machine: Machine): boolean {
   return machine.tools.agentCli && machine.tools.folders;
 }
 
+export function isSessionWorking(session: Session): boolean {
+  const run = session.run ?? null;
+  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
+}
+
+export function sessionAwaitingSecret(session: Session, now = Date.now()): boolean {
+  return (session.secretRequests ?? []).some(
+    (request) => request.status === "pending" && request.expiresAt > now,
+  );
+}
+
 export function sortedSessionsForBot(sessions: readonly Session[], botId: string): Session[] {
   return sessions
     .map((session, index) => ({ session, index }))
