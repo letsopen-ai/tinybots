@@ -748,6 +748,29 @@ function joinAssistantText(completed: string, live: string): string {
   return `${completed}\n\n${live}`;
 }
 
+/** Length of the longest prefix of `prose` that is a suffix of `shown` at a turn boundary. */
+function wrapProseOverlap(shown: string, prose: string): number {
+  if (!shown || !prose) return 0;
+  const lps = new Int32Array(prose.length);
+  for (let i = 1, j = 0; i < prose.length; i += 1) {
+    while (j > 0 && prose[i] !== prose[j]) j = lps[j - 1]!;
+    if (prose[i] === prose[j]) j += 1;
+    lps[i] = j;
+  }
+  let matched = 0;
+  for (let i = 0; i < shown.length; i += 1) {
+    while (matched > 0 && shown[i] !== prose[matched]) matched = lps[matched - 1]!;
+    if (shown[i] === prose[matched]) matched += 1;
+    if (matched === prose.length && i < shown.length - 1) matched = lps[matched - 1]!;
+  }
+  while (matched > 0) {
+    const start = shown.length - matched;
+    if (start === 0 || shown.slice(start - 2, start) === "\n\n") return matched;
+    matched = lps[matched - 1]!;
+  }
+  return 0;
+}
+
 /** Hide real card and artifact fences, and a partial one, from streamed prose. */
 function visibleStreamText(text: string): string {
   return stripSpecFences(text, { holdPartialFence: true, artifactNotes: true });
@@ -3811,7 +3834,17 @@ export class BotDO extends DurableObject<Env> {
     if (!prose || shown.endsWith(prose)) return;
     const run = this.#runRow(runId);
     if (!run) return;
-    const combined = prose.startsWith(shown) ? prose : shown + "\n\n" + prose;
+    if (prose.startsWith(shown)) {
+      this.#replaceRunDelta(runId, run.session_id, prose);
+      return;
+    }
+    // The stored stream can already hold earlier assistant turns plus a partial
+    // prefix of this response. Replace only that live prefix so the final answer
+    // is neither truncated nor duplicated.
+    const overlap = wrapProseOverlap(shown, prose);
+    const combined = overlap > 0
+      ? shown.slice(0, shown.length - overlap) + prose
+      : shown.length > 0 ? shown + "\n\n" + prose : prose;
     this.#replaceRunDelta(runId, run.session_id, combined);
   }
 

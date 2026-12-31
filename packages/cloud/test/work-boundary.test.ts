@@ -1356,6 +1356,58 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
     expect(chat.messages[1]?.text).toBe("I checked the first file.");
   });
 
+  it("keeps earlier prose and a streamed wrap answer without duplicating the partial final prefix", async () => {
+    const s = await setupBot("wrap-prose-prior", { workEnabled: true, customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20, finishGraceMs: 5000 });
+    await pairAndConnectNode("wrap-prose-prior.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ], async (frame, node) => {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      node.ok(frame.id, "Contents", 60);
+    });
+    let requests = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests++;
+      if (requests === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "Checking the first file." })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({
+              tool_calls: [{ index: 0, id: "first", type: "function",
+                function: { name: "fs_read", arguments: JSON.stringify({ path: "/first" }) } }],
+            })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+            controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "Here is the partial prefix " })));
+          await new Promise(resolve => setTimeout(resolve, 200));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "and the final word." })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "stop")));
+          controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+    const result = await sendChat(s, "Read files");
+    if (!result.accepted || result.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === result.run.id,
+    ));
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(requests).toBe(2);
+    expect(chat.messages[0]?.outcome?.action?.message).toBe("继续");
+    expect(chat.messages[1]?.text).toBe("Checking the first file.\n\nHere is the partial prefix and the final word.");
+  });
+
   it("wraps a failed handoff with a durable Continue action and a fresh next turn", async () => {
     const s = await setupBot("no-handoff", { workEnabled: true });
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
