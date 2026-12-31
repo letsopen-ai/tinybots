@@ -1,21 +1,40 @@
 # Release process
 
-This is the one place to read for cutting a tinybots desktop release: what is
-tagged, what runs, where the files land, how to retry, how to yank a bad
-release, and which signing material the repository secrets provide.
+This is the one place to read for how tinybots desktop releases work: how
+merges to `main` automatically cut versions and tags, what triggers a release,
+how the signed packages are built and published, how to run a dry run, how to
+retry or yank a bad release, and which signing material and GitHub settings
+the repository requires.
 
 The repository is `letsopen-ai/tinybots`. The desktop client is `tinybots`; the
 Rust crate is `crates/tinybots-node` and the packages are scoped `@tinybots/*`.
 
-The release workflow is `.github/workflows/release.yml`. It is the only path
-that publishes. Nothing in this document is a substitute for the workflow; if
-the two disagree, the workflow wins and this page is a bug.
+Two workflows cooperate with a clean separation of duties:
+
+- `.github/workflows/auto-release.yml` runs `semantic-release` on pushes to
+  `main` that touch desktop node release paths, bumps version files, updates
+  `CHANGELOG.md`, pushes the release commit and `vX.Y.Z` tag, and dispatches
+  `.github/workflows/release.yml`.
+- `.github/workflows/release.yml` is the **sole publisher**. It checks out the
+  exact tag, runs the release gate, builds and signs the desktop packages,
+  verifies every asset, updater signature, `latest.json` and `SHA256SUMS`, and
+  publishes the GitHub Release.
+
+Nothing in this document is a substitute for the workflows; if the two
+disagree, the workflows win and this page is a bug.
 
 ## Decisions this process implements
 
 Recorded by the owner on 21 December 2026, including the macOS runner choice
-confirmed after the first dry run. They are final for this pipeline.
+confirmed after the first dry run, plus the automatic semantic-release pipeline
+adopted in #282. They are final for this pipeline.
 
+- **Releases are fully automatic on merge to `main`.** There are no manual
+  version-bump pull requests, no manual `git tag` commands in normal
+  operation (recovery-only exceptions are documented under [Retry a failed
+  run](#retry-a-failed-run)), and no Personal Access Token (PAT). Merging a
+  Conventional Commit that touches desktop node release paths triggers
+  version calculation, changelog generation, tagging, and publication.
 - **macOS is Apple silicon only (arm64).** No Intel build and no universal
   build.
 - **The macOS runner is the hosted `macos-15` runner**, as decided by the
@@ -31,10 +50,158 @@ confirmed after the first dry run. They are final for this pipeline.
 - **Mobile is the installable PWA built from `packages/web`.** It is not a
   native Tauri iOS or Android app, and no mobile target is built.
 - **The version is semver.** Releases check for updates on the stable channel
-  only; prereleases are not offered as updates.
+  only; prereleases are not offered as updates. While the major version is `0`,
+  breaking changes bump the minor version instead of jumping to `1.0.0`.
 
 The pipeline reflects these decisions. It does not add Intel or universal
 macOS builds, a Windows signature, a Linux signature, or mobile targets.
+
+## Automatic release flow
+
+```text
+Pull request with Conventional Commit title and commits
+  (.github/workflows/commits.yml lints title + commits with commitlint.config.mjs)
+    |
+    v
+Squash / merge to main
+    |
+    v
+.github/workflows/auto-release.yml (on: push -> main, filtered by NODE_RELEASE_PATHS)
+    |
+    v
+semantic-release (.releaserc.json)
+  1. ./scripts/semantic-release-node.mjs
+     - Filters commits since last v* tag with scripts/release-scope.mjs
+     - Wraps official @semantic-release/commit-analyzer (Conventional Commits preset)
+       and caps major -> minor while current version is 0.x
+     - Wraps official @semantic-release/release-notes-generator so CHANGELOG.md
+       and release notes contain only desktop node commits
+  2. @semantic-release/changelog -> updates CHANGELOG.md
+  3. @semantic-release/exec (prepareCmd)
+     -> node scripts/prepare-semantic-release.mjs <nextVersion>
+     -> updates crates/tinybots-node/tauri.conf.json
+     -> runs scripts/sync-version.mjs (package.json, Cargo.toml, Cargo.lock)
+     -> verifies checkVersions() reports zero mismatches
+  4. @semantic-release/git
+     -> commits "chore(release): <version> [skip ci]" and pushes to main
+  5. semantic-release creates and pushes tag v<version> on the release commit
+  6. @semantic-release/exec (successCmd)
+     -> node scripts/semantic-release-result.mjs <version> v<version>
+     -> appends version=<version> and tag=v<version> to GITHUB_OUTPUT
+    |
+    v
+auto-release.yml checks remote tag exists (git ls-remote) and dispatches:
+  gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG" -f publish=true
+    |
+    v
+.github/workflows/release.yml (sole publisher)
+  gate -> macos + windows + linux -> assemble (verify, draft, upload, verify, publish)
+```
+
+Pull request titles are linted as the squash subject GitHub will create —
+`<title> (#<PR number>)` — against the 120-character header limit. A title
+that would only fit without the ` (#N)` suffix is rejected before merge so
+the landing commit on `main` stays valid.
+
+If no commit since the previous tag touches `NODE_RELEASE_PATHS` (or none of
+the matching commits has a releasable Conventional Commit type),
+`semantic-release` exits cleanly without creating a commit, tag, or
+`GITHUB_OUTPUT` values, and `auto-release.yml` reports that no release was
+needed without dispatching `release.yml`.
+
+## Version bump rules
+
+`./scripts/semantic-release-node.mjs` evaluates only commits touching
+`NODE_RELEASE_PATHS` since the previous `v*` tag on `main`, using the
+Conventional Commits preset (Conventional Changelog 9, compatible with
+semantic-release 25's release-notes-generator and its writer 8):
+
+| Commit type (touching `NODE_RELEASE_PATHS`) | Current version `0.x` | Current version `>= 1.0.0` |
+| --- | --- | --- |
+| `fix`, `perf`, and standard Git reverts with a `This reverts commit <sha>.` trailer | `patch` (`0.3.1` → `0.3.2`) | `patch` (`1.2.0` → `1.2.1`) |
+| `feat` | `minor` (`0.3.1` → `0.4.0`) | `minor` (`1.2.0` → `1.3.0`) |
+| Breaking change (`!` in header or `BREAKING CHANGE:` footer) | `minor` (`0.3.1` → `0.4.0`, capped below `1.0.0`) | `major` (`1.2.0` → `2.0.0`) |
+| `chore`, `docs`, `ci`, `refactor`, `style`, `test`, `build` (non-breaking) | No release | No release |
+| Any commit touching only non-node paths (`packages/web`, `packages/cloud`, `packages/protocol`, `packages/desktop-ui`, `docs`, etc.) | No release (excluded from changelog) | No release (excluded from changelog) |
+
+A revert is treated as a patch only when `@semantic-release/commit-analyzer`
+recognizes it as a Git revert, which requires the `This reverts commit <sha>.`
+trailer produced by `git revert` (or an equivalent body with that trailer). A
+bare `revert:` header without that trailer is not classified as a revert and
+does not trigger a release.
+
+For example, with `v0.3.1` as the last release tag, a merged `feat(node): ...`
+commit (or a `0.x` breaking change) produces `0.4.0` as the first automated
+release rather than jumping to `1.0.0`. Commits that only touch `packages/web`,
+`packages/cloud`, `packages/protocol`, `packages/desktop-ui`, or `docs/` never
+trigger a desktop release and are excluded from `CHANGELOG.md` and release
+notes even when they land alongside desktop commits.
+
+## Desktop release path scope (`NODE_RELEASE_PATHS`)
+
+`scripts/release-scope.mjs` exports the authoritative frozen
+`NODE_RELEASE_PATHS` list. `.github/workflows/auto-release.yml` duplicates this
+exact list in the exact same order under `on.push.paths` (verified by
+`scripts/test/semantic-release-config.test.mjs`):
+
+```text
+crates/tinybots-node/**
+crates/tinybots-protocol/**
+Cargo.toml
+Cargo.lock
+.cargo/**
+package.json
+pnpm-workspace.yaml
+scripts/package-macos.mjs
+scripts/package-windows.mjs
+scripts/package-linux.mjs
+scripts/package-linux-appimage.mjs
+scripts/cua-driver-release.mjs
+scripts/updater-signing.mjs
+scripts/release-assets.mjs
+scripts/sync-version.mjs
+scripts/notices.mjs
+scripts/generate-tray-icons.mjs
+scripts/prepare-semantic-release.mjs
+scripts/semantic-release-node.mjs
+scripts/semantic-release-result.mjs
+scripts/release-scope.mjs
+.releaserc.json
+.github/workflows/auto-release.yml
+.github/workflows/release.yml
+```
+
+Why each group is included:
+
+- `crates/tinybots-node/**`, `crates/tinybots-protocol/**`, `Cargo.toml`,
+  `Cargo.lock`, `.cargo/**`: desktop Rust binary, embedded protocol crate,
+  Tauri config, Rust dependencies and Cargo configuration.
+- `package.json`, `pnpm-workspace.yaml`: root scripts and pinned tooling
+  (`@tauri-apps/cli`, `semantic-release`, root commitlint/semantic-release
+  dependencies, etc.) used to build and package the desktop client. Root
+  `package.json` remains a desktop release path because it pins the desktop
+  tooling. `pnpm-lock.yaml` is deliberately **excluded**: it is the shared
+  workspace lockfile and cannot distinguish a node-only dependency change from
+  a web/cloud dependency change, so a lockfile update must not trigger a
+  desktop release or enter the node changelog by itself. A commit that touches
+  a real desktop path is still included even if it also updates
+  `pnpm-lock.yaml`; a web/cloud dependency commit touching only package files
+  under `packages/*` and the shared lockfile is ignored.
+- `scripts/package-*.mjs`, `scripts/cua-driver-release.mjs`,
+  `scripts/updater-signing.mjs`, `scripts/release-assets.mjs`,
+  `scripts/sync-version.mjs`, `scripts/notices.mjs`,
+  `scripts/generate-tray-icons.mjs`: packaging, signing, version-sync,
+  third-party notices and icon generation scripts that directly affect desktop
+  artifacts.
+- `scripts/prepare-semantic-release.mjs`, `scripts/semantic-release-node.mjs`,
+  `scripts/semantic-release-result.mjs`, `scripts/release-scope.mjs`,
+  `.releaserc.json`, `.github/workflows/auto-release.yml`,
+  `.github/workflows/release.yml`: release automation and build/publish
+  workflows.
+
+`packages/web`, `packages/cloud`, `packages/protocol`, `packages/desktop-ui`
+and `docs/` are deliberately excluded so Cloudflare Worker / PWA deploys and
+documentation updates never trigger unnecessary desktop builds.
 
 ## Version: one source of truth
 
@@ -48,10 +215,9 @@ Why the Tauri config and not `package.json`:
   directly, and `scripts/package-windows.mjs` and `scripts/package-linux.mjs`
   read it through `packageVersion()` in `scripts/cua-driver-release.mjs`.
 - The root `package.json` is private and is not what the installers are built
-  from. Choosing it would mean rewriting the packaging scripts to read it,
-  which is a larger change and a second place for the two values to drift.
+  from.
 
-`scripts/sync-version.mjs` writes every other copy from that value:
+`scripts/sync-version.mjs` writes every other copy from `tauri.conf.json`:
 
 - the root `package.json` `version`;
 - `Cargo.toml` `[workspace.package] version`;
@@ -60,101 +226,111 @@ Why the Tauri config and not `package.json`:
 - the matching local package entries in `Cargo.lock` (registry packages are
   never touched).
 
-The script discovers the Tauri crate (`crates/*/tauri.conf.json`), the
-workspace members in `Cargo.toml` (`crates/tinybots-protocol` and
-`crates/tinybots-node` today) and their package names from the repository, so a
-crate or product rename does not require editing it. That is why it kept
-working across the `tinybot` → `tinybots` rename.
+During an automated release, `scripts/prepare-semantic-release.mjs` updates
+`crates/tinybots-node/tauri.conf.json`, calls `syncVersions()`, and verifies
+`checkVersions()` reports zero mismatches before `@semantic-release/git`
+commits the release with message:
+
+```text
+chore(release): <version> [skip ci]
+
+<generated release notes>
+```
+
+Do not bump version files manually in pull requests and do not tag releases by
+hand. Use `version:check` locally if you need to verify consistency:
 
 ```sh
-pnpm run version:sync     # write the other copies from tauri.conf.json
-pnpm run version:check    # fail (exit 1) if anything differs; writes nothing
+pnpm run version:check                       # fail (exit 1) if anything differs; writes nothing
+pnpm run version:sync                        # write the other copies from tauri.conf.json
 node scripts/sync-version.mjs --print        # print the version
-node scripts/sync-version.mjs --check-tag v0.3.0
+node scripts/sync-version.mjs --check-tag v0.3.1
 ```
 
 `version:check` runs in normal CI (`.github/workflows/ci.yml`) and in the
-release gate. `--check-tag` also runs in the release gate on a tag push, so a
-`v0.3.1` tag on a `0.3.0` tree fails before anything is built.
+release gate. `--check-tag` runs unconditionally in the release gate and
+assembly jobs.
 
-Do not edit the generated copies by hand. Edit `tauri.conf.json`, run
-`version:sync`, and commit the result.
+## GitHub branch protection and `GITHUB_TOKEN` setup
 
-## Cutting a release
+`main` must be protected by a repository ruleset on `refs/heads/main` that
+preserves the required **Conventional Commits** status check, linear history,
+and pull request restrictions for human contributors. Classic branch protection
+must be removed/replaced; do not leave it overlapping the ruleset, because a
+ruleset bypass does not override a separate classic protection rule.
 
-1. Start from an up-to-date `main` with a clean working tree.
+`auto-release.yml` uses the built-in `GITHUB_TOKEN` with:
 
-2. Change the version in `crates/*/tauri.conf.json` only. For example:
+```yaml
+permissions:
+  contents: write
+  actions: write
+```
+
+No Personal Access Token (PAT) is used. Two GitHub behaviors matter here:
+
+1. **Ruleset bypass for GitHub Actions.** Because `semantic-release` pushes the
+   `chore(release): X.Y.Z [skip ci]` commit and `vX.Y.Z` tag directly to
+   `main`, the repository ruleset for `refs/heads/main` must list the **GitHub
+   Actions** integration as a bypass actor with this exact actor entry:
 
    ```json
-   "version": "0.1.1"
+   {"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}
    ```
 
-3. Sync and check:
+   Integration ID `15368` is GitHub Actions (`github-actions[bot]` /
+   `GITHUB_TOKEN`). Keep required checks, linear history and pull request
+   restrictions enabled for humans; only the automation integration gets the
+   bypass. Do **not** weaken protections for human contributors and do **not**
+   introduce a PAT. Classic branch protection must be removed/replaced, not
+   used as an alternative bypass route. This ruleset must be in place before
+   the automated release can push its release commit and tag; otherwise
+   `auto-release.yml` fails on the push. Applying the ruleset is a repository
+   setting change separate from the code changes in this repository.
+2. **Explicit `workflow_dispatch` to start `release.yml`.** GitHub Actions
+   intentionally prevents commits and tags pushed with `GITHUB_TOKEN` from
+   triggering `on: push` workflows (including `on: push: tags: ["v*"]`). That
+   is why `auto-release.yml` verifies the tag on `origin` with `git ls-remote`
+   and then explicitly calls:
 
    ```sh
-   pnpm run version:sync
-   pnpm run version:check
+   gh workflow run release.yml \
+     --repo "$GITHUB_REPOSITORY" \
+     --ref "$TAG" \
+     -f tag="$TAG" \
+     -f publish=true
    ```
 
-4. Run the checks the gate will run, as far as the machine allows:
-
-   ```sh
-   pnpm install --frozen-lockfile
-   pnpm run notices:check
-   pnpm run test:scripts
-   pnpm test
-   pnpm run typecheck
-   cargo test --workspace
-   ```
-
-5. Commit, open a pull request and merge it to `main` with the version change
-   included. A release tag must point at a commit that is on `main`.
-
-6. Tag that commit and push the tag:
-
-   ```sh
-   git checkout main
-   git pull --ff-only
-   git tag -a v0.1.1 -m "tinybots 0.1.1"
-   git push origin v0.1.1
-   ```
-
-   The tag must be exactly `v` plus the version in `tauri.conf.json`. The gate
-   refuses anything else.
-
-   Pushing the `v*` tag is the owner's action: only admin/write collaborators
-   can push tags, and that push is the only trigger that publishes a release.
-   There is no tag ruleset configured today.
-
-7. Watch the **Release** workflow. Once every gate and the post-upload
-   verification pass, a pushed `v*` tag builds and publishes without further
-   manual steps; there is no approval or environment gate. The workflow
-   creates a **draft** release, uploads every asset, verifies the uploaded set
-   and the checksums, and only then publishes it.
-
-8. After it publishes, install from the release page and check
-   `SHA256SUMS` before installing. Confirm the macOS app opens and the window
-   works, and that the Windows installer and Linux packages install on the
-   platforms you can reach.
+## Automatic updates for end users
 
 Releases from 0.2.0 on include automatic updates on the stable channel through
-`latest.json`. The app checks after launch and every few hours and only installs
-when the user chooses **Install and restart**, or when the signed-in owner
-chooses **Update and restart** for that computer in the web app. The Hub reads
-the same `latest.json` to show which computers have a newer version, so a
+`latest.json`. The app checks after launch and every few hours and only
+installs when the user chooses **Install and restart**, or when the signed-in
+owner chooses **Update and restart** for that computer in the web app. The Hub
+reads the same `latest.json` to show which computers have a newer version, so a
 published release appears there within about 30 minutes and a yanked one stops
-being offered within the same time. Users on 0.1.0 must install 0.2.0
-by hand once; see [upgrade.md](upgrade.md) for the upgrade and rollback limits.
+being offered within the same time. Users on 0.1.0 must install 0.2.0 by hand
+once; see [upgrade.md](upgrade.md) for the upgrade and rollback limits.
 
-## What the workflow does
+## What `.github/workflows/release.yml` does
 
-The workflow runs on a pushed `v*` tag. `workflow_dispatch` is a dry run and
-never creates or publishes a release; see [Dry run](#dry-run).
+`.github/workflows/release.yml` is the sole builder and publisher. It runs in
+two modes:
+
+- **Publish mode:** triggered automatically when `auto-release.yml` dispatches
+  it with `tag: vX.Y.Z` and `publish: true` (or if a `v*` tag push or
+  authorized `workflow_dispatch` supplies `tag` + `publish=true`). Every job
+  checks out `inputs.tag || github.ref` so the exact tagged commit is built and
+  verified.
+- **Dry-run mode:** triggered by a bare `workflow_dispatch` (no inputs, default
+  `publish=false`) or with `publish=false`. It runs the full gate, builds,
+  signing, and verification without creating or publishing a GitHub Release;
+  see [Dry run](#dry-run).
 
 ```text
 gate
-  version:check, --check-tag, notices:check, test:scripts,
+  checkout (inputs.tag || github.ref)
+  version:check, resolve tag + --check-tag, notices:check, test:scripts,
   pnpm test, cargo test --workspace
     |
     +--> macos    Apple silicon, package:macos on the hosted macos-15
@@ -163,19 +339,25 @@ gate
     +--> windows  unsigned NSIS installer + updater .sig, package:windows
     +--> linux    .deb from package:linux, AppImage + updater .sig from the same tree
     |
-    +--> assemble  verify assets and signatures, generate and verify latest.json,
-                   SHA256SUMS, release notes, draft release, upload, verify, publish
+    +--> assemble  resolve publish mode + --check-tag, verify assets and
+                   signatures, generate and verify latest.json, SHA256SUMS,
+                   release notes, then either dry-run artifact or draft ->
+                   upload -> verify -> publish
 ```
 
 Concurrency uses one group per run
-(`release-<repo>-<ref>-<run id>`) with `cancel-in-progress: false`. A run
-therefore cannot block a newer tag run, and an in-flight release is never
+(`release-<repo>-<tag-or-ref>-<run id>`) with `cancel-in-progress: false`. A
+run therefore cannot block a newer tag run, and an in-flight release is never
 cancelled half way through.
 
 ### Gate
 
+- Checks out `inputs.tag || github.ref`.
 - Checks every copy of the version against `tauri.conf.json`.
-- On a tag push, checks that the tag is `v<version>`.
+- Resolves the target tag (`GITHUB_REF_NAME` on tag push, `inputs.tag` when
+  provided, or `v<version>` on a bare dry run), rejects `publish=true` without
+  an exact `vX.Y.Z` `tag` input, and runs `node scripts/sync-version.mjs
+  --check-tag "$tag"` unconditionally.
 - Checks that the third-party notices match the lockfiles.
 - Runs the maintenance script tests, the pnpm workspace tests, and
   `cargo test --workspace`.
@@ -203,9 +385,9 @@ Any failure stops the release before a build starts.
   notarizes and staples the app, builds the dmg, signs it, notarizes and
   staples it, and runs the packaging self-check.
 - After signing and stapling are complete, it archives that final app as
-  `tinybots_<version>_aarch64.app.tar.gz` and signs the archive with the updater key
-  (`.app.tar.gz.sig`). The archive therefore contains the signed, notarized and
-  stapled app, not the earlier unsigned build.
+  `tinybots_<version>_aarch64.app.tar.gz` and signs the archive with the
+  updater key (`.app.tar.gz.sig`). The archive therefore contains the signed,
+  notarized and stapled app, not the earlier unsigned build.
 - After the build, it verifies the Developer ID authority and timestamp on the
   app and dmg, runs `codesign --verify`, and runs `xcrun stapler validate` on
   both. It also extracts the updater archive and verifies the app inside it has
@@ -247,36 +429,39 @@ Any failure stops the release before a build starts.
   plus the updater `.sig` files for the macOS archive, Windows installer and
   Linux AppImage. Every name carries the version, signatures are non-empty
   base64, and nothing unexpected is in the directory.
+- Resolves publish mode (`steps.mode.outputs.publish == 'true'` for `push` on
+  `v*` or `workflow_dispatch` with `publish=true` and an exact `tag`; `false`
+  otherwise) and verifies `node scripts/sync-version.mjs --check-tag "$TAG"`.
 - Generates `latest.json` for the stable endpoint
   `https://github.com/letsopen-ai/tinybots/releases/latest/download/latest.json`
-  with `darwin-aarch64`, `windows-x86_64` and `linux-x86_64` entries pointing at
-  the uploaded assets and carrying the matching signature contents.
+  with `darwin-aarch64`, `windows-x86_64` and `linux-x86_64` entries pointing
+  at the uploaded assets and carrying the matching signature contents.
 - Verifies `latest.json` lists every platform, each URL points at an asset in
   the release directory, and each signature equals the matching `.sig` file.
 - Writes `SHA256SUMS` over every released asset (including `latest.json` and
   the `.sig` files) and generates the release notes
   (`scripts/release-assets.mjs`).
-- On a tag push: refuses to touch an already **published** release, removes a
-  previous **draft** for the same tag, creates the draft, uploads all assets
-  (including updater artifacts, `.sig` files and `latest.json`), verifies the
-  uploaded names and sizes, downloads `SHA256SUMS` and `latest.json` and checks
-  them against the built files, and only then publishes.
-- Declares no environment and needs no reviewer approval: only a write-access
-  collaborator can push the tag, and that push is the owner's publishing
-  action.
+- In publish mode: refuses to touch an already **published** release, removes a
+  previous **draft** for the same tag, creates the draft with `--verify-tag`,
+  uploads all assets (including updater artifacts, `.sig` files and
+  `latest.json`), verifies the uploaded names and sizes, downloads
+  `SHA256SUMS`, `latest.json` and every `.sig` file and compares them against
+  the built files, and only then publishes.
+- In dry-run mode: uploads the verified bundle as the `release-dry-run`
+  workflow artifact and writes a summary without creating any draft or release.
 
 ## Where the files land
 
 The exact file names come from the packaging scripts; they carry the product
-name and the version from `tauri.conf.json`. For `0.3.0` they look like this:
+name and the version from `tauri.conf.json`. For `0.4.0` they look like this:
 
 | Platform | Asset |
 | --- | --- |
-| macOS arm64 | `tinybots_0.3.0_aarch64.dmg` |
-| macOS arm64 updater | `tinybots_0.3.0_aarch64.app.tar.gz` and `.sig` |
-| Windows x86_64 | `tinybots_0.3.0_x86_64-setup.exe` and `.sig` |
-| Linux x86_64 | `tinybots_0.3.0_amd64.deb` |
-| Linux x86_64 | `tinybots_0.3.0_x86_64.AppImage` and `.sig` |
+| macOS arm64 | `tinybots_0.4.0_aarch64.dmg` |
+| macOS arm64 updater | `tinybots_0.4.0_aarch64.app.tar.gz` and `.sig` |
+| Windows x86_64 | `tinybots_0.4.0_x86_64-setup.exe` and `.sig` |
+| Linux x86_64 | `tinybots_0.4.0_amd64.deb` |
+| Linux x86_64 | `tinybots_0.4.0_x86_64.AppImage` and `.sig` |
 | All updater | `latest.json` |
 | All | `SHA256SUMS` |
 
@@ -290,45 +475,72 @@ Locally, the packaging scripts write under:
 - `target/release/bundle/appimage/*.AppImage` and `.sig`
 
 The assembly job runs on the hosted Ubuntu runner and does not keep a
-long-lived copy. The published assets are on the GitHub Release page. On a
-tag run, the per-platform artifacts also live on the workflow run for 14 days.
+long-lived copy. The published assets are on the GitHub Release page. The
+per-platform artifacts also live on the workflow run for 14 days.
 
 ## Dry run
 
-Run **Release** from the Actions tab on `main` (or on a branch) with
-`workflow_dispatch`. It runs the same gate, the same three builds and the same
-asset verification, updater signing, `latest.json` generation and checksum
-generation, including the macOS signing and notarization preflight and the
-updater signing preflight, so a missing secret fails the dry run too. It
-uploads the bundle (including updater artifacts, `.sig` files and `latest.json`)
-as the `release-dry-run` workflow artifact and writes a summary. It does **not**
-create a draft release and does not publish anything.
+Run **Release** from the Actions tab on `main` (or on a branch) with **no
+inputs** (leaving `tag` empty and `publish` unchecked / `false`). It runs the
+same gate, the same three builds and the same asset verification, updater
+signing, `latest.json` generation and checksum generation, including the macOS
+signing and notarization preflight and the updater signing preflight, so a
+missing secret fails the dry run too. It uploads the bundle (including updater
+artifacts, `.sig` files and `latest.json`) as the `release-dry-run` workflow
+artifact and writes a summary. It does **not** create a draft release and does
+not publish anything.
 
-The dry run derives the tag as `v<version>` from the checked-out tree. It does
-not need a tag to exist, it declares no environment and it waits for no
-approval. It never holds up a real release.
-
-A dry run is the right way to test a packaging change, a signing secret, or
-the macOS path before tagging.
+You can also pass an existing `tag` (e.g. `v0.4.0`) while leaving `publish` set
+to `false` to dry-run that exact tagged commit. A dry run is the right way to
+test a packaging change, a signing secret, or the macOS path before merging.
 
 ## Retry a failed run
 
-- **A build job failed.** Fix the problem on `main` in a new commit. If the
-  version did not change, delete the tag and re-tag the fixed commit; if a
-  release was already published, bump the version instead (never move a
-  published tag).
+- **Auto release failed before pushing the release commit.** Fix the underlying
+  issue (for example the ruleset bypass or a broken script) and re-run the
+  failed **Auto release** workflow job, or merge a follow-up commit to `main`.
+- **Auto release pushed the tag, but dispatching `release.yml` failed.** Do
+  **not** recreate or move the tag, and do **not** re-run **Auto release** once
+  the tag exists: it analyzes commits since the tag, finds zero commits, writes
+  no `tag`/`version` output, and cannot redispatch **Release**. Manually run
+  **Release** from the Actions tab with `tag` set to the exact `vX.Y.Z` tag and
+  `publish` set to `true`, or equivalently:
+
+  ```sh
+  gh workflow run release.yml \
+    --repo letsopen-ai/tinybots \
+    --ref vX.Y.Z \
+    -f tag=vX.Y.Z \
+    -f publish=true
+  ```
+
+- **Partial failure between the release commit and the tag.**
+  `@semantic-release/git` pushes the `chore(release): X.Y.Z [skip ci]` commit to
+  `main` first; semantic-release then creates and pushes `vX.Y.Z` on that
+  commit. A failure in between can leave the release commit on `main` without
+  its tag. Check `git ls-remote --tags origin refs/tags/vX.Y.Z`. If the tag is
+  missing and `main` still points at that release commit, re-running **Auto
+  release** makes no second version commit and pushes the missing tag. If
+  `main` has advanced past the release commit, create and push `vX.Y.Z` on that
+  exact release commit after confirming its version files already say `X.Y.Z`
+  (for example `git tag vX.Y.Z <release-commit-sha> && git push origin vX.Y.Z`;
+  recovery-only manual tag — never move/retag or tag a different commit), then
+  manually dispatch **Release** with the exact tag and `publish=true` if no
+  tag-triggered run starts. Newer commits on `main` are left for the next
+  release.
+- **A build job in `release.yml` failed (transient runner or notarization
+  issue).** Use **Re-run failed jobs** on that **Release** run. If a code fix
+  is required, merge a `fix(...)` pull request to `main` so **Auto release**
+  cuts the next patch version cleanly. Do not move or manually overwrite tags.
 - **The assembly or publish step failed after the builds.** Use **Re-run
   failed jobs** on the same run. The build artifacts from that run are reused.
   The assembly removes the previous draft for that tag and recreates it, so a
   half-uploaded draft is not left behind.
-- **The workflow never started or the gate failed.** Nothing was published.
-  Fix and push a new tag for a new version, or delete and re-push the tag if
-  the tag itself was wrong.
 - **The macOS job failed in the preflight.** Nothing was published. Add or fix
-  the missing repository secret, then re-run the failed job (or push the tag
-  again if the run is gone).
+  the missing repository secret, then re-run the failed job.
 - **The release is already published.** The assembly refuses to overwrite it.
-  Yank it (below) or bump the version. Never retag published content.
+  Yank it (below) or merge a fix so automation cuts the next version. Never
+  retag published content.
 
 Re-running a workflow for a tag whose release is published will fail at the
 "Refuse to overwrite a published release" step by design.
@@ -344,7 +556,7 @@ Say so in the replacement release notes and, if the problem affects data, link
 To yank a published release without deleting the tag:
 
 ```sh
-gh release edit v0.1.1 --draft
+gh release edit v0.4.0 --draft
 ```
 
 That removes it from the public release page and keeps the tag and its assets
@@ -352,21 +564,15 @@ for investigation. To delete the release and its assets entirely (the tag
 stays):
 
 ```sh
-gh release delete v0.1.1 --yes
+gh release delete v0.4.0 --yes
 ```
 
-To remove the tag as well, and only if the release is gone:
-
-```sh
-git push origin :refs/tags/v0.1.1
-git tag -d v0.1.1
-```
-
-Then fix the problem and publish the next version. Do not reuse the same
-version for different content. The cloud Worker is deployed separately and
-has no rollback command or database downgrade; read the limits in
-[upgrade.md](upgrade.md) before deciding whether a backend rollback is
-possible.
+Then merge a `fix(...)` pull request to `main` so **Auto release** cuts and
+publishes the next version (`v0.4.1`). Do not reuse the same version for
+different content and do not delete published tags from `main` history. The
+cloud Worker is deployed separately and has no rollback command or database
+downgrade; read the limits in [upgrade.md](upgrade.md) before deciding whether
+a backend rollback is possible.
 
 ## Signing per platform
 
@@ -404,7 +610,7 @@ runner would be used. These are the three honest options and their caveats.
    `release-runner` user. To use it for tinybots, register a runner for this
    repository (or expose the existing one) and put its label in the one
    `runs-on:` line. Caveats: it must be an Apple-silicon Mac on macOS 13 or
-   newer (the app's minimum), online and awake when the tag is pushed, and its
+   newer (the app's minimum), online and awake when the release runs, and its
    runner user must be able to sign. The secrets-based import works on a
    self-hosted macOS runner too; if you instead keep the identity in the
    runner user's login keychain, the preflight still checks it and still
@@ -506,10 +712,9 @@ files and the generated `latest.json` are uploaded with the draft.
 `requireSignedVersion` is enabled in `tauri.conf.json`, so the updater rejects a
 manifest version that does not match the version bound into the signed
 artifact, preventing a tampered `latest.json` from pairing a newer version with
-an older signed artifact. Losing the
-private key or password means existing 0.2.0+ installs cannot verify future
-updates with this public key; keep the backup safe and reuse an existing key
-instead of generating another.
+an older signed artifact. Losing the private key or password means existing
+0.2.0+ installs cannot verify future updates with this public key; keep the
+backup safe and reuse an existing key instead of generating another.
 
 ### Windows: unsigned on purpose
 
@@ -546,7 +751,8 @@ release notes say to open the self-hosted Hub in a phone browser and use
 
 ## The release notes
 
-`scripts/release-assets.mjs` generates the release body. It always states:
+`scripts/release-assets.mjs` generates the GitHub Release body. It always
+states:
 
 - what the build is and which tag it came from;
 - the macOS arm64-only, unsigned-Windows and unsigned-Linux situation;
@@ -562,31 +768,10 @@ release notes say to open the self-hosted Hub in a phone browser and use
 - that there is no automatic rollback and that upgrade and rollback limits are
   in [upgrade.md](upgrade.md).
 
-Change the template in `scripts/release-assets.mjs`, not a published release
-body, so the next release carries the change.
-
-## What is configured before the first real tag
-
-1. The macOS runner is decided: hosted `macos-15`. Changing the single
-   `runs-on:` line is how another runner would be used.
-2. A **Developer ID Application** certificate and its private key are stored
-   in the repository secrets `MACOS_CERTIFICATE_P12`,
-   `MACOS_CERTIFICATE_PASSWORD` and `MACOS_KEYCHAIN_PASSWORD`.
-3. The exact identity string is stored in `APPLE_SIGNING_IDENTITY`.
-4. The App Store Connect API key notarization set is stored in
-   `APPLE_API_KEY`, `APPLE_API_ISSUER` and `APPLE_API_KEY_P8`.
-5. The Tauri updater signing key and its password are stored in the repository
-   secrets `TAURI_SIGNING_PRIVATE_KEY` and
-   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. The matching public key is in
-   `crates/tinybots-node/tauri.conf.json` under `plugins.updater.pubkey`.
-6. Recommended: tag protection for `v*` so only maintainers can push a release
-   tag. There is no tag ruleset configured today; only admin/write
-   collaborators can push tags, which is why the tag push itself is the
-   owner's publishing action.
-
-No Windows Authenticode or Linux code-signing material is needed, because those
-packages are unsigned by decision. The updater key signs update artifacts on
-all three platforms.
+`CHANGELOG.md` is updated automatically by `@semantic-release/changelog` from
+only the desktop node commits in each release. Change the GitHub Release body
+template in `scripts/release-assets.mjs`, not a published release body, so the
+next release carries the change.
 
 ## Repository settings and configured secrets
 
@@ -599,22 +784,16 @@ all three platforms.
 | `APPLE_KEYCHAIN_PROFILE` | repository secret | macOS notarization through a stored `notarytool` profile (runner caveat above). |
 | `TAURI_SIGNING_PRIVATE_KEY` | repository secret | Tauri updater signing key content for the macOS app archive, Windows NSIS installer and Linux AppImage. The public key is in `tauri.conf.json`. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | repository secret | Password for `TAURI_SIGNING_PRIVATE_KEY`. |
+| GitHub Actions bypass on `main` | repository ruleset on `refs/heads/main` | Bypass actor `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}` allows `github-actions[bot]` (`GITHUB_TOKEN`) to push `chore(release): X.Y.Z [skip ci]` and `vX.Y.Z` to `main` without a PAT. Classic protection must be removed/replaced; required checks, linear history and PR restrictions remain for humans. |
 | macOS runner label | one `runs-on:` line in `.github/workflows/release.yml` | Hosted `macos-15`, decided by the owner. Changing that line is how another runner would be used. It is not a repository variable. |
-There is no release environment and no required-reviewer approval gate. There
-is no `MACOS_RELEASE_RUNNER` variable and no other repository variable;
-the runner is the single `runs-on:` line above. The workflow needs
-`contents: write` on the assembly job to create the release.
-That permission is declared in the workflow; an organisation policy that
-forbids it will stop publication.
 
-Tag protection for `v*` is recommended so only maintainers can push a release
-tag. There is no tag ruleset configured today; pushing a `v*` tag already
-requires admin/write access, which only the repository owner holds. Protect
-the tag, not the ability to create drafts.
+There is no release environment, no required-reviewer approval gate, and no
+PAT. `auto-release.yml` uses `contents: write` and `actions: write`;
+`release.yml`'s `assemble` job uses `contents: write`. An organization policy
+that forbids those `GITHUB_TOKEN` permissions will stop automated releases.
 
 ## Limits of this pipeline
 
-- It does not bump versions. A human edits `tauri.conf.json` and runs the sync.
 - It does not deploy the Cloudflare Worker or create Hub secrets. That is
   [deploy.md](deploy.md).
 - It does not Authenticode-sign Windows artifacts or code-sign Linux packages,
@@ -625,17 +804,43 @@ the tag, not the ability to create drafts.
   used.
 - It does not roll back an installed client; automatic updates move the app
   forward. It does not serve prereleases on the stable update channel.
-- It does not publish on `workflow_dispatch`; that path is a dry run only.
+- A bare `workflow_dispatch` on `release.yml` (default `publish=false`) is a
+  dry run only; `publish=true` requires an exact existing `vX.Y.Z` `tag` input
+  and is primarily used by `auto-release.yml`.
 - It does not keep a copy of the release outside GitHub Releases.
 
 ## Troubleshooting
 
+- **How to watch an automated release.** After merging a desktop PR to `main`,
+  open **Actions → Auto release** first. Once it pushes the release commit and
+  tag, it dispatches **Actions → Release** with `tag=vX.Y.Z` and
+  `publish=true`.
+- **Auto release ran, wrote no `tag` output, and did not dispatch Release.**
+  That is normal when no commits since the last tag touch `NODE_RELEASE_PATHS`
+  or when matching commits are non-releasing types (`chore`, `docs`, `ci`,
+  `refactor`, `test`, etc.). Check the `Run semantic-release` step log for the
+  filtered commit count.
+- **Auto release failed with `EGITNOPERMISSION` or protected-branch push
+  rejection.** `GITHUB_TOKEN` (`github-actions[bot]`) is blocked from pushing
+  the release commit or tag to `main`. Remove/replace classic branch protection
+  with the `refs/heads/main` repository ruleset and add the bypass actor
+  `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}`
+  as described in [GitHub branch protection and `GITHUB_TOKEN`
+  setup](#github-branch-protection-and-github_token-setup), confirm workflow
+  permissions allow `contents: write` and `actions: write`, and re-run the
+  failed job. Do not add a PAT or disable protections for humans.
 - **`version:check` fails in CI.** Someone edited `package.json`,
   `Cargo.toml` or `Cargo.lock` by hand. Run `pnpm run version:sync` and commit
   the generated files.
-- **The gate says the tag does not match.** The tag is not `v` plus
-  `tauri.conf.json`'s version. Delete the tag and create it from the right
-  commit, or bump the version.
+- **The gate says the tag does not match (`--check-tag`) or `publish=true` is
+  missing `tag`.** `release.yml` refuses to publish unless `tag` is an exact
+  `vX.Y.Z` matching the checked-out `tauri.conf.json`. Do not manually create
+  or move tags; let **Auto release** cut tags, or pass the exact tag pushed by
+  **Auto release** if re-dispatching.
+- **Need to test packaging or secrets without publishing.** Run **Actions →
+  Release** with no inputs (leaving `tag` empty and `publish` unchecked). It
+  runs a full dry run and uploads `release-dry-run` without touching GitHub
+  Releases.
 - **macOS says the identity is missing.** Check that
   `MACOS_CERTIFICATE_P12` decodes to a `.p12` containing both the Developer ID
   Application certificate and its private key, that
@@ -667,4 +872,5 @@ the tag, not the ability to create drafts.
   differently named file or did not upload it. Check that job's log and the
   `package:*` output.
 - **Assembly refuses to publish.** The tag already has a published release.
-  Yank it or bump the version; do not overwrite published content.
+  Yank it or merge a fix so **Auto release** cuts the next version; do not
+  overwrite published content.

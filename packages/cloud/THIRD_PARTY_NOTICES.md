@@ -203,7 +203,7 @@ It lists the required production dependency graph for `packages/cloud` in `pnpm-
 - `verkit 0.5.0` — `MIT`
 - `web-streams-polyfill 3.3.3` — `MIT`
 - `which 2.0.2` — `ISC`
-- `ws 8.23.1` — `MIT`
+- `ws 8.23.4` — `MIT`
 - `yaml 2.9.1` — `ISC`
 - `zod 4.6.7` — `MIT`
 
@@ -5603,7 +5603,7 @@ SOFTWARE.
 ### License text 100
 
 Used by:
-- `ws 8.23.1`
+- `ws 8.23.4`
 
 ```text
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>

@@ -1,0 +1,71 @@
+name: Commits
+
+# Validate Conventional Commits. On pull requests the title is checked as the
+# future squash subject: `<title> (#<PR number>)`, including the suffix GitHub
+# appends on squash merge. That is what lands on main and what
+# semantic-release parses, so the 120-character limit covers the real header.
+# `edited` is included so title fixes (or title regressions) are reflected
+# without needing a new push. On pushes to main only the landing commit is
+# checked, because older main history predates this rule. Automated release commits
+# (`chore(release): <version> [skip ci]`) conform to these rules and skip CI
+# via `[skip ci]`. Rules live in commitlint.config.mjs.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - edited
+
+concurrency:
+  group: commits-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  commits:
+    name: Conventional Commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check the pull request title as the squash subject
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: printf '%s (#%s)\n' "$PR_TITLE" "$PR_NUMBER" | pnpm exec commitlint --verbose
+
+      - name: Check every commit in the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: pnpm exec commitlint --from "$BASE_SHA" --to "$HEAD_SHA" --verbose
+
+      - name: Check the landing commit on main
+        if: github.event_name == 'push'
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: printf '%s\n' "$COMMIT_MESSAGE" | pnpm exec commitlint --verbose
