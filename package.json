@@ -35,9 +35,14 @@
     "eval:cards": "node scripts/eval-reply-cards.mjs"
   },
   "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "@commitlint/lint": "21.3.0",
     "@tauri-apps/cli": "2.13.1",
     "@types/node": "^24.0.0",
     "cf": "1.2.0",
+    "conventional-changelog-conventionalcommits": "10.4.3",
+    "release-please": "17.3.0",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
