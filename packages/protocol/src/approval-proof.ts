@@ -10,7 +10,12 @@ import type { ApiApprovalDecision } from "./connectors";
 /** Minutes one passkey check lasts on a device. 0 asks every time. */
 export const APPROVAL_WINDOW_MINUTES = [0, 5, 15] as const;
 export type ApprovalWindowMinutes = (typeof APPROVAL_WINDOW_MINUTES)[number];
-/** Trusted device: ask once per running page, until reload, restart or sign-out. */
+/**
+ * Trusted device / trusted session: after one passkey approval this device
+ * approves without a passkey until sign-out or Hub invalidation. The web page
+ * keeps the non-extractable key in this device's IndexedDB across reloads and
+ * app restarts. Timed windows stay only in page memory and are lost on reload.
+ */
 export const APPROVAL_WINDOW_SESSION = "session" as const;
 export const APPROVAL_WINDOW_CHOICES = [0, 5, 15, APPROVAL_WINDOW_SESSION] as const;
 export type ApprovalWindowChoice = (typeof APPROVAL_WINDOW_CHOICES)[number];
@@ -160,7 +165,7 @@ export interface ApiApprovalDevice {
   id: string;
   /** Numeric window length for older clients. 0 when set to "session". */
   approvalWindowMinutes: ApprovalWindowMinutes;
-  /** Full setting: 0, 5, 15 or "session" (trusted until restart or sign-out). */
+  /** Full setting: 0, 5, 15 or "session" (trusted until logged out on this device). */
   approvalWindow?: ApprovalWindowChoice;
   /** Windows still open for this device. A page holding another one drops it. */
   windowIds?: string[];

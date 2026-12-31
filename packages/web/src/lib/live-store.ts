@@ -30,7 +30,13 @@ import {
 } from "./deck";
 import { createLiveDeck } from "./live-deck";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
-import { answerApproval, dropApprovalKey, matchApprovalKey, runAccessChange } from "./approve";
+import {
+  answerApproval,
+  clearApprovalKey,
+  dropApprovalKey,
+  matchApprovalKey,
+  runAccessChange,
+} from "./approve";
 import { withPasskeyPrompt } from "./passkey-prompt";
 import { RESET_PASSKEYS_COMMAND, passkeyDeviceLabel } from "./passkey-label";
 import {
@@ -1275,7 +1281,7 @@ export function createLiveStore(
 
   /** Nothing that can approve outlives the sign-in it belongs to. */
   function forgetPasskeyState(): void {
-    dropApprovalKey();
+    clearApprovalKey();
     pendingPasskeyConfirm = null;
     passkeyStepClosed = false;
     setState((draft) => {
@@ -2974,7 +2980,7 @@ export function createLiveStore(
       const result = await transport.listPasskeys();
       // A newer read is on its way, and this one may miss the latest change.
       if (requestId !== passkeyRequestCounter) return true;
-      if (result.requirePasskey === false) dropApprovalKey();
+      if (result.requirePasskey === false) clearApprovalKey();
       else matchApprovalKey(result.device ?? null, askedAt);
       setState((draft) => {
         draft.passkeys = result.passkeys.map(mapLivePasskey);
@@ -3225,7 +3231,7 @@ export function createLiveStore(
       const result =
         (await askMoreOften(change)) ??
         (await transport.applyPasskeyChange(change, await answerFor(change)));
-      if (change.kind === "approval-window") dropApprovalKey();
+      if (change.kind === "approval-window") clearApprovalKey();
       setState((draft) => {
         draft.approvalDevice = result.device;
         if (change.kind === "check" && draft.passkeyStep) draft.passkeyStep = "checked";
@@ -3249,7 +3255,7 @@ export function createLiveStore(
         targetDeviceId: null,
       });
       await transport.deletePasskey(passkeyId, knownUsedBy, response);
-      dropApprovalKey();
+      clearApprovalKey();
       setState((draft) => {
         draft.passkeys = (draft.passkeys ?? []).filter((passkey) => passkey.id !== passkeyId);
       });
@@ -3270,7 +3276,7 @@ export function createLiveStore(
         deviceIds: notice.undoes?.devices.map(({ id }) => id) ?? [],
       };
       const result = await transport.applyPasskeyChange(change, await answerFor(change));
-      dropApprovalKey();
+      clearApprovalKey();
       if (result.signedOut) {
         endSession();
         return null;
@@ -3348,7 +3354,7 @@ export function createLiveStore(
         await withRemovalAnswer(deviceId, current, choice),
       );
       const removed = new Set(choice?.passkeys === "remove" ? (choice.passkeyIds ?? []) : []);
-      if (current || removed.size > 0) dropApprovalKey();
+      if (current || removed.size > 0) clearApprovalKey();
       if (current) {
         closeStreams();
         closedChats.clear();
@@ -5633,7 +5639,7 @@ export function createLiveStore(
         const { options } = await transport.beginRequirePasskeyOff();
         const response = await authenticateWithPasskey(options);
         const result = await transport.setRequirePasskey(false, response);
-        dropApprovalKey();
+        clearApprovalKey();
         setState((draft) => {
           draft.requirePasskey = result.requirePasskey;
         });

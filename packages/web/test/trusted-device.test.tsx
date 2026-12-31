@@ -13,6 +13,7 @@ import {
   matchApprovalKey,
 } from "../src/lib/approve";
 import { createAppStore, type AppStore } from "../src/lib/store";
+import { FakeIndexedDB } from "./fake-indexeddb";
 import { FakeLiveServer } from "./fake-live";
 
 vi.mock("@simplewebauthn/browser", async (importOriginal) => ({
@@ -38,6 +39,7 @@ afterEach(() => {
   for (const store of stores.splice(0)) store.destroy();
   dropApprovalKey();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   localStorage.clear();
   sessionStorage.clear();
@@ -133,18 +135,28 @@ describe("trusted device UI", () => {
     await user.click(await screen.findByRole("button", { name: "App settings" }));
     await user.click(await screen.findByRole("button", { name: /Sign-in & security/ }));
 
-    await waitFor(() => expect(screen.getByText("Until restart or sign-out")).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText("Do not require passkey until logged out")).toBeTruthy(),
+    );
     expect(
-      screen.queryByText("Anyone using this unlocked device can approve."),
+      screen.queryByText(
+        "Anyone using this unlocked device can approve, even after reloading, until you sign out.",
+      ),
     ).toBeNull();
     // Other trusted device is marked from this device.
     expect(screen.getByText("Device · Trusted")).toBeTruthy();
     expect(screen.getByText("This device")).toBeTruthy();
 
-    // Selecting "Until restart or sign-out" shows the warning line and marks this device Trusted.
-    await user.click(screen.getByRole("radio", { name: "Until restart or sign-out" }));
+    // Selecting "Do not require passkey until logged out" shows the warning line and marks this device Trusted.
+    await user.click(
+      screen.getByRole("radio", { name: "Do not require passkey until logged out" }),
+    );
     await waitFor(() =>
-      expect(screen.getByText("Anyone using this unlocked device can approve.")).toBeTruthy(),
+      expect(
+        screen.getByText(
+          "Anyone using this unlocked device can approve, even after reloading, until you sign out.",
+        ),
+      ).toBeTruthy(),
     );
     await waitFor(() => expect(screen.getByText("This device · Trusted")).toBeTruthy());
     expect(startAuthentication).toHaveBeenCalledTimes(1);
@@ -152,12 +164,18 @@ describe("trusted device UI", () => {
     // Switching back hides the warning line and removes Trusted.
     await user.click(screen.getByRole("radio", { name: "Once every 5 minutes" }));
     await waitFor(() =>
-      expect(screen.queryByText("Anyone using this unlocked device can approve.")).toBeNull(),
+      expect(
+        screen.queryByText(
+          "Anyone using this unlocked device can approve, even after reloading, until you sign out.",
+        ),
+      ).toBeNull(),
     );
     await waitFor(() => expect(screen.getByText("This device")).toBeTruthy());
   });
 
-  it("opens an untimed approval window with no countdown, and reload asks again", async () => {
+  it("opens an untimed session window, keeps it across reload, and asks again once dropped", async () => {
+    const fake = new FakeIndexedDB();
+    vi.stubGlobal("indexedDB", fake);
     const { server, store } = setup(APPROVAL_WINDOW_SESSION);
     render(<App store={store} />);
     await waitFor(() => expect(store.getState().auth).toBe("ready"));
@@ -170,6 +188,8 @@ describe("trusted device UI", () => {
     expect(approvalWindowOpen()).toBe(true);
     expect(approvalWindowEndsAt()).toBeNull();
     expect(calls(server, "beginApprovalWindow").at(-1)?.[1]).toBe(APPROVAL_WINDOW_SESSION);
+    // The trusted session key is kept in this device's IndexedDB.
+    expect(fake.records()).toHaveLength(1);
 
     // Second allow reuses the in-memory key without another passkey prompt.
     await act(async () => {
@@ -177,13 +197,31 @@ describe("trusted device UI", () => {
     });
     expect(startAuthentication).toHaveBeenCalledTimes(1);
 
-    // Reloading drops the in-memory key, so the next approval asks again.
-    dropApprovalKey();
+    // A reload hydrates the stored session key and notifies listeners.
+    vi.resetModules();
+    const reloaded = await import("../src/lib/approve");
+    let notified = 0;
+    const unsubscribe = reloaded.subscribeApprovalWindow(() => {
+      notified += 1;
+    });
+    await reloaded.ensureApprovalKeyLoaded();
+    expect(reloaded.approvalWindowOpen()).toBe(true);
+    expect(reloaded.approvalWindowEndsAt()).toBeNull();
+    expect(notified).toBeGreaterThan(0);
+    unsubscribe();
+
+    // Dropping the key ends the session and removes the stored record.
+    act(() => dropApprovalKey());
     expect(approvalWindowOpen()).toBe(false);
+    await waitFor(() => expect(fake.records()).toHaveLength(0));
+    act(() => reloaded.dropApprovalKey());
+
+    // The next approval asks for the passkey again and opens a fresh session.
     await act(async () => {
       await store.decideApproval("bot_1", "three", "allow_once");
     });
     expect(startAuthentication).toHaveBeenCalledTimes(2);
+    expect(approvalWindowOpen()).toBe(true);
   });
 
   it("drops the held window key when the server-side window choice changes (catches M14)", async () => {
@@ -196,12 +234,15 @@ describe("trusted device UI", () => {
     expect(approvalWindowOpen()).toBe(true);
 
     // Same delegation id still present, but approvalWindow changed from "session" to 15.
-    matchApprovalKey({
-      id: DEVICE,
-      approvalWindowMinutes: 15,
-      approvalWindow: 15,
-      windowIds: store.getState().approvalDevice?.windowIds ?? [],
-    });
+    matchApprovalKey(
+      {
+        id: DEVICE,
+        approvalWindowMinutes: 15,
+        approvalWindow: 15,
+        windowIds: store.getState().approvalDevice?.windowIds ?? [],
+      },
+      Date.now(),
+    );
     expect(approvalWindowOpen()).toBe(false);
   });
 
@@ -213,7 +254,7 @@ describe("trusted device UI", () => {
     await user.click(await screen.findByRole("button", { name: /Sign-in & security/ }));
     await waitFor(() => expect(screen.getByText("Device · Trusted")).toBeTruthy());
 
-    // Simulate the other device switching away from "Until restart or sign-out".
+    // Simulate the other device switching away from "Do not require passkey until logged out".
     const other = server.devices.find((d) => d.id === "dev_other")!;
     other.trusted = false;
     act(() => {

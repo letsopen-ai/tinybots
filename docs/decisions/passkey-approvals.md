@@ -19,7 +19,8 @@ approval.
   window or trusted key). Turning ON is free from any signed-in device if a
   passkey exists. `pnpm run deploy -- --reset-passkeys` sets it back to ON.
 - Each device chooses how often approving asks: every time, once per 5 minutes
-  (default), once per 15 minutes, or until restart or sign-out (trusted device).
+  (default), once per 15 minutes, or until logged out on this device (trusted
+  session, shown as **Do not require passkey until logged out**).
 - Allowing needs proof: allow once and always allow, from a chat card, the
   Deck's Inbox or anywhere else. Denying never does. One case has no approval at
   all: a step that the owner's current chat message orders in exact words. See
@@ -59,17 +60,23 @@ read back from that row, never from the answer.
 
 No temporary key exists in this mode.
 
-### Once per 5 or 15 minutes, or until restart or sign-out
+### Once per 5 or 15 minutes, or until logged out
 
-1. The page makes a P-256 key pair in WebCrypto. The private key is not
-   extractable and lives in one variable in page memory. It is never stored, so
-   a reload, closed tab or app restart ends it.
+1. The page makes a P-256 key pair in WebCrypto. The private key is never
+   extractable. For timed windows (5 or 15 minutes) it lives only in page
+   memory and is never stored, so a reload, closed tab or app restart ends it.
+   For the trusted session (`"session"`), the page stores the non-extractable
+   `CryptoKey` itself (structured clone, never raw bytes, JWK or an exportable
+   key) with `{delegationId, deviceId, savedAt, windowChoice}` in this device's
+   IndexedDB. It is never written to localStorage, sessionStorage, cookies,
+   app state, logs or the transport. If IndexedDB is unavailable or fails, the
+   key still works in memory for this page only.
 2. The Hub creates a challenge for {public key, window} with the purpose
    `approval-delegation`, for this device. It refuses a window that is not the
    device's saved setting.
 3. The passkey answers. The Hub stores a delegation: public key, device,
    passkey, issue time, and expiry by the Hub's clock (at most 15 minutes for
-   timed windows, or `NULL` for `"session"` / until restart or sign-out). To
+   timed windows, or `NULL` for `"session"` / until logged out). To
    keep dead rows from reloads from piling up, each device keeps only its 10
    newest delegations.
 4. Each approval in the window is signed with ECDSA P-256 and SHA-256 over this
@@ -104,10 +111,22 @@ those in the deciding transaction, not only in the page. A Hub restart does
 not end a trusted-device delegation.
 
 The page forgets the key when a timed window ends, on sign-out, when a passkey
-is removed and when the setting changes. The Hub tells each page which of its
-windows are still open, so another tab drops its key too. A reload loses it as
-well. Nothing breaks: the next approval asks for the passkey. Devices shows
-**Trusted** on any device currently set to until restart or sign-out.
+is removed, when the setting or a device is removed, when passkeys change, and
+when the account-wide Require passkey switch goes off. The Hub tells each page
+which of its windows are still open, so another tab drops its key too; an old
+tab's drop only clears the stored record if it is still that same delegation,
+so it cannot remove a newer key saved by another tab.
+
+For timed windows a reload loses the key, so the next approval asks for the
+passkey. For `"session"` the page loads the stored non-extractable key from
+IndexedDB as it starts (and before answering an approval or widening change),
+so a reload, reopened tab or app restart uses the still-valid Hub delegation
+without another prompt. The restored key is checked against this device and
+its setting; if the Hub's `windowIds` no longer includes it (or the Hub rejects
+it as invalid), the page clears the stored record and asks for the passkey
+once more. Nothing breaks: the next approval asks for the passkey and opens a
+fresh session. Devices shows **Trusted** on any device currently set to until
+logged out.
 
 ### The decision
 
@@ -154,7 +173,7 @@ never counts as this check.
 | Another passkey | An existing passkey answers a challenge that names the new credential |
 | Remove, alone or with a device | An existing passkey; at least one must remain |
 | Sign out other devices | An existing passkey, not in its first day after a setup link, answers for exactly that list of devices |
-| Ask less often on this device | An existing passkey (including for until restart or sign-out) |
+| Ask less often on this device | An existing passkey (including for until logged out) |
 | Undo a change, which includes restoring a removed passkey | Another passkey than the one in question |
 | Setup-link recovery | The one-time link. That device session may add one passkey within 15 minutes |
 | Reset from the deploy computer | The one-time reset link, within 15 minutes of making it |
@@ -329,7 +348,7 @@ which the Hub has tied to that key.
 | Stolen device cookie | Can read, chat, deny and tighten settings. Cannot answer a card with Allow, widen access in settings (connectors, tool Allow, OAuth sign-in, pairing codes), make an invite, export the data, let this device ask less often, change passkeys or sign out other devices. If the owner has no passkey yet, it can add the first one |
 | Replayed or altered request | Refused: single-use challenges, one decision per approval, and signatures tied to the approval, decision and arguments |
 | Arguments changed after the owner looked | Refused with "This changed while you were looking" |
-| Browser storage copied from disk | Holds no approval key |
+| Browser storage copied from disk | Timed windows leave no approval key in storage. A trusted session leaves its non-extractable ECDSA key in IndexedDB next to the device's sign-in; copying that whole browser profile copies the key with it, so treat a profile copy like a signed-in, trusted device. The key still cannot be exported through WebCrypto or moved by itself, and the Hub refuses it after sign-out, passkey change, device removal or a passkey reset |
 | Lost device | Removing it ends its session and its windows at once. Remove its passkeys too |
 | Stolen setup link | It can sign in, add one passkey and approve. Every other device is told, and has a day in which its older passkeys cannot be removed and no device can be signed out by the new one. Undo removes the new passkey and all it vouched for, and signs out the devices behind them and all they invited |
 | A thief's passkey vouches for more passkeys | Undoing the first one takes them all, down the chain, and names them before the owner agrees |
@@ -342,12 +361,18 @@ which the Hub has tied to that key.
 
 ### What this does not stop
 
-- **An open window is trust in that page.** Until it ends, someone using that
-  unlocked page, or a script injected into it, can approve and make access
-  changes. With **Until restart or sign-out**, that trust has no time limit until
-  the tab reloads, closes, signs out or the setting/passkey changes. A
-  non-extractable key cannot be copied, but it can be used where it is. "Every
-  time" removes the window.
+- **An open window is trust in this device and its unlocked browser.** Until
+  it ends, someone using that unlocked page, or a script injected into it, can
+  approve and make access changes. With **Do not require passkey until logged
+  out**, that trust has no time limit and survives reloads, reopened tabs and
+  app restarts: the non-extractable key persists in this device's IndexedDB
+  until sign-out, auth loss, a passkey or setting change, device removal or a
+  Hub invalidation. A reload does not end it; only signing out, clearing the
+  site's storage, or one of those Hub changes does. A non-extractable key
+  cannot be exported or sent, but it can be used where it is; anyone who can
+  run script on the origin, or copy the unlocked browser profile, can use it
+  until then. Timed windows (5 or 15 minutes) stay in page memory only and are
+  lost on reload. "Every time" removes the window.
 - **An injected script can also lie.** It could show one action and ask for the
   passkey on another. The system prompt names only the site. The content
   security policy and the sandbox for artifacts are the defence here.

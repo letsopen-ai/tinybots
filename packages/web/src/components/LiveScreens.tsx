@@ -447,7 +447,7 @@ const APPROVAL_WINDOW_LABELS: ReadonlyArray<[ApprovalWindowChoice, string]> = [
   [0, "Every time"],
   [5, "Once every 5 minutes"],
   [15, "Once every 15 minutes"],
-  [APPROVAL_WINDOW_SESSION, "Until restart or sign-out"],
+  [APPROVAL_WINDOW_SESSION, "Do not require passkey until logged out"],
 ];
 
 function parseApprovalWindowChoice(value: string): ApprovalWindowChoice {
@@ -594,7 +594,9 @@ function ApprovalWindowSetting() {
         ))}
       </RadioGroup>
       {selected === APPROVAL_WINDOW_SESSION ? (
-        <p>Anyone using this unlocked device can approve.</p>
+        <p>
+          Anyone using this unlocked device can approve, even after reloading, until you sign out.
+        </p>
       ) : null}
       <p>
         {saving !== null
