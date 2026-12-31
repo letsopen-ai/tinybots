@@ -1,0 +1,9 @@
+# Changelog
+
+## [0.4.0](https://github.com/letsopen-ai/tinybots/compare/v0.3.1...v0.4.0) (2026-12-31)
+
+### Features
+
+* **cloud,node:** raise concurrency limits and drop per-bot chat cap ([#260](https://github.com/letsopen-ai/tinybots/issues/260)) ([#278](https://github.com/letsopen-ai/tinybots/issues/278)) ([e94a6d7](https://github.com/letsopen-ai/tinybots/commit/e94a6d71f5d7e59ac0b90367cfa54919a9fe2ba0))
+* **node,cloud,web:** add Grok Build local agent support ([#281](https://github.com/letsopen-ai/tinybots/issues/281)) ([#283](https://github.com/letsopen-ai/tinybots/issues/283)) ([574c720](https://github.com/letsopen-ai/tinybots/commit/574c7201a5944d35a7be5fdac97b7dc24becacce))
+* **release:** automate semantic releases for node changes ([#282](https://github.com/letsopen-ai/tinybots/issues/282)) ([#290](https://github.com/letsopen-ai/tinybots/issues/290)) ([9c4583e](https://github.com/letsopen-ai/tinybots/commit/9c4583e5fa4dc74ed97dc89c58b6baa84c70c05f)), closes [#284](https://github.com/letsopen-ai/tinybots/issues/284) [#N](https://github.com/letsopen-ai/tinybots/issues/N)
