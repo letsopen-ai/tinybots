@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
-import { createExecutionContext, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import {
   parseFrameJson,
   serializeFrame,
@@ -27,14 +27,7 @@ import { setConnectorFetchForTests } from "../src/connectors/client";
 import { handleMachineApi, handleMachinePublic } from "../src/machines";
 import { setModelFetchForTests } from "../src/models/connections";
 import {
-  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
-  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
-  MAIN_CHAT_EXTERNAL_HINT,
-  shouldHintStartWork,
-  startMainChatExternalCall,
-  createMainChatBudgetState,
-  currentExternalWorkMs,
-  finishMainChatExternalCall,
+  admitRound, advanceBudget, createMainChatBudgetState, endBudgetRound,
 } from "../src/work/budget";
 import {
   buildLocalAgentCandidatesFromMachines,
@@ -113,7 +106,8 @@ interface BotRpc {
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
-    mainChatMaxExternalRounds?: number | null;
+    mainChatMaxActiveMs?: number | null;
+    finishGraceMs?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): Promise<void>;
   sendMessage(input: {
@@ -679,35 +673,15 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("Main-chat external budget, live Work list, flat routing, and prompt/prefix helpers", () => {
-  it("counts external rounds and wall time, and hints once after 4 rounds or 20 s", () => {
-    expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS).toBe(4);
-    expect(DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS).toBe(20_000);
-
+  it("does not exhaust after any number of quick rounds", () => {
     const state = createMainChatBudgetState();
-    // Two parallel calls are one round, and their overlap counts once.
-    startMainChatExternalCall(state, { callId: "c1a", roundKey: "turn:1", nowMs: 1_000 });
-    startMainChatExternalCall(state, { callId: "c1b", roundKey: "turn:1", nowMs: 1_100 });
-    finishMainChatExternalCall(state, { callId: "c1a", nowMs: 3_500 });
-    expect(currentExternalWorkMs(state, 3_500)).toBe(2_500);
-    finishMainChatExternalCall(state, { callId: "c1b", nowMs: 4_000 });
-    expect(currentExternalWorkMs(state, 4_000)).toBe(3_000);
-    expect(state.externalRounds.size).toBe(1);
-
-    const hints: boolean[] = [];
-    for (const round of [2, 3, 4, 5]) {
-      const nowMs = round * 1_000 + 5_000;
-      startMainChatExternalCall(state, { callId: `c${round}`, roundKey: `turn:${round}`, nowMs });
-      finishMainChatExternalCall(state, { callId: `c${round}`, nowMs: nowMs + 100 });
-      hints.push(shouldHintStartWork(state, nowMs + 100));
+    for (let i = 0; i < 25; i++) {
+      advanceBudget(state, i * 100);
+      admitRound(state, [{ name: "fs_read", id: String(i) }], () => true);
+      endBudgetRound(state, i * 100);
     }
-    expect(hints).toEqual([false, false, true, false]);
-
-    const slow = createMainChatBudgetState();
-    startMainChatExternalCall(slow, { callId: "s1", roundKey: "turn:1", nowMs: 0 });
-    expect(shouldHintStartWork(slow, 19_999)).toBe(false);
-    finishMainChatExternalCall(slow, { callId: "s1", nowMs: 20_000 });
-    expect(shouldHintStartWork(slow, 20_000)).toBe(true);
-    expect(shouldHintStartWork(slow, 30_000)).toBe(false);
+    expect(state.exhaustedAt).toBeNull();
+    expect(state.admitted).toHaveLength(25);
   });
 
   it("formats live Work list concisely and omits it completely when 0 Works exist", () => {
@@ -734,7 +708,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
   });
 
   it("keeps prompt and boundary fingerprint identical when workEnabled=false, and adds guidance only when enabled", () => {
-    expect(CONVERSATION_PREFIX_VERSION).toBe(12);
+    expect(CONVERSATION_PREFIX_VERSION).toBe(13);
 
     const baseBoundary: PrefixBoundaryInput = {
       bot: {
@@ -787,6 +761,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
       isWorkThread: false,
     });
     expect(mainWorkPrompt).toContain("start_work");
+    expect(mainWorkPrompt).toContain("60 seconds of active time");
     expect(mainWorkPrompt).toContain("send_to_work");
     expect(mainWorkPrompt).toContain("waiting_behind");
     expect(mainWorkPrompt).toContain("Passkey approval");
@@ -907,6 +882,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
 describe("Main-chat hard boundary and Work thread tool exposure", () => {
   it("workEnabled = false: keeps all heavy tools, has NO step budget, and uses identical prompt", async () => {
     const s = await setupBot("disabled-full", { workEnabled: false, customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1, mainChatMaxExternalMs: 1 });
     const paired = await pairAndConnectNode("mac-disabled.local", FULL_MACHINE_TOOLS);
     await addConnectorForTest(s.botId, "Docs", "search_docs");
 
@@ -1135,10 +1111,10 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. Main-chat external work: a hint, never a refusal
+// 3. Main-chat external work
 // ---------------------------------------------------------------------------
 
-describe("Main-chat external work is never refused (workEnabled = true)", () => {
+describe("Main-chat time boundary (workEnabled = true)", () => {
   it("runs the 5th external round like any other, and Work and internal tools too", async () => {
     const s = await setupBot("budget-rounds", { workEnabled: true });
     const paired = await pairAndConnectNode("mac-budget-r.local", [
@@ -1177,7 +1153,7 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
 
     const sent = await sendChat(s, "Check all these files");
     expect(sent.accepted).toBe(true);
-    if (!sent.accepted || sent.queued) return;
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
 
     await waitUntil(async () => {
       const events = await s.stub.listEvents(s.botId);
@@ -1201,7 +1177,7 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
     expect(readCall).toBeDefined();
 
     const workId = (await s.stub.listWorks(s.botId))[0]!.id;
-    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalRounds: 1 });
+
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "fs_read", args: { path: "/one" }, id: "br2_1" },
       { kind: "toolCall", name: "fs_read", args: { path: "/two" }, id: "br2_2" },
@@ -1236,7 +1212,7 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
     expect(calls2.find((c) => c.call_id === "br2_ctrl" && c.status === "finished")).toBeDefined();
   });
 
-  it("runs every connector call of a long chat turn", async () => {
+  it("keeps all five quick connector rounds", async () => {
     const s = await setupBot("budget-connector", { workEnabled: true });
     let mcpCalls = 0;
     await addConnectorForTest(s.botId, "Docs", "search_docs", (count) => {
@@ -1271,7 +1247,7 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
     expect(calls.find((c) => c.call_id === "bc_5" && c.status === "finished")).toBeDefined();
   });
 
-  it("runs the next external call after a slow one", async () => {
+  it("lets a slow call finish, refuses the next round and ends on successful Work", async () => {
     const s = await setupBot("budget-time", { workEnabled: true });
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60 });
     const paired = await pairAndConnectNode(
@@ -1284,21 +1260,20 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
     );
 
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "fs_read", args: { path: "/slow" }, id: "bt_1" },
-      { kind: "toolCall", name: "fs_read", args: { path: "/second" }, id: "bt_2" },
-      {
-        kind: "toolCall",
-        name: "start_work",
-        args: { title: "Continue slow reads", brief: "Read /second", when_done: "card" },
-        id: "bt_sw",
-      },
-      { kind: "text", text: "Moved slow reads to Work." },
+      { kind: "toolCalls", calls: [
+        { name: "fs_read", args: { path: "/slow" }, id: "bt_1" },
+        { name: "fs_read", args: { path: "/sibling" }, id: "bt_parallel" },
+      ] },
+      { kind: "toolCalls", calls: [
+        { name: "fs_read", args: { path: "/second" }, id: "bt_2" },
+        { name: "start_work", args: { title: "Continue slow reads", brief: "Read /second", when_done: "card" }, id: "bt_sw" },
+      ] },
       { kind: "text", text: "Work finished reading /second." },
     ]);
 
     const sent = await sendChat(s, "Read slow files");
     expect(sent.accepted).toBe(true);
-    if (!sent.accepted || sent.queued) return;
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
 
     await waitUntil(async () => {
       const events = await s.stub.listEvents(s.botId);
@@ -1312,42 +1287,268 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
 
     expect(paired.node.calls()).toHaveLength(2);
     const calls = await s.stub.getToolCalls(s.botId, sent.run.id);
-    expect(calls.find((c) => c.call_id === "bt_2" && c.status === "finished")).toBeDefined();
+    expect(calls.find(c => c.call_id === "bt_parallel" && c.status === "finished")).toBeDefined();
+    expect(calls.find(c => c.call_id === "bt_1" && c.status === "finished")).toBeDefined();
+    expect(calls.find(c => c.call_id === "bt_2" && c.status === "refused")).toBeDefined();
+    const finished = (await s.stub.listEvents(s.botId)).find(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    );
+    expect(finished).toMatchObject({ status: "done", text: expect.stringContaining("Continue slow reads") });
+    expect(finished).not.toHaveProperty("outcome");
     expect(calls.find((c) => c.call_id === "bt_sw" && c.status === "finished")).toBeDefined();
   });
 
-  it("adds the hint to one tool result per run", async () => {
-    const requests: string[] = [];
-    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
-      const request = input instanceof Request ? input.clone() : new Request(input, init);
-      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
-      requests.push(await request.text());
-      const turn = requests.length;
-      return turn <= 6
-        ? sseToolCalls([
-            { id: `hint_${turn}`, name: "fs_read", args: JSON.stringify({ path: `/f${turn}` }) },
-          ])
-        : sseText("Read all six.");
-    }) as typeof fetch);
-    const s = await setupBot("hint-once", { workEnabled: true, customOpenAi: true });
-    const paired = await pairAndConnectNode("mac-hint.local", [
-      makeTool("fs_read", "fs", true, "Read a file."),
-    ]);
-    const sent = await sendChat(s, "Read six files");
-    expect(sent.accepted).toBe(true);
-    if (!sent.accepted || sent.queued) return;
-    await waitUntil(async () => {
-      const events = await s.stub.listEvents(s.botId);
-      return events.some((e) => e.type === "run.finished" && e.runId === sent.run.id);
+  it("refuses connector calls and new owner requests together before cards or transport", async () => {
+    const s = await setupBot("no-dispatch", { workEnabled: true });
+    let calls = 0;
+    await addConnectorForTest(s.botId, "Docs", "search_docs", () => {
+      calls++;
+      return Response.json({ jsonrpc: "2.0", id: calls, result: { content: [] } });
     });
-    expect(paired.node.calls()).toHaveLength(6);
-    // Request n + 1 carries the results of the first n calls.
-    const hints = requests.map((body) => body.split(MAIN_CHAT_EXTERNAL_HINT).length - 1);
-    expect(hints).toEqual([0, 0, 0, 0, 1, 1, 1]);
+    const paired = await pairAndConnectNode("budget-allowed.local", [
+      makeTool("share_file", "fs", true, "Share a file."),
+    ]);
+    const dispatchesAtStart = paired.node.calls().length;
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
+    await s.stub.scriptTurns([{ kind: "toolCalls", calls: [
+      { name: "search_docs", args: { q: "1" }, id: "read" },
+      { name: "ask_owner_first", args: { kind: "send", question: "Send?", target: "Send" }, id: "step" },
+      { name: "request_secret", args: { purpose: "Connect", target: { kind: "model", id: "test" } }, id: "secret" },
+      { name: "current_time", args: {}, id: "time" },
+      { name: "share_file", args: { path: "/report.txt" }, id: "file" },
+    ] }]);
+    const sent = await sendChat(s, "Look up a document");
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    ));
+    expect(paired.node.calls()).toHaveLength(dispatchesAtStart + 1);
+    expect(calls).toBe(0);
+    const tools = await s.stub.getToolCalls(s.botId, sent.run.id);
+    expect(tools.filter(row => row.status === "refused").map(row => row.call_id).sort())
+      .toEqual(["read", "secret", "step"]);
+    expect(tools).toContainEqual(expect.objectContaining({ call_id: "time", status: "finished" }));
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(chat.approvals ?? []).toEqual([]);
+    expect(chat.secretRequests ?? []).toEqual([]);
   });
 
-  it("does NOT apply the main-chat 4-round budget inside a Work thread", async () => {
+  it("preserves the wrap request's prose alongside Continue after a slow admitted call", async () => {
+    const s = await setupBot("wrap-prose", { workEnabled: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20 });
+    await pairAndConnectNode("wrap-prose.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ], async (frame, node) => {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      node.ok(frame.id, "Contents", 60);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "fs_read", args: { path: "/first" }, id: "first" },
+      { kind: "text", text: "I checked the first file." },
+    ]);
+    const result = await sendChat(s, "Read files");
+    if (!result.accepted || result.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === result.run.id,
+    ));
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(chat.messages[0]?.outcome?.action?.message).toBe("继续");
+    expect(chat.messages[1]?.text).toBe("I checked the first file.");
+  });
+
+  it("keeps earlier prose and a streamed wrap answer without duplicating the partial final prefix", async () => {
+    const s = await setupBot("wrap-prose-prior", { workEnabled: true, customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20, finishGraceMs: 5000 });
+    await pairAndConnectNode("wrap-prose-prior.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ], async (frame, node) => {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      node.ok(frame.id, "Contents", 60);
+    });
+    let requests = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests++;
+      if (requests === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "Checking the first file." })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({
+              tool_calls: [{ index: 0, id: "first", type: "function",
+                function: { name: "fs_read", arguments: JSON.stringify({ path: "/first" }) } }],
+            })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+            controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "Here is the partial prefix " })));
+          await new Promise(resolve => setTimeout(resolve, 200));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "and the final word." })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "stop")));
+          controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+    const result = await sendChat(s, "Read files");
+    if (!result.accepted || result.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === result.run.id,
+    ));
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(requests).toBe(2);
+    expect(chat.messages[0]?.outcome?.action?.message).toBe("继续");
+    expect(chat.messages[1]?.text).toBe("Checking the first file.\n\nHere is the partial prefix and the final word.");
+  });
+
+  it("wraps a failed handoff with a durable Continue action and a fresh next turn", async () => {
+    const s = await setupBot("no-handoff", { workEnabled: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "start_work", args: { title: " ", brief: " " }, id: "invalid" },
+    ]);
+    const sent = await sendChat(s, "Try");
+    if (!sent.accepted || sent.queued) throw new Error("chat not accepted");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    ));
+    const finished = (await s.stub.listEvents(s.botId)).find(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    );
+    expect(finished).toMatchObject({ status: "done", outcome: {
+      status: "notice", action: { label: "继续", message: "继续" },
+    } });
+    const history = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(history.messages.map(message => message.role)).toEqual(["user"]);
+    expect(history.messages[0]?.outcome?.status).toBe("notice");
+    expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: null });
+    await s.stub.scriptTurns([{ kind: "text", text: "Fresh reply" }]);
+    const continued = await sendChat(s, "继续");
+    if (!continued.accepted || continued.queued) throw new Error("continue not accepted");
+    expect(continued.run.id).not.toBe(sent.run.id);
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === continued.run.id && event.text === "Fresh reply",
+    ));
+  });
+
+  it.each(["", "Partial answer"])("stops generation at the absolute deadline with visible prose %s", async (partial) => {
+    const s = await setupBot("deadline-" + (partial ? "partial" : "hidden"), {
+      workEnabled: true, customOpenAi: true,
+    });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 80, finishGraceMs: 250 });
+    let requests = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests++;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          if (partial) controller.enqueue(SSE_ENCODER.encode(sseChunk({
+            content: partial + "\n\n```spec\n{\"root\":",
+          })));
+          const signal = init?.signal ?? request.signal;
+          const stop = () => controller.error(new DOMException("aborted", "AbortError"));
+          if (signal.aborted) stop();
+          else signal.addEventListener("abort", stop, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+    const sent = await sendChat(s, "Write an answer");
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    ));
+    const session = await s.hub.getSession(s.sessionId);
+    const chat = await s.stub.getHistory(s.botId, session!);
+    expect(requests).toBe(1);
+    expect(chat.messages[0]?.outcome?.action?.message).toBe("继续");
+    expect(chat.messages).toHaveLength(partial ? 2 : 1);
+    if (partial) {
+      expect(chat.messages[1]!.text.trim()).toBe(partial);
+      expect(chat.messages[1]!.blocks).toBeUndefined();
+    }
+  });
+
+  it("allows an answer inside grace after the active limit", async () => {
+    const s = await setupBot("stream-grace", { workEnabled: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
+    await s.stub.scriptTurns([{ kind: "text", text: "Here it is" }]);
+    const sent = await sendChat(s, "Hello");
+    if (!sent.accepted || sent.queued) throw new Error("chat not accepted");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id &&
+        event.status === "done" && !event.outcome && event.text === "Here it is",
+    ));
+  });
+
+  it("persists the budget watchdog as a durable Lifecycle job and wraps after DO eviction", async () => {
+    const s = await setupBot("evict-watchdog", { workEnabled: true, customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 120, finishGraceMs: 250 });
+    let requests = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests++;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({
+            content: "Before eviction",
+          })));
+          const signal = init?.signal ?? request.signal;
+          const stop = () => controller.error(new DOMException("aborted", "AbortError"));
+          if (signal.aborted) stop();
+          else signal.addEventListener("abort", stop, { once: true });
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+    const sent = await sendChat(s, "Hold open across eviction");
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
+    const jobId = `chat-budget:${sent.run.id}`;
+    await waitUntil(async () => runInDurableObject(s.stub as never, async (_bot: unknown, state) => {
+      const rows = state.storage.sql
+        .exec<{ id: string; fn: string }>("SELECT id, fn FROM cf_agents_jobs WHERE id = ?", jobId)
+        .toArray();
+      const alarm = await state.storage.getAlarm();
+      return rows.length === 1 && rows[0]?.fn === "chatBudgetWake" && alarm !== null;
+    }));
+    await evictDurableObject(s.stub as never);
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    ));
+    const finished = (await s.stub.listEvents(s.botId)).find(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    );
+    expect(finished).toMatchObject({
+      status: "done",
+      outcome: { status: "notice", action: { label: "继续", message: "继续" } },
+    });
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(chat.messages[0]?.outcome?.action?.message).toBe("继续");
+    expect(chat.messages[1]?.text.trim()).toBe("Before eviction");
+    expect(chat.messages[1]?.blocks).toBeUndefined();
+    expect(requests).toBeGreaterThanOrEqual(1);
+    const remaining = await runInDurableObject(s.stub as never, async (_bot: unknown, state) =>
+      state.storage.sql
+        .exec<{ id: string }>("SELECT id FROM cf_agents_jobs WHERE id = ?", jobId)
+        .toArray(),
+    );
+    expect(remaining).toEqual([]);
+  });
+
+  it("does NOT apply the main-chat time budget inside a Work thread", async () => {
     const s = await setupBot("work-no-budget", { workEnabled: true });
+    // Exhaust the main chat immediately. The Work thread still has no chat budget.
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1, mainChatMaxExternalMs: 1 });
     const paired = await pairAndConnectNode("mac-work-nb.local", [
       makeTool("fs_read", "fs", true, "Read a file."),
     ]);
@@ -1359,7 +1560,6 @@ describe("Main-chat external work is never refused (workEnabled = true)", () => 
         args: { title: "Deep scan", brief: "Read 5 files", when_done: "card" },
         id: "wnb_sw",
       },
-      { kind: "text", text: "Started deep scan." },
       // Work thread runs 5 external fs_read rounds -> all 5 MUST succeed!
       { kind: "toolCall", name: "fs_read", args: { path: "/1" }, id: "wnb_1" },
       { kind: "toolCall", name: "fs_read", args: { path: "/2" }, id: "wnb_2" },

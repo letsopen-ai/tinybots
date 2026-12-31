@@ -1,5 +1,10 @@
 import {
   defineExtension,
+  defineTask,
+  hookTask,
+  hook,
+  GenerationTask,
+  ToolTask,
   defineSignal,
   defineTool,
   type Extension,
@@ -220,7 +225,13 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   asyncJobGraceMs?: () => number;
   /** Returns a plain ceiling message and stops the run if the per-run cap was hit. */
   checkCeiling(runId: string): Promise<string | null>;
-  /** Counts external (`computer` / `connector`) work of one call. Never refuses it. */
+  /** Generation and tool hooks share the immutable admission decision for a round. */
+  budgetRequest?(conversation: string): void;
+  budgetResponse?(conversation: string, calls: readonly { id: string; name: string }[], text: string): void;
+  budgetBeforeTool?(conversation: string, id: string, name: string): string | null;
+  budgetAfterTool?(conversation: string, id: string): string | undefined;
+  budgetAfterRound?(conversation: string): boolean;
+  /** Counts external (`computer` / `connector`) work of one call. Resumes keep their original admission. */
   startExternalTool?(input: { runId: string; callId: string }): Promise<void>;
   /** Stops the external-work clock for one call when it finishes or parks. */
   finishExternalTool?(input: {
@@ -228,7 +239,7 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
     callId: string;
     fallbackDurationMs?: number;
   }): void;
-  /** One hint per run, added to a tool result, that `start_work` may fit better. */
+  /** The first completed external result carries the wrap-up instruction. */
   externalToolHint?(runId: string, callId: string): string | null;
   recordToolCall(input: {
     runId: string | null;
@@ -1099,6 +1110,24 @@ const artifactReadTool = (deps: ToolDeps): ToolRegistration =>
     },
   });
 
+// Pi waits for every sibling (including parked tasks) before consulting afterTools.
+// A terminal decision closes the operation without generating another assistant turn.
+const endChatRound = defineTask<null, { phase: "end" }, { terminate: true }>({
+  name: "chat.endRound",
+  version: 1,
+  initial: () => ({ phase: "end" }),
+  phases: {
+    end: async (_, runtime, context) => {
+      await runtime.commit(async () => ({
+        status: "terminal", outcome: { status: "completed", result: { terminate: true } },
+      }), context);
+    },
+  },
+  abort: async (_, runtime, context) => {
+    await runtime.commit(async () => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+  },
+});
+
 export function createToolRegistry(deps: ToolDeps): BotToolRegistry {
   const tools = {
     current_time: currentTimeTool(deps),
@@ -1120,6 +1149,36 @@ export function createToolRegistry(deps: ToolDeps): BotToolRegistry {
     extension: defineExtension({
       name: "tinybot-tools",
       tools: Object.values(tools),
+      tasks: [endChatRound],
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: (_, api) => {
+            deps.budgetRequest?.(String(api.conversationId));
+            return undefined;
+          },
+          afterResponse: (message, api) => {
+            if (!deps.budgetResponse || message.stopReason === "error" || message.stopReason === "aborted") return;
+            deps.budgetResponse?.(String(api.conversationId),
+              message.content.filter(block => block.type === "toolCall"),
+              message.content.filter(block => block.type === "text").map(block => block.text).join(""),
+            );
+          },
+          afterTools: (_, __, api) => deps.budgetAfterRound?.(String(api.conversationId))
+            ? { tasks: [hookTask(endChatRound, null)] } : undefined,
+        }),
+        hook(ToolTask, {
+          beforeTool: (call, api) => {
+            const block = deps.budgetBeforeTool?.(String(api.conversationId), call.id, call.name);
+            return block ? { block } : undefined;
+          },
+          afterTool: (call, result, api) => {
+            // A Pi gate block carries only diagnostics. Include text for providers
+            // that serialize just the tool output and error flag.
+            const text = deps.budgetAfterTool?.(String(api.conversationId), call.id);
+            return text ? { ...result, isError: true, output: [{ type: "text", text }] } : undefined;
+          },
+        }),
+      ],
     }),
   };
 }

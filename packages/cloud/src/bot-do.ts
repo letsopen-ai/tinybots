@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { Lifecycle } from "agents/lifecycle";
+import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
 import { PiHarness, type PiSession } from "agents/harness/pi";
 import {
   ConversationIdle,
@@ -184,16 +184,11 @@ import {
   workRunIsGone,
   workStall,
 } from "./work/watch";
+import { ASK_OWNER_FIRST_TOOL } from "./ask-first/tool";
 import {
-  createMainChatBudgetState,
-  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS,
-  DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS,
-  currentExternalWorkMs,
-  finishMainChatExternalCall,
-  MAIN_CHAT_EXTERNAL_HINT,
-  shouldHintStartWork,
-  startMainChatExternalCall,
-  type MainChatBudgetState,
+  createMainChatBudgetState, DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS, MAIN_CHAT_MAX_ACTIVE_MS,
+  FINISH_GRACE_MS, MAIN_CHAT_EXTERNAL_HINT, advanceBudget, nextBudgetWake, syncBudgetClock,
+  admitRound, beginBudgetRequest, finishBudgetAnswer, endBudgetRound, expireGeneration, rememberHandoff, restoreExternalHistory, type MainChatBudgetState,
 } from "./work/budget";
 import {
   buildLocalAgentCandidatesFromMachines,
@@ -275,6 +270,7 @@ import { MAX_BOT_SOUL_CHARS } from "./bot/soul";
 import { utf8ByteLength } from "./hub/capabilities";
 import {
   MachineBroker,
+  isLocalMachineTool,
   brokerExtensionName,
   isBrokerExtensionName,
   type BrokerHub,
@@ -291,6 +287,7 @@ import {
   APPROVAL_TTL_MS,
   ApprovalSignal,
   ConnectorRuntime,
+  isConnectorDiscovery,
   connectorExtensionName,
   isConnectorExtensionName,
   toApiApproval,
@@ -751,6 +748,29 @@ function joinAssistantText(completed: string, live: string): string {
   return `${completed}\n\n${live}`;
 }
 
+/** Length of the longest prefix of `prose` that is a suffix of `shown` at a turn boundary. */
+function wrapProseOverlap(shown: string, prose: string): number {
+  if (!shown || !prose) return 0;
+  const lps = new Int32Array(prose.length);
+  for (let i = 1, j = 0; i < prose.length; i += 1) {
+    while (j > 0 && prose[i] !== prose[j]) j = lps[j - 1]!;
+    if (prose[i] === prose[j]) j += 1;
+    lps[i] = j;
+  }
+  let matched = 0;
+  for (let i = 0; i < shown.length; i += 1) {
+    while (matched > 0 && shown[i] !== prose[matched]) matched = lps[matched - 1]!;
+    if (shown[i] === prose[matched]) matched += 1;
+    if (matched === prose.length && i < shown.length - 1) matched = lps[matched - 1]!;
+  }
+  while (matched > 0) {
+    const start = shown.length - matched;
+    if (start === 0 || shown.slice(start - 2, start) === "\n\n") return matched;
+    matched = lps[matched - 1]!;
+  }
+  return 0;
+}
+
 /** Hide real card and artifact fences, and a partial one, from streamed prose. */
 function visibleStreamText(text: string): string {
   return stripSpecFences(text, { holdPartialFence: true, artifactNotes: true });
@@ -841,6 +861,8 @@ export class BotDO extends DurableObject<Env> {
   readonly #lateWorkNotes = new Set<string>();
   readonly #ceilingReasons = new Map<string, string>();
   readonly #mainChatBudgets = new Map<string, MainChatBudgetState>();
+  readonly #cancellingApprovals = new Set<string>();
+  readonly #budgetJobTimes = new Map<string, number | null>();
   readonly #ceilingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #ceilingChecks = new Map<string, Promise<void>>();
   readonly #ceilingRerun = new Set<string>();
@@ -995,35 +1017,23 @@ export class BotDO extends DurableObject<Env> {
         return Number.isFinite(value) && value >= 0 ? value : 15_000;
       },
       checkCeiling: (runId: string) => this.#checkRunCeiling(runId),
-      startExternalTool: (input: { runId: string; callId: string }) =>
+      budgetRequest: (conversation: string) => this.#budgetRequest(conversation),
+      budgetResponse: (conversation: string, calls: readonly { id: string; name: string }[], text: string) =>
+        this.#budgetResponse(conversation, calls, text),
+      budgetBeforeTool: (conversation: string, id: string, name: string) =>
+        this.#budgetBeforeTool(conversation, id, name),
+      budgetAfterTool: (conversation: string, id: string) => this.#budgetAfterTool(conversation, id),
+      budgetAfterRound: (conversation: string) => this.#budgetAfterRound(conversation),
+      startExternalTool: async (input: { runId: string; callId: string }) =>
         this.#startExternalTool(input),
-      finishExternalTool: (input: {
-        runId: string;
-        callId: string;
-        fallbackDurationMs?: number;
-      }) => this.#finishExternalTool(input),
-      externalToolHint: (runId: string, callId: string) => {
-        const state = this.#mainChatBudgets.get(runId);
-        // A call that is still open, for example one waiting for the owner, has no result yet.
-        if (!state || state.inFlight.has(callId)) return null;
-        const hint = shouldHintStartWork(state, this.#now(), {
-          maxRounds: this.#mainChatMaxExternalRounds(),
-          maxExternalMs: this.#mainChatMaxExternalMs(),
-        });
-        if (!hint) return null;
-        console.log({
-          event: "chat_external_work_hint",
-          runId,
-          rounds: state.externalRounds.size,
-          externalMs: currentExternalWorkMs(state, this.#now()),
-        });
-        return MAIN_CHAT_EXTERNAL_HINT;
-      },
+      finishExternalTool: (input: { runId: string; callId: string }) =>
+        this.#finishExternalTool(input),
+      externalToolHint: (runId: string, callId: string) => this.#budgetHint(runId, callId),
       recordToolCall: (input: {
         runId: string | null;
         callId: string;
         toolName: string;
-        status: "started" | "finished" | "error" | "skipped_machine_offline";
+        status: "started" | "finished" | "refused" | "error" | "skipped_machine_offline";
         output?: string;
         machineId?: string;
         machineName?: string;
@@ -1313,6 +1323,7 @@ export class BotDO extends DurableObject<Env> {
       this.botId,
       {
         ...toolDeps,
+        onBudgetWake: (runId: string) => this.#syncBudgetWaits(runId),
         recordToolCall: (input) => this.#recordToolCall({ ...input, connector: true }),
         appendApprovalEvent: (kind: "requested" | "resolved", approval: ApiApproval) =>
           this.#emitApprovalEvent(kind, approval),
@@ -1371,6 +1382,7 @@ export class BotDO extends DurableObject<Env> {
       await this.#prepareActiveRunModels();
       const activeRuns = this.#activeRunRows();
       this.#pruneStaleRunRows(activeRuns.map((run) => run.id));
+      for (const activeRun of activeRuns) this.#restoreBudget(activeRun);
       for (const activeRun of activeRuns) await this.#prepareBrokerForRun(activeRun);
       await this.lifecycle.start();
       this.#started = true;
@@ -2217,6 +2229,12 @@ export class BotDO extends DurableObject<Env> {
       await this.#prepareBrokerForRun(run);
       await this.#migrateRecoveredConversation(run, piSession);
       this.#trackRun(run, piSession);
+      // A timeout decision can commit before Pi sees the abort.
+      const budget = this.#mainChatBudgets.get(run.id);
+      if (budget?.outcome && budget.deadline !== null && budget.deadline <= this.#now()) {
+        this.#abortBudgetGeneration(run);
+      }
+      this.#syncBudgetWaits(run.id);
     }
     this.#scheduleWorkDispatch();
   }
@@ -2892,14 +2910,6 @@ export class BotDO extends DurableObject<Env> {
     return reached;
   }
 
-  #mainChatMaxExternalRounds(): number {
-    const raw = this.#getKv("test_main_chat_max_external_rounds");
-    const value = raw ? Number(raw) : NaN;
-    return Number.isFinite(value) && value >= 1
-      ? Math.floor(value)
-      : DEFAULT_MAIN_CHAT_MAX_EXTERNAL_ROUNDS;
-  }
-
   #mainChatMaxExternalMs(): number {
     const raw = this.#getKv("test_main_chat_max_external_ms");
     const value = raw ? Number(raw) : NaN;
@@ -2911,7 +2921,8 @@ export class BotDO extends DurableObject<Env> {
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
-    mainChatMaxExternalRounds?: number | null;
+    mainChatMaxActiveMs?: number | null;
+    finishGraceMs?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): void {
     if (input.maxActiveWorks !== undefined) {
@@ -2927,15 +2938,12 @@ export class BotDO extends DurableObject<Env> {
         );
       }
     }
-    if (input.mainChatMaxExternalRounds !== undefined) {
-      if (input.mainChatMaxExternalRounds === null) {
-        this.#deleteKv("test_main_chat_max_external_rounds");
-      } else {
-        this.#setKv(
-          "test_main_chat_max_external_rounds",
-          String(Math.max(1, Math.floor(input.mainChatMaxExternalRounds))),
-        );
-      }
+
+    if (input.mainChatMaxActiveMs !== undefined) {
+      this.#setKv("test_chat_active", String(input.mainChatMaxActiveMs ?? MAIN_CHAT_MAX_ACTIVE_MS));
+    }
+    if (input.finishGraceMs !== undefined) {
+      this.#setKv("test_chat_grace", String(input.finishGraceMs ?? FINISH_GRACE_MS));
     }
     if (input.mainChatMaxExternalMs !== undefined) {
       if (input.mainChatMaxExternalMs === null) {
@@ -3611,78 +3619,354 @@ export class BotDO extends DurableObject<Env> {
     return reason;
   }
 
-  #findAssistantTurnKey(
-    entries: readonly EntryRecord[],
-    since: number,
-    callId: string,
-  ): string {
-    for (let eIdx = entries.length - 1; eIdx >= 0; eIdx -= 1) {
-      const model = entries[eIdx]?.model;
-      if (!model) continue;
-      for (let mIdx = model.length - 1; mIdx >= 0; mIdx -= 1) {
-        const message = model[mIdx];
-        if (!message || message.role !== "assistant") continue;
-        if (message.timestamp < since) return `call:${callId}`;
-        if (
-          message.content.some(
-            (block) => block.type === "toolCall" && block.id === callId,
-          )
-        ) {
-          return `turn:${eIdx}:${mIdx}:${message.timestamp}`;
-        }
+  // Pi can re-enter a task as soon as the harness starts. Restore admission before
+  // that point, then arm timers after the session is ready for signals/abort.
+  #restoreBudget(run: RunRow): void {
+    const saved = this.#getKv("chat_budget:" + run.id);
+    if (saved) {
+      const state = JSON.parse(saved) as MainChatBudgetState;
+      const workIds = this.#budgetWorks(run.id).map(work => work.id);
+      if (workIds.some(id => !state.workIds.includes(id))) {
+        rememberHandoff(state, workIds, this.#now());
       }
-    }
-    return `call:${callId}`;
-  }
-
-  async #startExternalTool(input: { runId: string; callId: string }): Promise<void> {
-    const run = this.#runRow(input.runId);
-    if (!run) return;
-    if (run.work_id || this.#isWorkSession(run.session_id) || run.origin === "routine") {
+      this.#mainChatBudgets.set(run.id, state);
       return;
     }
-    const bot = await this.#hub().getBot(this.botId).catch(() => null);
-    if (!bot || !bot.workEnabled) return;
-
-    const piSession = this.#piSession(run.session_id);
-    const entries = piSession ? await piSession.messages().catch(() => []) : [];
-    const roundKey = this.#findAssistantTurnKey(entries, run.started_at, input.callId);
-
-    let state = this.#mainChatBudgets.get(run.id);
-    if (!state) {
-      const priorCallIds = this.ctx.storage.sql
-        .exec<{ call_id: string }>(
-          `SELECT DISTINCT call_id FROM bot_tool_calls
-            WHERE run_id = ? AND target IN ('computer', 'connector') AND status = 'started'`,
-          run.id,
-        )
-        .toArray();
-      const priorRounds: string[] = [];
-      for (const row of priorCallIds) {
-        if (row.call_id === input.callId) continue;
-        priorRounds.push(this.#findAssistantTurnKey(entries, run.started_at, row.call_id));
-      }
-      state = createMainChatBudgetState(priorRounds);
-      // After a restart: the hint was given when the limit was passed.
-      state.hinted = state.externalRounds.size >= this.#mainChatMaxExternalRounds();
-      this.#mainChatBudgets.set(run.id, state);
+    if (run.work_id || run.origin !== "chat" || this.#isWorkSession(run.session_id) ||
+        (run.source_kind && !run.source_kind.startsWith("owner_")) ||
+        !this.#readPrefix(run.session_id)?.broker.mainChatBoundary) return;
+    const now = this.#now();
+    const state = createMainChatBudgetState(now);
+    state.activeMs = (run.active_ms ?? 0) +
+      (run.clock_started_at === null ? 0 : Math.max(0, now - run.clock_started_at));
+    const rows = this.ctx.storage.sql.exec<ToolCallRow>(
+      "SELECT * FROM bot_tool_calls WHERE run_id = ? ORDER BY id", run.id,
+    ).toArray();
+    // A completion may lack a target (for example, after a restart), so
+    // select IDs by target first, then replay every status for those IDs.
+    const externalIds = new Set(
+      rows
+        .filter(row => row.target === "computer" || row.target === "connector")
+        .filter(row => !isLocalMachineTool(row.tool_name) && !isConnectorDiscovery(row.tool_name))
+        .map(row => row.call_id),
+    );
+    restoreExternalHistory(state, rows.filter(row => externalIds.has(row.call_id)), now);
+    const open = this.#openToolCalls(run.id);
+    const queued = this.ctx.storage.sql.exec<{ call_id: string }>(
+      `SELECT call_id FROM bot_async_jobs WHERE run_id = ?
+       UNION SELECT call_id FROM bot_screen_waits WHERE run_id = ?
+       UNION SELECT blocking_call_id AS call_id FROM bot_folder_waits WHERE run_id = ?
+       UNION SELECT call_id FROM bot_parked_tools WHERE run_id = ?`,
+      run.id, run.id, run.id, run.id,
+    ).toArray();
+    for (const call of [...open, ...queued]) {
+      if (!state.admitted.includes(call.call_id)) state.admitted.push(call.call_id);
+      if (!state.running.includes(call.call_id)) state.running.push(call.call_id);
+      state.phase = "tools";
     }
-
-    startMainChatExternalCall(state, { callId: input.callId, roundKey, nowMs: this.#now() });
+    state.workIds = this.#budgetWorks(run.id).map(work => work.id);
+    // Do not charge a pre-upgrade pause from the last known clock edge
+    // through startup. The persisted wait sets are refreshed after Pi resumes.
+    const waits = this.#budgetApprovals(run.id);
+    state.waiting = waits.map(row => row.call_id);
+    const elapsedOpen = state.externalSince === null ? 0 : Math.max(0, now - state.externalSince);
+    state.externalMs += elapsedOpen;
+    syncBudgetClock(state, now, run.paused === 1);
+    this.#mainChatBudgets.set(run.id, state);
   }
 
-  #finishExternalTool(input: {
-    runId: string;
-    callId: string;
-    fallbackDurationMs?: number;
-  }): void {
-    const state = this.#mainChatBudgets.get(input.runId);
+  #budgetWorks(runId: string) {
+    return this.ctx.storage.sql.exec<{ id: string; title: string }>(
+      "SELECT id, title FROM bot_work WHERE origin_run_id = ? ORDER BY created_at, id", runId,
+    ).toArray();
+  }
+
+  static #budgetJobId(runId: string): string {
+    return `chat-budget:${runId}`;
+  }
+
+  #clearBudgetTimer(runId: string, hadBudget = false): void {
+    const prev = this.#budgetJobTimes.get(runId);
+    this.#budgetJobTimes.delete(runId);
+    if (this.#erased || prev === null || (prev === undefined && !hadBudget)) return;
+    const cancel = this.lifecycle.jobs.cancel(BotDO.#budgetJobId(runId));
+    this.ctx.waitUntil(cancel.catch(() => undefined));
+  }
+
+  #scheduleBudgetJob(runId: string, wake: number | null): void {
+    if (this.#erased) return;
+    const target = wake === null ? null : Math.floor(Math.max(0, wake));
+    const prev = this.#budgetJobTimes.get(runId);
+    if (this.#budgetJobTimes.has(runId) && prev === target) return;
+    this.#budgetJobTimes.set(runId, target);
+    const jobId = BotDO.#budgetJobId(runId);
+    const op = target === null
+      ? this.lifecycle.jobs.cancel(jobId)
+      : this.lifecycle.jobs.push({
+          id: jobId,
+          fn: "chatBudgetWake",
+          time: target,
+          payload: { runId },
+        });
+    this.ctx.waitUntil(op.catch(() => undefined));
+  }
+
+  /** Lifecycle host job handler for durable main-chat budget watchdogs. */
+  async onJob(context: LifecycleJobContext): Promise<void> {
+    if (context.job.fn !== "chatBudgetWake") return;
+    await this.#gate;
+    if (this.#erased) return;
+    const payload = context.job.payload as { runId?: unknown } | null;
+    const runId = typeof payload?.runId === "string" ? payload.runId : null;
+    if (!runId) return;
+    // Clear the cached schedule so #saveBudget re-pushes if a later deadline is needed.
+    this.#budgetJobTimes.delete(runId);
+    const run = this.#runRow(runId);
+    if (!run || (run.status !== "running" && run.status !== "paused")) {
+      this.#clearBudgetTimer(runId, true);
+      return;
+    }
+    if (!this.#mainChatBudgets.has(runId)) {
+      this.#restoreBudget(run);
+    }
+    this.#updateBudget(runId);
+  }
+
+  #finishGrace(): number {
+    const raw = this.#getKv("test_chat_grace");
+    const value = raw === null ? Number.NaN : Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : FINISH_GRACE_MS;
+  }
+
+  #activeBudgetLimit(): number {
+    const raw = this.#getKv("test_chat_active");
+    const value = raw === null ? Number.NaN : Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : MAIN_CHAT_MAX_ACTIVE_MS;
+  }
+
+  #saveBudget(runId: string): void {
+    const state = this.#mainChatBudgets.get(runId);
     if (!state) return;
-    finishMainChatExternalCall(state, {
-      callId: input.callId,
-      nowMs: this.#now(),
-      fallbackDurationMs: input.fallbackDurationMs,
+    this.#setKv("chat_budget:" + runId, JSON.stringify(state));
+    const wake = nextBudgetWake(state, this.#mainChatMaxExternalMs(), this.#activeBudgetLimit());
+    this.#scheduleBudgetJob(runId, wake === null || state.phase === "closed" ? null : wake);
+  }
+
+  #updateBudget(runId: string, change?: (state: MainChatBudgetState, now: number) => void): void {
+    const state = this.#mainChatBudgets.get(runId);
+    if (!state) return;
+    const run = this.#runRow(runId);
+    if (!run || (run.status !== "running" && run.status !== "paused")) return;
+    const now = this.#now();
+    const wasFresh = state.exhaustedAt === null;
+    advanceBudget(state, now, this.#mainChatMaxExternalMs(), this.#activeBudgetLimit(), this.#finishGrace());
+    if (wasFresh && state.reason) {
+      console.log({ event: "chat_external_work_hint", runId, reason: state.reason,
+        rounds: state.externalRounds, externalMs: state.externalMs, activeMs: state.activeMs });
+    }
+    // Only interrupt generation. A Pi abort during a tool would also cancel its siblings.
+    const expired = expireGeneration(state, now);
+    if (expired) this.#flushDelta(runId);
+    if (!state.outcome) change?.(state, now);
+    syncBudgetClock(state, now, run.paused === 1);
+    this.#saveBudget(runId);
+    if (expired) this.#abortBudgetGeneration(run);
+  }
+
+  #abortBudgetGeneration(run: RunRow) {
+    const session = this.#piSession(run.session_id);
+    if (!session) return;
+    const abort = () => this.pi.abort({ session: session.id, operationId: run.id });
+    this.ctx.waitUntil(abort().catch(async () => {
+      const current = this.#runRow(run.id);
+      if (current?.status === "running" && this.#mainChatBudgets.get(run.id)?.outcome) {
+        await abort();
+      }
+    }));
+  }
+
+  #budgetRun(conversation: string): string | undefined {
+    if (!this.#mainChatBudgets.size) return;
+    const run = this.#activeRunRowForConversation(conversation);
+    return run && this.#mainChatBudgets.has(run.id) ? run.id : undefined;
+  }
+
+  #budgetRequest(conversation: string) {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return;
+    this.#updateBudget(runId, beginBudgetRequest);
+    if (this.#mainChatBudgets.get(runId)?.outcome) throw new Error("Chat turn ended");
+  }
+
+  #isBudgetExternal(runId: string, name: string) {
+    return this.#broker.isExternalTool(runId, name) || this.#connectors.isExternalTool(runId, name);
+  }
+
+  #budgetGated(runId: string, name: string) {
+    // The two owner tools create cards. Polling saved metadata and consuming
+    // a previously-approved checkpoint never create a new request.
+    return name === ASK_OWNER_FIRST_TOOL || name === "request_secret" || this.#isBudgetExternal(runId, name);
+  }
+
+  #budgetResponse(conversation: string, calls: readonly { id: string; name: string }[], text: string) {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return;
+    this.#updateBudget(runId, state => {
+      if (state.outcome) return;
+      if (!calls.length) {
+        finishBudgetAnswer(state);
+        return;
+      }
+      admitRound(state, calls, name => this.#budgetGated(runId, name));
     });
+    const current = this.#mainChatBudgets.get(runId);
+    if (current && current.exhaustedAt !== null && current.phase !== "answer" && text) {
+      this.#captureWrapProse(runId, text);
+    }
+  }
+
+  // The watcher batches updates. A short last answer may finish before the
+  // last delta is published. Keep only prose and do not parse a partial spec.
+  #captureWrapProse(runId: string, text: string) {
+    this.#flushDelta(runId);
+    const shown = this.#storedStream("run.delta", runId)?.text ?? "";
+    const prose = visibleStreamText(text);
+    if (!prose || shown.endsWith(prose)) return;
+    const run = this.#runRow(runId);
+    if (!run) return;
+    if (prose.startsWith(shown)) {
+      this.#replaceRunDelta(runId, run.session_id, prose);
+      return;
+    }
+    // The stored stream can already hold earlier assistant turns plus a partial
+    // prefix of this response. Replace only that live prefix so the final answer
+    // is neither truncated nor duplicated.
+    const overlap = wrapProseOverlap(shown, prose);
+    const combined = overlap > 0
+      ? shown.slice(0, shown.length - overlap) + prose
+      : shown.length > 0 ? shown + "\n\n" + prose : prose;
+    this.#replaceRunDelta(runId, run.session_id, combined);
+  }
+
+  #budgetBeforeTool(conversation: string, id: string, name: string) {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return null;
+    const state = this.#mainChatBudgets.get(runId)!;
+    // An old checkpoint may resume directly in a tool without replaying afterResponse.
+    if (!state.admitted.includes(id) && !state.refused.includes(id)) {
+      this.#updateBudget(runId, budget => {
+        if (budget.exhaustedAt !== null && this.#budgetGated(runId, name)) budget.refused.push(id);
+        else budget.admitted.push(id);
+        if (!budget.running.includes(id)) budget.running.push(id);
+        budget.phase = "tools";
+      });
+    }
+    if (state.refused.includes(id) || state.outcome) {
+      this.#recordToolCall({
+        runId, callId: id, toolName: name, status: "refused", output: MAIN_CHAT_EXTERNAL_HINT,
+      });
+      console.log({ event: "main_chat_external_refused", runId, reason: state.reason, round: state.round });
+      return MAIN_CHAT_EXTERNAL_HINT;
+    }
+    if (this.#isBudgetExternal(runId, name)) {
+      this.#startExternalTool({ runId, callId: id });
+    }
+    return null;
+  }
+
+  #startExternalTool({ runId, callId }: { runId: string; callId: string }) {
+    const state = this.#mainChatBudgets.get(runId);
+    if (!state || !state.admitted.includes(callId) || state.external.includes(callId)) return;
+    this.#updateBudget(runId, budget => {
+      if (budget.lastExternalRound !== budget.round) {
+        budget.externalRounds++;
+        budget.lastExternalRound = budget.round;
+      }
+      budget.external.push(callId);
+    });
+  }
+
+  #finishExternalTool({ runId, callId }: { runId: string; callId: string }) {
+    if (!this.#mainChatBudgets.get(runId)?.external.includes(callId)) return;
+    // Returning a Pi checkpoint for a machine resource is not completion.
+    // An owner wait is accounted separately by syncBudgetClock.
+    const waiting = this.ctx.storage.sql.exec(
+      `SELECT 1 FROM bot_screen_waits WHERE run_id = ? AND call_id = ?
+       UNION ALL SELECT 1 FROM bot_async_jobs WHERE run_id = ? AND call_id = ?
+       UNION ALL SELECT 1 FROM bot_folder_waits WHERE run_id = ? AND blocking_call_id = ? LIMIT 1`,
+      runId, callId, runId, callId, runId, callId,
+    ).toArray();
+    if (waiting.length) return;
+    this.#updateBudget(runId, state => {
+      state.external = state.external.filter(id => id !== callId);
+    });
+  }
+
+  #budgetAfterTool(conversation: string, id: string): string | undefined {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return;
+    this.#updateBudget(runId, state => {
+      state.running = state.running.filter(call => call !== id);
+      state.external = state.external.filter(call => call !== id);
+    });
+    return this.#mainChatBudgets.get(runId)?.refused.includes(id) ? MAIN_CHAT_EXTERNAL_HINT : undefined;
+  }
+
+  #budgetHint(runId: string, id: string) {
+    const state = this.#mainChatBudgets.get(runId);
+    if (!state?.reason || state.hinted || state.refused.includes(id) || state.waiting.includes(id)) return null;
+    state.hinted = true;
+    this.#saveBudget(runId);
+    return MAIN_CHAT_EXTERNAL_HINT;
+  }
+
+  #budgetAfterRound(conversation: string) {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return false;
+    this.#updateBudget(runId, (state, now) => {
+      if (state.phase !== "tools") return;
+      // A restart may replay a committed start_work without executing its body again.
+      const works = this.#budgetWorks(runId);
+      state.workIds = works.map(work => work.id);
+      endBudgetRound(state, now, this.#finishGrace());
+    });
+    return Boolean(this.#mainChatBudgets.get(runId)?.outcome);
+  }
+
+  #budgetApprovals(runId: string) {
+    return this.ctx.storage.sql.exec<{ approval_id: string; call_id: string }>(
+      `SELECT approval_id, call_id FROM bot_step_approvals WHERE run_id = ?
+       UNION ALL SELECT approval_id, call_id FROM connector_parked_approvals WHERE run_id = ?`, runId, runId,
+    ).toArray();
+  }
+
+  #syncBudgetWaits(runId: string) {
+    if (!this.#mainChatBudgets.has(runId)) return;
+    const waits = this.#budgetApprovals(runId);
+    this.#updateBudget(runId, state => {
+      state.waiting = waits.map(row => row.call_id);
+      if (state.handoffAt !== null || state.outcome === "handoff") {
+        for (const { approval_id: id } of waits) {
+          if (this.#cancellingApprovals.has(id)) continue;
+          this.#cancellingApprovals.add(id);
+          this.ctx.waitUntil(this.#cancelBudgetApproval(id).catch(() => {
+            this.#scheduleApprovalReconcile();
+          }).finally(() => this.#cancellingApprovals.delete(id)));
+        }
+      }
+    });
+  }
+
+  async #cancelBudgetApproval(id: string) {
+    const approval = await this.#hub().getApproval(id);
+    if (approval?.status === "pending") {
+      const cancelled = approval.kind === "step"
+        ? await this.#hub().cancelStepApproval(id, this.#now())
+        : await this.#hub().resolveApproval(id, { status: "cancelled" });
+      if (cancelled) this.#emitApprovalEvent("resolved", toApiApproval(cancelled));
+    }
+    await this.#wakeStepApproval(id, "deny");
+    await this.#connectors.wakeApproval(id, "deny");
   }
 
   #formatLiveWorksNote(): string {
@@ -3776,12 +4060,22 @@ export class BotDO extends DurableObject<Env> {
     runId: string | null;
     callId: string;
     toolName: string;
-    status: "started" | "finished" | "error" | "skipped_machine_offline";
+    status: "started" | "finished" | "refused" | "error" | "skipped_machine_offline";
     output?: string;
     machineId?: string;
     machineName?: string;
     connector?: boolean;
   }): void {
+    if (input.runId && input.toolName === "start_work" && input.status === "finished") {
+      const runId = input.runId;
+      let handedOff = false;
+      this.#updateBudget(runId, (state, now) => {
+        const before = state.handoffAt;
+        rememberHandoff(state, this.#budgetWorks(runId).map(work => work.id), now);
+        handedOff = before === null && state.handoffAt !== null;
+      });
+      if (handedOff) this.#syncBudgetWaits(runId);
+    }
     if (input.status === "skipped_machine_offline" && input.runId) {
       const duplicate = this.ctx.storage.sql
         .exec<{ id: number }>(
@@ -3996,6 +4290,7 @@ export class BotDO extends DurableObject<Env> {
   }
 
   #syncRunClock(runId: string): void {
+    this.#syncBudgetWaits(runId);
     const row = this.#runRow(runId);
     if (!row || row.status !== "running" || row.paused === 1) return;
     const open = this.#openToolCalls(runId);
@@ -7894,6 +8189,12 @@ export class BotDO extends DurableObject<Env> {
           meta.workId ?? null,
           chainDepth,
         );
+        if (bot.workEnabled && !meta.workId && meta.origin === "chat" &&
+            meta.source?.startsWith("owner_") && !this.#isWorkSession(input.sessionId)) {
+          const state = createMainChatBudgetState(startedAt);
+          this.#mainChatBudgets.set(runId, state);
+          this.#setKv("chat_budget:" + runId, JSON.stringify(state));
+        }
         if (meta.workId) {
           this.ctx.storage.sql.exec(
             `UPDATE bot_work
@@ -7959,6 +8260,7 @@ export class BotDO extends DurableObject<Env> {
           .filter(Boolean)
           .join("\n\n");
         await piSession.submit(submitText, { operationId: runId, whenBusy: "reject" });
+        this.#updateBudget(runId);
         const deliveredAt = this.#now();
         for (const note of notes) {
           this.ctx.storage.sql.exec(
@@ -8007,7 +8309,10 @@ export class BotDO extends DurableObject<Env> {
         });
         this.#runTokens.delete(runId);
         this.#runCaps.delete(runId);
-        this.#mainChatBudgets.delete(runId);
+        if (this.#mainChatBudgets.delete(runId)) {
+          this.#clearBudgetTimer(runId, true);
+          this.#deleteKv("chat_budget:" + runId);
+        }
         await this.#broker.endRun(runId, input.sessionId).catch(() => undefined);
         this.#connectors.endRun(runId);
         this.#uninstallRunExtensions(runId);
@@ -8090,7 +8395,9 @@ export class BotDO extends DurableObject<Env> {
     this.#runToolRounds.delete(runId);
     this.#ceilingReasons.delete(runId);
     this.#ceilingRerun.delete(runId);
-    this.#mainChatBudgets.delete(runId);
+    const hadBudget = this.#mainChatBudgets.delete(runId);
+    this.#clearBudgetTimer(runId, hadBudget);
+    if (hadBudget) this.#deleteKv("chat_budget:" + runId);
     this.#loops.delete(runId);
   }
 
@@ -8131,7 +8438,7 @@ export class BotDO extends DurableObject<Env> {
         watch.start(async (call) => {
           if (call.kind !== "value") return;
           const current = this.#runRow(run.id);
-          if (!current || current.status === "stopping") return;
+          if (!current || current.status === "stopping" || this.#mainChatBudgets.get(run.id)?.outcome) return;
           const live = call.value.docs["pi.live"];
           const failure = own(own(live ?? {}, "runFailure") ?? {}, "detail");
           if (typeof failure === "string" && failure.length > 0) {
@@ -8514,6 +8821,7 @@ export class BotDO extends DurableObject<Env> {
       runId: safeProviderIdentifier(run.id),
       sessionId: safeProviderIdentifier(run.session_id),
       status,
+      outcome: this.#mainChatBudgets.get(runId)?.outcome ?? status,
       ...(failureReason ? { reason: failureReason } : {}),
       provider: safeProviderIdentifier(run.connection_kind),
       model: safeProviderIdentifier(run.model_id),
@@ -8536,7 +8844,7 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #setRunOutcome(runId: string, outcome: { status: "failed" | "stopped"; text: string }): void {
+  #setRunOutcome(runId: string, outcome: ApiMessageOutcome): void {
     this.ctx.storage.sql.exec(
       "UPDATE bot_messages SET outcome_json = ? WHERE run_id = ? AND role = 'user'",
       JSON.stringify(outcome),
@@ -8555,6 +8863,21 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM bot_parked_tools WHERE run_id = ?", runId);
     this.ctx.storage.sql.exec("DELETE FROM bot_step_approvals WHERE run_id = ?", runId);
     const stoppedEarly = current === "stopping";
+    const budget = this.#mainChatBudgets.get(runId);
+    this.#clearBudgetTimer(runId, Boolean(budget));
+    if (!stoppedEarly && budget?.reason && result.status !== "done" && !budget.outcome && !budget.running.length) {
+      budget.outcome = budget.workIds.length ? "handoff" : "wrapped";
+    }
+    const boundary = !stoppedEarly && budget?.outcome;
+    const outcome: ApiMessageOutcome | undefined = boundary === "wrapped" ? {
+      status: "notice",
+      text: "这次对话已达到时间上限，任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } : undefined;
+    if (boundary) {
+      console.log({ event: "main_chat_budget_wrapup", runId, outcome: boundary, reason: budget?.reason,
+        externalMs: budget?.externalMs, activeMs: budget?.activeMs, rounds: budget?.externalRounds });
+    }
     await this.#hub()
       .endStepGrantsForRun(runId, stoppedEarly ? "stopped" : "finished")
       .catch(() => undefined);
@@ -8563,17 +8886,17 @@ export class BotDO extends DurableObject<Env> {
     await this.#broker.clearUsage(runId).catch(() => undefined);
     this.#flushDelta(runId);
     const stopped = current === "stopping";
-    const checkedCeiling = stopped
+    const checkedCeiling = stopped || boundary
       ? null
       : await this.#checkRunCeiling(runId, { abort: false }).catch(() => null);
-    const ceilingReason = stopped
+    const ceilingReason = stopped || boundary
       ? null
       : (checkedCeiling ?? this.#ceilingReasons.get(runId) ?? run.limit_reason ?? null);
     const caps = await this.#ensureRunCaps(run).catch(() => null);
     const maxTurns =
       caps?.maxTurns ?? DEFAULT_CHAT_MAX_TURNS;
     const turnLimited =
-      !stopped &&
+      !stopped && !boundary &&
       !ceilingReason &&
       result.status === "unanswered" &&
       result.reason === "turn_limit";
@@ -8584,10 +8907,10 @@ export class BotDO extends DurableObject<Env> {
       ? "stopped"
       : ceilingReason || turnLimited
         ? "failed"
-        : result.status === "done"
+        : boundary || result.status === "done"
           ? "done"
           : "failed";
-    const limitReason =
+    const limitReason = boundary ? null :
       ceilingReason ?? (turnLimited ? turnLimitMessage : run.limit_reason ?? null);
     const finishedAt = this.#now();
 
@@ -8600,7 +8923,15 @@ export class BotDO extends DurableObject<Env> {
     let runToolRounds = 0;
     let runEntries: readonly EntryRecord[] = [];
     const isWorkThread = Boolean(run.work_id) || this.#isWorkSession(run.session_id);
-    if (status === "done") {
+    if (boundary) {
+      const titles = this.#budgetWorks(runId).map(work => "「" + work.title + "」");
+      const text = boundary === "handoff"
+        ? "已转到后台 Work：" + titles.join("、") + "。可以继续在这里聊天，完成后会通知你。"
+        : this.#storedStream("run.delta", runId)?.text ?? "";
+      if (text.trim()) {
+        doneReply = { validated: { text, prose: text, artifacts: [], errors: [] }, streamed: text };
+      }
+    } else if (status === "done") {
       try {
         const piSession = this.#piSession(run.session_id);
         const entries = piSession ? await piSession.messages() : [];
@@ -8664,8 +8995,15 @@ export class BotDO extends DurableObject<Env> {
       committed = true;
       let insertedMessageId: string | null = null;
       let workResultSummary: string | null = null;
-      if (status === "done") {
-        const verified = doneReply!;
+      if (outcome) this.#setRunOutcome(runId, outcome);
+      if (status === "done" && !doneReply) {
+        this.#deleteRunImages(runId);
+        this.#deleteRunDeltas(runId);
+        newEvents.push(this.#insertEventRow("run.finished", {
+          sessionId: run.session_id, runId, status: "done", ...(outcome ? { outcome } : {}),
+        }));
+      } else if (status === "done" && doneReply) {
+        const verified = doneReply;
         if (
           !isWorkThread &&
           verified.streamed.length > 0 &&
@@ -8710,6 +9048,7 @@ export class BotDO extends DurableObject<Env> {
               runId,
               status: "done",
               text: inserted.text,
+              ...(outcome ? { outcome } : {}),
               message: inserted,
             }),
           );
@@ -8875,7 +9214,7 @@ export class BotDO extends DurableObject<Env> {
       } else {
         await this.#reportRoutineOutcome(run, "finished", null);
       }
-      await this.#notifyOutcomeForRun(run, "finished", null);
+      if (!outcome) await this.#notifyOutcomeForRun(run, "finished", null);
       return;
     }
     if (status === "stopped") {
@@ -8914,6 +9253,7 @@ export class BotDO extends DurableObject<Env> {
       this.#now(),
       run.id,
     );
+    this.#updateBudget(run.id);
     await this.#signalScreenWaitersForRun(run.id, { kind: "reacquire" }).catch(() => undefined);
     await this.#broker.releaseScreenForRun(run.id, run.session_id, false).catch(() => undefined);
     await this.#broker.setUsageState(run.id, "paused").catch(() => undefined);
@@ -8934,6 +9274,7 @@ export class BotDO extends DurableObject<Env> {
       this.#now(),
       run.id,
     );
+    this.#syncBudgetWaits(run.id);
     this.#setKv("pause_next_tool", "0");
     await this.#broker.setUsageState(run.id, "working").catch(() => undefined);
     await this.#signalParked(run.id);

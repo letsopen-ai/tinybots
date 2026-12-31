@@ -150,10 +150,11 @@ export interface ApiInteractive {
   spec: unknown;
 }
 
-/** A short, trusted record of how a failed or stopped run ended. */
+/** A short, trusted record of how a run ended. */
 export interface ApiMessageOutcome {
-  status: "failed" | "stopped";
+  status: "failed" | "stopped" | "notice";
   text: string;
+  action?: { label: "继续"; message: "继续" };
 }
 
 /** A stored image the bot chose to show in its reply. No image bytes here. */
@@ -591,7 +592,7 @@ export type ApiEvent =
       sessionId: string;
       runId: string;
       toolName: string;
-      status: "started" | "finished" | "error" | "skipped_machine_offline";
+      status: "started" | "finished" | "refused" | "error" | "skipped_machine_offline";
       /**
        * Present when the tool ran on a paired computer, never for remote
        * connectors. Allows clients to distinguish computers from connectors.
@@ -633,6 +634,7 @@ export type ApiEvent =
     })
   | (ApiEventBase & {
       type: "run.finished";
+      outcome?: ApiMessageOutcome;
       sessionId: string;
       runId: string;
       status: "done" | "stopped" | "failed";

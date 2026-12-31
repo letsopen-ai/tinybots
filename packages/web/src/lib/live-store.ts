@@ -1902,7 +1902,7 @@ export function createLiveStore(
           const session = ensureSession(draft, botId, event.sessionId);
           if (event.message) upsertMessage(session, mapApiMessage(event.message));
           clearRunStreaming(session, event.runId);
-          if (event.status !== "done") {
+          if (event.outcome || event.status !== "done") {
             const text =
               event.text ??
               (event.status === "stopped"
@@ -1918,7 +1918,8 @@ export function createLiveStore(
             }
             target ??= [...session.messages].reverse().find((candidate) => candidate.role === "user");
             if (target) {
-              target.outcome = { status: event.status, text };
+              if (event.outcome) target.outcome = event.outcome;
+              else if (event.status !== "done") target.outcome = { status: event.status, text };
             }
           }
           if (session.run?.id === event.runId) session.run = null;

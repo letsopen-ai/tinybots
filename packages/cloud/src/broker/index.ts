@@ -173,7 +173,11 @@ export function isBrokerExtensionName(name: string): boolean {
 export const LIST_COMPUTERS_TOOL = "list_computers";
 export const MACHINE_NOTE_ADD_TOOL = "machine_note_add";
 
-const BROKER_OWN_TOOLS = [LIST_COMPUTERS_TOOL, MACHINE_NOTE_ADD_TOOL];
+const BROKER_OWN_TOOLS: readonly string[] = [LIST_COMPUTERS_TOOL, MACHINE_NOTE_ADD_TOOL];
+export function isLocalMachineTool(name: string): boolean {
+  return name === "share_file" || name === CUA_HELP_TOOL || BROKER_OWN_TOOLS.includes(name);
+}
+
 /** Names the screen meta-tools need; a machine tool never takes them over. */
 const BROKER_RESERVED_TOOLS = [...BROKER_OWN_TOOLS, ...CUA_META_TOOL_NAMES];
 /** Active synchronous RPC permits per bot (released as soon as a long job parks). */
@@ -1488,6 +1492,13 @@ export class MachineBroker {
     return this.#ensureControl(runId).signal;
   }
 
+  isExternalTool(runId: string, name: string): boolean {
+    const prepared = this.#prepared.get(runId);
+    if (!prepared || isLocalMachineTool(name)) return false;
+    return CUA_DISPATCH_TOOL_NAMES.includes(name) ||
+      prepared.specs.some(spec => spec.name === name && spec.wireName !== "share_file");
+  }
+
   toolNamesForRun(runId: string): string[] {
     const prepared = this.#prepared.get(runId);
     return prepared ? [...prepared.toolNames] : [];
@@ -2234,7 +2245,9 @@ export class MachineBroker {
       });
       return { isError: true, output: [{ type: "text", text: ceiling }] };
     }
-    await this.#deps.startExternalTool?.({ runId, callId: api.callId });
+    if (!isLocalMachineTool(spec.wireName)) {
+      await this.#deps.startExternalTool?.({ runId, callId: api.callId });
+    }
     let keepBudgetOpen = false;
     try {
       if (run && !(await this.#deps.verifyRunToken(run.id, authToolName))) {

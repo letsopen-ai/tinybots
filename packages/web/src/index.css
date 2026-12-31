@@ -3237,6 +3237,7 @@ body {
   white-space: normal;
 }
 .messageMeta.sending,
+.outcome.notice,
 .outcome.stopped {
   color: var(--secondary);
 }

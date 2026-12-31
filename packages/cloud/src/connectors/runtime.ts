@@ -98,6 +98,10 @@ export interface ConnectorRunLike {
 
 export type ApprovalWakeResult = "signaled" | "missing" | "failed";
 
+export function isConnectorDiscovery(name: string): boolean {
+  return name === CONNECTOR_SEARCH_TOOL || name === CONNECTOR_DESCRIBE_TOOL;
+}
+
 export interface ConnectorRuntimeDeps {
   now(): Date;
   currentRun(conversationId?: string | number): ConnectorRunLike | null;
@@ -105,7 +109,7 @@ export interface ConnectorRuntimeDeps {
   shouldHoldTool(runId: string): boolean;
   verifyRunToken(runId: string, toolName?: string): Promise<boolean>;
   checkCeiling?(runId: string): Promise<string | null>;
-  /** Counts external (`computer` / `connector`) work of one call. Never refuses it. */
+  /** Counts external (`computer` / `connector`) work of one call. Admission is decided for the whole round before execution. */
   startExternalTool?(input: { runId: string; callId: string }): Promise<void>;
   /** Stops the external-work clock for one call when it finishes or parks. */
   finishExternalTool?(input: {
@@ -119,6 +123,7 @@ export interface ConnectorRuntimeDeps {
   clearParkedTool(runId: string, callId: string): void;
   /** Called when a run parks for an approval so held screen leases release. */
   onRunParked?(runId: string): void;
+  onBudgetWake?(runId: string): void;
   recordToolCall(input: {
     runId: string | null;
     callId: string;
@@ -589,6 +594,13 @@ export class ConnectorRuntime {
           ].join("\n");
     void now;
     return { extension, modelToolNames: prepared.toolNames, promptText, frozen };
+  }
+
+  isExternalTool(runId: string, name: string): boolean {
+    const prepared = this.#prepared.get(runId);
+    if (!prepared || isConnectorDiscovery(name)) return false;
+    return CONNECTOR_DISPATCH_TOOL_NAMES.includes(name) ||
+      prepared.specs.some(spec => spec.name === name);
   }
 
   toolNamesForRun(runId: string): string[] {
@@ -1398,6 +1410,7 @@ export class ConnectorRuntime {
       const worked = await this.deps.signalApprovalTask(row.task_id, approvalId, decision);
       if (!worked) return "failed";
       this.#forgetParkedApproval(approvalId);
+      this.deps.onBudgetWake?.(row.run_id);
       return "signaled";
     } catch {
       return "failed";
