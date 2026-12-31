@@ -54,6 +54,7 @@ interface BotRpc {
   getActiveRuns(botId: string): Promise<ApiRun[]>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
   pause(botId: string, sessionId: string): Promise<{ paused: boolean; runId?: string }>;
+  resume(botId: string, sessionId: string): Promise<{ resumed: boolean; runId?: string }>;
   applySecretResolution(botId: string, requestId: string): Promise<void>;
 }
 
@@ -88,7 +89,7 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): P
   throw new Error(`condition not met within ${timeoutMs}ms`);
 }
 
-async function setup(name: string): Promise<Setup> {
+async function setup(name: string, workEnabled = false): Promise<Setup> {
   const hub = hubStub("hub");
   const botId = `bot_qi_${name}`;
   const sessionId = `sess_qi_${name}`;
@@ -102,6 +103,7 @@ async function setup(name: string): Promise<Setup> {
   await hub.createBot({
     id: botId,
     name: "Sunny",
+    workEnabled,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
   });
@@ -138,6 +140,65 @@ async function send(
 }
 
 describe("BotDO interrupt & queue modes", () => {
+  it("recovers an exhausted admitted call and drains a new owner turn after wrap-up", async () => {
+    const s = await setup("budget-restart", true);
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 20 });
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "held" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "final_check" },
+      { kind: "text", text: "Second answer." },
+    ]);
+    const first = await send(s, "First task");
+    if (!first.accepted || first.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 1);
+    const second = await send(s, "Second task", { mode: "queue", clientId: "second" });
+    expect(second.accepted && second.queued).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await evictDurableObject(s.stub as never);
+    expect((await history(s)).activeRun?.id).toBe(first.run.id);
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: null });
+    });
+    await s.stub.releaseHeldTool(first.run.id);
+    await waitUntil(async () => (await events(s)).filter(
+      event => event.type === "run.finished" && event.status === "done",
+    ).length === 2);
+    const chat = await history(s);
+    expect(chat.queuedMessages).toEqual([]);
+    expect(chat.messages.map(message => message.text)).toEqual(["First task", "Second task", "Second answer."]);
+    expect(chat.messages[0]?.outcome?.status).toBe("notice");
+    expect(chat.messages[1]?.outcome).toBeUndefined();
+  });
+
+  it("does not spend main-chat active budget during a manual pause", async () => {
+    const s = await setup("budget-pause", true);
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 400 });
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "held_pause" },
+      { kind: "text", text: "Done after pause." },
+    ]);
+    const first = await send(s, "Pause task");
+    if (!first.accepted || first.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 1);
+    expect((await s.stub.pause(s.botId, s.sessionId)).paused).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect((await events(s)).some((event) => event.type === "run.finished")).toBe(false);
+    expect((await s.stub.resume(s.botId, s.sessionId)).resumed).toBe(true);
+    await s.stub.releaseHeldTool(first.run.id);
+    await waitUntil(async () => (await events(s)).some(
+      (event) => event.type === "run.finished" && event.runId === first.run.id,
+    ));
+    const chat = await history(s);
+    expect(chat.messages[0]?.outcome).toBeUndefined();
+    expect(chat.messages.at(-1)?.text).toBe("Done after pause.");
+  });
+
   it("queues messages in FIFO order, persists across DO restart, and auto-drains on normal completion", async () => {
     const s = await setup("fifo-restart");
     await runInDurableObject(s.stub as never, async (bot: BotDO) => {

@@ -21,7 +21,7 @@ import {
  * Bumped to 11 for `Audio` and `File` reply card guidance after `share_file`.
  * Bumped to 12 for `owner_words`, so existing chats follow exact instructions.
  */
-export const CONVERSATION_PREFIX_VERSION = 12;
+export const CONVERSATION_PREFIX_VERSION = 13;
 
 /**
  * Persisted immutable prefix for one Hub session/conversation. Built on the

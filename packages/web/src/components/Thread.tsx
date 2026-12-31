@@ -133,6 +133,7 @@ function MessageEntry({
 }) {
   const store = useAppStore();
   const [suggestDraft] = useState(createDraftSuggester);
+  const action = message.outcome?.status === "notice" ? message.outcome.action : undefined;
   const mine = message.role === "user";
   const imageOnly =
     !mine &&
@@ -237,16 +238,29 @@ function MessageEntry({
       ) : null}
       {message.outcome ? (
         <div className={`outcome ${message.outcome.status}`} role="status">
-          <Icon name={message.outcome.status === "failed" ? "warning" : "stop"} size={14} />
+          <Icon
+            name={message.outcome.status === "notice" ? "clock" : message.outcome.status === "failed" ? "warning" : "stop"}
+            size={14}
+          />
           <span>{message.outcome.text}</span>
-          <button
-            type="button"
-            className="metaAction retry"
-            onClick={() => store.retryMessage(sessionId, message.id)}
-          >
-            <Icon name="retry" size={13} />
-            <span>Try again</span>
-          </button>
+          {action ? (
+            <button
+              type="button"
+              className="metaAction"
+              onClick={() => store.sendMessage(action.message, sessionId)}
+            >
+              {action.label}
+            </button>
+          ) : message.outcome.status !== "notice" ? (
+            <button
+              type="button"
+              className="metaAction retry"
+              onClick={() => store.retryMessage(sessionId, message.id)}
+            >
+              <Icon name="retry" size={13} />
+              <span>Try again</span>
+            </button>
+          ) : null}
         </div>
       ) : null}
       {message.ticket && isLast ? <FlightTicket /> : null}

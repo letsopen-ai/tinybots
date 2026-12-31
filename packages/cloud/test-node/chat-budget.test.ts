@@ -1,0 +1,244 @@
+import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { createModels, fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { it, expect } from "vitest";
+import { createToolRegistry, type ToolDeps } from "../src/bot/tools";
+import {
+  admitRound, beginBudgetRequest, finishBudgetAnswer, expireGeneration, rememberHandoff, advanceBudget, createMainChatBudgetState, endBudgetRound, nextBudgetWake,
+  restoreExternalHistory, syncBudgetClock, FINISH_GRACE_MS,
+} from "../src/work/budget";
+
+it("admits one assistant round atomically and terminates after the last sibling in Pi", async () => {
+  const model = { provider: "test", modelId: "test" };
+  const fake = fauxProvider({ provider: "test", models: [{
+    id: "test", name: "Test", reasoning: false, input: ["text"], contextWindow: 100000, maxTokens: 1000,
+  }] });
+  const models = createModels();
+  models.setProvider(fake.provider);
+  const registry = createRegistry();
+  let requests = 0;
+  const completed: string[] = [];
+  const tools = createToolRegistry({
+    budgetRequest: () => { requests++; },
+    budgetResponse: (_, calls) => expect(calls.map(call => call.id)).toEqual(["a", "b"]),
+    budgetBeforeTool: () => "Budget exhausted",
+    budgetAfterTool: (_, id) => {
+      completed.push(id);
+      return "Budget exhausted";
+    },
+    budgetAfterRound: () => true,
+  } as Partial<ToolDeps> as ToolDeps);
+  registry.install(tools.extension);
+  const context = BACKGROUND_CONTEXT;
+  const harness = await Harness.open(new MemoryStorage(), { models, registry }, context);
+  try {
+    const root = await harness.root(context, { agent: { model } });
+    fake.setResponses([fauxAssistantMessage(["a","b"].map(id => fauxToolCall("current_time", {}, { id })), {
+      stopReason: "toolUse",
+    })]);
+    const submitted = await root.submit({ type: "input", content: "Time?" }, context);
+    expect(await submitted.wait(context)).toMatchObject({ status: "done" });
+    expect(requests).toBe(1);
+    expect(completed.sort()).toEqual(["a", "b"]);
+    const transcript = await root.context(context);
+    const results = transcript.messages.filter(message => message.role === "toolResult");
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result).toMatchObject({ isError: true, content: expect.arrayContaining([{ type: "text", text: "Budget exhausted" }]) });
+    }
+  } finally {
+    await harness.close(context);
+  }
+});
+
+it("restores overlapping calls at every boundary including a long admitted sibling", () => {
+  const state = createMainChatBudgetState();
+  admitRound(state, [{ name: "run", id: "a" }, { name: "run", id: "b" }], () => true);
+  state.external.push("a");
+  syncBudgetClock(state, 0, false);
+  advanceBudget(state, 20_000);
+  expect(state.exhaustedAt).toBe(20_000);
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  const recovered = JSON.parse(JSON.stringify(state)) as typeof state;
+  recovered.external.push("b");
+  advanceBudget(recovered, 95_000);
+  expect(recovered.externalMs).toBe(95_000);
+  expect(recovered.deadline).toBeNull();
+  expect(recovered.admitted).toEqual(["a", "b"]);
+  recovered.external = [];
+  endBudgetRound(recovered, 95_000);
+  expect(recovered.deadline).toBe(110_000);
+  admitRound(recovered, [{ id:"c", name:"run" }, { id:"d", name:"start_work" }], name => name === "run");
+  expect(recovered.refused).toEqual(["c"]);
+  expect(recovered.admitted).toContain("d");
+  endBudgetRound(recovered, 95_001);
+  expect(recovered.outcome).toBe("wrapped");
+});
+
+it("charges moving siblings and screen waits, excludes manual pause and owner waits", () => {
+  const state = createMainChatBudgetState();
+  state.running = ["approval", "screen"];
+  state.external = [...state.running];
+  state.waiting = ["approval"];
+  syncBudgetClock(state, 0, false);
+  advanceBudget(state, 5000);
+  state.running = ["approval"];
+  state.external = ["approval"];
+  syncBudgetClock(state, 5000, false);
+  advanceBudget(state, 125_000);
+  expect(state.activeMs).toBe(5000);
+  state.waiting = [];
+  syncBudgetClock(state, 125_000, true);
+  advanceBudget(state, 225_000);
+  syncBudgetClock(state, 225_000, false);
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBe(240_000);
+  advanceBudget(state, 240_000);
+  expect(state.externalMs).toBe(20_000);
+});
+
+it("uses absolute model deadlines across reload, pause and streaming with no token resets", () => {
+  const state = createMainChatBudgetState(500);
+  advanceBudget(state, 60_499);
+  expect(state.reason).toBeNull();
+  advanceBudget(state, 61_000);
+  expect(state.deadline).toBe(60_500 + FINISH_GRACE_MS);
+  const recovered = JSON.parse(JSON.stringify(state)) as typeof state;
+  advanceBudget(recovered, 63_000);
+  syncBudgetClock(recovered, 63_000, true);
+  expect(nextBudgetWake(recovered, 20_000, 60_000)).toBeNull();
+  syncBudgetClock(recovered, 100_000, false);
+  advanceBudget(recovered, 110_000);
+  expect(recovered.deadline).toBe(112_500);
+});
+
+it("reconstructs completed and open calls, merging overlaps after eviction", () => {
+  const state = createMainChatBudgetState();
+  state.activeMs = 51_000;
+  restoreExternalHistory(state, [
+    { call_id: "a", status: "started", created_at: 1_000 },
+    { call_id: "b", status: "started", created_at: 5_000 },
+    { call_id: "a", status: "finished", created_at: 8_000 },
+    { call_id: "b", status: "error", created_at: 13_000 },
+    { call_id: "c", status: "started", created_at: 42_000 },
+  ], 50_000);
+  advanceBudget(state, 50_000);
+  expect(state.externalMs).toBe(20_000);
+  expect(state.exhaustedAt).toBe(50_000);
+  expect(state.admitted).toContain("c");
+});
+
+it("hands off only after exhaustion and lets every admitted sibling settle", () => {
+  const state = createMainChatBudgetState();
+  admitRound(state, [{ id: "pre", name: "start_work" }], () => false);
+  rememberHandoff(state, ["existing"], 1);
+  endBudgetRound(state, 2);
+  expect(state.handoffAt).toBeNull();
+  expect(state.outcome).toBeNull();
+  beginBudgetRequest(state);
+  admitRound(state, [{ id: "worker", name: "start_work" }, { id: "job", name: "run" }], () => true);
+  advanceBudget(state, 60_000);
+  rememberHandoff(state, ["existing", "next"], 60_001);
+  expect(state.handoffAt).toBe(60_001);
+  expect(expireGeneration(state, 180_000)).toBe(false);
+  endBudgetRound(state, 180_000);
+  expect(state.outcome).toBe("handoff");
+});
+
+it.each([false, true])("wraps the absolute deadline once, existing Work %s", hasWork => {
+  const state = createMainChatBudgetState();
+  if (hasWork) rememberHandoff(state, ["existing"], 0);
+  advanceBudget(state, 61_000);
+  expect(expireGeneration(state, 74_999)).toBe(false);
+  expect(expireGeneration(state, 75_000)).toBe(true);
+  expect(expireGeneration(state, 75_001)).toBe(false);
+  expect(state.outcome).toBe(hasWork ? "handoff" : "wrapped");
+});
+
+it("replays admission across checkpoints and never buys a second wrap request", () => {
+  const state = createMainChatBudgetState();
+  const calls = [{ name: "run", id: "a" }];
+  admitRound(state, calls, () => true);
+  advanceBudget(state, 70_000);
+  admitRound(state, calls, () => true);
+  expect(state.round).toBe(1);
+  expect(state.refused).toEqual([]);
+  endBudgetRound(state, 71_000);
+  beginBudgetRequest(state);
+  expect(state.wrapRequested).toBe(true);
+  const serialized = structuredClone(state);
+  admitRound(serialized, [{ id: "lookup", name: "current_time" }], () => false);
+  expect(expireGeneration(serialized, 90_000)).toBe(false);
+  endBudgetRound(serialized, 90_000);
+  expect(serialized.outcome).toBe("wrapped");
+});
+
+it("gives a response that already used grace no new timer while tools finish", () => {
+  const state = createMainChatBudgetState();
+  advanceBudget(state, 60_100);
+  const deadline = state.deadline;
+  admitRound(state, [{ id: "internal", name: "current_time" }], () => false);
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  expect(expireGeneration(state, 500_000)).toBe(false);
+  endBudgetRound(state, 500_000);
+  expect(state.deadline).toBe(deadline);
+  expect(state.outcome).toBe("wrapped");
+});
+
+it("allows one ordinary request after a quick successful pre-limit handoff", () => {
+  const state = createMainChatBudgetState();
+  admitRound(state, [{ id: "work", name: "start_work" }], () => false);
+  rememberHandoff(state, ["started"], 1);
+  endBudgetRound(state, 10);
+  expect(state.outcome).toBeNull();
+  beginBudgetRequest(state);
+  advanceBudget(state, 60_001);
+  expect(state.handoffAt).toBeNull();
+  expect(state.deadline).toBe(75_000);
+  expect(expireGeneration(state, 75_000)).toBe(true);
+  expect(state.outcome).toBe("handoff");
+});
+
+it("excludes a lone owner card, then resumes its admitted external call", () => {
+  const state = createMainChatBudgetState();
+  admitRound(state, [{ id: "review", name: "connector_call" }], () => true);
+  state.external = ["review"];
+  syncBudgetClock(state, 0, false);
+  advanceBudget(state, 19_999);
+  state.waiting = ["review"];
+  syncBudgetClock(state, 19_999, false);
+  const restored = structuredClone(state);
+  advanceBudget(restored, 999_999);
+  expect(restored.exhaustedAt).toBeNull();
+  restored.waiting = [];
+  syncBudgetClock(restored, 999_999, false);
+  advanceBudget(restored, 1_000_000);
+  expect(restored.reason).toBe("external20s");
+  expect(restored.admitted).toContain("review");
+  expect(restored.externalMs).toBe(20_000);
+});
+
+it("only grants the generation already in progress when it reaches the limit", () => {
+  const state = createMainChatBudgetState();
+  advanceBudget(state, 60_000);
+  const firstDeadline = state.deadline;
+  admitRound(state, [{ id: "new", name: "run" }], () => true);
+  expect(state.refused).toEqual(["new"]);
+  endBudgetRound(state, 60_100);
+  expect(state.outcome).toBe("wrapped");
+  expect(state.deadline).toBe(firstDeadline);
+});
+
+it("distinguishes a normal answer finishing in grace from the one wrap request", () => {
+  const streaming = createMainChatBudgetState();
+  advanceBudget(streaming, 60_001);
+  finishBudgetAnswer(streaming);
+  expect(streaming.outcome).toBeNull();
+  expect(nextBudgetWake(streaming, 20_000, 60_000)).toBeNull();
+  const exhausted = createMainChatBudgetState();
+  admitRound(exhausted, [{ id: "held", name: "current_time" }], () => false);
+  advanceBudget(exhausted, 60_001);
+  endBudgetRound(exhausted, 61_000);
+  beginBudgetRequest(exhausted);
+  finishBudgetAnswer(exhausted);
+  expect(exhausted.outcome).toBe("wrapped");
+});

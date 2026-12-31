@@ -151,6 +151,37 @@ describe("live app: sign-in, onboarding and chat", () => {
     ).toBe("chatgpt_legacy");
   });
 
+  it.each(["live", "history"])("continues a %s budget notice in the same chat", async (path) => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const outcome = {
+      status: "notice", text: "Turn paused", action: { label: "继续", message: "继续" },
+    } as const;
+    if (path === "history") {
+      server.messages.set(session.id, [{
+        id: "old", sessionId: session.id, role: "user", runId: "old-run",
+        text: "Original request", createdAt: 1, outcome,
+      }]);
+    }
+    const { user, store } = renderLive(server);
+    await waitReady();
+    if (path === "live") {
+      act(() => store.sendMessage("Original request", session.id));
+      await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+      const run = server.activeRuns.get(session.id)!;
+      server.emit("bot_1", { type: "run.finished", sessionId: session.id, runId: run.id, status: "done", outcome });
+      server.activeRuns.delete(session.id);
+    }
+    await screen.findByText("Turn paused");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: outcome.action.label }));
+    await waitFor(() => {
+      const sent = server.calls.filter(call => call.method === "sendMessage").at(-1);
+      expect(sent?.args[1]).toBe(session.id);
+      expect(sent?.args[2]).toMatchObject({ text: outcome.action.message });
+    });
+  });
+
   it("renders interactive replies with clicks, failed and stopped outcomes with Try again", async () => {
     const { server, session } = serverWithBot();
     const spec = {

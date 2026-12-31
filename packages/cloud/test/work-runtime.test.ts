@@ -36,6 +36,7 @@ interface BotRpc {
   releaseHeldTool(runId: string): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
+    mainChatMaxActiveMs?: number | null;
     roundsNoteEvery?: number | null;
   }): Promise<void>;
   sendMessage(input: {
@@ -357,6 +358,36 @@ describe("work_enabled = false zero-regression", () => {
 });
 
 describe("Work runtime foundation (work_enabled = true)", () => {
+  it("closes on the last sibling after exhaustion, leaving two independent Works alive", async () => {
+    const s = await setupBot("paired-budget");
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
+    await s.stub.scriptTurns([
+      { kind: "toolCalls", calls: [
+        { name: "start_work", args: { title: "Audit", brief: "Read logs", when_done: "card" }, id: "work_a" },
+        { name: "start_work", args: { title: "Review", brief: "Inspect changes", when_done: "card" }, id: "work_b" },
+        { name: "current_time", args: {}, id: "clock" },
+      ] },
+      { kind: "text", text: "First worker answer" },
+      { kind: "text", text: "Second worker answer" },
+    ]);
+    const result = await sendChat(s, "Start both");
+    if (!result.accepted || result.queued) throw new Error("expected a run");
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 2 && works.every(work => work.state === "done");
+    });
+    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
+    expect(history.messages).toHaveLength(2);
+    expect(history.messages[0]?.outcome).toBeUndefined();
+    expect(history.messages[1]?.text).toContain("Audit");
+    expect(history.messages[1]?.text).toContain("Review");
+    const replies = await Promise.all((await s.stub.listWorks(s.botId)).map(async work => {
+      const thread = await s.stub.getHistory(s.botId, await s.hub.getSession(work.threadSessionId));
+      return thread.messages.at(-1)?.text;
+    }));
+    expect(replies.sort()).toEqual(["First worker answer", "Second worker answer"]);
+  });
+
   it("starts a Work non-blockingly, suppresses phantom session.*/run.* events, commits atomically, and wakes origin chat", async () => {
     const s = await setupBot("basic-lifecycle");
     // Turn 1 (main chat): call start_work
