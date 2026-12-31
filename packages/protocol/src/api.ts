@@ -319,6 +319,17 @@ export interface ApiSendRefused {
 export type ApiSendResult = ApiSendAccepted | ApiSendRefused;
 export type ApiSendMessageResult = ApiSendAccepted | ApiSendQueued | ApiSendRefused;
 
+/** Accepted when every queued message is dispatched together as one new run. */
+export interface ApiInterruptQueueAccepted {
+  accepted: true;
+  queued?: false;
+  /** The queued messages, in FIFO order, now stored as owner messages under `run`. */
+  messages: ApiMessage[];
+  run: ApiRun;
+}
+
+export type ApiInterruptQueueResult = ApiInterruptQueueAccepted | ApiSendRefused;
+
 export interface ApiConnection {
   id: string;
   kind: ApiConnectionKind;
@@ -749,6 +760,7 @@ export interface ApiSendRequest {
    * - omitted: refuse with `bot_busy`
    * - "queue": enqueue in FIFO order to run automatically after normal completion
    * - "interrupt": stop the active run immediately and start this message
+   *   (kept for older clients; the current composer only queues)
    */
   mode?: ApiSendMode;
 }

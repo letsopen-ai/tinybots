@@ -829,7 +829,7 @@ describe("live app: memory, model, devices and computers", () => {
     const runA = store.getState().sessions.find((item) => item.id === "sess_1")!.run!;
     expect(screen.getByLabelText("Task progress")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Interrupt and send" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Interrupt/ })).toBeNull();
 
     const botCard = screen.getByRole("region", { name: "Sunny" });
     await user.click(within(botCard).getByRole("button", { name: /Open Second chat with Sunny/ }));
@@ -927,7 +927,7 @@ describe("live app: memory, model, devices and computers", () => {
     await waitFor(() => expect(store.getState().bots[0]?.run !== null).toBe(true));
     expect(input.disabled).toBe(false);
     expect(screen.getByRole("button", { name: "Queue message" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Interrupt and send" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Interrupt/ })).toBeNull();
 
     await user.click(input);
     await user.type(input, " more");

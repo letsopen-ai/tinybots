@@ -40,6 +40,7 @@ import type {
   ApiApproval,
   ApiApprovalDecision,
   ApiInboxCallDetails,
+  ApiInterruptQueueResult,
   ApiOutputArtifact,
   ApiOutputImage,
   ApiOutputItem,
@@ -851,6 +852,10 @@ export class BotDO extends DurableObject<Env> {
   readonly #runTokens = new Map<string, string>();
   readonly #loops = new Map<string, Promise<void>>();
   readonly #sessionLoops = new Map<string, Promise<void>>();
+  /** Count of in-flight interrupt-all calls per session, to suppress auto-drain races. */
+  readonly #pendingQueueInterrupts = new Map<string, number>();
+  #queueDrainPausedForTests = false;
+  readonly #queueDrainWaitersForTests: Array<() => void> = [];
   readonly #runFailures = new Map<string, string>();
   readonly #providerErrors = new Map<string, ProviderErrorDetails>();
   readonly #providerSessionByRun = new Map<string, string>();
@@ -2444,6 +2449,8 @@ export class BotDO extends DurableObject<Env> {
     sessionId: string;
     role: "user" | "assistant";
     text: string;
+    /** Explicit creation time, for messages stored together in a known order. */
+    createdAt?: number;
     blocks?: ReplyBlock[];
     via?: "button" | "form";
     formRef?: ApiFormRef;
@@ -2454,7 +2461,18 @@ export class BotDO extends DurableObject<Env> {
     runId?: string;
   }): ApiMessage {
     const id = input.id ?? `msg_${crypto.randomUUID()}`;
-    const createdAt = this.#now();
+    // Messages in one chat are ordered by created_at. Keep it strictly
+    // increasing even when several messages (a flushed queue, a very fast
+    // reply) are stored within the same millisecond.
+    const latestRow = this.ctx.storage.sql
+      .exec<{ latest: number | null }>(
+        "SELECT MAX(created_at) AS latest FROM bot_messages WHERE session_id = ?",
+        input.sessionId,
+      )
+      .toArray()[0];
+    const latest = latestRow ? latestRow.latest : null;
+    const requested = input.createdAt ?? this.#now();
+    const createdAt = latest !== null && requested <= latest ? latest + 1 : requested;
     this.ctx.storage.sql.exec(
       "INSERT INTO bot_messages (id, session_id, role, text, blocks_json, via, interaction_json, own_words_json, source_kind, outcome_json, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
       id,
@@ -7244,13 +7262,14 @@ export class BotDO extends DurableObject<Env> {
    * Paused Works, and Works that wait for the owner's approval, do not consume an
    * active Work slot: an approval may wait for 7 days. Chats have no per-bot cap.
    */
-  #activeSlotCounts(): number {
+  #activeSlotCounts(ignoreRunId?: string): number {
     const activeRuns = this.#activeRunRows();
     const seenIds = new Set<string>();
     let activeWorkRuns = 0;
 
     for (const run of activeRuns) {
       seenIds.add(run.id);
+      if (ignoreRunId !== undefined && run.id === ignoreRunId) continue;
       if (run.work_id) {
         const work = this.#workRow(run.work_id);
         const parkedOrPaused =
@@ -7271,16 +7290,17 @@ export class BotDO extends DurableObject<Env> {
     return activeWorkRuns;
   }
 
-  #canAdmitWorkRun(workEnabled: boolean): boolean {
-    return workEnabled && this.#activeSlotCounts() < this.#maxActiveWorks();
+  #canAdmitWorkRun(workEnabled: boolean, ignoreRunId?: string): boolean {
+    return workEnabled && this.#activeSlotCounts(ignoreRunId) < this.#maxActiveWorks();
   }
 
   #tryReserveRunSlot(
     runId: string,
     input: { isWork: boolean; workId?: string; workEnabled: boolean },
+    ignoreRunId?: string,
   ): boolean {
     if (!input.isWork) return true;
-    if (!this.#canAdmitWorkRun(input.workEnabled)) return false;
+    if (!this.#canAdmitWorkRun(input.workEnabled, ignoreRunId)) return false;
     this.#pendingAdmissions.set(runId, { isWork: true, workId: input.workId });
     return true;
   }
@@ -7393,6 +7413,7 @@ export class BotDO extends DurableObject<Env> {
     if (!finished || finished.status !== "done") return;
     if (this.#queuedCountForSession(sessionId) === 0) return;
     await this.#withSessionLock(sessionId, async () => {
+      if ((this.#pendingQueueInterrupts.get(sessionId) ?? 0) > 0) return;
       if (this.#activeRunRowForSession(sessionId)) return;
       const next = this.ctx.storage.sql
         .exec<QueuedMessageRow>(
@@ -7402,6 +7423,12 @@ export class BotDO extends DurableObject<Env> {
         .toArray()[0];
       if (!next) return;
       const session = await this.#hub().getSession(sessionId).catch(() => null);
+      if (this.#queueDrainPausedForTests) {
+        await new Promise<void>((resolve) => {
+          this.#queueDrainWaitersForTests.push(resolve);
+        });
+      }
+      if ((this.#pendingQueueInterrupts.get(sessionId) ?? 0) > 0) return;
       const sessionTitle = session?.title ?? finished.session_title;
       await this.#sendMessage(
         {
@@ -7524,6 +7551,67 @@ export class BotDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Interrupt the active run (if any) and send EVERY queued message for this
+   * chat together as one new run, in FIFO order. With no active run (a paused
+   * queue) it simply sends them all. Serialized with sends and queue edits.
+   */
+  async interruptQueuedMessages(
+    botId: string,
+    sessionId: string,
+    sessionTitle: string,
+  ): Promise<ApiInterruptQueueResult> {
+    const pending = (this.#pendingQueueInterrupts.get(sessionId) ?? 0) + 1;
+    this.#pendingQueueInterrupts.set(sessionId, pending);
+    try {
+      return await this.#withSessionLock(sessionId, async () => {
+        await this.#ensureReady();
+        const rows = this.ctx.storage.sql
+          .exec<QueuedMessageRow>(
+            "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC",
+            sessionId,
+          )
+          .toArray();
+        if (rows.length === 0) {
+          return {
+            accepted: false,
+            blocked: {
+              ...blockedResult("invalid_request"),
+              message: "There are no queued messages to send.",
+              recovery: "",
+            },
+            draft: "",
+          };
+        }
+        const first = rows[0]!;
+        const result = await this.#sendMessage(
+          {
+            botId,
+            sessionId,
+            sessionTitle,
+            text: rows.map((row) => row.text).join("\n\n"),
+            timeZone: first.timezone,
+            mode: "interrupt",
+          },
+          {
+            origin: "chat",
+            source: "owner_chat",
+            queuedBatch: rows.map((row) => ({
+              id: row.id,
+              text: row.text,
+              timezone: row.timezone,
+            })),
+          },
+        );
+        return result as ApiInterruptQueueResult;
+      });
+    } finally {
+      const remaining = (this.#pendingQueueInterrupts.get(sessionId) ?? 1) - 1;
+      if (remaining > 0) this.#pendingQueueInterrupts.set(sessionId, remaining);
+      else this.#pendingQueueInterrupts.delete(sessionId);
+    }
+  }
+
   /** Hub-facing entry point for a scheduled routine occurrence. */
   async startRoutineRun(input: RoutineStartInput): Promise<RoutineStartResult> {
     return this.#withSessionLock(input.sessionId, () => this.#startRoutineRunLocked(input));
@@ -7532,6 +7620,20 @@ export class BotDO extends DurableObject<Env> {
   /** Test-only hook to simulate a temporary start failure a few times. */
   async failNextRoutineStarts(count: number): Promise<void> {
     this.#setKv("test_routine_start_fail", String(Math.max(0, Math.floor(count))));
+  }
+
+  /** Test-only hooks to pause auto-drain between reading the session and sending. */
+  pauseQueueDrainForTests(): void {
+    this.#queueDrainPausedForTests = true;
+  }
+
+  queueDrainPausedForTests(): boolean {
+    return this.#queueDrainWaitersForTests.length > 0;
+  }
+
+  resumeQueueDrainForTests(): void {
+    this.#queueDrainPausedForTests = false;
+    for (const wake of this.#queueDrainWaitersForTests.splice(0)) wake();
   }
 
   async failNextUsageSaves(count: number): Promise<void> {
@@ -7887,6 +7989,8 @@ export class BotDO extends DurableObject<Env> {
       tryAgain?: true;
       /** Set when dispatching a stored row from bot_queued_messages. */
       queuedId?: string;
+      /** Every queued row dispatched together as one batch run (interrupt-all). */
+      queuedBatch?: readonly { id: string; text: string; timezone: string }[];
       /** Set when starting a run inside a first-class Work thread. */
       workId?: string;
       /** Exact owner message words attached to a Work brief (only these count as owner words). */
@@ -7906,7 +8010,7 @@ export class BotDO extends DurableObject<Env> {
     }
 
     // Idempotent retry: the same client id returns the original accepted or queued result.
-    if (input.clientId && !meta.queuedId) {
+    if (input.clientId && !meta.queuedId && !meta.queuedBatch) {
       const existing = this.ctx.storage.sql
         .exec<MessageRow>("SELECT * FROM bot_messages WHERE id = ?", input.clientId)
         .toArray()[0];
@@ -7942,6 +8046,7 @@ export class BotDO extends DurableObject<Env> {
     const activeRow = this.#activeRunRowForSession(input.sessionId);
     const shouldQueue =
       !meta.queuedId &&
+      !meta.queuedBatch &&
       input.mode === "queue" &&
       (activeRow !== null || this.#queuedCountForSession(input.sessionId) > 0);
     if (shouldQueue) {
@@ -8014,29 +8119,23 @@ export class BotDO extends DurableObject<Env> {
     }
     if (session.archivedAt != null) return archivedChatResult(input.text);
 
-    if (activeRow && input.mode === "interrupt") {
-      await this.#stopAndWaitForSession(input.sessionId);
-    } else if (this.#sessionLoops.has(input.sessionId)) {
+    const interrupting = activeRow !== null && input.mode === "interrupt";
+    if (!interrupting && this.#sessionLoops.has(input.sessionId)) {
       // Wait for a just-finished run's cleanup (watch/extensions/piSession) before starting.
       await this.#sessionLoops.get(input.sessionId)!.catch(() => undefined);
     }
 
-    const stillActive = this.#activeRunRowForSession(input.sessionId);
-    if (stillActive) {
-      return {
-        accepted: false,
-        blocked: blockedResult("bot_busy", this.#runRecord(stillActive)),
-        draft: input.text,
-      };
-    }
-
     const runId = `run_${crypto.randomUUID()}`;
     if (
-      !this.#tryReserveRunSlot(runId, {
-        isWork: Boolean(meta.workId),
-        workId: meta.workId,
-        workEnabled: bot.workEnabled,
-      })
+      !this.#tryReserveRunSlot(
+        runId,
+        {
+          isWork: Boolean(meta.workId),
+          workId: meta.workId,
+          workEnabled: bot.workEnabled,
+        },
+        interrupting ? activeRow.id : undefined,
+      )
     ) {
       return {
         accepted: false,
@@ -8080,9 +8179,23 @@ export class BotDO extends DurableObject<Env> {
         return { accepted: false, blocked: checked.blocked, draft: input.text };
       }
 
+      if (interrupting) {
+        await this.#stopAndWaitForSession(input.sessionId);
+      }
+
+      const stillActive = this.#activeRunRowForSession(input.sessionId);
+      if (stillActive) {
+        return {
+          accepted: false,
+          blocked: blockedResult("bot_busy", this.#runRecord(stillActive)),
+          draft: input.text,
+        };
+      }
+
       let sessionTitle = session.title;
       if (sessionTitle === "New chat" && !meta.continuation && !meta.workId) {
-        const title = text.replace(/\s+/g, " ").trim().slice(0, 60);
+        const titleSource = meta.queuedBatch?.[0]?.text ?? text;
+        const title = titleSource.replace(/\s+/g, " ").trim().slice(0, 60);
         if (title) {
           await hub.updateSessionTitle(input.sessionId, title);
           this.ctx.storage.sql.exec(
@@ -8122,35 +8235,9 @@ export class BotDO extends DurableObject<Env> {
           this.#now(),
         );
       }
-      const userMessage = meta.continuation
-        ? null
-        : this.#insertMessage({
-            id: input.clientId,
-            sessionId: input.sessionId,
-            role: "user",
-            text,
-            ...(meta.button ? { via: "button" as const } : {}),
-            ...(meta.form
-              ? { via: "form" as const, formRef: meta.form.ref, ownWords: meta.form.ownWords }
-              : {}),
-            // Any other routine prompt may hold words the bot copied from somewhere.
-            ...(meta.routine?.promptAuthor === "owner" ? { ownWords: [text] } : {}),
-            // A Work brief is untrusted; only an attached exact owner message counts as owner words.
-            ...(meta.workId ? { ownWords: meta.workOwnerWords ?? [] } : {}),
-            source: meta.source,
-            runId,
-          });
-      if (meta.queuedId) {
-        this.ctx.storage.sql.exec(
-          "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
-          meta.queuedId,
-          input.sessionId,
-        );
-        this.#emitQueue(input.sessionId);
-      }
-      if (userMessage && !meta.workId) {
-        this.#appendEvent("session.message", { sessionId: input.sessionId, message: userMessage });
-      }
+      let userMessage: ApiMessage | null = null;
+      let queuedMessages: ApiMessage[] | null = null;
+      let queueChanged = false;
 
       const usageBefore = await this.#sumUsage(piSession.id);
       const startedAt = this.#now();
@@ -8206,7 +8293,72 @@ export class BotDO extends DurableObject<Env> {
             meta.workId,
           );
         }
+        if (meta.continuation) {
+          // A continuation turn stores no owner message.
+        } else if (meta.queuedBatch && meta.queuedBatch.length > 0) {
+          // One run answers every flushed queued message. Store each as its own
+          // owner message in FIFO order with strictly increasing timestamps, so
+          // history ordering never depends on random ids sharing a millisecond.
+          const base = this.#now();
+          queuedMessages = meta.queuedBatch.map((item, index) =>
+            this.#insertMessage({
+              id: item.id,
+              sessionId: input.sessionId,
+              role: "user",
+              text: item.text,
+              source: meta.source,
+              runId,
+              createdAt: base + index,
+            }),
+          );
+          userMessage = queuedMessages[0] ?? null;
+          for (const item of meta.queuedBatch) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+              item.id,
+              input.sessionId,
+            );
+          }
+          queueChanged = true;
+        } else {
+          userMessage = this.#insertMessage({
+            id: input.clientId,
+            sessionId: input.sessionId,
+            role: "user",
+            text,
+            ...(meta.button ? { via: "button" as const } : {}),
+            ...(meta.form
+              ? { via: "form" as const, formRef: meta.form.ref, ownWords: meta.form.ownWords }
+              : {}),
+            // Any other routine prompt may hold words the bot copied from somewhere.
+            ...(meta.routine?.promptAuthor === "owner" ? { ownWords: [text] } : {}),
+            // A Work brief is untrusted; only an attached exact owner message counts as owner words.
+            ...(meta.workId ? { ownWords: meta.workOwnerWords ?? [] } : {}),
+            source: meta.source,
+            runId,
+          });
+        }
+        if (meta.queuedId) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+            meta.queuedId,
+            input.sessionId,
+          );
+          queueChanged = true;
+        }
       });
+      if (queueChanged) this.#emitQueue(input.sessionId);
+      const storedQueuedMessages = queuedMessages as ApiMessage[] | null;
+      const storedUserMessage = userMessage as ApiMessage | null;
+      if (storedQueuedMessages) {
+        for (const message of storedQueuedMessages) {
+          if (!meta.workId) {
+            this.#appendEvent("session.message", { sessionId: input.sessionId, message });
+          }
+        }
+      } else if (storedUserMessage && !meta.workId) {
+        this.#appendEvent("session.message", { sessionId: input.sessionId, message: storedUserMessage });
+      }
       this.#pendingAdmissions.delete(runId);
       const run = this.#runRow(runId)!;
       const modelToolNames = configured.modelToolNames;
@@ -8350,7 +8502,9 @@ export class BotDO extends DurableObject<Env> {
 
       this.#trackRun(run, piSession);
       handedOff = true;
-      return { accepted: true, message: userMessage, run: runRecord };
+      return storedQueuedMessages
+        ? { accepted: true, messages: storedQueuedMessages, run: runRecord }
+        : { accepted: true, message: storedUserMessage, run: runRecord };
     } catch (error) {
       // A failure while configuring the run must not leak this run's Pi
       // extensions or prepared broker/connector state.

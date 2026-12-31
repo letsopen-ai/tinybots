@@ -58,6 +58,7 @@ import type {
   ApiGatewayModel,
   ApiGatewayModelCatalog,
   ApiHistory,
+  ApiInterruptQueueResult,
   ApiMachine,
   ApiMemory,
   ApiMessage,
@@ -1085,7 +1086,11 @@ export class FakeLiveServer implements LiveTransport {
       if (finishEarly.status === "done") {
         this.completeReply(botId, sessionId, runId, finishEarly.text);
       } else {
-        userMessage.outcome = { status: finishEarly.status, text: finishEarly.text };
+        for (const message of this.messages.get(sessionId) ?? []) {
+          if (message.role === "user" && message.runId === runId) {
+            message.outcome = { status: finishEarly.status, text: finishEarly.text };
+          }
+        }
         this.activeRuns.delete(sessionId);
         this.emit(botId, {
           type: "run.finished",
@@ -1201,6 +1206,103 @@ export class FakeLiveServer implements LiveTransport {
     return result;
   }
 
+  async interruptQueuedMessages(
+    botId: string,
+    sessionId: string,
+  ): Promise<ApiInterruptQueueResult> {
+    this.record("interruptQueuedMessages", botId, sessionId);
+    this.requireAuth();
+    if (this.config.sendWait) await this.config.sendWait;
+    if (this.config.failSend) {
+      throw new LiveApiError(0, "network_error", "Network error. Check your connection.");
+    }
+    const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
+    if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
+    if (session.archivedAt != null) {
+      throw new LiveApiError(409, "session_archived", "This chat is archived. Restore it first.");
+    }
+    const list = this.queuedMessages.get(sessionId) ?? [];
+    if (list.length === 0) {
+      return {
+        accepted: false,
+        blocked: {
+          reason: "invalid_request",
+          message: "There are no queued messages to send.",
+          recovery: "",
+          nothingRan: true,
+        },
+        draft: "",
+      };
+    }
+    if (this.config.nextBlocked) {
+      const blocked = this.config.nextBlocked;
+      this.config.nextBlocked = null;
+      this.emit(botId, { type: "run.blocked", sessionId, blocked });
+      return { accepted: false, blocked, draft: "" };
+    }
+    const existing = this.activeRuns.get(sessionId);
+    if (existing) await this.stop(botId, sessionId);
+    if (this.activeRunsForBot(botId).length >= 3) {
+      return {
+        accepted: false,
+        blocked: {
+          reason: "too_many_runs",
+          message:
+            "Too many chats running at once for this bot (limit 3). Stop one or wait for a chat to finish, then send again.",
+          recovery: "Try again",
+          nothingRan: true,
+        },
+        draft: "",
+      };
+    }
+    const now = Date.now();
+    const runId = this.id("run");
+    if (session.title === "New chat") session.title = list[0]!.text.replace(/\s+/g, " ").trim().slice(0, 60);
+    const messages: ApiMessage[] = list.map((item, index) => ({
+      id: item.id,
+      sessionId,
+      role: "user",
+      text: item.text,
+      runId,
+      createdAt: now + index,
+    }));
+    this.queuedMessages.set(sessionId, []);
+    this.emit(botId, { type: "session.queue", sessionId, queuedMessages: [] });
+    this.messages.set(sessionId, [...(this.messages.get(sessionId) ?? []), ...messages]);
+    const run: ApiRun = {
+      id: runId,
+      botId,
+      sessionId,
+      sessionTitle: session.title,
+      sourceSessionId: sessionId,
+      sourceSessionTitle: session.title,
+      status: "running",
+      startedAt: now,
+      updatedAt: now,
+      streamText: "",
+    };
+    this.activeRuns.set(sessionId, run);
+    for (const message of messages) {
+      this.emit(botId, { type: "session.message", sessionId, message });
+    }
+    this.emit(botId, { type: "run.started", sessionId, run });
+    const replyChunks = this.config.replyChunks;
+    if (this.config.autoReply) {
+      for (const chunk of replyChunks) {
+        setTimeout(() => {
+          const current = this.activeRuns.get(sessionId);
+          if (!current || current.id !== runId) return;
+          current.streamText = `${current.streamText ?? ""}${chunk}`;
+          this.emit(botId, { type: "run.delta", sessionId, runId, text: chunk });
+        }, 0);
+      }
+      setTimeout(() => {
+        this.completeReply(botId, sessionId, runId, replyChunks.join(""));
+      }, 5);
+    }
+    return { accepted: true, messages, run };
+  }
+
   /** Set to refuse the next form as a busy bot would. */
   refuseForms = false;
 
@@ -1242,8 +1344,11 @@ export class FakeLiveServer implements LiveTransport {
     if (!run || run.botId !== botId) return { stopped: false };
     run.status = "stopping";
     this.activeRuns.delete(sessionId);
-    const user = [...(this.messages.get(sessionId) ?? [])].reverse().find((item) => item.role === "user" && item.runId === run.id);
-    if (user) user.outcome = { status: "stopped", text: "Stopped before an answer." };
+    for (const message of this.messages.get(sessionId) ?? []) {
+      if (message.role === "user" && message.runId === run.id) {
+        message.outcome = { status: "stopped", text: "Stopped before an answer." };
+      }
+    }
     this.emit(botId, { type: "run.finished", sessionId, runId: run.id, status: "stopped", text: "Stopped before an answer." });
     // The real Bot DO cancels waiting approvals with the run.
     for (const approval of this.approvals.values()) {

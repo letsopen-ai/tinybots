@@ -7567,7 +7567,7 @@ header .botText {
   box-shadow: inset 0 0 0 1.5px var(--bot-accent, var(--accent));
 }
 
-/* Working composer: Queue (Enter) + Interrupt pills, and queued message tray. */
+/* Working composer: Queue (Enter) pill and queued message tray. */
 #composer.working {
   border-radius: 28px;
   padding: 8px 10px 8px 20px;
@@ -7595,10 +7595,6 @@ header .botText {
 .composerQueue {
   background: var(--accent);
   color: var(--on-accent, var(--ink));
-}
-.composerInterrupt {
-  background: var(--ink);
-  color: var(--paper);
 }
 
 .queuedTray {
@@ -7696,7 +7692,7 @@ header .botText {
   gap: 5px;
   flex: none;
 }
-.queuedSendNow {
+.queuedInterrupt {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -7778,7 +7774,7 @@ header .botText {
     padding: 7px 7px 7px 10px;
     gap: 6px;
   }
-  .queuedSendNow {
+  .queuedInterrupt {
     height: 30px;
     padding: 0 10px;
   }
