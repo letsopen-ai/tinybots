@@ -883,27 +883,54 @@ function messageMatches(a: Message, b: Message): boolean {
   return a.id === b.id;
 }
 
-function upsertMessage(session: Session, message: Message): void {
-  const index = session.messages.findIndex((candidate) => messageMatches(candidate, message));
-  if (index === -1) {
+function upsertMessage(session: Session, message: Message): Message {
+  const existing = session.messages.find((candidate) => messageMatches(candidate, message));
+  if (!existing) {
     session.messages.push(message);
-  } else {
-    session.messages[index] = { ...session.messages[index], ...message };
+    return message;
   }
+  // Server messages omit local fields, so a plain merge would leave a stale Retry.
+  delete existing.delivery;
+  delete existing.deliveryError;
+  return Object.assign(existing, message);
 }
 
-/**
- * Removes the optimistic bubble for a client id unless the Hub already echoed
- * it. A run id or outcome means the message is server truth now, so it stays
- * even when the HTTP response was lost.
- */
-function discardOptimisticMessage(session: Session, clientId: string): boolean {
+function localMessage(session: Session, pending: PendingSend): Message {
+  const existing = session.messages.find((message) => message.id === pending.clientId);
+  if (existing) return existing;
+  const message: Message = {
+    id: pending.clientId,
+    role: "user",
+    text: pending.text,
+    createdAt: pending.createdAt,
+  };
+  session.messages.push(message);
+  return message;
+}
+
+function markSending(session: Session, pending: PendingSend): void {
+  const message = localMessage(session, pending);
+  message.delivery = "sending";
+  delete message.deliveryError;
+}
+
+function markFailed(session: Session, pending: PendingSend, reason: string): void {
+  const message = localMessage(session, pending);
+  message.delivery = "failed";
+  message.deliveryError = reason;
+}
+
+/** Remove a placeholder when the Hub queues it or assigns a different id. */
+function discardOptimisticMessage(session: Session, clientId: string): void {
   const index = session.messages.findIndex((message) => message.id === clientId);
-  if (index === -1) return false;
+  if (index === -1) return;
   const message = session.messages[index];
-  if (message?.runId || message?.outcome) return false;
+  if (message?.runId || message?.outcome) {
+    delete message.delivery;
+    delete message.deliveryError;
+    return;
+  }
   session.messages.splice(index, 1);
-  return true;
 }
 
 function upsertApproval(session: Session, approval: ApiApproval): void {
@@ -1380,28 +1407,19 @@ export function createLiveStore(
     if (history.session.kind) session.kind = history.session.kind;
     session.lastOpenedAt = history.session.lastOpenedAt;
     const historyMessages = history.messages.map(mapApiMessage);
-    if (newerLiveEvent) {
-      const known = new Set(historyMessages.map((message) => message.id));
-      for (const message of session.messages) {
-        if (!known.has(message.id)) historyMessages.push(message);
+    // Keep local sends in their original order unless the snapshot includes them.
+    const known = new Set(historyMessages.map((message) => message.id));
+    for (const message of session.messages) {
+      if ((newerLiveEvent || message.delivery) && !known.has(message.id)) {
+        historyMessages.push(message);
       }
     }
     session.messages = historyMessages;
     session.blocked = false;
     delete session.blockedResult;
     session.loaded = true;
-    session.sending = false;
     const pending = pendingSends.get(session.id);
-    if (pending && !session.messages.some((message) => message.id === pending.clientId)) {
-      // A history refresh can land while a send is still in flight; keep the
-      // optimistic bubble and the sending state until the round trip settles.
-      session.messages.push({
-        id: pending.clientId,
-        role: "user",
-        text: pending.text,
-        createdAt: pending.createdAt,
-      });
-    }
+    if (pending) markSending(session, pending);
     session.sending = pending !== undefined;
     const receipts = (history.memoryReceipts ?? []).map((receipt, index) =>
       memoryReceiptFromHistory(receipt, index, session),
@@ -1688,7 +1706,10 @@ export function createLiveStore(
         case "session.message": {
           const session = ensureSession(draft, botId, event.sessionId);
           const message = mapApiMessage(event.message);
-          upsertMessage(session, message);
+          const stored = upsertMessage(session, message);
+          if (message.role === "user" && pendingSends.get(session.id)?.clientId === message.id) {
+            stored.delivery = "sending";
+          }
           if (message.role === "user" && session.queuedMessages?.some((item) => item.id === message.id)) {
             session.queuedMessages = session.queuedMessages.filter((item) => item.id !== message.id);
           }
@@ -2663,24 +2684,14 @@ export function createLiveStore(
       const nextBots = details.map((entry, index) =>
         mapApiBot(entry.detail, state.bots.find((candidate) => candidate.id === entry.detail.id), index),
       );
-      const nextSessions: Session[] = [];
+      const apiSessions: ApiSession[] = [];
       const openSessionByBot: Record<string, string> = {};
       const historyRequests: Array<{ botId: string; sessionId: string }> = [];
       for (const entry of details) {
-        const existingSessions = new Map(
-          state.sessions
-            .filter((session) => session.botId === entry.detail.id)
-            .map((session) => [session.id, session]),
-        );
         const sorted = entry.sessions
           .slice()
           .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-        for (const apiSession of sorted) {
-          const existing = existingSessions.get(apiSession.id);
-          const mapped = mapApiSession(apiSession, draftFor(apiSession.id), existing);
-          mapped.loaded = false;
-          nextSessions.push(mapped);
-        }
+        apiSessions.push(...sorted);
         const preferred = state.openSessionByBot[entry.detail.id];
         const chosen = sorted.find((session) => session.id === preferred) ?? sorted[0];
         if (chosen) {
@@ -2706,6 +2717,15 @@ export function createLiveStore(
         ? state.activeBotId
         : nextBots[0]!.id;
 
+      // A send can start or fail while the histories are loading. Merge with
+      // the latest local messages so a slow refresh cannot undo that transition.
+      const existingSessions = new Map(state.sessions.map((session) => [session.id, session]));
+      const nextSessions = apiSessions.map((apiSession) => {
+        const existing = existingSessions.get(apiSession.id);
+        const mapped = mapApiSession(apiSession, draftFor(apiSession.id), existing);
+        mapped.loaded = false;
+        return mapped;
+      });
       const nextState: AppState = {
         ...structuredClone(state),
         bots: nextBots,
@@ -3808,7 +3828,6 @@ export function createLiveStore(
     sentText: string,
     clientId: string,
   ): void {
-    let restoreDraft: string | null = null;
     setState((draft) => {
       const session = ensureSession(draft, botId, sessionId);
       session.sending = false;
@@ -3855,15 +3874,10 @@ export function createLiveStore(
       } else {
         session.blocked = true;
         session.blockedResult = result.blocked;
-        discardOptimisticMessage(session, clientId);
+        const reason = result.blocked.message || result.blocked.reason || "Message was not sent.";
+        markFailed(session, { clientId, text: sentText, createdAt: now() }, reason);
         if (session.queuedMessages?.some((item) => item.id === clientId)) {
           session.queuedMessages = session.queuedMessages.filter((item) => item.id !== clientId);
-        }
-        // Restore the refused text only when the composer is still empty.
-        const restored = result.draft ?? sentText;
-        if (!session.draft && restored) {
-          session.draft = restored;
-          restoreDraft = restored;
         }
         if (result.blocked.reason === "bot_busy" && result.blocked.activeRun) {
           session.run = mapApiRun(result.blocked.activeRun, session.run);
@@ -3871,7 +3885,6 @@ export function createLiveStore(
         }
       }
     });
-    if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
   }
 
   async function queueToSession(botId: string, sessionId: string, rawText: string): Promise<void> {
@@ -3933,20 +3946,21 @@ export function createLiveStore(
   async function sendToSession(
     botId: string,
     sessionId: string,
-    rawText: string,
+    input: string | Message,
     mode?: ApiSendMode,
   ): Promise<void> {
-    if (mode === "queue") {
-      await queueToSession(botId, sessionId, rawText);
+    if (typeof input === "string" && mode === "queue") {
+      await queueToSession(botId, sessionId, input);
       return;
     }
-    const text = rawText.trim();
+    const retry = typeof input === "string" ? undefined : input;
+    const text = typeof input === "string" ? input.trim() : input.text;
     if (!text) return;
     if (state.auth === "signin") return;
     if (pendingSends.has(sessionId)) return;
-    const clientId = randomId();
-    const createdAt = now();
-    pendingSends.set(sessionId, { clientId, text, createdAt });
+    const clientId = retry?.id ?? randomId();
+    const pending = { clientId, text, createdAt: retry?.createdAt ?? now() };
+    pendingSends.set(sessionId, pending);
     // This try replaces the one that failed, so its message no longer applies.
     if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
     sendProblem = null;
@@ -3961,26 +3975,25 @@ export function createLiveStore(
         session.run = { ...session.run, status: "stopping", title: "Stopping…" };
         syncBotRun(draft, botId);
       }
-      if (!session.messages.some((message) => message.id === clientId)) {
-        session.messages.push({ id: clientId, role: "user", text, createdAt });
-      }
+      markSending(session, pending);
+      if (retry) return;
       session.draft = "";
       if (session.title === "New chat") {
         const title = text.replace(/\s+/g, " ").trim().slice(0, 60);
         if (title) session.title = title;
       }
     });
-    setDraftValue(sessionId, "");
-    await deliverSend(botId, sessionId, text, clientId, mode);
+    if (!retry) setDraftValue(sessionId, "");
+    await deliverSend(botId, sessionId, pending, mode);
   }
 
   async function deliverSend(
     botId: string,
     sessionId: string,
-    text: string,
-    clientId: string,
+    pending: PendingSend,
     mode?: ApiSendMode,
   ): Promise<void> {
+    const { text, clientId } = pending;
     try {
       const result = await transport.sendMessage(botId, sessionId, {
         text,
@@ -3991,21 +4004,14 @@ export function createLiveStore(
       handleSendResult(botId, sessionId, result, text, clientId);
     } catch (error) {
       if (handleAuthError(error)) return;
-      let restoreDraft: string | null = null;
+      const reason = (error instanceof Error && error.message) || "Could not send.";
       setState((draft) => {
         const session = draft.sessions.find((candidate) => candidate.id === sessionId);
         if (!session) return;
         session.sending = false;
-        // Drop the local bubble only when the Hub never echoed it, and give
-        // the text back to the composer only if the user has not typed since.
-        const discarded = discardOptimisticMessage(session, clientId);
-        if (discarded && !session.draft) {
-          session.draft = text;
-          restoreDraft = text;
-        }
+        markFailed(session, pending, reason);
       });
-      if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
-      sendProblem = error instanceof Error ? error.message : "Could not send. Your draft is kept.";
+      sendProblem = reason;
       updateToast(sendProblem);
     } finally {
       pendingSends.delete(sessionId);
@@ -4333,7 +4339,27 @@ export function createLiveStore(
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message || message.role !== "user") return;
-      void sendToSession(session.botId, session.id, message.text);
+      if (message.delivery === "sending") return;
+      const input = message.delivery === "failed" ? message : message.text;
+      void sendToSession(session.botId, session.id, input);
+    },
+
+    discardFailedMessage(sessionId, messageId) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      const message = session?.messages.find((candidate) => candidate.id === messageId);
+      if (!session || !message || message.role !== "user" || message.delivery !== "failed") return;
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const index = current?.messages.findIndex(
+          (candidate) =>
+            candidate.id === messageId &&
+            candidate.role === "user" &&
+            candidate.delivery === "failed",
+        ); // only a failed local bubble can be discarded
+        if (current && index !== undefined && index >= 0) current.messages.splice(index, 1);
+      });
+      if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
+      sendProblem = null;
     },
 
     clickReply(sessionId, messageId, elementId, blockId, option) {
@@ -4766,6 +4792,15 @@ export function createLiveStore(
     loadDeck(botId) {
       void loadRoutines(botId);
       return deck.load(botId);
+    },
+
+    loadOutputs(botId) {
+      return deck.loadOutputs(botId);
+    },
+
+    loadWorks(botId) {
+      if (!state.bots.find((bot) => bot.id === botId)?.workEnabled) return Promise.resolve();
+      return deck.loadWorks(botId);
     },
 
     loadMoreDeck(botId, list) {

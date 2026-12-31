@@ -2,38 +2,25 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveRunComputer } from "@/lib/selectors";
 import { getActiveBot, getActiveSession } from "@/lib/store";
-import { sortedSessionsForBot } from "@/lib/api";
-import { avatarForTheme, getBotTheme, onAccentForTheme } from "@/lib/theme";
+import { avatarForTheme, BOT_TILE, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
 import { Icon } from "./Icon";
 import { JumpToSheet } from "./JumpToSheet";
-import { BOT_TILE, MobileBotStrip } from "./MobileBotStrip";
-import { MobileChatChips } from "./MobileChatChips";
+import { MobileChatMenu } from "./MobileChatMenu";
 
 const PULL_PX = 44;
 const SWIPE_HEADER_PX = 36;
 const SWIPE_THREAD_PX = 44;
 
-/**
- * Direction A v2 mobile chat header.
- *
- * Collapsed by default: a 56px slim row (48px while composing) with the bot
- * avatar, bot name + current chat title, chat dots, an expand affordance and a
- * visible Jump to button. Tapping it expands the full bot strip + chat chips.
- * Focusing the composer, sending, scrolling the thread down, or selecting a
- * bot/chat returns to the compact row.
- */
 export function MobileChatHeader() {
   const state = useAppState();
   const store = useAppStore();
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
   const activeComputer = getActiveRunComputer(state, session);
-  const sessions = sortedSessionsForBot(state.sessions, bot.id);
-  // Chip order follows recency; dots and swipe cycling need a stable order so
-  // repeated swipes walk every chat instead of bouncing between two.
+  // Stable order keeps repeated swipes from bouncing between the two most recent chats.
   const stableSessions = state.sessions.filter(
     (candidate) => candidate.botId === bot.id && candidate.kind !== "work",
   );
@@ -41,7 +28,6 @@ export function MobileChatHeader() {
   const [expanded, setExpanded] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [jumpOpen, setJumpOpen] = useState(false);
-  const expandRef = useRef<HTMLDivElement | null>(null);
 
   const activeSessionId = session.id;
   const activeBotId = bot.id;
@@ -133,34 +119,6 @@ export function MobileChatHeader() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!expanded || !expandRef.current) return;
-    const region = expandRef.current;
-    if (typeof region.animate !== "function") return;
-    const reduced =
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reduced) return;
-    const height = region.scrollHeight;
-    region.animate(
-      [
-        {
-          height: "0px",
-          opacity: 0,
-          transform: "translateY(-8px)",
-          overflow: "hidden",
-        },
-        {
-          height: `${height}px`,
-          opacity: 1,
-          transform: "translateY(0)",
-          overflow: "hidden",
-        },
-      ],
-      { duration: 230, easing: "cubic-bezier(.2,.85,.25,1)" },
-    );
-  }, [expanded]);
-
   function collapse(): void {
     setExpanded(false);
   }
@@ -191,29 +149,15 @@ export function MobileChatHeader() {
     });
   }, []);
 
-  function selectChat(sessionId: string): void {
-    store.selectSession(sessionId);
-    collapse();
-  }
-
-  function selectBot(botId: string): void {
-    store.selectBotTopSession(botId);
-    collapse();
-  }
-
-  function newChat(): void {
-    store.createSession(bot.id);
-    collapse();
-  }
-
   const style = {
     "--bot-accent": theme.hex,
-    "--on-accent": onAccentForTheme(theme.id),
-    "--mh-tile": BOT_TILE[bot.theme],
   } as CSSProperties;
 
   return (
     <>
+      {expanded ? (
+        <button type="button" className="mh-scrim" aria-label="Close chat menu" onClick={collapse} />
+      ) : null}
       <div
         className={cn("mobileChatHeader", expanded && "expanded", keyboardOpen && "isKeyboard")}
         style={style}
@@ -223,8 +167,10 @@ export function MobileChatHeader() {
             type="button"
             className="mh-avatar"
             style={{ background: BOT_TILE[bot.theme] }}
-            aria-label={`Open bot strip, current ${bot.name}`}
-            onClick={() => setExpanded(true)}
+            aria-label={`${expanded ? "Close" : "Open"} chat menu, current ${bot.name}`}
+            aria-controls="mobile-chat-menu"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
           >
             <img src={avatarForTheme(bot.theme)} alt="" />
           </button>
@@ -232,7 +178,7 @@ export function MobileChatHeader() {
             type="button"
             className="mh-main"
             aria-expanded={expanded}
-            aria-controls="mobile-header-switcher"
+            aria-controls="mobile-chat-menu"
             aria-label={`${expanded ? "Collapse" : "Expand"} chat header, ${bot.name}, ${session.title}`}
             ref={mainRef}
             onClick={() => {
@@ -270,23 +216,12 @@ export function MobileChatHeader() {
               setJumpOpen(true);
             }}
           >
-            <Icon name="more" size={16} />
+            <Icon name="navigate" size={16} />
             <span>Jump to</span>
           </button>
         </div>
 
-        {expanded ? (
-          <div id="mobile-header-switcher" className="mh-expand" ref={expandRef}>
-            <MobileBotStrip bots={state.bots} activeBotId={bot.id} onSelect={selectBot} />
-            <MobileChatChips
-              botName={bot.name}
-              sessions={sessions}
-              activeSessionId={session.id}
-              onSelect={selectChat}
-              onNew={newChat}
-            />
-          </div>
-        ) : null}
+        {expanded ? <MobileChatMenu onClose={collapse} /> : null}
       </div>
 
       <JumpToSheet isOpen={jumpOpen} onOpenChange={setJumpOpen} />

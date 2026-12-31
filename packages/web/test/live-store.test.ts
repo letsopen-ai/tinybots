@@ -175,7 +175,7 @@ describe("live store", () => {
     ]);
   });
 
-  it("keeps drafts per session across reload and failed sends, and preserves blocked sends", async () => {
+  it("clears submitted drafts from storage and keeps blocked sends in history", async () => {
     const { server, session } = serverWithBot();
     const storage = memoryStorage();
     server.config.failSend = true;
@@ -183,13 +183,14 @@ describe("live store", () => {
     store.setDraft(session.id, "draft survives");
     expect(store.getState().sessions[0]?.draft).toBe("draft survives");
 
-    store.sendMessage("draft survives", session.id);
-    await waitFor(() => store.getState().sessions[0]?.sending === false);
-    expect(store.getState().sessions[0]?.draft).toBe("draft survives");
-    expect(store.getState().toast).toContain("Network error");
+    const restored = await liveStore(server, storage);
+    expect(restored.getState().sessions[0]?.draft).toBe("draft survives");
+    restored.sendMessage("draft survives", session.id);
+    await waitFor(() => restored.getState().sessions[0]?.sending === false);
+    expect(restored.getState().sessions[0]?.draft).toBe("");
 
     const reloaded = await liveStore(server, storage);
-    expect(reloaded.getState().sessions[0]?.draft).toBe("draft survives");
+    expect(reloaded.getState().sessions[0]?.draft).toBe("");
 
     server.config.failSend = false;
     server.config.nextBlocked = {
@@ -200,8 +201,15 @@ describe("live store", () => {
     };
     reloaded.sendMessage("draft survives", session.id);
     await waitFor(() => reloaded.getState().sessions[0]?.blocked === true);
-    expect(reloaded.getState().sessions[0]?.draft).toBe("draft survives");
-    expect(reloaded.getState().sessions[0]?.blockedResult?.reason).toBe("chatgpt_expired");
+    expect(reloaded.getState().sessions[0]?.draft).toBe("");
+    const blocked = reloaded.getState().sessions[0]!;
+    expect(blocked.sending).toBe(false);
+    expect(blocked.messages).toMatchObject([{
+      text: "draft survives",
+      delivery: "failed",
+      deliveryError: blocked.blockedResult?.message,
+    }]);
+    expect(blocked.blockedResult?.reason).toBe("chatgpt_expired");
   });
 
   it("surfaces failed and stopped outcomes and retries with the retained message", async () => {
@@ -1054,7 +1062,7 @@ describe("live store: atomic send", () => {
     expect(pending.draft).toBe("");
     expect(pending.sending).toBe(true);
     expect(pending.messages).toHaveLength(1);
-    expect(pending.messages[0]).toMatchObject({ role: "user", text: "Ship it today" });
+    expect(pending.messages.at(-1)).toMatchObject({ role: "user", text: "Ship it today", delivery: "sending" });
     const sendCall = server.calls.find((call) => call.method === "sendMessage")!;
     const clientId = (sendCall.args[2] as { clientId?: string }).clientId;
     expect(clientId).toBeTruthy();
@@ -1068,6 +1076,8 @@ describe("live store: atomic send", () => {
     expect(settled.messages).toHaveLength(1);
     expect(settled.messages[0]).toMatchObject({ id: clientId, role: "user", text: "Ship it today" });
     expect(settled.messages[0]!.runId).toBeTruthy();
+    expect(settled.messages[0]!.delivery).toBeUndefined();
+    expect(settled.messages[0]!.deliveryError).toBeUndefined();
     expect(settled.draft).toBe("");
   });
 
@@ -1092,7 +1102,7 @@ describe("live store: atomic send", () => {
     expect(store.getState().sessions[0]?.messages).toHaveLength(1);
   });
 
-  it("restores a failed send and drops the optimistic bubble", async () => {
+  it("keeps a failed send in the thread with the network error", async () => {
     const { server } = serverWithBot();
     server.config.failSend = true;
     const store = await liveStore(server);
@@ -1103,9 +1113,158 @@ describe("live store: atomic send", () => {
 
     await waitFor(() => store.getState().sessions[0]?.sending === false);
     const session = store.getState().sessions[0]!;
-    expect(session.messages).toHaveLength(0);
-    expect(session.draft).toBe("Please keep me");
+    expect(session.messages).toMatchObject([
+      { text: "Please keep me", delivery: "failed", deliveryError: expect.stringContaining("Network error") },
+    ]);
+    expect(session.draft).toBe("");
     expect(store.getState().toast).toContain("Network error");
+  });
+
+  it("retries once per attempt with the same client id and leaves a new draft alone", async () => {
+    const { server, session } = serverWithBot();
+    server.config.failSend = true;
+    server.config.autoReply = false;
+    const store = await liveStore(server);
+    const chat = () => store.getState().sessions[0]!;
+    store.sendMessage("Original", session.id);
+    await waitFor(() => !chat().sending);
+    const id = chat().messages[0]!.id;
+
+    store.setDraft(session.id, "In progress");
+    let release!: () => void;
+    server.config.sendWait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    store.retryMessage(session.id, id);
+    store.retryMessage(session.id, id);
+    expect(chat().messages).toMatchObject([{ id, delivery: "sending" }]);
+    expect(chat().messages[0]!.deliveryError).toBeUndefined();
+    expect(chat().sending).toBe(true);
+    expect(store.getState().toast).toBeNull();
+    const sends = server.calls.filter((call) => call.method === "sendMessage");
+    expect(sends).toHaveLength(2);
+    for (const call of sends) expect(call.args[2]).toMatchObject({ clientId: id, text: "Original" });
+
+    release();
+    await waitFor(() => !chat().sending);
+    expect(chat().messages).toMatchObject([{ id, delivery: "failed" }]);
+    server.config.failSend = false;
+    store.retryMessage(session.id, id);
+    await waitFor(() => !chat().sending);
+    expect(chat().messages).toMatchObject([{ id, text: "Original" }]);
+    expect(chat().messages[0]!.delivery).toBeUndefined();
+    expect(chat().messages[0]!.deliveryError).toBeUndefined();
+    expect(chat().draft).toBe("In progress");
+  });
+
+  it("keeps independent failures across refresh, new sends and individual retries", async () => {
+    const { server, session } = serverWithBot();
+    server.config.failSend = true;
+    server.config.autoReply = false;
+    const store = await liveStore(server);
+    const chat = () => store.getState().sessions[0]!;
+    for (const text of ["A", "B"]) {
+      store.sendMessage(text, session.id);
+      await waitFor(() => !chat().sending);
+    }
+    const [first, second] = chat().messages;
+    session.title = "Refreshed";
+    store.refresh();
+    await waitFor(() => chat().title === "Refreshed");
+    expect(chat().messages).toEqual([first, second]);
+
+    server.config.failSend = false;
+    store.sendMessage("C", session.id);
+    expect(chat().messages.at(-1)).toMatchObject({ text: "C", delivery: "sending" });
+    await waitFor(() => !chat().sending);
+    expect(chat().messages.slice(0, 2)).toEqual([first, second]);
+    for (const failed of [first!, second!]) {
+      await server.stop("bot_1", session.id);
+      store.retryMessage(session.id, failed.id);
+      await waitFor(() => !chat().sending);
+      expect(chat().messages.find((message) => message.id === failed.id)?.delivery).toBeUndefined();
+      if (failed === first) expect(chat().messages[1]).toEqual(second);
+    }
+    expect(chat().messages.map((message) => message.text)).toEqual(["A", "B", "C"]);
+  });
+
+  it("retains a send that fails after a refresh has requested history", async () => {
+    const { server, session } = serverWithBot();
+    const store = await liveStore(server);
+    const getHistory = server.getHistory.bind(server);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const history = vi.spyOn(server, "getHistory").mockImplementationOnce(async (...args) => {
+      const snapshot = await getHistory(...args);
+      await hold;
+      return snapshot;
+    });
+    session.title = "Updated";
+    store.refresh();
+    await waitFor(() => history.mock.calls.length === 1);
+    server.config.failSend = true;
+    store.sendMessage("During refresh", session.id);
+    await waitFor(() => !store.getState().sessions[0]?.sending);
+    release();
+    await waitFor(() => store.getState().sessions[0]?.title === "Updated");
+    expect(store.getState().sessions[0]?.messages).toMatchObject([
+      { text: "During refresh", delivery: "failed" },
+    ]);
+  });
+
+  it("keeps sending through echo and history, then reconciles a lost response by client id", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const send = server.sendMessage.bind(server);
+    let loseResponse!: () => void;
+    const response = new Promise<void>((resolve) => {
+      loseResponse = resolve;
+    });
+    vi.spyOn(server, "sendMessage").mockImplementationOnce(async (...args) => {
+      await send(...args);
+      await response;
+      throw new Error("Response lost");
+    });
+    const store = await liveStore(server);
+    const chat = () => store.getState().sessions[0]!;
+    store.sendMessage("Once", session.id);
+    const id = chat().messages[0]!.id;
+    await waitFor(() => !!chat().messages[0]?.runId);
+    expect(chat().messages).toMatchObject([{ id, delivery: "sending" }]);
+    session.title = "After echo";
+    store.refresh();
+    await waitFor(() => chat().title === "After echo");
+    expect(chat().messages).toMatchObject([{ id, delivery: "sending" }]);
+    loseResponse();
+    await waitFor(() => !chat().sending);
+    expect(chat().messages).toMatchObject([{ id, delivery: "failed", deliveryError: "Response lost" }]);
+
+    store.retryMessage(session.id, id);
+    await waitFor(() => !chat().sending);
+    expect(server.messages.get(session.id)).toMatchObject([{ id, text: "Once" }]);
+    expect(chat().messages).toMatchObject([{ id, text: "Once" }]);
+    expect(chat().messages[0]!.delivery).toBeUndefined();
+    expect(chat().messages[0]!.deliveryError).toBeUndefined();
+  });
+
+  it("settles a failed bubble when a late server echo arrives", async () => {
+    const { server, session } = serverWithBot();
+    server.config.failSend = true;
+    const store = await liveStore(server);
+    store.sendMessage("Late echo", session.id);
+    await waitFor(() => !store.getState().sessions[0]?.sending);
+    const { id, text, createdAt } = store.getState().sessions[0]!.messages[0]!;
+    server.emit(session.botId, {
+      type: "session.message",
+      sessionId: session.id,
+      message: { id, text, createdAt, sessionId: session.id, role: "user" },
+    });
+    const messages = store.getState().sessions[0]!.messages;
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.delivery).toBeUndefined();
+    expect(messages[0]!.deliveryError).toBeUndefined();
   });
 
   it("does not overwrite a draft typed while a failing send is in flight", async () => {
@@ -1124,7 +1283,7 @@ describe("live store: atomic send", () => {
     await waitFor(() => store.getState().sessions[0]?.sending === false);
     const session = store.getState().sessions[0]!;
     expect(session.draft).toBe("Second message");
-    expect(session.messages).toHaveLength(0);
+    expect(session.messages).toMatchObject([{ text: "First message", delivery: "failed" }]);
   });
 
   it("keeps the optimistic message when history loads during an in-flight send", async () => {
@@ -1151,6 +1310,7 @@ describe("live store: atomic send", () => {
     );
     const loading = store.getState().sessions.find((item) => item.id === session.id)!;
     expect(loading.sending).toBe(true);
+    expect(loading.messages.at(-1)).toMatchObject({ text: "Race message", delivery: "sending" });
     expect(loading.messages.filter((message) => message.text === "Race message")).toHaveLength(1);
 
     releaseSend();

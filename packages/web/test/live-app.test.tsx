@@ -6,7 +6,7 @@ import App from "../src/App";
 import { REPLY_ACTION } from "../src/lib/json-render";
 import type { BotSettingsPage } from "../src/lib/api";
 import { createAppStore, type AppStore } from "../src/lib/store";
-import { FakeLiveServer } from "./fake-live";
+import { FakeLiveServer, serverWithBot } from "./fake-live";
 
 vi.mock("@simplewebauthn/browser", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@simplewebauthn/browser")>()),
@@ -31,40 +31,6 @@ function memoryStorage() {
       data.delete(key);
     },
   };
-}
-
-function serverWithBot() {
-  const server = new FakeLiveServer();
-  server.connections[0] = {
-    ...server.connections[0]!,
-    status: "ready",
-    config: { gatewayId: "gw", modelId: "fake-model" },
-  };
-  server.bots.push({
-    id: "bot_1",
-    name: "Sunny",
-    themeColor: "apricot",
-    personality: "Warm and concise.",
-    soul: "You are Sunny, a helpful personal assistant.",
-    modelConnectionId: "ai_gateway",
-    modelId: "fake-model",
-    autoMemory: true,
-    computerMode: "auto",
-    pinnedMachineId: null,
-    createdAt: 1,
-    updatedAt: 1,
-  });
-  const session = {
-    id: "sess_1",
-    botId: "bot_1",
-    title: "Tokyo flight",
-    lastOpenedAt: 1,
-    createdAt: 1,
-    updatedAt: 1,
-  };
-  server.sessions.set("bot_1", [session]);
-  server.messages.set("sess_1", []);
-  return { server, session };
 }
 
 function renderLive(server: FakeLiveServer, storage = memoryStorage()) {
@@ -262,7 +228,7 @@ describe("live app: sign-in, onboarding and chat", () => {
     expect(screen.getByText(raw)).toBeTruthy();
   });
 
-  it("keeps a draft on a failed send and opens the right model settings from blocked results", async () => {
+  it("retries a failed bubble and opens the right model settings from blocked results", async () => {
     const { server } = serverWithBot();
     server.config.failSend = true;
     const { user } = renderLive(server);
@@ -270,8 +236,8 @@ describe("live app: sign-in, onboarding and chat", () => {
     const input = screen.getByLabelText("Message") as HTMLInputElement;
     await user.type(input, "Remember my draft");
     await user.click(screen.getByRole("button", { name: "Send message" }));
-    await screen.findByText(/Network error/);
-    expect(input.value).toBe("Remember my draft");
+    expect((await screen.findByRole("alert")).textContent).toContain("Network error");
+    expect(input.value).toBe("");
 
     server.config.failSend = false;
     server.config.nextBlocked = {
@@ -280,12 +246,12 @@ describe("live app: sign-in, onboarding and chat", () => {
       recovery: "Open Model",
       nothingRan: true,
     };
-    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
     const alert = await screen.findByRole("alert");
     // The new try takes the old problem away.
     expect(screen.queryByText(/Network error/)).toBeNull();
     expect(alert.textContent).toContain("Nothing ran");
-    expect(input.value).toBe("Remember my draft");
+    expect(input.value).toBe("");
     await user.click(within(alert).getByRole("button", { name: /Open Model/ }));
     await screen.findByRole("dialog", { name: "ChatGPT (Codex)" });
     expect(screen.getByRole("button", { name: "Connect ChatGPT" })).toBeTruthy();

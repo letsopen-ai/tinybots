@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { addBusyDemo, addWorkDemo } from "../src/lib/demo-deck";
 import App from "../src/App";
 import { createAppStore, getActiveSession, type AppStore } from "../src/lib/store";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
@@ -37,9 +38,10 @@ afterEach(() => {
   });
 });
 
-function setup() {
+function setup(prepare?: (store: AppStore) => void) {
   const store = createAppStore({ timing: CURRENT_TIMING_LARGE });
   stores.push(store);
+  prepare?.(store);
   const user = userEvent.setup();
   const view = render(<App store={store} />);
   return { store, user, ...view };
@@ -50,18 +52,27 @@ function toggle(): HTMLElement {
 }
 
 describe("mobile chat header", () => {
-  it("keeps archive out of the slim header and offers it under Jump to → Chat settings", async () => {
-    const { store, user, container } = setup();
-    const chat = getActiveSession(store.getState());
-    const archive = vi.spyOn(store, "archiveSession").mockResolvedValue(true);
-    const bar = within(container.querySelector<HTMLElement>(".mh-slim")!);
-    expect(bar.queryByRole("button", { name: `Archive chat ${chat.title}` })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Jump to" }));
-    const sheet = await screen.findByRole("dialog", { name: "Jump to" });
-    await user.click(within(sheet).getByRole("button", { name: /^Chat settings/ }));
-    const dialog = await screen.findByRole("dialog", { name: "Chat settings" });
-    await user.click(within(dialog).getByRole("button", { name: "Archive chat" }));
-    expect(archive).toHaveBeenCalledWith(chat.id);
+  it("opens Chat settings from Rename and closes the menu", async () => {
+    const { store, user } = setup();
+    const open = vi.spyOn(store, "openScreen");
+    await user.click(toggle());
+    await user.click(screen.getByRole("button", { name: "Rename" }));
+    expect(open).toHaveBeenCalledWith({ name: "session" });
+    expect(await screen.findByRole("dialog", { name: "Chat settings" })).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Current chat" })).toBeNull();
+  });
+
+  it("keeps the menu open after a failed archive and closes on success", async () => {
+    const { store, user } = setup();
+    const archive = vi.spyOn(store, "archiveSession").mockResolvedValueOnce(false).mockResolvedValue(true);
+    const bar = within(toggle().closest<HTMLElement>(".mh-slim")!);
+    expect(bar.queryByRole("button", { name: /Archive/ })).toBeNull();
+    await user.click(toggle());
+    await user.click(screen.getByRole("button", { name: "Archive" }));
+    expect(archive).toHaveBeenCalledWith(activeId(store));
+    expect(toggle().getAttribute("aria-expanded")).toBe("true");
+    await user.click(screen.getByRole("button", { name: "Archive" }));
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
   it("renders the slim header collapsed and drops the bottom tabs", () => {
@@ -72,43 +83,113 @@ describe("mobile chat header", () => {
     expect(screen.getByRole("button", { name: "Jump to" })).toBeTruthy();
   });
 
-  it("toggles the switcher from the header and the avatar", async () => {
+  it("toggles only the current chat menu from the header, avatar and scrim", async () => {
     const { user } = setup();
+    const thread = document.getElementById("thread")!;
+    thread.scrollTop = 140;
     await user.click(toggle());
-    expect(toggle().getAttribute("aria-expanded")).toBe("true");
-    expect(screen.getByRole("group", { name: "Switch bot" })).toBeTruthy();
+    const menu = screen.getByRole("region", { name: "Current chat" });
+    expect(toggle().getAttribute("aria-controls")).toBe(menu.id);
+    expect(thread.scrollTop).toBe(140);
+    expect(within(menu).getByText("Tokyo flight")).toBeTruthy();
+    expect(within(menu).getByText("Needs you")).toBeTruthy();
+    expect(within(menu).queryByText(/Hotel in Kyoto|Pip|New chat/)).toBeNull();
+    expect(within(menu).queryByText(/Work in this chat|Artifacts from this chat/)).toBeNull();
     await user.click(toggle());
-    expect(screen.queryByRole("group", { name: "Switch bot" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: /^Open bot strip/ }));
-    expect(screen.getByRole("group", { name: "Switch bot" })).toBeTruthy();
+    expect(menu.isConnected).toBe(false);
+    const avatar = screen.getByRole("button", { name: "Open chat menu, current Sunny" });
+    await user.click(avatar);
+    expect(avatar.getAttribute("aria-expanded")).toBe("true");
+    await user.click(screen.getByRole("button", { name: "Close chat menu" }));
+    expect(avatar.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("selecting a bot switches and collapses", async () => {
-    const { user, store } = setup();
-    const before = store.getState().activeBotId;
+  it("collapses on an external chat or bot change", async () => {
+    const { store, user } = setup();
+    for (const id of ["kyoto", "project-notes"]) {
+      await user.click(toggle());
+      act(() => store.selectSession(id));
+      expect(activeId(store)).toBe(id);
+      expect(toggle().getAttribute("aria-expanded")).toBe("false");
+    }
+  });
+
+  it("hides the pending indicator once the approval has expired", async () => {
+    const { user } = setup((store) => {
+      getActiveSession(store.getState()).approvals![0]!.expiresAt = Date.now() - 1;
+    });
     await user.click(toggle());
-    const strip = screen.getByRole("group", { name: "Switch bot" });
-    const other = within(strip)
-      .getAllByRole("button")
-      .find((button) => button.getAttribute("aria-pressed") === "false");
-    expect(other).toBeTruthy();
-    await user.click(other as HTMLElement);
-    expect(store.getState().activeBotId).not.toBe(before);
+    const menu = within(screen.getByRole("region", { name: "Current chat" }));
+    expect(menu.queryByText("Needs you")).toBeNull();
+  });
+
+  it("loads only missing lists once per opening", async () => {
+    const { store, user } = setup((store) => {
+      const state = store.getState();
+      state.bots.find((bot) => bot.id === "sunny")!.workEnabled = true;
+      const deck = state.decks!.sunny!;
+      deck.loaded.outputs = false;
+      deck.loaded.works = false;
+    });
+    const outputs = vi.spyOn(store, "loadOutputs");
+    const works = vi.spyOn(store, "loadWorks");
+    const deck = vi.spyOn(store, "loadDeck");
+    await user.click(toggle());
+    expect(outputs).toHaveBeenCalledWith("sunny");
+    expect(works).toHaveBeenCalledWith("sunny");
+    // Finishing the work request while outputs are pending must not fetch them twice.
+    store.getState().decks!.sunny!.loaded.works = true;
+    act(() => store.setToast("Updated"));
+    await user.click(toggle());
+    store.getState().decks!.sunny!.loaded.outputs = true;
+    await user.click(toggle());
+    expect(outputs).toHaveBeenCalledTimes(1);
+    expect(works).toHaveBeenCalledTimes(1);
+    expect(deck).not.toHaveBeenCalled();
+  });
+
+  it("shows active work from this chat with statuses and opens its thread", async () => {
+    const { store, user } = setup((store) => {
+      addWorkDemo(store.getState(), Date.now());
+      const works = store.getState().decks!.sunny!.works;
+      works.push({ ...works[0]!, id: "other", title: "Elsewhere", originSessionId: "kyoto" });
+    });
+    const open = vi.spyOn(store, "openWorkThread").mockImplementation(() => {});
+    await user.click(toggle());
+    const menu = within(screen.getByRole("region", { name: "Current chat" }));
+    expect(menu.getByText("Work in this chat")).toBeTruthy();
+    const row = menu.getByRole("button", { name: /Compare nonstop flights.*Running.*2:1/ });
+    expect(row.querySelector(".workingDot")).toBeTruthy();
+    expect(menu.getByRole("button", { name: /File travel budget ticket.*Needs secret/ })).toBeTruthy();
+    expect(menu.queryByText(/Elsewhere|Shortlist Kyoto Station hotels/)).toBeNull();
+    await user.click(row);
+    expect(open).toHaveBeenCalledWith("sunny", "work_demo_audit");
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("selecting a chat chip collapses", async () => {
-    const { user } = setup();
-    await user.click(toggle());
-    const chips = screen.getByRole("group", { name: /^Chats with/ });
-    const other = within(chips)
-      .getAllByRole("button")
-      .find(
-        (button) =>
-          button.getAttribute("aria-current") !== "true" &&
-          /^Open /.test(button.getAttribute("aria-label") ?? ""),
+  it("lists only this chat's artifacts newest first and jumps to the source message", async () => {
+    const { user } = setup((store) => {
+      addWorkDemo(store.getState(), Date.now());
+      const items = store.getState().decks!.sunny!.outputs;
+      const first = items[0]!;
+      if (first.type !== "artifact") throw new Error("Expected demo artifact");
+      items.push(
+        { ...first, id: "new", kind: "html", title: "", createdAt: Date.now(), messageId: "tokyo-a1" },
+        { ...first, type: "image", id: "screen", source: "computer", mimeType: "image/png",
+          width: 32, height: 32, caption: "Screenshot", sourceLabel: "Mac" },
       );
-    await user.click(other as HTMLElement);
+    });
+    const scroll = vi.fn();
+    document.getElementById("thread-message-tokyo-a1")!.scrollIntoView = scroll;
+    await user.click(toggle());
+    const menu = within(screen.getByRole("region", { name: "Current chat" }));
+    const section = menu.getByText("Artifacts from this chat").closest("section")!;
+    const rows = within(section).getAllByRole("button");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toMatch(/Untitled artifact.*Interactive.*Just now/);
+    expect(rows[1]!.textContent).toMatch(/Tokyo & Kyoto itinerary map.*Diagram.*18m ago/);
+    await user.click(rows[0]!);
+    expect(scroll).toHaveBeenCalledWith({ block: "center" });
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
   });
 
@@ -286,26 +367,64 @@ describe("mobile chat header", () => {
     expect(activeId(store)).not.toBe(start);
   });
 
-  it("Jump to lists the destinations in a bottom sheet", async () => {
-    const { user } = setup();
+  it("uses a navigation glyph and pins New chat and the three illustrated shortcuts outside the list", async () => {
+    const { user, store } = setup();
+    const create = vi.spyOn(store, "createSession");
+    const jump = screen.getByRole("button", { name: "Jump to" });
+    const glyph = jump.querySelector("svg");
+    expect(glyph?.getAttribute("fill")).toBe("currentColor");
+    expect(glyph?.querySelector("path")?.getAttribute("d")).not.toBe("M5 12h.1m6.9 0h.1m6.9 0h.1");
+    await user.click(jump);
+    const sheet = within(await screen.findByRole("dialog", { name: "Jump to" }));
+    const list = sheet.getByText("Hotel in Kyoto").closest(".mh-chats")!;
+    const shortcuts = sheet.getByRole("navigation", { name: "Shortcuts" });
+    expect(list.contains(shortcuts)).toBe(false);
+    expect(Array.from(shortcuts.querySelectorAll("img"), (img) => img.src.split("/").pop()))
+      .toEqual(["deck.webp", "bots.webp", "settings.webp"]);
+    expect(sheet.queryByText("Chat settings")).toBeNull();
+    const fresh = sheet.getByRole("button", { name: "New chat with Sunny" });
+    expect(list.contains(fresh)).toBe(false);
+    await user.click(fresh);
+    expect(create).toHaveBeenCalledWith("sunny");
+    expect(screen.queryByRole("dialog", { name: "Jump to" })).toBeNull();
+  });
+
+  it("opens another chat with the current bot from Jump to", async () => {
+    const { user, store } = setup();
     await user.click(screen.getByRole("button", { name: "Jump to" }));
-    const sheet = await screen.findByRole("dialog", { name: "Jump to" });
-    const labels = within(sheet)
-      .getAllByRole("button")
-      .map((button) => button.textContent);
-    expect(labels).toEqual([
-      "",
-      "Sunny’s Deck3 waiting for you",
-      "BotsShared memory & settings",
-      "Chat settingsRename or archive “Tokyo flight”",
-      "SettingsProviders & devices",
-    ]);
+    const sheet = within(await screen.findByRole("dialog", { name: "Jump to" }));
+    await user.click(sheet.getByRole("button", { name: /Hotel in Kyoto/ }));
+    expect(activeId(store)).toBe("kyoto");
+    expect(screen.queryByRole("dialog", { name: "Jump to" })).toBeNull();
+  });
+
+  it("groups other chats by bot, skips work threads and selects across bots", async () => {
+    const { user, store } = setup((store) => {
+      const state = store.getState();
+      addBusyDemo(state, Date.now());
+      addWorkDemo(state, Date.now());
+      state.bots.push({ ...state.bots[0]!, id: "empty", name: "Empty" });
+    });
+    await user.click(screen.getByRole("button", { name: "Jump to" }));
+    const sheet = within(await screen.findByRole("dialog", { name: "Jump to" }));
+    const groups = sheet.getAllByRole("region");
+    expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual(["Sunny", "Pip", "Empty"]);
+    expect(sheet.queryByText("Tokyo flight")).toBeNull();
+    expect(sheet.queryByText(/^Work:/)).toBeNull();
+    expect(within(groups[0]!).getByRole("button", { name: /Hotel in Kyoto.*Approval needed/ })).toBeTruthy();
+    expect(within(groups[0]!).getByRole("button", { name: "Passport renewal" })).toBeTruthy();
+    expect(within(groups[2]!).getByText("No chats yet")).toBeTruthy();
+    await user.click(within(groups[1]!).getByRole("button", { name: /Weekly report.*Working/ }));
+    expect(store.getState().activeBotId).toBe("pip");
+    expect(activeId(store)).toBe("weekly-report");
+    expect(store.getState().openSessionByBot.pip).toBe("weekly-report");
+    expect(screen.queryByRole("dialog", { name: "Jump to" })).toBeNull();
   });
 
   it.each([
     ["Bots", /Bots/, "bots"],
     ["Settings", /^Settings/, "appSettings"],
-  ])("%s row routes and closes the sheet", async (_name, label, screenName) => {
+  ])("%s shortcut routes and closes the sheet", async (_name, label, screenName) => {
     const { user, store } = setup();
     await user.click(screen.getByRole("button", { name: "Jump to" }));
     const sheet = await screen.findByRole("dialog", { name: "Jump to" });

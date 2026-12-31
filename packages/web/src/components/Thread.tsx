@@ -144,6 +144,7 @@ function MessageEntry({
     message.richFallback === undefined;
   return (
     <div
+      id={`thread-message-${message.id}`}
       className={`entry${mine ? " mine" : ""}${streaming ? " streamingEntry" : ""}`}
       aria-live={streaming ? "polite" : undefined}
     >
@@ -205,12 +206,47 @@ function MessageEntry({
           message.text
         )}
       </div>
+      {mine && message.delivery === "sending" ? (
+        <div className="messageMeta sending" role="status">
+          <Icon name="retry" size={13} className="metaSpin" />
+          <span>Sending…</span>
+        </div>
+      ) : mine && message.delivery === "failed" ? (
+        <div className="messageMeta failed">
+          <span className="metaStatus" role="status">
+            <Icon name="warning" size={14} />
+            <span>{message.deliveryError || "Not sent."}</span>
+          </span>
+          <button
+            type="button"
+            className="metaAction retry"
+            onClick={() => store.retryMessage(sessionId, message.id)}
+          >
+            <Icon name="retry" size={13} />
+            <span>Retry</span>
+          </button>
+          <button
+            type="button"
+            className="metaAction delete"
+            onClick={() => store.discardFailedMessage(sessionId, message.id)}
+          >
+            <Icon name="trash" size={13} />
+            <span>Delete</span>
+          </button>
+        </div>
+      ) : null}
       {message.outcome ? (
-        <div className="outcome" role="status">
+        <div className={`outcome ${message.outcome.status}`} role="status">
+          <Icon name={message.outcome.status === "failed" ? "warning" : "stop"} size={14} />
           <span>{message.outcome.text}</span>
-          <Button size="sm" onPress={() => store.retryMessage(sessionId, message.id)}>
-            Try again
-          </Button>
+          <button
+            type="button"
+            className="metaAction retry"
+            onClick={() => store.retryMessage(sessionId, message.id)}
+          >
+            <Icon name="retry" size={13} />
+            <span>Try again</span>
+          </button>
         </div>
       ) : null}
       {message.ticket && isLast ? <FlightTicket /> : null}

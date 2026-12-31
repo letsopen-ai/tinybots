@@ -1,4 +1,5 @@
 const paths = {
+  navigate: "M21 3 14 21l-3-8-8-3z",
   down: "M6 9l6 6 6-6",
   right: "M9 6l6 6-6 6",
   back: "M15 6l-6 6 6 6",
@@ -29,6 +30,9 @@ const paths = {
   play: "M7 4l12 8-12 8z",
   link: "M9 15l6-6m-4-2 2-2a5 5 0 0 1 7 7l-3 3m-4 2-2 2a5 5 0 0 1-7-7l3-3",
   more: "M5 12h.1m6.9 0h.1m6.9 0h.1",
+  retry: "M21 12a9 9 0 1 1-9-9c2.5 0 4.9 1 6.7 2.7L21 8M21 3v5h-5",
+  trash: "M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6",
+  warning: "M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0ZM12 9v4M12 17h.01",
   clock: "M2 12a10 10 0 1 0 20 0 10 10 0 0 0-20 0ZM12 7v5l3 2",
   bell: "M6 9a6 6 0 0 1 12 0c0 7 3 7 3 8H3c0-1 3-1 3-8ZM10 21h4",
   copy: "M9 9h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V11a2 2 0 0 1 2-2ZM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
@@ -45,7 +49,7 @@ const paths = {
 
 export type IconName = keyof typeof paths;
 
-const filled = new Set<IconName>(["play", "stop", "plane"]);
+const filled = new Set<IconName>(["play", "stop", "plane", "navigate"]);
 const heavy = new Set<IconName>(["pause", "more"]);
 
 export function Icon({

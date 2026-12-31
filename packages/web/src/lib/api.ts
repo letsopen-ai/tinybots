@@ -187,6 +187,9 @@ export interface Message {
   images?: ApiImage[];
   ticket?: boolean;
   createdAt: number;
+  /** Local delivery state for user messages awaiting confirmation from the Hub. */
+  delivery?: "sending" | "failed";
+  deliveryError?: string;
   outcome?: ApiMessageOutcome;
   runId?: string;
 }
@@ -1079,6 +1082,17 @@ export function canUseMachine(machine: Machine, botId: string): boolean {
 
 export function hasCliAccess(machine: Machine): boolean {
   return machine.tools.agentCli && machine.tools.folders;
+}
+
+export function isSessionWorking(session: Session): boolean {
+  const run = session.run ?? null;
+  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
+}
+
+export function sessionAwaitingSecret(session: Session, now = Date.now()): boolean {
+  return (session.secretRequests ?? []).some(
+    (request) => request.status === "pending" && request.expiresAt > now,
+  );
 }
 
 export function sortedSessionsForBot(sessions: readonly Session[], botId: string): Session[] {

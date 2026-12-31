@@ -3,7 +3,8 @@ import { useAppState, useAppStore } from "@/lib/AppContext";
 import {
   type AppState,
   type Bot,
-  type Session,
+  isSessionWorking,
+  sessionAwaitingSecret,
   botHasNoComputer,
   machineConnectionStatus,
   modelLabelForBot,
@@ -29,17 +30,6 @@ import { DeckWork } from "./DeckWork";
 import { DeckSectionBox, isOffline, useMore, useOffline } from "./parts";
 
 const CHAT_ROWS = 8;
-
-function isSessionWorking(session: Session): boolean {
-  const run = session.run ?? null;
-  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
-}
-
-function sessionAwaitingSecret(session: Session, now = Date.now()): boolean {
-  return (session.secretRequests ?? []).some(
-    (request) => request.status === "pending" && request.expiresAt > now,
-  );
-}
 
 /** What the bot is doing, in one line. `mode` picks the matching character animation. */
 export function deckStatus(
