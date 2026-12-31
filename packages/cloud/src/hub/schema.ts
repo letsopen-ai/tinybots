@@ -899,11 +899,10 @@ export function initializeSchema(
     });
   }
 
-  // v15: unattended safety settings per bot (turn ceiling, per-run token and
+  // v15: unattended safety settings per bot (per-run token and
   // money caps, routine caps) and durable long-job results on machine_calls.
   if (!applied.has(15)) {
     transaction(() => {
-      sql.exec("ALTER TABLE bots ADD COLUMN max_turns INTEGER");
       sql.exec("ALTER TABLE bots ADD COLUMN run_token_limit INTEGER");
       sql.exec("ALTER TABLE bots ADD COLUMN run_money_limit_usd REAL");
       sql.exec(
@@ -1079,7 +1078,6 @@ export function initializeSchema(
           avatar              TEXT NOT NULL DEFAULT 'auto' CHECK (avatar IN ('auto', 'obsidian')),
           personality         TEXT NOT NULL DEFAULT 'Warm, curious and concise.',
           soul                TEXT NOT NULL DEFAULT '',
-          max_turns           INTEGER,
           run_token_limit     INTEGER,
           run_money_limit_usd REAL,
           routine_caps        INTEGER NOT NULL DEFAULT 1 CHECK (routine_caps IN (0, 1))
@@ -1087,10 +1085,10 @@ export function initializeSchema(
         INSERT INTO bots_v19
           (id, name, theme_color, model_connection_id, model_id, auto_memory,
            pinned_machine_id, created_at, updated_at, avatar, personality, soul,
-           max_turns, run_token_limit, run_money_limit_usd, routine_caps)
+           run_token_limit, run_money_limit_usd, routine_caps)
         SELECT id, name, theme_color, model_connection_id, model_id, auto_memory,
                pinned_machine_id, created_at, updated_at, avatar, personality, soul,
-               max_turns, run_token_limit, run_money_limit_usd, routine_caps
+               run_token_limit, run_money_limit_usd, routine_caps
           FROM bots;
         DROP TABLE bots;
         ALTER TABLE bots_v19 RENAME TO bots;

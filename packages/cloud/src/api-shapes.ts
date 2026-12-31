@@ -37,7 +37,6 @@ export function toApiBot(bot: BotRecord, activeRuns?: ApiBot["activeRuns"]): Api
     autoMemory: bot.autoMemory,
     computerMode: bot.computerMode,
     pinnedMachineId: bot.pinnedMachineId,
-    maxTurns: bot.maxTurns,
     runTokenLimit: bot.runTokenLimit,
     runMoneyLimitUsd: bot.runMoneyLimitUsd,
     routineCaps: bot.routineCaps,

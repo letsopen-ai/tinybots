@@ -374,24 +374,17 @@ function memoryRouteInput(input: {
 }
 
 function botSafetyFields(body: Record<string, unknown>): {
-  maxTurns?: number | null;
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
   routineCaps?: boolean;
   workEnabled?: boolean;
 } {
   const out: {
-    maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
     workEnabled?: boolean;
   } = {};
-  if (Object.hasOwn(body, "maxTurns")) {
-    if (body.maxTurns === null) out.maxTurns = null;
-    else if (typeof body.maxTurns === "number") out.maxTurns = body.maxTurns;
-    else throw new HubError("invalid_setting", "maxTurns must be an integer or null");
-  }
   if (Object.hasOwn(body, "runTokenLimit")) {
     if (body.runTokenLimit === null) out.runTokenLimit = null;
     else if (typeof body.runTokenLimit === "number") out.runTokenLimit = body.runTokenLimit;

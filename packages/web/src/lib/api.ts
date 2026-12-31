@@ -119,7 +119,6 @@ export interface Bot {
   autoMemory: boolean;
   /** "none" is the explicit saved "No computer" choice; "auto" keeps choosing/pin. */
   computerMode: ApiComputerMode;
-  maxTurns?: number | null;
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
   /** First-class background Work runtime switch for this bot. */

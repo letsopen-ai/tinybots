@@ -350,7 +350,6 @@ function isActiveRunStatus(status: string): boolean {
   return status === "running" || status === "paused" || status === "stopping";
 }
 
-export const DEFAULT_CHAT_MAX_TURNS = 200;
 export const MAX_QUEUED_MESSAGES_PER_SESSION = 100;
 /** One event lists all queued text of a chat, and one stored row holds at most 2 MB. */
 export const MAX_QUEUED_BYTES_PER_SESSION = 1_000_000;
@@ -368,8 +367,6 @@ const MODEL_RETRY = {
 };
 
 interface RunCaps {
-  /** Null for a Work, which has no turn limit. */
-  maxTurns: number | null;
   tokenLimit: number | null;
   moneyLimitUsd: number | null;
   connectionKind: ApiConnectionKind;
@@ -3575,25 +3572,8 @@ export class BotDO extends DurableObject<Env> {
       timeZone: string;
     },
     connectionKind: ApiConnectionKind,
-    workId?: string | null,
   ): RunCaps {
-    if (workId) {
-      return {
-        // The bot's turn limit is for chats. The owner's token and cost limits
-        // still apply to a Work.
-        maxTurns: null,
-        tokenLimit: bot.runTokenLimit ?? null,
-        moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
-        connectionKind,
-        prices: settings.prices ?? {},
-        hardStop: settings.hardStop === true,
-        dailyLimit: settings.dailyLimit ?? null,
-        timeZone: settings.timeZone,
-      };
-    }
-    // Chats and routines share one default. Only limits the owner set apply.
     return {
-      maxTurns: bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS,
       tokenLimit: bot.runTokenLimit ?? null,
       moneyLimitUsd: bot.runMoneyLimitUsd ?? null,
       connectionKind,
@@ -3613,7 +3593,7 @@ export class BotDO extends DurableObject<Env> {
         this.#hub().getUsageSettings(),
       ]);
       if (!bot || !settings) return null;
-      const caps = this.#buildRunCaps(bot, settings, run.connection_kind, run.work_id);
+      const caps = this.#buildRunCaps(bot, settings, run.connection_kind);
       this.#runCaps.set(run.id, caps);
       return caps;
     } catch {
@@ -7346,8 +7326,6 @@ export class BotDO extends DurableObject<Env> {
     const modelTools = prefix.toolOrder
       .map((name) => byName.get(name))
       .filter((tool) => tool !== undefined);
-    // Null means no limit: rounds never end a Work.
-    const maxTurns = workId ? null : (bot.maxTurns ?? DEFAULT_CHAT_MAX_TURNS);
     const selectedExtensions = [
       this.#tools.extension,
       this.#registry.snapshot().extension(brokerExtensionName(runId)),
@@ -7357,7 +7335,6 @@ export class BotDO extends DurableObject<Env> {
       {
         model: { provider: modelRef.provider, modelId: modelRef.id },
         instructions: prefix.instructions,
-        maxTurns,
         modelTools,
         // Select this run's own broker/connector extensions plus the shared
         // tools, so concurrent chats in other conversations never swap tools.
@@ -9009,7 +8986,7 @@ export class BotDO extends DurableObject<Env> {
       if (usageSettings) {
         this.#runCaps.set(
           run.id,
-          this.#buildRunCaps(bot, usageSettings, checked.connectionKind, meta.workId),
+          this.#buildRunCaps(bot, usageSettings, checked.connectionKind),
         );
       }
       const runRecord = this.#runRecord(run);
@@ -9711,26 +9688,14 @@ export class BotDO extends DurableObject<Env> {
     const ceilingReason = stopped || boundary
       ? null
       : (checkedCeiling ?? this.#ceilingReasons.get(runId) ?? run.limit_reason ?? null);
-    const caps = await this.#ensureRunCaps(run).catch(() => null);
-    const maxTurns =
-      caps?.maxTurns ?? DEFAULT_CHAT_MAX_TURNS;
-    const turnLimited =
-      !stopped && !boundary &&
-      !ceilingReason &&
-      result.status === "unanswered" &&
-      result.reason === "turn_limit";
-    const turnLimitMessage = run.work_id
-      ? "This Work stopped at a turn limit it no longer has. Send it a message to go on."
-      : `This run stopped at the turn limit (${maxTurns} turns). You can change limits in Settings → Limits.`;
     const provisionalStatus: "done" | "stopped" | "failed" = stopped
       ? "stopped"
-      : ceilingReason || turnLimited
+      : ceilingReason
         ? "failed"
         : boundary || result.status === "done"
           ? "done"
           : "failed";
-    const limitReason = boundary ? null :
-      ceilingReason ?? (turnLimited ? turnLimitMessage : run.limit_reason ?? null);
+    const limitReason = boundary ? null : ceilingReason ?? run.limit_reason ?? null;
     const finishedAt = this.#now();
 
     // Everything that can await happens while the run is still active. If
@@ -9786,8 +9751,7 @@ export class BotDO extends DurableObject<Env> {
     const providerError = this.#providerErrors.get(runId);
     const reason = saveFailed
       ? "The reply could not be saved."
-      : ceilingReason ??
-        (turnLimited ? turnLimitMessage : failureText(failureRaw, providerError));
+      : ceilingReason ?? failureText(failureRaw, providerError);
     const before = parseUsageTotals(run.usage_before_json);
     const usageSnapshot = await this.#readUsageSnapshot(run, before, finishedAt);
 
@@ -10041,11 +10005,7 @@ export class BotDO extends DurableObject<Env> {
       return;
     }
     await this.#reportRoutineOutcome(run, "failed", reason);
-    await this.#notifyOutcomeForRun(
-      run,
-      ceilingReason || turnLimited ? "ceiling" : "failed",
-      reason,
-    );
+    await this.#notifyOutcomeForRun(run, ceilingReason ? "ceiling" : "failed", reason);
   }
 
   async stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }> {

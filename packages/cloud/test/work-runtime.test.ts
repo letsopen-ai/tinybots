@@ -107,7 +107,6 @@ async function setupBot(
     workEnabled?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
-    maxTurns?: number;
   } = {},
 ): Promise<Setup> {
   const hub = hubStub("hub");
@@ -126,7 +125,6 @@ async function setupBot(
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
     workEnabled: options.workEnabled ?? true,
-    ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -247,7 +245,7 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
         CREATE TABLE bots_v30 AS SELECT
           id, name, theme_color, avatar, personality, soul, soul_version,
           model_connection_id, model_id, auto_memory, computer_mode, pinned_machine_id,
-          max_turns, run_token_limit, run_money_limit_usd, routine_caps, created_at, updated_at
+          run_token_limit, run_money_limit_usd, routine_caps, created_at, updated_at
         FROM bots;
         DROP TABLE bots;
         ALTER TABLE bots_v30 RENAME TO bots;
@@ -921,31 +919,6 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     for (const w of await s.stub.listWorks(s.botId)) {
       await s.stub.controlWork(s.botId, w.id, "stop");
     }
-  });
-
-  it("does not stop a Work at the bot's chat turn limit", async () => {
-    const s = await setupBot("chat-turns", { maxTurns: 2 });
-    await s.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        name: "start_work",
-        args: { title: "Long job", brief: "Take several steps", when_done: "card" },
-        id: "ct_start",
-      },
-      { kind: "text", text: "Started." },
-      { kind: "toolCall", name: "current_time", args: {}, id: "ct_1" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "ct_2" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "ct_3" },
-      { kind: "text", text: "Finished all steps." },
-    ]);
-    await sendChat(s, "Start a long job");
-    await waitUntil(async () => {
-      const work = (await s.stub.listWorks(s.botId))[0];
-      return work?.state === "done" || work?.state === "failed";
-    });
-    const work = (await s.stub.listWorks(s.botId))[0]!;
-    expect(work.state).toBe("done");
-    expect(work.resultSummary).toContain("Finished all steps.");
   });
 
   it("has no $5/1M spending cap on Works, never stops one for its rounds, and respects explicit bot limits", async () => {

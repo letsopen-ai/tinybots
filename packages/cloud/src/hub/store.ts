@@ -347,8 +347,6 @@ export interface BotRecord {
   /** "none" disables paired computers; "auto" keeps the existing choice. */
   computerMode: ApiComputerMode;
   pinnedMachineId: string | null;
-  /** Per-run turn ceiling; null uses the default (50 chat, 20 routine). */
-  maxTurns: number | null;
   /** Per-run token ceiling; null uses the default (250,000 routine, none chat). */
   runTokenLimit: number | null;
   /** Per-run cost ceiling in USD; null uses the default ($2 routine when prices are set). */
@@ -894,7 +892,6 @@ type BotRow = {
   auto_memory: number;
   computer_mode: string;
   pinned_machine_id: string | null;
-  max_turns: number | null;
   run_token_limit: number | null;
   run_money_limit_usd: number | null;
   routine_caps: number;
@@ -1416,14 +1413,6 @@ function storedSessionKind(value: string): SessionKind {
   throw new Error("stored session kind is unknown");
 }
 
-function normalizeMaxTurns(value: number | null | undefined): number | null {
-  if (value === undefined || value === null) return null;
-  if (!Number.isInteger(value) || value < 1 || value > 1000) {
-    throw new HubError("invalid_setting", "maxTurns must be an integer from 1 to 1000 or null");
-  }
-  return value;
-}
-
 function normalizeRunTokenLimit(value: number | null | undefined): number | null {
   if (value === undefined || value === null) return null;
   if (!Number.isInteger(value) || value < 1) {
@@ -1455,7 +1444,6 @@ function rowToBot(row: BotRow): BotRecord {
     autoMemory: row.auto_memory === 1,
     computerMode: row.computer_mode === "none" ? "none" : "auto",
     pinnedMachineId: row.pinned_machine_id,
-    maxTurns: row.max_turns ?? null,
     runTokenLimit: row.run_token_limit ?? null,
     runMoneyLimitUsd: row.run_money_limit_usd ?? null,
     routineCaps: row.routine_caps !== 0,
@@ -1994,7 +1982,6 @@ export class HubStore {
     modelId?: string | null;
     autoMemory?: boolean;
     computerMode?: ApiComputerMode | string;
-    maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
@@ -2020,7 +2007,6 @@ export class HubStore {
     }
     const computerMode =
       input.computerMode === undefined ? "auto" : normalizeComputerMode(input.computerMode);
-    const maxTurns = normalizeMaxTurns(input.maxTurns);
     const runTokenLimit = normalizeRunTokenLimit(input.runTokenLimit);
     const runMoneyLimitUsd = normalizeRunMoneyLimit(input.runMoneyLimitUsd);
     const routineCaps = input.routineCaps !== false;
@@ -2031,9 +2017,9 @@ export class HubStore {
     this.sql.exec(
       `INSERT INTO bots
          (id, name, theme_color, avatar, personality, soul, model_connection_id, model_id,
-          auto_memory, computer_mode, pinned_machine_id, max_turns, run_token_limit,
+          auto_memory, computer_mode, pinned_machine_id, run_token_limit,
           run_money_limit_usd, routine_caps, work_enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
       id,
       name,
       themeColor,
@@ -2044,7 +2030,6 @@ export class HubStore {
       input.modelId ?? null,
       input.autoMemory === false ? 0 : 1,
       computerMode,
-      maxTurns,
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,
@@ -2181,7 +2166,6 @@ export class HubStore {
       autoMemory?: boolean;
       computerMode?: ApiComputerMode | string;
       pinnedMachineId?: string | null;
-      maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
@@ -2254,8 +2238,6 @@ export class HubStore {
         );
       }
     }
-    const maxTurns =
-      patch.maxTurns === undefined ? current.maxTurns : normalizeMaxTurns(patch.maxTurns);
     const runTokenLimit =
       patch.runTokenLimit === undefined
         ? current.runTokenLimit
@@ -2271,7 +2253,7 @@ export class HubStore {
       `UPDATE bots
          SET name = ?, theme_color = ?, avatar = ?, personality = ?,
              model_connection_id = ?, model_id = ?, auto_memory = ?, computer_mode = ?,
-             pinned_machine_id = ?, max_turns = ?, run_token_limit = ?, run_money_limit_usd = ?,
+             pinned_machine_id = ?, run_token_limit = ?, run_money_limit_usd = ?,
              routine_caps = ?, work_enabled = ?, updated_at = ?
        WHERE id = ?`,
       name,
@@ -2283,7 +2265,6 @@ export class HubStore {
       autoMemory ? 1 : 0,
       computerMode,
       pinnedMachineId,
-      maxTurns,
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,

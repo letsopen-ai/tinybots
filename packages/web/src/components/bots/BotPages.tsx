@@ -770,7 +770,6 @@ function AccessPage({ bot }: { bot: Bot }) {
 
 function LimitsPage({ bot }: { bot: Bot }) {
   const store = useAppStore();
-  const [maxTurns, setMaxTurns] = useState("");
   const [tokenLimit, setTokenLimit] = useState("");
   const [moneyLimit, setMoneyLimit] = useState("");
   const [workBusy, setWorkBusy] = useState(false);
@@ -798,9 +797,8 @@ function LimitsPage({ bot }: { bot: Bot }) {
     if (failure) setError(failure);
   }
 
-  const savedKey = `${bot.id}:${bot.maxTurns ?? ""}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}`;
+  const savedKey = `${bot.id}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}`;
   useEffect(() => {
-    setMaxTurns(bot.maxTurns === null || bot.maxTurns === undefined ? "" : String(bot.maxTurns));
     setTokenLimit(
       bot.runTokenLimit === null || bot.runTokenLimit === undefined
         ? ""
@@ -818,15 +816,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
   async function save(): Promise<void> {
     setError("");
     setMessage("");
-    let parsedTurns: number | null = null;
-    if (maxTurns.trim()) {
-      const value = Number(maxTurns);
-      if (!Number.isInteger(value) || value < 1 || value > 1000) {
-        setError("Turn limit must be a whole number from 1 to 1000, or blank for the default.");
-        return;
-      }
-      parsedTurns = value;
-    }
     let parsedTokens: number | null = null;
     if (tokenLimit.trim()) {
       const value = Number(tokenLimit);
@@ -848,7 +837,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
     setBusy(true);
     const failure = await Promise.resolve(
       store.updateBotLimits(bot.id, {
-        maxTurns: parsedTurns,
         runTokenLimit: parsedTokens,
         runMoneyLimitUsd: parsedMoney,
       }),
@@ -863,20 +851,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
 
   return (
     <div className="botPage">
-      <label className="botPageField">
-        <span>Turn limit</span>
-        <input
-          type="number"
-          min={1}
-          max={1000}
-          step={1}
-          inputMode="numeric"
-          aria-label="Turn limit"
-          placeholder="200"
-          value={maxTurns}
-          onChange={(event) => setMaxTurns(event.target.value)}
-        />
-      </label>
       <label className="botPageField">
         <span>Token cap</span>
         <input

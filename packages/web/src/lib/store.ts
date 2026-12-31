@@ -180,7 +180,6 @@ export interface AppActions {
   updateBotLimits(
     botId: string,
     patch: {
-      maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
     },
@@ -1486,8 +1485,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       setState((draft) => {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
         if (!bot) return;
-        if (patch.maxTurns !== undefined) bot.maxTurns = patch.maxTurns;
-        if (patch.runTokenLimit !== undefined) bot.runTokenLimit = patch.runTokenLimit;
+            if (patch.runTokenLimit !== undefined) bot.runTokenLimit = patch.runTokenLimit;
         if (patch.runMoneyLimitUsd !== undefined) {
           bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;
         }

@@ -603,7 +603,6 @@ export class FakeLiveServer implements LiveTransport {
     modelId?: string | null;
     autoMemory?: boolean;
     computerMode?: ApiBot["computerMode"];
-    maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
@@ -625,7 +624,6 @@ export class FakeLiveServer implements LiveTransport {
       autoMemory: input.autoMemory !== false,
       computerMode: input.computerMode ?? "auto",
       pinnedMachineId: null,
-      maxTurns: input.maxTurns ?? null,
       runTokenLimit: input.runTokenLimit ?? null,
       runMoneyLimitUsd: input.runMoneyLimitUsd ?? null,
       routineCaps: input.routineCaps !== false,
@@ -652,7 +650,6 @@ export class FakeLiveServer implements LiveTransport {
       autoMemory?: boolean;
       computerMode?: ApiBot["computerMode"];
       pinnedMachineId?: string | null;
-      maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
@@ -690,7 +687,6 @@ export class FakeLiveServer implements LiveTransport {
       }
     }
     if (bot.computerMode === "none") bot.pinnedMachineId = null;
-    if (patch.maxTurns !== undefined) bot.maxTurns = patch.maxTurns;
     if (patch.runTokenLimit !== undefined) bot.runTokenLimit = patch.runTokenLimit;
     if (patch.runMoneyLimitUsd !== undefined) bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;
     if (patch.routineCaps !== undefined) bot.routineCaps = patch.routineCaps;
