@@ -34,8 +34,11 @@ interface ApprovalKey {
   windowChoice: ApprovalWindowChoice;
   /** Epoch ms expiry for timed windows, or null for session and trusted. */
   endsAt: number | null;
-  /** Null for a restored delegation. Otherwise ordered with device requests on this page. */
-  openedSeq: number | null;
+  /** Page sequence when this key became usable here. Only device requests begun later can end it. */
+  availableSeq: number;
+  /** True when restored from IndexedDB, false when opened on this page. */
+  restored: boolean;
+  /** Page clock when the delegation request was sent, not when its response arrived. */
   savedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -57,12 +60,23 @@ let opening: Promise<void> | null = null;
 /** Goes up on every drop, so a prompt that finishes late keeps nothing. */
 let generation = 0;
 const listeners = new Set<() => void>();
-/** The one hydration read for this page; repeated calls share it. */
+/** The IndexedDB read in flight, shared by repeated calls. Null once it settles. */
 let hydration: Promise<void> | null = null;
+/** This page's own IndexedDB key changes run in order, so a read after one never sees the old record. */
+let storedWrites: Promise<unknown> = Promise.resolve();
 type DeviceCheck = { seq: number; askedAt: number };
 let pageSeq = 0;
-/** Keep the last device list for a late hydration. */
-let lastDeviceCheck: (DeviceCheck & { device: ApiApprovalDevice | null }) | null = null;
+/** The newest device request answered so far; answers to earlier ones are ignored. */
+let lastDeviceCheckSeq = 0;
+
+function writeStored<T>(write: () => Promise<T>): Promise<T> {
+  const result = storedWrites.then(write, write);
+  storedWrites = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
 
 export function beginApprovalDeviceCheck(): DeviceCheck {
   return { seq: ++pageSeq, askedAt: Date.now() };
@@ -112,43 +126,60 @@ function isStoredTrustedKey(value: unknown): value is StoredApprovalKey {
 
 async function hydrateStoredKey(): Promise<void> {
   const started = generation;
+  // A drop or a newer in-memory key wins over whatever IndexedDB still holds.
+  const superseded = () => started !== generation || held !== null;
+  await storedWrites;
+  if (superseded()) return;
   const record = await loadStoredApprovalKey();
+  if (superseded()) return;
   if (record === null || record === undefined) return;
-  // A drop or a newer in-memory key won while IndexedDB was loading.
-  if (started !== generation || held !== null) return;
   if (!isStoredTrustedKey(record)) {
     // Never use malformed data. Delete only that record, never a newer one.
     const id = (record as { delegationId?: unknown }).delegationId;
-    if (isNonEmptyString(id)) void deleteStoredApprovalKey(id);
+    if (isNonEmptyString(id)) void writeStored(() => deleteStoredApprovalKey(id));
     return;
   }
-  const restored: ApprovalKey = {
+  held = {
     privateKey: record.privateKey,
     delegationId: record.delegationId,
     deviceId: record.deviceId,
     windowChoice: APPROVAL_WINDOW_TRUSTED,
     endsAt: null,
-    openedSeq: null,
+    // Device requests already begun may predate this key, so they cannot end it.
+    availableSeq: pageSeq,
+    restored: true,
     savedAt: record.savedAt,
     timer: null,
   };
-  held = restored;
-  // A device list may have arrived while IndexedDB was still loading.
-  if (lastDeviceCheck) reconcileApprovalKey(lastDeviceCheck.device, lastDeviceCheck);
-  if (held === restored) notify();
+  notify();
+}
+
+function startHydration(): Promise<void> {
+  // Failures never block the approval UI.
+  const read: Promise<void> = hydrateStoredKey()
+    .catch(() => undefined)
+    .finally(() => {
+      if (hydration === read) hydration = null;
+    });
+  hydration = read;
+  return read;
 }
 
 /**
- * Loads the stored trusted key once per page. Answering an approval
- * or an access change awaits this first, so the first tap after a reload uses
- * the restored key. IndexedDB failures simply leave the page memory-only.
+ * Makes a stored trusted key usable here. Answering an approval or an access
+ * change awaits this first, so the first tap after a reload uses the restored
+ * key. A page holding no key reads again each time, so it picks up a key that
+ * another tab stored later. IndexedDB failures leave the page memory-only.
  */
 export function ensureApprovalKeyLoaded(): Promise<void> {
-  if (!hydration) {
-    // Failures mean memory-only for this page; never block the approval UI.
-    hydration = hydrateStoredKey().catch(() => undefined);
-  }
-  return hydration;
+  if (held) return Promise.resolve();
+  if (!hydration) return startHydration();
+  // An in-flight read may have read empty before another tab wrote a key.
+  // Wait for it, then share one fresh read if this page still holds nothing.
+  return hydration.then(() => {
+    if (held) return;
+    return hydration ?? startHydration();
+  });
 }
 
 /** Close the page without revoking the trusted key on disk. */
@@ -166,20 +197,21 @@ export function dropApprovalKey(): void {
   const dropped = held;
   releaseApprovalKey();
   if (dropped?.windowChoice === APPROVAL_WINDOW_TRUSTED) {
-    void deleteStoredApprovalKey(dropped.delegationId);
+    void writeStored(() => deleteStoredApprovalKey(dropped.delegationId));
   }
 }
 
 /** Hard reset on sign-out, auth loss, passkey changes or device removal. */
 export function clearApprovalKey(): void {
   releaseApprovalKey();
-  void clearStoredApprovalKey();
+  void writeStored(clearStoredApprovalKey);
 }
 
 type ApprovalKeyBaseline = { delegationIds: string[] };
 
 /** Snapshot the memory and IndexedDB delegations before requesting a setting change. */
 export async function captureApprovalKeyBaseline(): Promise<ApprovalKeyBaseline> {
+  await storedWrites;
   const ids = new Set<string>();
   if (held) ids.add(held.delegationId);
   const stored = await loadStoredApprovalKey();
@@ -196,31 +228,29 @@ export async function captureApprovalKeyBaseline(): Promise<ApprovalKeyBaseline>
 
 export async function invalidateApprovalKeys({ delegationIds }: ApprovalKeyBaseline): Promise<void> {
   if (held && delegationIds.includes(held.delegationId)) releaseApprovalKey();
-  await Promise.all(delegationIds.map(deleteStoredApprovalKey));
+  await Promise.all(delegationIds.map((id) => writeStored(() => deleteStoredApprovalKey(id))));
 }
 
 /** Order device responses by request start, even when the clock moves backwards. */
 export function matchApprovalKey(device: ApiApprovalDevice | null, check: DeviceCheck | number): void {
-  const token = typeof check === "number" ? { seq: ++pageSeq, askedAt: check } : check;
-  if (lastDeviceCheck && token.seq < lastDeviceCheck.seq) return;
-  lastDeviceCheck = { device, ...token };
+  const seq = typeof check === "number" ? ++pageSeq : check.seq;
+  if (seq < lastDeviceCheckSeq) return;
+  lastDeviceCheckSeq = seq;
   reconcileApprovalKey(device, check);
 }
 
 function reconcileApprovalKey(device: ApiApprovalDevice | null, check: DeviceCheck | number): void {
   if (!held) return;
-  // A restored id predates this page, regardless of its saved wall time. Only
-  // a key opened here can legitimately be missing from an earlier request.
+  // Only a request begun after this key became usable here describes it. An
+  // earlier snapshot may carry an old setting or miss the key's id, so it
+  // cannot end the key for either reason.
   const authoritative =
-    held.openedSeq === null ||
-    (typeof check === "number"
-      ? held.savedAt <= (Number.isFinite(check) ? check : Date.now())
-      : held.openedSeq <= check.seq);
+    typeof check === "number"
+      ? held.restored || held.savedAt <= (Number.isFinite(check) ? check : Date.now())
+      : held.availableSeq < check.seq;
   const ids = device?.windowIds;
   const missing = ids !== undefined && !ids.includes(held.delegationId);
-  if (!usableKey(device) || (authoritative && missing)) {
-    dropApprovalKey();
-  }
+  if (authoritative && (!usableKey(device) || missing)) dropApprovalKey();
 }
 
 function usableKey(device: ApiApprovalDevice | null): ApprovalKey | null {
@@ -279,23 +309,27 @@ async function openWindow(input: AnswerApprovalInput, device: ApiApprovalDevice)
     deviceId: device.id,
     windowChoice,
     endsAt,
-    openedSeq: ++pageSeq,
-    savedAt: Date.now(),
+    availableSeq: ++pageSeq,
+    restored: false,
+    // Request start, so a delayed response cannot replace a newer stored key.
+    savedAt: sentAt,
     timer: endsAt === null ? null : setTimeout(dropApprovalKey, Math.max(0, endsAt - Date.now())),
   };
   if (windowChoice === APPROVAL_WINDOW_TRUSTED) {
     // Save the non-extractable key before the window counts as open, so a
     // reload right after the prompt still finds it. If IndexedDB is missing or
     // fails, the key still works in memory for this page.
-    await saveStoredApprovalKey({
-      delegationId: opened.delegationId,
-      deviceId: opened.deviceId,
-      savedAt: opened.savedAt,
-      windowChoice: APPROVAL_WINDOW_TRUSTED,
-      privateKey: opened.privateKey,
-    });
+    await writeStored(() =>
+      saveStoredApprovalKey({
+        delegationId: opened.delegationId,
+        deviceId: opened.deviceId,
+        savedAt: opened.savedAt,
+        windowChoice: APPROVAL_WINDOW_TRUSTED,
+        privateKey: opened.privateKey,
+      }),
+    );
     if (started !== generation) {
-      void deleteStoredApprovalKey(opened.delegationId);
+      void writeStored(() => deleteStoredApprovalKey(opened.delegationId));
       throw new LiveApiError(403, "approval_delegation_invalid", "The passkey window was closed.");
     }
   }
@@ -340,13 +374,25 @@ async function windowProof(
   };
 }
 
+async function deviceForProof(
+  input: Pick<AnswerApprovalInput, "device" | "reloadDevice">,
+): Promise<ApiApprovalDevice | null> {
+  const device = input.device();
+  if (held?.restored && !usableKey(device)) {
+    await input.reloadDevice();
+    return input.device();
+  }
+  return device;
+}
+
 async function proofFor(input: AnswerApprovalInput): Promise<ApiApprovalProof | undefined> {
   const { transport, approval, decision } = input;
   if (decision === "deny") return undefined;
   if (input.requirePasskey && !input.requirePasskey()) return undefined;
   await ensureApprovalKeyLoaded();
+  const device = await deviceForProof(input);
+  if (input.requirePasskey && !input.requirePasskey()) return undefined;
   const argumentsDigest = await approvalArgumentsDigest(approval.arguments ?? {});
-  const device = input.device();
   if (device && approvalWindowOf(device) !== 0) {
     return windowProof(input, device, argumentsDigest);
   }
@@ -435,7 +481,8 @@ async function accessChangeProofFor<T>(
   const { transport, change } = input;
   if (input.requirePasskey && !input.requirePasskey()) return undefined;
   await ensureApprovalKeyLoaded();
-  const device = input.device();
+  const device = await deviceForProof(input);
+  if (input.requirePasskey && !input.requirePasskey()) return undefined;
   if (device && approvalWindowOf(device) !== 0) {
     // If no key is open yet, check whether the Hub even wants a proof before
     // opening a window (avoids prompting when the page is stale and Hub is OFF).

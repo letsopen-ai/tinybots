@@ -211,9 +211,8 @@ describe("approving with a window", () => {
     const logs = (["log", "info", "warn", "error", "debug"] as const).map((level) =>
       vi.spyOn(console, level).mockImplementation(() => undefined),
     );
-    const database = vi.fn();
+    const fake = installFakeIndexedDB();
     const channel = vi.fn();
-    vi.stubGlobal("indexedDB", { open: database });
     vi.stubGlobal("BroadcastChannel", channel);
     const saved = vi.fn();
     const server = setup(5);
@@ -233,7 +232,9 @@ describe("approving with a window", () => {
       await expect(crypto.subtle.exportKey(format, pair.privateKey)).rejects.toThrow();
     }
 
-    expect(database).not.toHaveBeenCalled();
+    // The page may look for another tab's trusted key, but writes nothing.
+    expect(fake.writes).toBe(0);
+    expect(fake.records()).toHaveLength(0);
     expect(channel).not.toHaveBeenCalled();
     expect(posted).not.toHaveBeenCalled();
     for (const log of logs) expect(log).not.toHaveBeenCalled();
@@ -391,6 +392,23 @@ describe("trusted approval key", () => {
     return record;
   }
 
+  /** Loads the app's modules again as a separate page that shares only IndexedDB and the server. */
+  async function loadPage(server: FakeLiveServer) {
+    vi.resetModules();
+    const approve = await import("../src/lib/approve");
+    const hydration = { settled: false };
+    void approve.ensureApprovalKeyLoaded().then(() => {
+      hydration.settled = true;
+    });
+    const { createAppStore: createPageStore } = await import("../src/lib/store");
+    const store = createPageStore({
+      transport: server,
+      storage: { getItem: () => null, setItem() {}, removeItem() {} },
+    });
+    stores.push(store);
+    return { approve, hydration, store };
+  }
+
   it("keeps legacy session approvals in page memory and prompts again after reload", async () => {
     const fake = installFakeIndexedDB();
     const server = setup("session");
@@ -434,6 +452,8 @@ describe("trusted approval key", () => {
     fake.latencyMs = 10;
     vi.resetModules();
     const page = await import("../src/lib/approve");
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(true);
     const device = { id: DEVICE, approvalWindowMinutes: 0, approvalWindow: "trusted" } as const;
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
     const stale = page.beginApprovalDeviceCheck();
@@ -441,7 +461,6 @@ describe("trusted approval key", () => {
     const latest = page.beginApprovalDeviceCheck();
     page.matchApprovalKey({ ...device, windowIds: listed ? ["future"] : [] }, latest);
     page.matchApprovalKey({ ...device, windowIds: listed ? [] : ["future"] }, stale);
-    await page.ensureApprovalKeyLoaded();
     expect(page.approvalWindowOpen()).toBe(listed);
     await waitFor(() => expect(fake.records()).toHaveLength(listed ? 1 : 0));
     if (listed) {
@@ -466,6 +485,9 @@ describe("trusted approval key", () => {
     const fake = installFakeIndexedDB();
     await saveTrusted("previous");
     const baseline = await captureApprovalKeyBaseline();
+    // Another tab drops that key, so this page has to open its own.
+    const { deleteStoredApprovalKey } = await import("../src/lib/approval-key-store");
+    await deleteStoredApprovalKey("previous");
     const store = open(setup("trusted"));
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
@@ -756,19 +778,287 @@ describe("trusted approval key", () => {
       approvalWindow: APPROVAL_WINDOW_TRUSTED,
       windowIds: [],
     };
-    fake.latencyMs = 20; // Let the device list arrive while IndexedDB still loads.
-    vi.resetModules();
-    const reloadedApprove = await import("../src/lib/approve");
-    const { createAppStore: createReloadedStore } = await import("../src/lib/store");
-    const reloadedStore = createReloadedStore({
-      transport: server,
-      storage: { getItem: () => null, setItem() {}, removeItem() {} },
-    });
-    stores.push(reloadedStore);
+    fake.latencyMs = 500; // Let the startup list arrive while IndexedDB still loads.
+    const { approve: reloadedApprove, hydration, store: reloadedStore } = await loadPage(server);
     await ready(reloadedStore);
+    await waitFor(() => expect(reloadedStore.getState().approvalDevice).toBeTruthy());
+    expect(hydration.settled).toBe(false);
+    fake.latencyMs = 0;
 
-    await waitFor(() => expect(storedRecords(fake)).toHaveLength(0));
+    // The startup list was requested before the key was restored: not proof.
+    await reloadedApprove.ensureApprovalKeyLoaded();
+    expect(reloadedApprove.approvalWindowOpen()).toBe(true);
+    expect(storedRecords(fake)).toHaveLength(1);
+
+    // A list requested after that is.
+    await reloadedStore.loadPasskeys();
     expect(reloadedApprove.approvalWindowOpen()).toBe(false);
+    await waitFor(() => expect(storedRecords(fake)).toHaveLength(0));
+  });
+
+  it.each([
+    [
+      "omits the restored key",
+      { approvalWindow: APPROVAL_WINDOW_TRUSTED, approvalWindowMinutes: 0, windowIds: [] },
+    ],
+    [
+      "carries the old window setting",
+      { approvalWindow: "session", approvalWindowMinutes: 0, windowIds: ["from_other_tab"] },
+    ],
+  ] as const)(
+    "keeps another tab's key when a list from before hydration %s",
+    async (_name, snapshot) => {
+      const fake = installFakeIndexedDB();
+      fake.latencyMs = 500;
+      const server = setup(APPROVAL_WINDOW_TRUSTED);
+      const { approve: page, hydration, store } = await loadPage(server);
+      await ready(store);
+      server.approvalDevice = { id: DEVICE, ...snapshot, windowIds: [...snapshot.windowIds] };
+      await store.loadPasskeys();
+
+      // Another tab stores its key while this page's startup read is still open.
+      fake.latencyMs = 0;
+      await saveTrusted("from_other_tab");
+      expect(hydration.settled).toBe(false);
+      await page.ensureApprovalKeyLoaded();
+      expect(page.approvalWindowOpen()).toBe(true);
+      expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["from_other_tab"]);
+
+      // The same answer to a request made after the restore does end it.
+      await store.loadPasskeys();
+      expect(page.approvalWindowOpen()).toBe(false);
+      await waitFor(() => expect(storedRecords(fake)).toHaveLength(0));
+    },
+  );
+
+  it("keeps another tab's key when a pre-hydration list reports requirePasskey false", async () => {
+    const fake = installFakeIndexedDB();
+    fake.latencyMs = 500;
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
+    const { approve: page, hydration, store } = await loadPage(server);
+    await ready(store);
+    (server as unknown as { requirePasskey: boolean }).requirePasskey = false;
+    await store.loadPasskeys();
+
+    // Another tab turned Require passkey back on and saved a trusted key.
+    fake.latencyMs = 0;
+    await saveTrusted("from_other_tab");
+    expect(hydration.settled).toBe(false);
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(true);
+    expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["from_other_tab"]);
+
+    // A later list reporting requirePasskey false drops only that delegation.
+    await store.loadPasskeys();
+    expect(page.approvalWindowOpen()).toBe(false);
+    await waitFor(() => expect(storedRecords(fake)).toHaveLength(0));
+  });
+
+  it("re-reads IndexedDB when a key is saved after an in-flight hydration read saw empty", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
+    let intercepted = false;
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let readSawEmpty!: () => void;
+    const emptyReadReached = new Promise<void>((resolve) => {
+      readSawEmpty = resolve;
+    });
+    const origOpen = fake.open.bind(fake);
+    vi.spyOn(fake, "open").mockImplementation((name, version) => {
+      const req = origOpen(name, version);
+      const wrapSuccess = (handler: ((event: unknown) => void) | null) => (event: unknown) => {
+        const db = req.result;
+        if (db && !intercepted) {
+          const origTx = db.transaction.bind(db);
+          db.transaction = (storeNames, mode) => {
+            const tx = origTx(storeNames, mode);
+            if (!intercepted && mode === "readonly") {
+              intercepted = true;
+              const origStore = tx.objectStore.bind(tx);
+              tx.objectStore = (storeName) => {
+                const store = origStore(storeName);
+                const origGet = store.get.bind(store);
+                store.get = (key) => {
+                  const getReq = origGet(key);
+                  let innerSuccess = getReq.onsuccess;
+                  Object.defineProperty(getReq, "onsuccess", {
+                    get: () => innerSuccess,
+                    set: (fn) => {
+                      innerSuccess = (ev) => {
+                        fn?.(ev);
+                        readSawEmpty();
+                      };
+                    },
+                  });
+                  return getReq;
+                };
+                return store;
+              };
+              let innerComplete = tx.oncomplete;
+              Object.defineProperty(tx, "oncomplete", {
+                get: () => innerComplete,
+                set: (fn) => {
+                  innerComplete = (ev) => {
+                    void readHeld.then(() => fn?.(ev));
+                  };
+                },
+              });
+            }
+            return tx;
+          };
+        }
+        handler?.(event);
+      };
+      let onSuccess = req.onsuccess;
+      Object.defineProperty(req, "onsuccess", {
+        get: () => onSuccess,
+        set: (fn) => {
+          onSuccess = wrapSuccess(fn);
+        },
+      });
+      return req;
+    });
+
+    const { approve: page, store } = await loadPage(server);
+    await ready(store);
+    await emptyReadReached;
+
+    // Another tab stores its key after this page's IDB get already returned undefined.
+    await saveTrusted("from_other_tab");
+    // Approving now overlaps the still-pending empty read.
+    const approvalPromise = store.decideApproval("bot_1", "one", "allow_once");
+    releaseRead();
+    expect(await approvalPromise).toBeNull();
+    expect(prompts()).toBe(0);
+    expect(page.approvalWindowOpen()).toBe(true);
+    const proof = calls(server, "decideApproval").at(-1)![3] as ApiApprovalProof & {
+      type: "delegation";
+    };
+    expect(proof.type).toBe("delegation");
+    expect(proof.delegationId).toBe("from_other_tab");
+    expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["from_other_tab"]);
+  });
+
+  it.each([5, "session", 0] as const)(
+    "reloads a stale %s device setting before using or dropping another tab's trusted key",
+    async (staleChoice) => {
+      const fake = installFakeIndexedDB();
+      const server = setup(staleChoice);
+      const { approve: page, store } = await loadPage(server);
+      await ready(store);
+      await page.ensureApprovalKeyLoaded();
+      expect(page.approvalWindowOpen()).toBe(false);
+
+      // Another tab switches this device to trusted and saves its key before this tab reloads.
+      server.approvalDevice = {
+        id: DEVICE,
+        approvalWindowMinutes: 0,
+        approvalWindow: APPROVAL_WINDOW_TRUSTED,
+        windowIds: ["from_other_tab"],
+      };
+      await saveTrusted("from_other_tab");
+
+      expect(await store.decideApproval("bot_1", "one", "allow_once")).toBeNull();
+      expect(prompts()).toBe(0);
+      expect(calls(server, "beginApprovalWindow")).toHaveLength(0);
+      expect(page.approvalWindowOpen()).toBe(true);
+      const proof = calls(server, "decideApproval").at(-1)![3] as ApiApprovalProof & {
+        type: "delegation";
+      };
+      expect(proof.type).toBe("delegation");
+      expect(proof.delegationId).toBe("from_other_tab");
+      expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["from_other_tab"]);
+    },
+  );
+
+  it("keeps a key restored while an earlier list was still loading", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
+    const { approve: page, store } = await loadPage(server);
+    await ready(store);
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(false);
+    server.approvalDevice = { ...server.approvalDevice!, windowIds: [] };
+    let answer = () => {};
+    server.config.listPasskeysWait = new Promise<void>((resolve) => (answer = resolve));
+    const loading = store.loadPasskeys();
+
+    await saveTrusted("from_other_tab");
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(true);
+    answer();
+    await loading;
+    expect(page.approvalWindowOpen()).toBe(true);
+    expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["from_other_tab"]);
+
+    server.config.listPasskeysWait = null;
+    await store.loadPasskeys();
+    expect(page.approvalWindowOpen()).toBe(false);
+    await waitFor(() => expect(storedRecords(fake)).toHaveLength(0));
+  });
+
+  it("keeps a newer stored trusted key when a delayed delegation response arrives", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
+    const store = open(server);
+    await ready(store);
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const finish = server.finishApprovalWindow.bind(server);
+    let arrived!: () => void;
+    const reached = new Promise<void>((resolve) => (arrived = resolve));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(server, "finishApprovalWindow").mockImplementationOnce(async (...args) => {
+      const result = await finish(...args);
+      arrived();
+      await gate;
+      return result;
+    });
+
+    const answer = store.decideApproval("bot_1", "one", "allow_once");
+    await reached;
+    now += 1000;
+    await saveTrusted("other_tab", now);
+    now += 1000;
+    release();
+    expect(await answer).toBeNull();
+    expect(storedRecords(fake).map((record) => record.delegationId)).toEqual(["other_tab"]);
+  });
+
+  it("picks up a key another tab opened after this page loaded without one", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup(APPROVAL_WINDOW_TRUSTED, ["one", "two"]);
+    const tabA = await loadPage(server);
+    await tabA.approve.ensureApprovalKeyLoaded();
+    expect(tabA.approve.approvalWindowOpen()).toBe(false);
+    await ready(tabA.store);
+
+    const tabB = await loadPage(server);
+    expect(tabB.approve).not.toBe(tabA.approve);
+    await ready(tabB.store);
+    await tabB.store.decideApproval("bot_1", "one", "allow_once");
+    expect(prompts()).toBe(1);
+    expect(storedRecords(fake)).toHaveLength(1);
+    const id = storedRecords(fake)[0]!.delegationId;
+    expect(tabA.approve.approvalWindowOpen()).toBe(false);
+
+    await tabA.store.decideApproval("bot_1", "two", "allow_once");
+    expect(prompts()).toBe(1);
+    expect(calls(server, "beginApprovalWindow")).toHaveLength(1);
+    expect(tabA.approve.approvalWindowOpen()).toBe(true);
+    const proof = calls(server, "decideApproval").at(-1)![3] as ApiApprovalProof & {
+      type: "delegation";
+    };
+    expect(proof.type).toBe("delegation");
+    expect(proof.delegationId).toBe(id);
+    expect(server.approvals.get("two")!.status).toBe("approved");
+    expect(storedRecords(fake).map((record) => record.delegationId)).toEqual([id]);
+    tabA.approve.dropApprovalKey();
+    tabB.approve.dropApprovalKey();
   });
 
   it("lets an old drop leave a newer key saved by another tab", async () => {
@@ -816,6 +1106,7 @@ describe("trusted approval key", () => {
     expect(record.privateKey.extractable).toBe(false);
     expect(storedRecords(fake)).toHaveLength(1);
   });
+
   it("replaces a stored trusted key the Hub rejects, prompting once more", async () => {
     const fake = installFakeIndexedDB();
     const server = setup(APPROVAL_WINDOW_TRUSTED);

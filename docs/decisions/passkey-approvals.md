@@ -123,10 +123,20 @@ issuing passkey, a window setting change, or passkey reset. A Hub restart
 preserves valid delegations. Devices shows **Trusted** for both untimed choices.
 
 On startup the page restores only a trusted key. It rejects stored legacy session
-records. The Hub's `windowIds` list is authoritative for restored keys even
-when the device clock moves backwards. Hydration also checks the latest device
-response if it arrived first. A page-local sequence orders requests and newly
-opened keys, so an earlier request cannot end a key opened while it was in flight.
+records. A page-local sequence orders device requests against the moment a key
+became usable on the page. Only a device list requested after this page restored
+or opened the key can end it, even when the device clock moves backwards. A
+snapshot requested earlier, including one that arrives before hydration
+finishes, may miss the key or carry an old setting, so it cannot end the key.
+
+A page that holds no key reads IndexedDB again on the next approval or access
+change, including once more after an in-flight read settles empty, so it picks
+up a key that another tab stored later without a new prompt. If its cached
+device setting is older than that key, it reads the device again before using
+or dropping it. The page's own IndexedDB changes run in order, so that read
+never sees a key the page just dropped. `savedAt` is the page clock when the
+delegation request was sent, so a delayed response cannot replace a newer
+stored key.
 
 Before changing the setting, the page records the delegation IDs in memory and
 IndexedDB. After success it deletes only those IDs, comparing the stored ID in

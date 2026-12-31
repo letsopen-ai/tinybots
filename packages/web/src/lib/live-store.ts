@@ -2984,8 +2984,7 @@ export function createLiveStore(
       const result = await transport.listPasskeys();
       // A newer read is on its way, and this one may miss the latest change.
       if (requestId !== passkeyRequestCounter) return true;
-      if (result.requirePasskey === false) clearApprovalKey();
-      else matchApprovalKey(result.device ?? null, check);
+      matchApprovalKey(result.requirePasskey === false ? null : (result.device ?? null), check);
       setState((draft) => {
         draft.passkeys = result.passkeys.map(mapLivePasskey);
         draft.approvalDevice = result.device ?? null;
