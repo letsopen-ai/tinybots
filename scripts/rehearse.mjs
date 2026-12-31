@@ -633,6 +633,48 @@ async function main() {
     log(`${label}: text is centred on the send button`);
   }
 
+  async function assertPhoneComposerCard(label) {
+    await sleep(100);
+    const geometry = await page.evaluate(`(() => {
+      const composer = document.getElementById('composer');
+      const textarea = document.getElementById('message');
+      const send = document.querySelector('#composer .send');
+      if (!composer || !textarea || !send) return null;
+      const compRect = composer.getBoundingClientRect();
+      const textRect = textarea.getBoundingClientRect();
+      const sendRect = send.getBoundingClientRect();
+      const style = getComputedStyle(composer);
+      return {
+        radius: style.borderRadius,
+        flexWrap: style.flexWrap,
+        paddingRight: Number.parseFloat(style.paddingRight),
+        textRightInset: Math.abs(textRect.right - (compRect.right - Number.parseFloat(style.paddingRight))),
+        sendRightInset: Math.abs(sendRect.right - (compRect.right - Number.parseFloat(style.paddingRight))),
+        sendBelowText: sendRect.top - textRect.bottom,
+        textWidth: textRect.width,
+        sendWidth: sendRect.width,
+      };
+    })()`);
+    assert(geometry, `${label}: composer not found`);
+    assert(
+      geometry.radius === "22px" && geometry.flexWrap === "wrap",
+      `${label}: expected rounded-rectangle card, got radius ${geometry.radius}, flex-wrap ${geometry.flexWrap}`,
+    );
+    assert(
+      geometry.sendBelowText >= 0,
+      `${label}: Send should sit below the textarea (gap ${geometry.sendBelowText.toFixed(2)}px)`,
+    );
+    assert(
+      geometry.textRightInset <= 1 && geometry.sendRightInset <= 1,
+      `${label}: textarea and Send should align to the inner right edge`,
+    );
+    assert(
+      geometry.textWidth > geometry.sendWidth * 4,
+      `${label}: textarea should use the full card width`,
+    );
+    log(`${label}: rounded rectangle with full-width text row and Send below right`);
+  }
+
   async function sendMessage(question) {
     await page.fillByAria("Message", question);
     await page.clickByAria("Send message");
@@ -1120,7 +1162,7 @@ async function main() {
     await page.waitFor("!!document.getElementById('composer')", { label: "chat after onboarding" });
     await assertComposerCentred("desktop single-line composer");
     await page.setViewport(390, 844, true);
-    await assertComposerCentred("phone single-line composer");
+    await assertPhoneComposerCard("phone idle composer");
     await page.setViewport(1280, 900, false);
     await sleep(150);
     await openSettings();
