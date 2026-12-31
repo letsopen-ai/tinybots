@@ -238,13 +238,15 @@ describe("@tinybots/web Milestone 1 screen contracts", () => {
     expect(rules).not.toMatch(/rgba\(/);
   });
 
-  it("ships the dedicated Bots chrome icon in both tones", () => {
+  it("ships the dedicated Bots and teleport jump chrome icons in both tones", () => {
     for (const tone of ["chrome-light", "chrome-dark"]) {
-      const file = readFileSync(
-        resolve(import.meta.dirname, `../public/assets/icons/${tone}/bots.webp`),
-      );
-      expect(file.subarray(0, 4).toString()).toBe("RIFF");
-      expect(file.includes(Buffer.from("WEBP"))).toBe(true);
+      for (const name of ["bots", "jump"]) {
+        const file = readFileSync(
+          resolve(import.meta.dirname, `../public/assets/icons/${tone}/${name}.webp`),
+        );
+        expect(file.subarray(0, 4).toString()).toBe("RIFF");
+        expect(file.includes(Buffer.from("WEBP"))).toBe(true);
+      }
     }
   });
 });

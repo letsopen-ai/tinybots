@@ -6745,16 +6745,23 @@ html:where([data-scheme="dark"]),
   }
   .mh-jump {
     height: 44px;
-    padding: 0 8px;
+    padding: 0 8px 0 6px;
     border-radius: 14px;
     background: var(--ink);
     color: var(--paper);
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 4px;
     font-size: 10.5px;
     font-weight: 800;
     flex: none;
+  }
+  .mh-jump-icon {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    display: block;
+    filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.28));
   }
   .isKeyboard .mh-jump {
     height: 38px;

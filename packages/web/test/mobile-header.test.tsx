@@ -367,13 +367,15 @@ describe("mobile chat header", () => {
     expect(activeId(store)).not.toBe(start);
   });
 
-  it("uses a navigation glyph and pins New chat and the three illustrated shortcuts outside the list", async () => {
+  it("uses the liquid chrome teleport icon and pins New chat and the three illustrated shortcuts outside the list", async () => {
     const { user, store } = setup();
     const create = vi.spyOn(store, "createSession");
     const jump = screen.getByRole("button", { name: "Jump to" });
-    const glyph = jump.querySelector("svg");
-    expect(glyph?.getAttribute("fill")).toBe("currentColor");
-    expect(glyph?.querySelector("path")?.getAttribute("d")).not.toBe("M5 12h.1m6.9 0h.1m6.9 0h.1");
+    const glyph = jump.querySelector("img.chromeIcon.mh-jump-icon");
+    expect(glyph?.getAttribute("src")).toBe("/assets/icons/chrome-dark/jump.webp");
+    expect(glyph?.getAttribute("width")).toBe("24");
+    expect(glyph?.getAttribute("alt")).toBe("");
+    expect(jump.querySelector("svg")).toBeNull();
     await user.click(jump);
     const sheet = within(await screen.findByRole("dialog", { name: "Jump to" }));
     const list = sheet.getByText("Hotel in Kyoto").closest(".mh-chats")!;

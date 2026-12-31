@@ -28,6 +28,7 @@ export type ChromeIconName =
   | "model"
   | "chat"
   | "plus"
+  | "jump"
   | "bots"
   | "deck"
   | "inbox"

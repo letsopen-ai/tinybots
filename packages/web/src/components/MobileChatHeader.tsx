@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
+import { useResolvedScheme } from "@/lib/appearance";
 import { getActiveRunComputer } from "@/lib/selectors";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import { avatarForTheme, BOT_TILE, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
+import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
 import { JumpToSheet } from "./JumpToSheet";
 import { MobileChatMenu } from "./MobileChatMenu";
@@ -17,6 +19,7 @@ const SWIPE_THREAD_PX = 44;
 export function MobileChatHeader() {
   const state = useAppState();
   const store = useAppStore();
+  const scheme = useResolvedScheme();
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
   const activeComputer = getActiveRunComputer(state, session);
@@ -216,7 +219,12 @@ export function MobileChatHeader() {
               setJumpOpen(true);
             }}
           >
-            <Icon name="navigate" size={16} />
+            <ChromeIcon
+              name="jump"
+              size={24}
+              tone={scheme === "dark" ? "light" : "dark"}
+              className="mh-jump-icon"
+            />
             <span>Jump to</span>
           </button>
         </div>
