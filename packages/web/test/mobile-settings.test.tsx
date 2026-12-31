@@ -6,6 +6,7 @@ import { AppStoreContext } from "../src/lib/AppContext";
 import { MobileSettingsHub } from "../src/components/MobileSettings";
 import type { AppState } from "../src/lib/api";
 import { createAppStore, type AppStore } from "../src/lib/store";
+import { FakeLiveServer } from "./fake-live";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
 const stores: AppStore[] = [];
@@ -52,6 +53,56 @@ async function jumpTo(user: ReturnType<typeof userEvent.setup>, label: RegExp) {
   await user.click(within(sheet).getByRole("button", { name: label }));
 }
 
+/** A live server that already has two bots, so "New bot" is an additional entry. */
+function liveServerWithBots(): FakeLiveServer {
+  const server = new FakeLiveServer();
+  server.connections[0] = {
+    ...server.connections[0]!,
+    status: "ready",
+    config: { gatewayId: "gw", modelId: "fake-model" },
+  };
+  const bots: ReadonlyArray<[string, string, "apricot" | "mint-deep", string]> = [
+    ["bot_1", "Sunny", "apricot", "sess_1"],
+    ["bot_2", "Pip", "mint-deep", "sess_2"],
+  ];
+  for (const [id, name, themeColor, sessionId] of bots) {
+    server.bots.push({
+      id,
+      name,
+      themeColor,
+      personality: "Warm and concise.",
+      soul: `You are ${name}, a helpful personal assistant.`,
+      modelConnectionId: "ai_gateway",
+      modelId: "fake-model",
+      autoMemory: true,
+      computerMode: "auto",
+      pinnedMachineId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.sessions.set(id, [
+      {
+        id: sessionId,
+        botId: id,
+        title: `Chat with ${name}`,
+        lastOpenedAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+    server.messages.set(sessionId, []);
+  }
+  return server;
+}
+
+function renderLive(server: FakeLiveServer) {
+  const store = createAppStore({ transport: server, storage: null });
+  stores.push(store);
+  const user = userEvent.setup();
+  render(<App store={store} />);
+  return { store, user };
+}
+
 describe("mobile Bots screen", () => {
   it("is full screen with Shared memory first, then the bots", async () => {
     const { user } = setup();
@@ -95,6 +146,65 @@ describe("mobile Bots screen", () => {
     await user.click(await screen.findByRole("button", { name: "Back" }));
     await waitFor(() => expect(store.getState().modalStack).toHaveLength(0));
     expect(screen.getByRole("button", { name: /chat header/i })).toBeTruthy();
+  });
+});
+
+describe("mobile Bots: New bot entry", () => {
+  it("shows New bot under Your bots with existing bots and opens the full-screen create flow", async () => {
+    const server = liveServerWithBots();
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: "Jump to" });
+    await jumpTo(user, /^Bots/);
+    const dialog = await screen.findByRole("dialog", { name: "Bots" });
+    const groupLabel = within(dialog).getByText("Your bots");
+    const sunny = within(dialog).getByRole("button", { name: "Sunny settings" });
+    const pip = within(dialog).getByRole("button", { name: "Pip settings" });
+    const entry = within(dialog).getByRole("button", { name: /^New bot/ });
+
+    expect(entry.textContent).toBe("New botCreate another bot");
+    expect(entry.querySelector("img.chromeIcon")?.getAttribute("src")).toMatch(/\/plus\.webp$/);
+    for (const before of [groupLabel, sunny, pip]) {
+      expect(before.compareDocumentPosition(entry) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    }
+
+    await user.click(entry);
+    expect(store.getState().modalStack.map((screen) => screen.name)).toEqual(["bots", "createBot"]);
+    const create = await screen.findByRole("dialog", { name: "New bot" });
+    expect(create.closest(".mobileFullModal")).toBeTruthy();
+    expect(within(create).getByRole("heading", { name: "New bot", level: 2 })).toBeTruthy();
+    expect(within(create).getByRole("button", { name: "Back" })).toBeTruthy();
+    expect(within(create).queryByRole("button", { name: "Close" })).toBeNull();
+    expect(within(create).getByText(/Create another bot with its own name/)).toBeTruthy();
+    expect(within(create).getByLabelText("Bot name")).toBeTruthy();
+    expect(within(create).getByRole("button", { name: "Create bot" })).toBeTruthy();
+
+    await user.click(within(create).getByRole("button", { name: "Back" }));
+    const returned = await screen.findByRole("dialog", { name: "Bots" });
+    expect(store.getState().modalStack.map((screen) => screen.name)).toEqual(["bots"]);
+    expect(within(returned).getByRole("button", { name: /^New bot/ })).toBeTruthy();
+  });
+
+  it("creates another bot from the entry and keeps the existing bots", async () => {
+    const server = liveServerWithBots();
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: "Jump to" });
+    await jumpTo(user, /^Bots/);
+    const dialog = await screen.findByRole("dialog", { name: "Bots" });
+    await user.click(within(dialog).getByRole("button", { name: /^New bot/ }));
+    const create = await screen.findByRole("dialog", { name: "New bot" });
+    await user.type(within(create).getByLabelText("Bot name"), "Clover");
+    await user.click(within(create).getByRole("radio", { name: "Apricot" }));
+    await user.click(within(create).getByRole("button", { name: "Create bot" }));
+
+    await waitFor(() =>
+      expect(store.getState().bots.map((bot) => bot.name)).toEqual(["Sunny", "Pip", "Clover"]),
+    );
+    expect(await screen.findByRole("log", { name: "New chat with Clover" })).toBeTruthy();
+    const call = server.calls.find((entry) => entry.method === "createBot");
+    expect(call?.args[0]).toMatchObject({ name: "Clover", themeColor: "apricot" });
+    expect(server.bots.map((bot) => bot.name)).toEqual(["Sunny", "Pip", "Clover"]);
+    expect(store.getState().modalStack).toEqual([]);
+    expect(store.getState().activeBotId).toBe(server.bots[2]!.id);
   });
 });
 

@@ -7017,6 +7017,20 @@ html:where([data-scheme="dark"]),
     font-weight: 750;
     color: var(--mint-surface-ink);
   }
+  /* "New bot" in the Your bots group reuses the Shared memory action-row
+   * surface; hover deepens it and pressing inverts the mint pair. */
+  @media (hover: hover) {
+    .mNewBotRow:hover:not(:disabled) {
+      filter: brightness(0.96);
+    }
+  }
+  .mNewBotRow:active:not(:disabled) {
+    background: var(--mint-surface-ink);
+    color: var(--mint-surface);
+  }
+  .mNewBotRow:active:not(:disabled) small {
+    color: inherit;
+  }
   .mCount {
     min-width: 28px;
     height: 28px;
