@@ -7734,6 +7734,21 @@ header .botText {
 }
 
 @media (max-width: 560px) {
+  /* Idle mobile composer uses the same rounded-rectangle shape as the working
+     composer: the textarea gets the full first row and Send sits below right. */
+  #composer:not(.working) {
+    flex-wrap: wrap;
+    border-radius: 22px;
+    padding: 8px 10px 8px 16px;
+    gap: 6px;
+  }
+  #composer:not(.working) #message {
+    flex: 1 0 100%;
+    padding: 5px 0 2px;
+  }
+  #composer:not(.working) .send {
+    margin-left: auto;
+  }
   #composer.working {
     flex-wrap: wrap;
     border-radius: 22px;
