@@ -1924,6 +1924,16 @@ export function initializeSchema(
     });
   }
 
+  if (!applied.has(39)) {
+    transaction(() => {
+      sql.exec("ALTER TABLE sessions ADD COLUMN archived_at INTEGER");
+      sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_archived_at ON sessions (archived_at) WHERE archived_at IS NOT NULL",
+      );
+      recordMigration(39, "session_archive");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

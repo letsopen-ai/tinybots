@@ -1,5 +1,9 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
+  DEFAULT_ARCHIVE_RETENTION_DAYS,
+  MAX_ARCHIVE_RETENTION_DAYS,
+  MIN_ARCHIVE_RETENTION_DAYS,
+  type ApiArchiveRetentionSettings,
   MAX_MACHINE_NOTE_CHARS,
   MAX_MEMORIES_PER_SCOPE,
   MAX_MEMORY_CHARS,
@@ -130,6 +134,7 @@ export type HubErrorCode =
   | "model_connection_not_found"
   | "invalid_model_connection_kind"
   | "session_not_found"
+  | "invalid_session_kind"
   | "machine_not_found"
   | "machine_name_invalid"
   | "machine_name_taken"
@@ -254,6 +259,7 @@ export const MACHINE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,15}$/;
 export { MEMORY_RETENTION_MS };
 export const MEMORY_SUPPRESSED_MESSAGE =
   "The owner had this forgotten. If their latest chat message asks you to remember it again, call memory_save again with owner_request set to their exact words. Otherwise leave it forgotten.";
+export const ARCHIVE_RETENTION_SETTING_KEY = "archive_retention";
 const MEMORY_SUPPRESSION_KEY_SETTING = "__memory_suppression_key";
 const MEMORY_EPOCH_SETTING_PREFIX = "__memory_epoch:";
 /** Signed-out sign-in challenges are cheap and never evict registration ones. */
@@ -359,6 +365,7 @@ export interface SessionRecord {
   botId: string;
   title: string;
   kind: SessionKind;
+  archivedAt: number | null;
   lastOpenedAt: number;
   createdAt: number;
   updatedAt: number;
@@ -926,6 +933,7 @@ type SessionRow = {
   bot_id: string;
   title: string;
   kind: string;
+  archived_at: number | null;
   last_opened_at: number;
   created_at: number;
   updated_at: number;
@@ -1365,6 +1373,38 @@ function normalizeSessionKind(value: unknown): SessionKind {
   throw new HubError("invalid_setting", "session kind must be 'chat' or 'work'");
 }
 
+export function normalizeArchiveRetention(input: unknown): ApiArchiveRetentionSettings {
+  const message = `retentionDays must be an integer from ${MIN_ARCHIVE_RETENTION_DAYS} to ${MAX_ARCHIVE_RETENTION_DAYS}, or null for never`;
+  if (
+    input === null ||
+    typeof input !== "object" ||
+    Array.isArray(input) ||
+    (Object.getPrototypeOf(input) !== Object.prototype && Object.getPrototypeOf(input) !== null) ||
+    !Object.hasOwn(input, "retentionDays")
+  ) {
+    throw new HubError("invalid_setting", message);
+  }
+  const { retentionDays } = input as Record<string, unknown>;
+  if (retentionDays === null) return { retentionDays };
+  if (
+    typeof retentionDays !== "number" ||
+    !Number.isInteger(retentionDays) ||
+    retentionDays < MIN_ARCHIVE_RETENTION_DAYS ||
+    retentionDays > MAX_ARCHIVE_RETENTION_DAYS
+  ) {
+    throw new HubError("invalid_setting", message);
+  }
+  return { retentionDays };
+}
+
+function storedArchiveRetention(input: unknown): ApiArchiveRetentionSettings {
+  try {
+    return normalizeArchiveRetention(input);
+  } catch {
+    return { retentionDays: DEFAULT_ARCHIVE_RETENTION_DAYS };
+  }
+}
+
 /** A stored kind this version does not know must never pass for a chat. */
 function storedSessionKind(value: string): SessionKind {
   if ((SESSION_KINDS as readonly string[]).includes(value)) return value as SessionKind;
@@ -1426,6 +1466,7 @@ function rowToSession(row: SessionRow): SessionRecord {
     botId: row.bot_id,
     title: row.title,
     kind: storedSessionKind(row.kind),
+    archivedAt: row.archived_at ?? null,
     lastOpenedAt: row.last_opened_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -2286,17 +2327,96 @@ export class HubStore {
     return row ? rowToSession(row) : null;
   }
 
-  listSessions(botId: string): SessionRecord[] {
+  listSessions(botId: string, options?: { includeArchived?: boolean }): SessionRecord[] {
     this.assertBotExists(botId);
     return this.sql
       .exec<SessionRow>(
         `SELECT * FROM sessions
          WHERE bot_id = ? AND kind = 'chat'
+         ${options?.includeArchived ? "" : "AND archived_at IS NULL"}
          ORDER BY last_opened_at DESC, rowid DESC`,
         botId,
       )
       .toArray()
       .map(rowToSession);
+  }
+
+  listArchivedSessions(botId: string): SessionRecord[] {
+    this.assertBotExists(botId);
+    return this.sql
+      .exec<SessionRow>(
+        `SELECT * FROM sessions
+         WHERE bot_id = ? AND kind = 'chat' AND archived_at IS NOT NULL
+         ORDER BY archived_at DESC, rowid DESC`,
+        botId,
+      )
+      .toArray()
+      .map(rowToSession);
+  }
+
+  archiveSession(sessionId: string, at?: number): SessionRecord {
+    const current = this.getSession(sessionId);
+    if (!current) {
+      throw new HubError("session_not_found", `session ${sessionId} does not exist`);
+    }
+    if (current.kind !== "chat") {
+      throw new HubError("invalid_session_kind", "only chat sessions can be archived");
+    }
+    if (current.archivedAt !== null) return current;
+    const timestamp = at ?? this.now();
+    this.sql.exec(
+      "UPDATE sessions SET archived_at = ?, updated_at = ? WHERE id = ?",
+      timestamp,
+      timestamp,
+      sessionId,
+    );
+    return this.getSession(sessionId)!;
+  }
+
+  restoreSession(sessionId: string, at?: number): SessionRecord {
+    const current = this.getSession(sessionId);
+    if (!current) {
+      throw new HubError("session_not_found", `session ${sessionId} does not exist`);
+    }
+    if (current.archivedAt === null) return current;
+    this.sql.exec(
+      "UPDATE sessions SET archived_at = NULL, updated_at = ? WHERE id = ?",
+      at ?? this.now(),
+      sessionId,
+    );
+    return this.getSession(sessionId)!;
+  }
+
+  earliestArchivedAt(): number | null {
+    return this.sql
+      .exec<{ earliest: number | null }>(
+        "SELECT MIN(archived_at) AS earliest FROM sessions WHERE archived_at IS NOT NULL",
+      )
+      .one().earliest;
+  }
+
+  listExpiredArchivedSessions(cutoff: number): SessionRecord[] {
+    return this.sql
+      .exec<SessionRow>(
+        `SELECT * FROM sessions WHERE archived_at IS NOT NULL AND archived_at <= ?
+         ORDER BY archived_at ASC, rowid ASC`,
+        cutoff,
+      )
+      .toArray()
+      .map(rowToSession);
+  }
+
+  getArchiveRetention(): ApiArchiveRetentionSettings {
+    const stored = this.getSetting(ARCHIVE_RETENTION_SETTING_KEY);
+    return stored === null
+      ? { retentionDays: DEFAULT_ARCHIVE_RETENTION_DAYS }
+      : storedArchiveRetention(stored);
+  }
+
+  saveArchiveRetention(input: unknown): ApiArchiveRetentionSettings {
+    const next = normalizeArchiveRetention(input);
+    this.setSetting(ARCHIVE_RETENTION_SETTING_KEY, next);
+    return next;
   }
 
   touchSession(sessionId: string, at?: number): SessionRecord {

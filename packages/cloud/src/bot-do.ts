@@ -665,6 +665,18 @@ const OWNER_REQUEST_REFUSAL =
 const AUTOMATIC_SOUL_REFUSAL =
   "My soul was not changed: the owner did not start this turn. They can ask for it in chat.";
 
+function archivedChatResult(draft: string) {
+  return {
+    accepted: false,
+    blocked: {
+      ...blockedResult("invalid_request"),
+      message: "This chat is archived. Restore it first.",
+      recovery: "",
+    },
+    draft,
+  };
+}
+
 function routineOfflineReason(names: readonly string[]): string {
   if (names.length === 1) return `${names[0]} was offline`;
   if (names.length === 2) return `${names[0]} and ${names[1]} were offline`;
@@ -7701,6 +7713,7 @@ export class BotDO extends DurableObject<Env> {
       if (!session || session.botId !== input.botId) {
         return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
       }
+      if (session.archivedAt != null) return archivedChatResult(input.text);
       const queued = this.#listQueuedMessages(input.sessionId);
       const queuedBytes = queued.reduce(
         (sum, message) => sum + utf8ByteLength(message.text),
@@ -7759,6 +7772,7 @@ export class BotDO extends DurableObject<Env> {
     if (!session || session.botId !== input.botId) {
       return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
     }
+    if (session.archivedAt != null) return archivedChatResult(input.text);
 
     if (activeRow && input.mode === "interrupt") {
       await this.#stopAndWaitForSession(input.sessionId);

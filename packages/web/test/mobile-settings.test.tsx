@@ -99,6 +99,15 @@ describe("mobile Bots screen", () => {
 });
 
 describe("mobile Settings screen", () => {
+  it("opens Archived chats as a full-screen page from All bots", async () => {
+    const { user } = setup();
+    await jumpTo(user, /^Settings/);
+    await user.click(await screen.findByRole("button", { name: /Archived chats/ }));
+    const page = await screen.findByRole("dialog", { name: "Archived chats" });
+    expect(page.closest(".mobileFullModal")).toBeTruthy();
+    expect(await within(page).findByText("No archived chats.")).toBeTruthy();
+  });
+
   it("shows the three desktop groups with one AI providers row and no provider names", async () => {
     const { user } = setup();
     await jumpTo(user, /^Settings/);

@@ -699,6 +699,7 @@ export function addWorkDemo(state: AppState, now: number): void {
       botId: "sunny",
       title: "Work: Compare nonstop flights & rail pass",
       kind: "work",
+      archivedAt: null,
       lastOpenedAt: now - 60_000,
       draft: "",
       blocked: false,

@@ -18,6 +18,7 @@ import { ConnectionsScreen } from "./screens/ComputersScreens";
 import { DevicesScreen } from "./LiveScreens";
 import { NotificationsScreen } from "./screens/NotificationsScreen";
 import { UsageScreen } from "./screens/UsageScreens";
+import { ArchivedChatsScreen } from "./screens/ArchivedChatsScreen";
 import { ExportScreen } from "./screens/ExportScreens";
 import { SecretsScreen } from "./screens/SecretsScreen";
 
@@ -52,6 +53,7 @@ export const APP_SETTINGS_GROUPS: ReadonlyArray<{
     label: "Shared data & usage",
     items: [
       { page: "usage", label: "Usage & budget", icon: "usage" },
+      { page: "archive", label: "Archived chats", icon: "chat" },
       { page: "export", label: "Data & export", icon: "files" },
     ],
   },
@@ -155,6 +157,8 @@ export function AppSettingsPageBody({ page }: { page: AppSettingsPage }) {
       return <AppearanceScreen />;
     case "usage":
       return <UsageScreen />;
+    case "archive":
+      return <ArchivedChatsScreen />;
     case "export":
       return <ExportScreen />;
     default:

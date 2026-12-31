@@ -219,6 +219,7 @@ describe("Milestone 1 App settings skeleton", () => {
       "Notifications",
       "Appearance",
       "Usage & budget",
+      "Archived chats",
       "Data & export",
     ]);
 

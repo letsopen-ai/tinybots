@@ -127,7 +127,7 @@ export class RoutineScheduler {
   #ensureSession(routine: RoutineRecord): RoutineRecord {
     if (routine.sessionId) {
       const existing = this.#store.getSession(routine.sessionId);
-      if (existing && existing.botId === routine.botId) return routine;
+      if (existing && existing.botId === routine.botId && existing.archivedAt == null) return routine;
     }
     const session = this.#store.createSession({
       botId: routine.botId,

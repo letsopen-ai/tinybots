@@ -7,6 +7,7 @@ import { sessionAwaitingApproval } from "@/lib/approvals";
 import { getBotTheme, onAccentForTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { ChromeIcon } from "./Art";
+import { ArchiveChatButton } from "./ArchiveChatButton";
 import { Icon } from "./Icon";
 import { Stamp } from "./BotBits";
 
@@ -90,35 +91,37 @@ export function BotCard({ bot }: { bot: Bot }) {
                   : ""
             : "";
           return (
-            <Button
-              key={session.id}
-              className="session"
-              aria-label={`Open ${session.title} with ${bot.name}${
-                awaiting ? ", approval needed" : working ? ", working" : ""
-              }`}
-              aria-current={open ? "true" : undefined}
-              onPress={() => store.selectSession(session.id)}
-            >
-              <Icon name="chat" size={18} />
-              <span className="grow sessionText">
-                <span className="sessionTitle">{session.title}</span>
-                {runLabel ? (
-                  <small className="sessionRunStatus">{runLabel}</small>
+            <div className="sessionRow" key={session.id}>
+              <Button
+                className="session"
+                aria-label={`Open ${session.title} with ${bot.name}${
+                  awaiting ? ", approval needed" : working ? ", working" : ""
+                }`}
+                aria-current={open ? "true" : undefined}
+                onPress={() => store.selectSession(session.id)}
+              >
+                <Icon name="chat" size={18} />
+                <span className="grow sessionText">
+                  <span className="sessionTitle">{session.title}</span>
+                  {runLabel ? (
+                    <small className="sessionRunStatus">{runLabel}</small>
+                  ) : null}
+                  {awaiting ? <small className="sessionWaiting">Approval needed</small> : null}
+                </span>
+                {working ? (
+                  <span className="sessionWorkingDot" title="Working">
+                    <span className="workingDot" aria-hidden="true" />
+                    <span className="srOnly">Working</span>
+                  </span>
                 ) : null}
-                {awaiting ? <small className="sessionWaiting">Approval needed</small> : null}
-              </span>
-              {working ? (
-                <span className="sessionWorkingDot" title="Working">
-                  <span className="workingDot" aria-hidden="true" />
-                  <span className="srOnly">Working</span>
-                </span>
-              ) : null}
-              {routineSessions.has(session.id) ? (
-                <span className="routineMark" role="img" aria-label="Routine chat">
-                  <Icon name="clock" size={14} />
-                </span>
-              ) : null}
-            </Button>
+                {routineSessions.has(session.id) ? (
+                  <span className="routineMark" role="img" aria-label="Routine chat">
+                    <Icon name="clock" size={14} />
+                  </span>
+                ) : null}
+              </Button>
+              <ArchiveChatButton session={session} />
+            </div>
           );
         })}
         {showExpand || state.mode === "live" ? (

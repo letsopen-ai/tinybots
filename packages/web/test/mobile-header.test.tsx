@@ -50,6 +50,20 @@ function toggle(): HTMLElement {
 }
 
 describe("mobile chat header", () => {
+  it("keeps archive out of the slim header and offers it under Jump to → Chat settings", async () => {
+    const { store, user, container } = setup();
+    const chat = getActiveSession(store.getState());
+    const archive = vi.spyOn(store, "archiveSession").mockResolvedValue(true);
+    const bar = within(container.querySelector<HTMLElement>(".mh-slim")!);
+    expect(bar.queryByRole("button", { name: `Archive chat ${chat.title}` })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Jump to" }));
+    const sheet = await screen.findByRole("dialog", { name: "Jump to" });
+    await user.click(within(sheet).getByRole("button", { name: /^Chat settings/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Chat settings" });
+    await user.click(within(dialog).getByRole("button", { name: "Archive chat" }));
+    expect(archive).toHaveBeenCalledWith(chat.id);
+  });
+
   it("renders the slim header collapsed and drops the bottom tabs", () => {
     setup();
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
@@ -283,6 +297,7 @@ describe("mobile chat header", () => {
       "",
       "Sunny’s Deck3 waiting for you",
       "BotsShared memory & settings",
+      "Chat settingsRename or archive “Tokyo flight”",
       "SettingsProviders & devices",
     ]);
   });

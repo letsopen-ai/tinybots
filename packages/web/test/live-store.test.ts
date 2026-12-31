@@ -1196,3 +1196,69 @@ describe("live store: atomic send", () => {
     expect(second.draft).toBe("typed in the second chat");
   });
 });
+
+describe("chat archiving", () => {
+  it("changes the open chat by recency, excluding work, and restores history on selection", async () => {
+    const { server, session } = serverWithBot();
+    server.sessions.get(session.botId)!.push(
+      { ...session, id: "older", lastOpenedAt: 0 },
+      { ...session, id: "work", kind: "work", lastOpenedAt: 2 },
+      { ...session, id: "recent", lastOpenedAt: 3 },
+    );
+    const store = await liveStore(server);
+    store.selectSession(session.id);
+    expect(await store.archiveSession(session.id)).toBe(true);
+    expect(server.calls).toContainEqual({ method: "archiveSession", args: [session.botId, session.id] });
+    expect(store.getState().openSessionByBot[session.botId]).toBe("recent");
+    expect(store.getState().sessions.some((item) => item.id === session.id)).toBe(false);
+    expect(store.getState().archivedSessions[0]?.archivedAt).toEqual(expect.any(Number));
+    expect(await store.restoreSession(session.id)).toBe(true);
+    expect(store.getState().archivedSessions).toEqual([]);
+    expect(store.getState().sessions.find((item) => item.id === session.id)).toMatchObject({
+      archivedAt: null,
+      loaded: false,
+    });
+    store.selectSession(session.id);
+    await waitFor(() => store.getState().sessions.some((item) => item.id === session.id && item.loaded));
+  });
+
+  it("creates a replacement for the last chat and deletes only from the archive", async () => {
+    const { server, session } = serverWithBot();
+    const store = await liveStore(server);
+    expect(await store.deleteSession(session.id)).toBe(false);
+    expect(await store.archiveSession(session.id)).toBe(true);
+    const [fresh] = store.getState().sessions;
+    expect(fresh).toMatchObject({ title: "New chat", loaded: true });
+    expect(store.getState().openSessionByBot[session.botId]).toBe(fresh!.id);
+    expect(await store.deleteSession(session.id)).toBe(true);
+    expect(store.getState().archivedSessions).toEqual([]);
+    expect(store.getState().sessions).toEqual([fresh]);
+    expect(server.calls.filter((call) => call.method === "createSession")).toHaveLength(1);
+  });
+
+  it("recovers on retry if archiving succeeded but creating the replacement failed", async () => {
+    const { server, session } = serverWithBot();
+    const store = await liveStore(server);
+    vi.spyOn(server, "createSession").mockRejectedValueOnce(new Error("Offline"));
+    expect(await store.archiveSession(session.id)).toBe(false);
+    expect(store.getState().auth).toBe("error");
+    expect(store.getState().sessions).toEqual([]);
+    store.refresh();
+    await waitFor(() => store.getState().auth === "ready");
+    const [replacement] = store.getState().sessions;
+    expect(replacement?.title).toBe("New chat");
+    expect(store.getState().openSessionByBot[session.botId]).toBe(replacement!.id);
+    expect((await server.listArchivedSessions(session.botId)).sessions[0]?.id).toBe(session.id);
+  });
+
+  it("keeps a busy chat open and reports the server refusal", async () => {
+    const { server, session } = serverWithBot();
+    const store = await liveStore(server);
+    vi.spyOn(server, "archiveSession").mockRejectedValueOnce(new Error("Still stopping"));
+    expect(await store.archiveSession(session.id)).toBe(false);
+    expect(store.getState().toast).toBe("Still stopping");
+    expect(store.getState().archivedSessions).toEqual([]);
+    expect(store.getState().openSessionByBot[session.botId]).toBe(session.id);
+    expect(store.getState().sessions[0]?.id).toBe(session.id);
+  });
+});

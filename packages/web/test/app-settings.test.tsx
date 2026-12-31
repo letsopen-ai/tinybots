@@ -53,6 +53,7 @@ describe("App settings panel", () => {
       "Notifications",
       "Appearance",
       "Usage & budget",
+      "Archived chats",
       "Data & export",
     ]);
     expect(within(rail).getByRole("button", { name: "AI providers" }).getAttribute("aria-current")).toBe(

@@ -34,7 +34,9 @@ export function MobileChatHeader() {
   const sessions = sortedSessionsForBot(state.sessions, bot.id);
   // Chip order follows recency; dots and swipe cycling need a stable order so
   // repeated swipes walk every chat instead of bouncing between two.
-  const stableSessions = state.sessions.filter((candidate) => candidate.botId === bot.id);
+  const stableSessions = state.sessions.filter(
+    (candidate) => candidate.botId === bot.id && candidate.kind !== "work",
+  );
   const theme = getBotTheme(bot.theme);
   const [expanded, setExpanded] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);

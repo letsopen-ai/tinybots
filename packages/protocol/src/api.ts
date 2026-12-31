@@ -133,6 +133,8 @@ export interface ApiSession {
   title: string;
   /** Session kind: normal sidebar chat or hidden Work thread. Absent on older Workers. */
   kind?: SessionKind;
+  /** When archived, ms since epoch; null when active. Always returned by current Workers; optional for older Workers/clients. */
+  archivedAt?: number | null;
   lastOpenedAt: number;
   createdAt: number;
   updatedAt: number;
