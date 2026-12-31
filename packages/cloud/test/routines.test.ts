@@ -848,6 +848,10 @@ describe("routines in workerd with the fake model and controlled time", () => {
       await s.hub.setTestNow(due + 86_400_000);
       await fireAlarm(s.hub);
       expect(await runs(s)).toBe(1);
+      const fired = (await s.stub.listEvents(s.botId, 0)).filter(
+        (event) => event.type === "routine.fired" && event.status === "started",
+      );
+      expect(fired).toHaveLength(1);
       const after = (await s.hub.getRoutine(task.id))!;
       expect(after).toMatchObject({ nextRunAt: null, missedAt: null, cancelledAt: null });
       const work = await runInDurableObject(s.raw as never, (bot: BotDO) =>

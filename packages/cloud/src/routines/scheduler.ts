@@ -103,6 +103,8 @@ export class RoutineScheduler {
   readonly #env: Env;
   readonly #now: () => number;
   readonly #notifyOutcome: RoutineSchedulerDeps["notifyOutcome"];
+  /** One tick at a time, so overlapping alarms never process one occurrence twice. */
+  #ticks: Promise<void> = Promise.resolve();
 
   constructor(deps: RoutineSchedulerDeps) {
     this.#store = deps.store;
@@ -382,6 +384,11 @@ export class RoutineScheduler {
     }
 
     if (result.status === "started") {
+      // Two alarms can wake for the same occurrence at once (a retried alarm, or
+      // the owner pressing Run now), and the bot answers "started" to both for
+      // its one run. Only the call that records the start announces it.
+      const recorded = this.#store.getRoutineOccurrence(occurrenceKey);
+      if (recorded?.status === "started" && recorded.runId === result.runId) return;
       const nextRunAt = this.#advance(
         routine.id,
         scheduledFor,
@@ -468,7 +475,13 @@ export class RoutineScheduler {
     );
   }
 
-  async tick(now = this.#now()): Promise<void> {
+  tick(now = this.#now()): Promise<void> {
+    const run = this.#ticks.catch(() => undefined).then(() => this.#tickOnce(now));
+    this.#ticks = run;
+    return run;
+  }
+
+  async #tickOnce(now: number): Promise<void> {
     const candidates = this.#store.listRoutines().filter((routine) => routine.enabled);
     for (const candidate of candidates) {
       // Re-read just before processing: a routine may have been paused, edited
