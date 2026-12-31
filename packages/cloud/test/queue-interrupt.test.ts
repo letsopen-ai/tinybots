@@ -1080,4 +1080,297 @@ describe("BotDO interrupt & queue modes", () => {
       ["assistant", "All queued items answered."],
     ]);
   });
+
+  it("refused interrupt-all leaves the active run and queue intact", async () => {
+    const s = await setup("interrupt-refused");
+    try {
+      await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+        await bot.setHoldTool(null, true);
+      });
+      await s.stub.scriptTurns([
+        { kind: "toolCall", name: "current_time", args: {}, id: "call_refused_1" },
+        { kind: "text", text: "A done." },
+      ]);
+
+      const first = await send(s, "Run A");
+      expect(first.accepted && !first.queued).toBe(true);
+      if (!first.accepted || first.queued) return;
+      await waitUntil(async () =>
+        (await s.stub.getDebugState(s.botId)).parkedTools.some(
+          (tool) => tool.runId === first.run.id,
+        ),
+      );
+
+      const q1 = await send(s, "Queued one", { mode: "queue", clientId: "q_ref_1" });
+      const q2 = await send(s, "Queued two", { mode: "queue", clientId: "q_ref_2" });
+      expect(q1.accepted && q1.queued).toBe(true);
+      expect(q2.accepted && q2.queued).toBe(true);
+
+      const dayUtc = new Date().toISOString().slice(0, 10);
+      await s.hub.recordUsage({
+        dayUtc,
+        botId: s.botId,
+        connectionKind: "ai_gateway",
+        modelId: "fake-model",
+        inputTokens: 100_000,
+      });
+      await s.hub.saveUsageSettings({
+        dailyLimit: { kind: "tokens", amount: 1000 },
+        hardStop: true,
+      });
+
+      const refused = await s.stub.interruptQueuedMessages(s.botId, s.sessionId, "Chat");
+      expect(refused.accepted).toBe(false);
+      if (!refused.accepted) expect(refused.blocked.reason).toBe("daily_limit");
+
+      const debug = await s.stub.getDebugState(s.botId);
+      expect(debug.activeRuns.some((run: ApiRun) => run.id === first.run.id)).toBe(true);
+      expect(debug.parkedTools.some((tool) => tool.runId === first.run.id)).toBe(true);
+
+      const during = await history(s);
+      expect(during.queuedMessages?.map((item) => item.text)).toEqual([
+        "Queued one",
+        "Queued two",
+      ]);
+      expect(during.messages[0]?.outcome?.status).not.toBe("stopped");
+
+      const duringEvents = await events(s);
+      expect(
+        duringEvents.some(
+          (event) => event.type === "run.finished" && event.runId === first.run.id,
+        ),
+      ).toBe(false);
+      expect(
+        duringEvents.some(
+          (event) =>
+            event.type === "run.finished" &&
+            event.runId === first.run.id &&
+            event.status === "stopped",
+        ),
+      ).toBe(false);
+
+      await s.hub.saveUsageSettings({ dailyLimit: null, hardStop: false });
+      await s.stub.releaseHeldTool(first.run.id);
+      await waitUntil(async () =>
+        (await events(s)).some(
+          (event) =>
+            event.type === "run.finished" &&
+            event.runId === first.run.id &&
+            event.status === "done",
+        ),
+      );
+      const done = await history(s);
+      expect(
+        done.messages.some((message) => message.role === "assistant" && message.text === "A done."),
+      ).toBe(true);
+    } finally {
+      await s.hub.saveUsageSettings({ dailyLimit: null, hardStop: false });
+      await s.stub.setHoldTool(null, false);
+    }
+  });
+
+  it("failed flush keeps queued rows and stored history intact and can be retried", async () => {
+    const s = await setup("flush-fail");
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "call_flush_fail_1" },
+    ]);
+
+    const first = await send(s, "Start A");
+    expect(first.accepted && !first.queued).toBe(true);
+    if (!first.accepted || first.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.getDebugState(s.botId)).parkedTools.some(
+        (tool) => tool.runId === first.run.id,
+      ),
+    );
+
+    const q1 = await send(s, "Flush one", { mode: "queue", clientId: "q_fail_1" });
+    const q2 = await send(s, "Flush two", { mode: "queue", clientId: "q_fail_2" });
+    expect(q1.accepted && q1.queued).toBe(true);
+    expect(q2.accepted && q2.queued).toBe(true);
+
+    await s.stub.stop(s.botId, s.sessionId);
+    await waitUntil(async () =>
+      (await s.stub.getDebugState(s.botId)).activeRuns.every(
+        (run: ApiRun) => run.id !== first.run.id,
+      ),
+    );
+
+    const beforeHistory = await history(s);
+    expect(beforeHistory.queuedMessages?.map((item) => item.text)).toEqual([
+      "Flush one",
+      "Flush two",
+    ]);
+    expect(
+      beforeHistory.messages
+        .filter((message) => message.role === "user")
+        .map((message) => message.text),
+    ).toEqual(["Start A"]);
+    const beforeEvents = await events(s);
+    const beforeStarted = beforeEvents.filter((event) => event.type === "run.started").length;
+    const beforeMessages = beforeEvents.filter((event) => event.type === "session.message").length;
+
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      const harness = bot.pi as unknown as { pi: () => Promise<unknown> };
+      const originalPi = harness.pi;
+      harness.pi = async () => {
+        throw new Error("pi unavailable");
+      };
+      try {
+        await expect(
+          bot.interruptQueuedMessages(bot.botId, s.sessionId, "Chat"),
+        ).rejects.toThrow("pi unavailable");
+      } finally {
+        harness.pi = originalPi;
+      }
+    });
+
+    const afterFailure = await history(s);
+    expect(afterFailure.queuedMessages?.map((item) => item.text)).toEqual([
+      "Flush one",
+      "Flush two",
+    ]);
+    expect(
+      afterFailure.messages
+        .filter((message) => message.role === "user")
+        .map((message) => message.text),
+    ).toEqual(["Start A"]);
+    const afterFailureEvents = await events(s);
+    expect(afterFailureEvents.filter((event) => event.type === "run.started")).toHaveLength(
+      beforeStarted,
+    );
+    expect(afterFailureEvents.filter((event) => event.type === "session.message")).toHaveLength(
+      beforeMessages,
+    );
+
+    await s.stub.scriptTurns([{ kind: "text", text: "Retry done." }]);
+    const retried = await s.stub.interruptQueuedMessages(s.botId, s.sessionId, "Chat");
+    expect(retried.accepted).toBe(true);
+    if (!retried.accepted) return;
+    expect(retried.messages.map((message) => message.text)).toEqual(["Flush one", "Flush two"]);
+    await waitUntil(async () =>
+      (await events(s)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === retried.run.id &&
+          event.status === "done",
+      ),
+    );
+
+    const finalHistory = await history(s);
+    expect(finalHistory.queuedMessages).toEqual([]);
+    expect(
+      finalHistory.messages
+        .filter((message) => message.role === "user")
+        .map((message) => message.text),
+    ).toEqual(["Start A", "Flush one", "Flush two"]);
+    expect(finalHistory.messages.filter((message) => message.text === "Flush one")).toHaveLength(1);
+    expect(finalHistory.messages.filter((message) => message.text === "Flush two")).toHaveLength(1);
+    expect(finalHistory.messages.at(-1)?.role).toBe("assistant");
+    expect(finalHistory.messages.at(-1)?.text).toBe("Retry done.");
+  });
+
+  it("interrupt-all racing with auto-drain still batches every queued message once", async () => {
+    const s = await setup("drain-race");
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "call_b2_1" },
+      { kind: "text", text: "Initial done." },
+      { kind: "text", text: "Batch done." },
+    ]);
+
+    const first = await send(s, "Start A");
+    expect(first.accepted && !first.queued).toBe(true);
+    if (!first.accepted || first.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.getDebugState(s.botId)).parkedTools.some(
+        (tool) => tool.runId === first.run.id,
+      ),
+    );
+
+    const q1 = await send(s, "First queued", { mode: "queue", clientId: "q_b2_1" });
+    const q2 = await send(s, "Second queued", { mode: "queue", clientId: "q_b2_2" });
+    expect(q1.accepted && q1.queued).toBe(true);
+    expect(q2.accepted && q2.queued).toBe(true);
+
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      bot.pauseQueueDrainForTests();
+    });
+    await s.stub.releaseHeldTool(first.run.id);
+    await waitUntil(async () =>
+      (await events(s)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === first.run.id &&
+          event.status === "done",
+      ),
+    );
+
+    const batch = await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      const deadline = Date.now() + 8000;
+      while (!bot.queueDrainPausedForTests()) {
+        if (Date.now() > deadline) throw new Error("queue drain did not pause");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const pending = bot.interruptQueuedMessages(bot.botId, s.sessionId, "Chat");
+      bot.resumeQueueDrainForTests();
+      return await pending;
+    });
+    expect(batch.accepted).toBe(true);
+    if (!batch.accepted) return;
+    expect(batch.messages.map((message) => message.text)).toEqual([
+      "First queued",
+      "Second queued",
+    ]);
+    expect(batch.run.id).not.toBe(first.run.id);
+
+    await waitUntil(async () =>
+      (await events(s)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === batch.run.id &&
+          event.status === "done",
+      ),
+    );
+
+    const finalHistory = await history(s);
+    expect(finalHistory.messages.map((message) => [message.role, message.text])).toEqual([
+      ["user", "Start A"],
+      ["assistant", "Initial done."],
+      ["user", "First queued"],
+      ["user", "Second queued"],
+      ["assistant", "Batch done."],
+    ]);
+    const queuedMessages = finalHistory.messages.filter(
+      (message) => message.text === "First queued" || message.text === "Second queued",
+    );
+    expect(queuedMessages).toHaveLength(2);
+    expect(queuedMessages.map((message) => message.text)).toEqual(["First queued", "Second queued"]);
+    expect(queuedMessages.every((message) => message.outcome === undefined)).toBe(true);
+    expect(finalHistory.messages[0]?.outcome).toBeUndefined();
+
+    const allEvents = await events(s);
+    expect(
+      allEvents.some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === first.run.id &&
+          event.status === "stopped",
+      ),
+    ).toBe(false);
+    expect(
+      allEvents.some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === first.run.id &&
+          event.status === "done",
+      ),
+    ).toBe(true);
+    expect(allEvents.filter((event) => event.type === "run.started")).toHaveLength(2);
+  });
 });

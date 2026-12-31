@@ -785,12 +785,22 @@ export class LiveClient implements LiveTransport {
     );
   }
 
-  interruptQueuedMessages(botId: string, sessionId: string): Promise<ApiInterruptQueueResult> {
-    return this.request(
+  async interruptQueuedMessages(botId: string, sessionId: string): Promise<ApiInterruptQueueResult> {
+    const body = await this.request<
+      ApiInterruptQueueResult | { error: { code?: string; message?: string } }
+    >(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue/interrupt`,
       { method: "POST" },
       [400, 409],
     );
+    if (body && typeof body === "object" && "error" in body) {
+      throw new LiveApiError(
+        409,
+        body.error.code ?? "request_failed",
+        body.error.message ?? "Request failed.",
+      );
+    }
+    return body;
   }
 
   setSessionPresence(

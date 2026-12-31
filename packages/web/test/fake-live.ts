@@ -1086,7 +1086,11 @@ export class FakeLiveServer implements LiveTransport {
       if (finishEarly.status === "done") {
         this.completeReply(botId, sessionId, runId, finishEarly.text);
       } else {
-        userMessage.outcome = { status: finishEarly.status, text: finishEarly.text };
+        for (const message of this.messages.get(sessionId) ?? []) {
+          if (message.role === "user" && message.runId === runId) {
+            message.outcome = { status: finishEarly.status, text: finishEarly.text };
+          }
+        }
         this.activeRuns.delete(sessionId);
         this.emit(botId, {
           type: "run.finished",
@@ -1340,8 +1344,11 @@ export class FakeLiveServer implements LiveTransport {
     if (!run || run.botId !== botId) return { stopped: false };
     run.status = "stopping";
     this.activeRuns.delete(sessionId);
-    const user = [...(this.messages.get(sessionId) ?? [])].reverse().find((item) => item.role === "user" && item.runId === run.id);
-    if (user) user.outcome = { status: "stopped", text: "Stopped before an answer." };
+    for (const message of this.messages.get(sessionId) ?? []) {
+      if (message.role === "user" && message.runId === run.id) {
+        message.outcome = { status: "stopped", text: "Stopped before an answer." };
+      }
+    }
     this.emit(botId, { type: "run.finished", sessionId, runId: run.id, status: "stopped", text: "Stopped before an answer." });
     // The real Bot DO cancels waiting approvals with the run.
     for (const approval of this.approvals.values()) {

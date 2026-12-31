@@ -1910,16 +1910,17 @@ export function createLiveStore(
               (event.status === "stopped"
                 ? "Stopped before an answer."
                 : "The model could not complete the reply.");
-            let target: Message | undefined;
-            for (let index = session.messages.length - 1; index >= 0; index -= 1) {
-              const candidate = session.messages[index];
-              if (candidate?.role === "user" && candidate.runId === event.runId) {
-                target = candidate;
-                break;
-              }
+            const targets = session.messages.filter(
+              (candidate): candidate is Message =>
+                candidate.role === "user" && candidate.runId === event.runId,
+            );
+            if (targets.length === 0) {
+              const fallback = [...session.messages]
+                .reverse()
+                .find((candidate) => candidate.role === "user");
+              if (fallback) targets.push(fallback);
             }
-            target ??= [...session.messages].reverse().find((candidate) => candidate.role === "user");
-            if (target) {
+            for (const target of targets) {
               if (event.outcome) target.outcome = event.outcome;
               else if (event.status !== "done") target.outcome = { status: event.status, text };
             }

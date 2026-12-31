@@ -349,6 +349,45 @@ describe("queue-only composer and queue-level Interrupt", () => {
     await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
   });
 
+  it("marks every flushed message stopped when the batch run is stopped", async () => {
+    const { server, session } = serverWithBot();
+    const { store, user } = renderLive(server);
+    activeStore = store;
+    await waitReady();
+
+    const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    await user.type(input, "Long run");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sessionState(store).run).toBeTruthy());
+    const firstRunId = sessionState(store).run!.id;
+
+    await queueViaEnter(user, input, "Batch one");
+    await queueViaEnter(user, input, "Batch two");
+
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await user.click(
+      within(tray).getAllByRole("button", {
+        name: "Interrupt and send all 2 queued messages",
+      })[0]!,
+    );
+
+    await waitFor(() => {
+      const run = sessionState(store).run;
+      expect(run && run.id !== firstRunId).toBe(true);
+    });
+    const newRunId = sessionState(store).run!.id;
+
+    await server.stop("bot_1", session.id);
+    await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
+
+    const flushed = sessionState(store).messages.filter((message) => message.runId === newRunId);
+    expect(flushed.map((message) => message.text)).toEqual(["Batch one", "Batch two"]);
+    for (const message of flushed) {
+      expect(message.outcome?.status).toBe("stopped");
+      expect(message.outcome?.text).toBe("Stopped before an answer.");
+    }
+  });
+
   it("restores the queue and surfaces refusal or network failure, then recovers on retry", async () => {
     const { server, session } = serverWithBot();
     const { store, user } = renderLive(server);

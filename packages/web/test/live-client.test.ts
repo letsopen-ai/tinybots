@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiAppEvent, ApiEvent } from "@tinybots/protocol";
-import { LiveClient } from "../src/lib/live";
+import { LiveApiError, LiveClient } from "../src/lib/live";
 
 class FakeSocket {
   static instances: FakeSocket[] = [];
@@ -339,6 +339,60 @@ describe("LiveClient app event stream", () => {
       "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue/interrupt",
     );
     expect(fetchMock.mock.calls[5]?.[1]?.method).toBe("POST");
+  });
+  it("rejects an archived-session 409 error body from queue/interrupt as a LiveApiError", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: "session_archived", message: "this chat is archived; restore it first" },
+        }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+      let caught: unknown;
+      try {
+        await client.interruptQueuedMessages("bot_1", "sess_1");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(LiveApiError);
+      const error = caught as LiveApiError;
+      expect(error.status).toBe(409);
+      expect(error.code).toBe("session_archived");
+      expect(error.message).toBe("this chat is archived; restore it first");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("resolves a normal 409 refusal body from queue/interrupt without throwing", async () => {
+    const refusal = {
+      accepted: false,
+      blocked: {
+        reason: "daily_limit",
+        message: "Daily limit reached.",
+        recovery: "Try again",
+        nothingRan: true,
+      },
+      draft: "",
+    };
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify(refusal), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+      await expect(client.interruptQueuedMessages("bot_1", "sess_1")).resolves.toEqual(refusal);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
