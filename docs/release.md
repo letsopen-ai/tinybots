@@ -30,10 +30,11 @@ confirmed after the first dry run, plus the automatic semantic-release pipeline
 adopted in #282. They are final for this pipeline.
 
 - **Releases are fully automatic on merge to `main`.** There are no manual
-  version-bump pull requests, no manual `git tag` commands, and no Personal
-  Access Token (PAT). Merging a Conventional Commit that touches desktop node
-  release paths triggers version calculation, changelog generation, tagging,
-  and publication.
+  version-bump pull requests, no manual `git tag` commands in normal
+  operation (recovery-only exceptions are documented under [Retry a failed
+  run](#retry-a-failed-run)), and no Personal Access Token (PAT). Merging a
+  Conventional Commit that touches desktop node release paths triggers
+  version calculation, changelog generation, tagging, and publication.
 - **macOS is Apple silicon only (arm64).** No Intel build and no universal
   build.
 - **The macOS runner is the hosted `macos-15` runner**, as decided by the
@@ -97,6 +98,11 @@ auto-release.yml checks remote tag exists (git ls-remote) and dispatches:
   gate -> macos + windows + linux -> assemble (verify, draft, upload, verify, publish)
 ```
 
+Pull request titles are linted as the squash subject GitHub will create —
+`<title> (#<PR number>)` — against the 120-character header limit. A title
+that would only fit without the ` (#N)` suffix is rejected before merge so
+the landing commit on `main` stays valid.
+
 If no commit since the previous tag touches `NODE_RELEASE_PATHS` (or none of
 the matching commits has a releasable Conventional Commit type),
 `semantic-release` exits cleanly without creating a commit, tag, or
@@ -112,11 +118,17 @@ semantic-release 25's release-notes-generator and its writer 8):
 
 | Commit type (touching `NODE_RELEASE_PATHS`) | Current version `0.x` | Current version `>= 1.0.0` |
 | --- | --- | --- |
-| `fix`, `perf`, `revert` (bug fixes, hotfixes, performance fixes) | `patch` (`0.3.1` → `0.3.2`) | `patch` (`1.2.0` → `1.2.1`) |
+| `fix`, `perf`, and standard Git reverts with a `This reverts commit <sha>.` trailer | `patch` (`0.3.1` → `0.3.2`) | `patch` (`1.2.0` → `1.2.1`) |
 | `feat` | `minor` (`0.3.1` → `0.4.0`) | `minor` (`1.2.0` → `1.3.0`) |
 | Breaking change (`!` in header or `BREAKING CHANGE:` footer) | `minor` (`0.3.1` → `0.4.0`, capped below `1.0.0`) | `major` (`1.2.0` → `2.0.0`) |
 | `chore`, `docs`, `ci`, `refactor`, `style`, `test`, `build` (non-breaking) | No release | No release |
 | Any commit touching only non-node paths (`packages/web`, `packages/cloud`, `packages/protocol`, `packages/desktop-ui`, `docs`, etc.) | No release (excluded from changelog) | No release (excluded from changelog) |
+
+A revert is treated as a patch only when `@semantic-release/commit-analyzer`
+recognizes it as a Git revert, which requires the `This reverts commit <sha>.`
+trailer produced by `git revert` (or an equivalent body with that trailer). A
+bare `revert:` header without that trailer is not classified as a revert and
+does not trigger a release.
 
 For example, with `v0.3.1` as the last release tag, a merged `feat(node): ...`
 commit (or a `0.x` breaking change) produces `0.4.0` as the first automated
@@ -139,7 +151,6 @@ Cargo.toml
 Cargo.lock
 .cargo/**
 package.json
-pnpm-lock.yaml
 pnpm-workspace.yaml
 scripts/package-macos.mjs
 scripts/package-windows.mjs
@@ -165,9 +176,17 @@ Why each group is included:
 - `crates/tinybots-node/**`, `crates/tinybots-protocol/**`, `Cargo.toml`,
   `Cargo.lock`, `.cargo/**`: desktop Rust binary, embedded protocol crate,
   Tauri config, Rust dependencies and Cargo configuration.
-- `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`: root scripts and
-  pinned tooling (`@tauri-apps/cli`, `semantic-release`, etc.) used to build
-  and package the desktop client.
+- `package.json`, `pnpm-workspace.yaml`: root scripts and pinned tooling
+  (`@tauri-apps/cli`, `semantic-release`, root commitlint/semantic-release
+  dependencies, etc.) used to build and package the desktop client. Root
+  `package.json` remains a desktop release path because it pins the desktop
+  tooling. `pnpm-lock.yaml` is deliberately **excluded**: it is the shared
+  workspace lockfile and cannot distinguish a node-only dependency change from
+  a web/cloud dependency change, so a lockfile update must not trigger a
+  desktop release or enter the node changelog by itself. A commit that touches
+  a real desktop path is still included even if it also updates
+  `pnpm-lock.yaml`; a web/cloud dependency commit touching only package files
+  under `packages/*` and the shared lockfile is ignored.
 - `scripts/package-*.mjs`, `scripts/cua-driver-release.mjs`,
   `scripts/updater-signing.mjs`, `scripts/release-assets.mjs`,
   `scripts/sync-version.mjs`, `scripts/notices.mjs`,
@@ -234,8 +253,13 @@ assembly jobs.
 
 ## GitHub branch protection and `GITHUB_TOKEN` setup
 
-`main` is protected with the required **Conventional Commits** status check and
-linear history. `auto-release.yml` uses the built-in `GITHUB_TOKEN` with:
+`main` must be protected by a repository ruleset on `refs/heads/main` that
+preserves the required **Conventional Commits** status check, linear history,
+and pull request restrictions for human contributors. Classic branch protection
+must be removed/replaced; do not leave it overlapping the ruleset, because a
+ruleset bypass does not override a separate classic protection rule.
+
+`auto-release.yml` uses the built-in `GITHUB_TOKEN` with:
 
 ```yaml
 permissions:
@@ -243,26 +267,26 @@ permissions:
   actions: write
 ```
 
-No Personal Access Token (PAT) is used. At the time of writing, `main` uses
-classic branch protection and no repository ruleset is configured. Two GitHub
-behaviors matter here:
+No Personal Access Token (PAT) is used. Two GitHub behaviors matter here:
 
-1. **Branch protection / ruleset bypass for GitHub Actions.** Because
-   `semantic-release` pushes the `chore(release): X.Y.Z [skip ci]` commit and
-   `vX.Y.Z` tag directly to `main`, the repository must allow the **GitHub
-   Actions** integration (`github-actions[bot]` / `GITHUB_TOKEN`) to bypass
-   branch protection on `main`:
-   - **Classic branch protection:** under **Settings → Branches → `main`**,
-     enable **Allow specified actors to bypass required pull requests** and add
-     the **GitHub Actions** app (and allow it to bypass push/status
-     restrictions if enabled).
-   - **Repository rulesets:** if you use a ruleset for `main` (or replace the
-     classic protection with one), add the **GitHub Actions** integration
-     (integration ID `15368`) to the ruleset's **Bypass list** and remove any
-     overlapping classic protection that would still block the push. A
-     ruleset bypass does not override a separate classic protection rule.
-   - Do **not** weaken branch protection for human contributors, and do **not**
-     introduce a PAT.
+1. **Ruleset bypass for GitHub Actions.** Because `semantic-release` pushes the
+   `chore(release): X.Y.Z [skip ci]` commit and `vX.Y.Z` tag directly to
+   `main`, the repository ruleset for `refs/heads/main` must list the **GitHub
+   Actions** integration as a bypass actor with this exact actor entry:
+
+   ```json
+   {"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}
+   ```
+
+   Integration ID `15368` is GitHub Actions (`github-actions[bot]` /
+   `GITHUB_TOKEN`). Keep required checks, linear history and pull request
+   restrictions enabled for humans; only the automation integration gets the
+   bypass. Do **not** weaken protections for human contributors and do **not**
+   introduce a PAT. Classic branch protection must be removed/replaced, not
+   used as an alternative bypass route. This ruleset must be in place before
+   the automated release can push its release commit and tag; otherwise
+   `auto-release.yml` fails on the push. Applying the ruleset is a repository
+   setting change separate from the code changes in this repository.
 2. **Explicit `workflow_dispatch` to start `release.yml`.** GitHub Actions
    intentionally prevents commits and tags pushed with `GITHUB_TOKEN` from
    triggering `on: push` workflows (including `on: push: tags: ["v*"]`). That
@@ -472,13 +496,38 @@ test a packaging change, a signing secret, or the macOS path before merging.
 
 ## Retry a failed run
 
-- **Auto release failed before pushing a tag.** Fix the underlying issue (for
-  example branch protection bypass or a broken script) and re-run the failed
-  **Auto release** workflow job, or merge a follow-up commit to `main`.
+- **Auto release failed before pushing the release commit.** Fix the underlying
+  issue (for example the ruleset bypass or a broken script) and re-run the
+  failed **Auto release** workflow job, or merge a follow-up commit to `main`.
 - **Auto release pushed the tag, but dispatching `release.yml` failed.** Do
-  **not** recreate or move the tag. Re-run the **Auto release** job or manually
-  run **Release** from the Actions tab with `tag` set to the exact `vX.Y.Z` tag
-  and `publish` set to `true`.
+  **not** recreate or move the tag, and do **not** re-run **Auto release** once
+  the tag exists: it analyzes commits since the tag, finds zero commits, writes
+  no `tag`/`version` output, and cannot redispatch **Release**. Manually run
+  **Release** from the Actions tab with `tag` set to the exact `vX.Y.Z` tag and
+  `publish` set to `true`, or equivalently:
+
+  ```sh
+  gh workflow run release.yml \
+    --repo letsopen-ai/tinybots \
+    --ref vX.Y.Z \
+    -f tag=vX.Y.Z \
+    -f publish=true
+  ```
+
+- **Partial failure between the release commit and the tag.**
+  `@semantic-release/git` pushes the `chore(release): X.Y.Z [skip ci]` commit to
+  `main` first; semantic-release then creates and pushes `vX.Y.Z` on that
+  commit. A failure in between can leave the release commit on `main` without
+  its tag. Check `git ls-remote --tags origin refs/tags/vX.Y.Z`. If the tag is
+  missing and `main` still points at that release commit, re-running **Auto
+  release** makes no second version commit and pushes the missing tag. If
+  `main` has advanced past the release commit, create and push `vX.Y.Z` on that
+  exact release commit after confirming its version files already say `X.Y.Z`
+  (for example `git tag vX.Y.Z <release-commit-sha> && git push origin vX.Y.Z`;
+  recovery-only manual tag — never move/retag or tag a different commit), then
+  manually dispatch **Release** with the exact tag and `publish=true` if no
+  tag-triggered run starts. Newer commits on `main` are left for the next
+  release.
 - **A build job in `release.yml` failed (transient runner or notarization
   issue).** Use **Re-run failed jobs** on that **Release** run. If a code fix
   is required, merge a `fix(...)` pull request to `main` so **Auto release**
@@ -735,7 +784,7 @@ next release carries the change.
 | `APPLE_KEYCHAIN_PROFILE` | repository secret | macOS notarization through a stored `notarytool` profile (runner caveat above). |
 | `TAURI_SIGNING_PRIVATE_KEY` | repository secret | Tauri updater signing key content for the macOS app archive, Windows NSIS installer and Linux AppImage. The public key is in `tauri.conf.json`. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | repository secret | Password for `TAURI_SIGNING_PRIVATE_KEY`. |
-| GitHub Actions bypass on `main` | branch protection / ruleset | `auto-release.yml`: allows `github-actions[bot]` (`GITHUB_TOKEN`) to push `chore(release): X.Y.Z [skip ci]` and `vX.Y.Z` to protected `main` without a PAT. |
+| GitHub Actions bypass on `main` | repository ruleset on `refs/heads/main` | Bypass actor `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}` allows `github-actions[bot]` (`GITHUB_TOKEN`) to push `chore(release): X.Y.Z [skip ci]` and `vX.Y.Z` to `main` without a PAT. Classic protection must be removed/replaced; required checks, linear history and PR restrictions remain for humans. |
 | macOS runner label | one `runs-on:` line in `.github/workflows/release.yml` | Hosted `macos-15`, decided by the owner. Changing that line is how another runner would be used. It is not a repository variable. |
 
 There is no release environment, no required-reviewer approval gate, and no
@@ -771,11 +820,12 @@ that forbids those `GITHUB_TOKEN` permissions will stop automated releases.
   or when matching commits are non-releasing types (`chore`, `docs`, `ci`,
   `refactor`, `test`, etc.). Check the `Run semantic-release` step log for the
   filtered commit count.
-- **Auto release failed with `EGITNOPERMISSION` or branch-protection push
+- **Auto release failed with `EGITNOPERMISSION` or protected-branch push
   rejection.** `GITHUB_TOKEN` (`github-actions[bot]`) is blocked from pushing
-  the release commit or tag to protected `main`. Add the **GitHub Actions**
-  integration to the `main` branch protection / ruleset bypass list as
-  described in [GitHub branch protection and `GITHUB_TOKEN`
+  the release commit or tag to `main`. Remove/replace classic branch protection
+  with the `refs/heads/main` repository ruleset and add the bypass actor
+  `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}`
+  as described in [GitHub branch protection and `GITHUB_TOKEN`
   setup](#github-branch-protection-and-github_token-setup), confirm workflow
   permissions allow `contents: write` and `actions: write`, and re-run the
   failed job. Do not add a PAT or disable protections for humans.

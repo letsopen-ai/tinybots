@@ -16,7 +16,6 @@ export const NODE_RELEASE_PATHS = Object.freeze([
   "Cargo.lock",
   ".cargo/**",
   "package.json",
-  "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
   "scripts/package-macos.mjs",
   "scripts/package-windows.mjs",

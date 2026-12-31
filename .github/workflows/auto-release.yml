@@ -25,7 +25,6 @@ on:
       - "Cargo.lock"
       - ".cargo/**"
       - "package.json"
-      - "pnpm-lock.yaml"
       - "pnpm-workspace.yaml"
       - "scripts/package-macos.mjs"
       - "scripts/package-windows.mjs"

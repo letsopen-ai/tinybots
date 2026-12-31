@@ -151,7 +151,6 @@ test("NODE_RELEASE_PATHS is frozen, matches auto-release.yml paths exactly, and 
     "Cargo.lock",
     ".cargo/**",
     "package.json",
-    "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "scripts/prepare-semantic-release.mjs",
     "scripts/semantic-release-node.mjs",
@@ -165,6 +164,11 @@ test("NODE_RELEASE_PATHS is frozen, matches auto-release.yml paths exactly, and 
   }
 
   // Required exclusions.
+  assert.equal(
+    NODE_RELEASE_PATHS.includes("pnpm-lock.yaml"),
+    false,
+    "pnpm-lock.yaml is a shared workspace lockfile and must not trigger desktop releases",
+  );
   for (const entry of NODE_RELEASE_PATHS) {
     assert.equal(entry.startsWith("packages/web"), false, `unexpected web path: ${entry}`);
     assert.equal(entry.startsWith("packages/cloud"), false, `unexpected cloud path: ${entry}`);
@@ -172,6 +176,14 @@ test("NODE_RELEASE_PATHS is frozen, matches auto-release.yml paths exactly, and 
     assert.equal(entry.startsWith("packages/desktop-ui"), false, `unexpected desktop-ui path: ${entry}`);
     assert.equal(entry.startsWith("docs/"), false, `unexpected docs path: ${entry}`);
   }
+});
+
+test("commits.yml lints pull request titles as the simulated squash subject with GitHub's (#N) suffix", () => {
+  const workflow = readRepoFile(".github/workflows/commits.yml");
+
+  assert.match(workflow, /Check the pull request title as the squash subject/);
+  assert.match(workflow, /PR_NUMBER:\s*\$\{\{\s*github\.event\.pull_request\.number\s*\}\}/);
+  assert.match(workflow, /printf '%s \(#%s\)\\n' "\$PR_TITLE" "\$PR_NUMBER" \| pnpm exec commitlint --verbose/);
 });
 
 test("auto-release.yml uses GITHUB_TOKEN (no PAT), serial concurrency, write permissions and explicit dispatch", () => {

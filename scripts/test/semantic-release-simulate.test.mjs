@@ -406,3 +406,86 @@ test("semantic-release simulation: mixed node feat + non-node feat/breaking rele
   assert.equal(result.bareHeadMessage.includes("drop legacy mobile route"), false);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
+
+test("semantic-release simulation: web-only feat with package.json and pnpm-lock change produces no release", async () => {
+  const result = await runSimulation([
+    {
+      message: "feat(web): update browser dependency",
+      files: {
+        "packages/web/package.json": '{"name":"@tinybots/web","dependencies":{"left-pad":"1.3.0"}}\n',
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      },
+    },
+  ]);
+
+  assert.deepEqual(result.bareTags, ["v0.3.1"]);
+  assert.deepEqual(result.outputs, {});
+  assert.equal(result.identity.version, "0.3.1");
+  assert.equal(result.pkgVersion, "0.3.1");
+  assert.equal(result.changelog, null);
+});
+
+test("semantic-release simulation: mixed node feat + web feat with pnpm-lock change releases from node commit only", async () => {
+  const result = await runSimulation([
+    {
+      message: "feat(node): support custom download directory",
+      files: {
+        "crates/tinybots-node/src/downloads.txt": "custom dir\n",
+      },
+    },
+    {
+      message: "feat(web): add dark mode switcher",
+      files: {
+        "packages/web/package.json": '{"name":"@tinybots/web","dependencies":{"left-pad":"1.3.0"}}\n',
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      },
+    },
+  ]);
+
+  assert.deepEqual(result.bareTags, ["v0.3.1", "v0.4.0"]);
+  assert.equal(result.tagCommits["v0.4.0"], result.bareHeadSha);
+  assert.deepEqual(result.outputs, { version: "0.4.0", tag: "v0.4.0" });
+  assert.equal(result.identity.version, "0.4.0");
+  assert.equal(result.versionReport.mismatches.length, 0);
+
+  assert.ok(result.changelog !== null);
+  assert.match(result.changelog, /support custom download directory/);
+  assert.equal(result.changelog.includes("add dark mode switcher"), false);
+  assert.equal(result.changelog.includes("update browser dependency"), false);
+
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assert.match(result.bareHeadMessage, /support custom download directory/);
+  assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
+  await assertReleaseCommitLintable(result.bareHeadMessage);
+});
+
+test("semantic-release simulation: standard Git revert with trailer bumps patch, bare revert header does not", async () => {
+  const bareRevert = await runSimulation([
+    {
+      message: "revert: feat(node): add tray status indicator",
+      files: {
+        "crates/tinybots-node/src/tray_indicator.txt": "reverted\n",
+      },
+    },
+  ]);
+  assert.deepEqual(bareRevert.bareTags, ["v0.3.1"]);
+  assert.deepEqual(bareRevert.outputs, {});
+  assert.equal(bareRevert.changelog, null);
+
+  const trackedRevert = await runSimulation([
+    {
+      message:
+        "revert: feat(node): add tray status indicator\n\nThis reverts commit 0123456789abcdef0123456789abcdef01234567.",
+      files: {
+        "crates/tinybots-node/src/tray_indicator.txt": "reverted\n",
+      },
+    },
+  ]);
+  assert.deepEqual(trackedRevert.bareTags, ["v0.3.1", "v0.3.2"]);
+  assert.deepEqual(trackedRevert.outputs, { version: "0.3.2", tag: "v0.3.2" });
+  assert.equal(trackedRevert.identity.version, "0.3.2");
+  assert.ok(trackedRevert.changelog !== null);
+  assert.match(trackedRevert.changelog, /add tray status indicator/);
+  assert.ok(trackedRevert.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  await assertReleaseCommitLintable(trackedRevert.bareHeadMessage);
+});

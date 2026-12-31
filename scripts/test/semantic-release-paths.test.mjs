@@ -161,7 +161,6 @@ test("matchesReleasePath and isNodeReleasePath handle exact files, /** globs, pr
     "Cargo.lock",
     ".cargo/audit.toml",
     "package.json",
-    "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "scripts/package-macos.mjs",
     "scripts/prepare-semantic-release.mjs",
@@ -184,11 +183,12 @@ test("matchesReleasePath and isNodeReleasePath handle exact files, /** globs, pr
     "README.md",
     "scripts/deploy.mjs",
     ".github/workflows/ci.yml",
+    "pnpm-lock.yaml",
   ]) {
     assert.equal(isNodeReleasePath(excluded), false, `expected exclusion for ${excluded}`);
   }
 
-  assert.equal(NODE_RELEASE_PATHS.length, 25);
+  assert.equal(NODE_RELEASE_PATHS.length, 24);
 });
 
 test("listCommitFiles, commitTouchesNode and filterNodeCommits classify root, regular and merge commits", () => {
@@ -226,9 +226,16 @@ test("listCommitFiles, commitTouchesNode and filterNodeCommits classify root, re
 
     runGit(repoDir, ["checkout", "main"], env);
     writeFile(repoDir, "packages/web/src/view.ts", "export const v = 1;\n");
+    writeFile(repoDir, "packages/web/package.json", '{"name":"@tinybots/web"}\n');
+    writeFile(repoDir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     runGit(repoDir, ["add", "."], env);
     runGit(repoDir, ["commit", "-m", "feat(web): update view"], env);
     const webHash = runGit(repoDir, ["rev-parse", "HEAD"], env);
+    assert.deepEqual(listCommitFiles(repoDir, webHash).sort(), [
+      "packages/web/package.json",
+      "packages/web/src/view.ts",
+      "pnpm-lock.yaml",
+    ]);
     assert.equal(commitTouchesNode(webHash, { cwd: repoDir }), false);
 
     runGit(repoDir, ["merge", "--no-ff", "side", "-m", "chore: merge side"], env);

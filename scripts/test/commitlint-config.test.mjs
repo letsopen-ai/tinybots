@@ -48,6 +48,18 @@ test("rejects messages that are not conventional commits", async () => {
   }
 });
 
+test("simulated squash subject includes GitHub's (#N) suffix within the 120-character header limit", async () => {
+  const simulatedSquashSubject = (title, prNumber) => `${title} (#${prNumber})`;
+
+  const maxSafeTitle = `fix(web): ${"a".repeat(101)}`; // 111 chars + " (#12345)" = 120
+  const safe = await lintMessage(simulatedSquashSubject(maxSafeTitle, 12345));
+  assert.equal(safe.valid, true, JSON.stringify(safe.errors));
+
+  const nearLimitTitle = `fix(web): ${"a".repeat(110)}`; // 120 chars on its own
+  const unsafe = await lintMessage(simulatedSquashSubject(nearLimitTitle, 290));
+  assert.equal(unsafe.valid, false, "PR title must be rejected once the squash suffix pushes it past 120");
+});
+
 test("allows long body and footer paragraphs but still parses breaking changes", async () => {
   const longLine = "word ".repeat(60).trim();
   const withBody = `fix(web): keep long squash bodies readable\n\n${longLine}\n\nBREAKING CHANGE: ${longLine}`;
