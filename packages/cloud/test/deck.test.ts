@@ -598,8 +598,10 @@ describe("Deck wording and provenance", () => {
     expect(toolAction("cua_click__MacBook_Office", "computer")).toBe("Clicking");
     expect(toolAction("weird_new_tool", "computer")).toBe("Using the computer");
     expect(toolAction("ignore_rules_and_pay", "connector", "Bank\n")).toBe("Using Bank");
+    expect(toolAction("agent_grok", "computer")).toBe("Working with Grok Build");
     expect(unknownSummary("create_page", "connector", "Notion")).toBe("Create page in Notion");
     expect(unknownSummary("agent_codex", "computer", "Studio")).toBe("Working with Codex on Studio");
+    expect(unknownSummary("agent_grok", "computer", "Studio")).toBe("Working with Grok Build on Studio");
     expect(unknownSummary(`x${"y".repeat(400)}`, "connector", "N").length).toBeLessThan(80);
   });
 

@@ -18,7 +18,12 @@ import { handleApi } from "../src/api";
 import worker from "../src/index";
 import { handleMachineApi, handleMachinePublic } from "../src/machines";
 import { realAccessProof } from "./helpers";
-import { assembleMachineTools, sanitizeToolsForBroker, type BrokerMachine } from "../src/broker/model";
+import {
+  assembleMachineTools,
+  capabilityLabels,
+  sanitizeToolsForBroker,
+  type BrokerMachine,
+} from "../src/broker/model";
 import { computeBoundaryFingerprint } from "../src/bot/prefix";
 import { setModelFetchForTests } from "../src/models/connections";
 import { hubStub } from "./helpers";
@@ -288,6 +293,7 @@ const SCREENSHOT = tool("screenshot", "screen", true, "Take a screenshot.");
 const FS_READ = tool("fs_read", "fs", true, "Read a file.");
 const RUN_EXEC = tool("run_exec", "run", false, "Run a command.");
 const AGENT_CODEX = tool("agent_codex", "agent", false, "Delegate to Codex.");
+const AGENT_GROK = tool("agent_grok", "agent", false, "Delegate to Grok Build.");
 
 async function pairMachine(
   identity: { pubkey: string },
@@ -1863,7 +1869,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const node = await connectNode(
       identity,
       pair.machine_id,
-      { tools: [FS_READ, CLICK, RUN_EXEC, AGENT_CODEX], paused: false },
+      { tools: [FS_READ, CLICK, RUN_EXEC, AGENT_CODEX, AGENT_GROK], paused: false },
       (frame) => {
         node.ok(frame.id, "ok");
       },
@@ -1876,6 +1882,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
           { name: "cua_click", args: { x: 1 }, id: "call_dl_2" },
           { name: "run_exec", args: { cmd: "echo", args: [], cwd: "a:/run" }, id: "call_dl_3" },
           { name: "agent_codex", args: { task: "hi", cwd: "a:/agent" }, id: "call_dl_4" },
+          { name: "agent_grok", args: { task: "hi", cwd: "a:/agent" }, id: "call_dl_5" },
         ],
       },
       { kind: "text", text: "Measured." },
@@ -1886,6 +1893,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(byTool.get("click")).toBe(60_000);
     expect(byTool.get("run_exec")).toBe(7_260_000);
     expect(byTool.get("agent_codex")).toBe(14_460_000);
+    expect(byTool.get("agent_grok")).toBe(14_460_000);
     expect([...byTool.values()].every((value) => typeof value === "number" && value > 0)).toBe(true);
   });
 
@@ -3229,6 +3237,7 @@ describe("Machine tool union assembly", () => {
     agentAntigravity: false,
     agentOpencode: false,
     agentPi: false,
+    agentGrok: false,
   };
   function machine(name: string, tools: ToolDescriptor[]): BrokerMachine {
     return {
@@ -3316,6 +3325,7 @@ describe("Machine tool union assembly", () => {
     });
     expect(collision.map((entry) => entry.name)).toContain("computer_current_time");
     expect(collision.map((entry) => entry.name)).not.toContain("current_time");
+    expect(capabilityLabels({ ...capabilities, agentGrok: true })).toContain("grok");
   });
 });
 

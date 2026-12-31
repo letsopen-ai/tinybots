@@ -13,9 +13,11 @@ import type {
 } from "@tinybots/protocol";
 import { handleApi } from "../src/api/index";
 import { computeBoundaryFingerprint, type PrefixBoundaryInput } from "../src/bot/prefix";
+import { deriveMachineCapabilities } from "../src/hub/capabilities";
 import { getSchemaVersion, initializeSchema } from "../src/hub/schema";
 import { HubStore } from "../src/hub/store";
 import {
+  localAgentFromWireTool,
   rankLocalAgentCandidates,
   selectLimitFallback,
   selectWorkExecutor,
@@ -237,7 +239,7 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
     const hub = hubStub("hub-v30-upgrade");
     await runInDurableObject(hub as never, (_instance, state) => {
       const sql = state.storage.sql;
-      expect(getSchemaVersion(sql)).toBe(39);
+      expect(getSchemaVersion(sql)).toBe(40);
 
       // Simulate pre-v31 tables without sessions.kind and bots.work_enabled.
       sql.exec(`
@@ -267,7 +269,7 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(upgraded.appliedVersions).toEqual([31]);
-      expect(upgraded.version).toBe(39);
+      expect(upgraded.version).toBe(40);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
@@ -1465,5 +1467,72 @@ describe("Flat local-agent priority and limit fallback rules", () => {
       triedAgents: new Set(["pi", "claude", "codex"]),
     });
     expect(toCloud.executor).toBe("cloud_pi");
+  });
+
+  it("derives agentGrok capability, maps agent_grok, and routes/falls back with grok", () => {
+    const caps = deriveMachineCapabilities([
+      {
+        def: { name: "agent_grok", inputSchema: { type: "object" } },
+        kind: "agent",
+        readonly: false,
+      },
+    ]);
+    expect(caps.agentGrok).toBe(true);
+    expect(caps.agentCodex).toBe(false);
+    expect(localAgentFromWireTool("agent_grok")).toBe("grok");
+
+    const grokAndCodex: LocalAgentCandidate[] = [
+      { agentId: "codex", machineId: "m1", ready: "yes", status: "exhausted" },
+      { agentId: "grok", machineId: "m1", ready: "yes", status: "ok" },
+    ];
+    expect(
+      selectWorkExecutor({
+        requestedExecutor: "auto",
+        executorLocked: false,
+        candidates: grokAndCodex,
+      }),
+    ).toEqual({ executor: "grok", machineId: "m1" });
+
+    // Same-machine limit fallback selects grok when codex hits its limit.
+    const fallbackToGrok = selectLimitFallback({
+      failedAgent: "codex",
+      machineId: "m1",
+      executorLocked: false,
+      candidates: grokAndCodex,
+      triedAgents: new Set(),
+    });
+    expect(fallbackToGrok).toMatchObject({
+      executor: "grok",
+      machineId: "m1",
+      switchedFrom: "codex",
+    });
+
+    // Locked grok never silently swaps when grok hits its limit or is unavailable.
+    const lockedGrok = selectLimitFallback({
+      failedAgent: "grok",
+      machineId: "m1",
+      executorLocked: true,
+      candidates: [
+        { agentId: "grok", machineId: "m1", ready: "yes", status: "exhausted" },
+        { agentId: "codex", machineId: "m1", ready: "yes", status: "ok" },
+      ],
+      triedAgents: new Set(),
+    });
+    expect(lockedGrok.executor).toBe("needs_you");
+
+    expect(
+      selectWorkExecutor({
+        requestedExecutor: "grok",
+        executorLocked: true,
+        candidates: [
+          { agentId: "grok", machineId: "m1", ready: "signed_out", status: "unknown" },
+          { agentId: "codex", machineId: "m1", ready: "yes", status: "ok" },
+        ],
+      }),
+    ).toEqual({
+      executor: "needs_you",
+      machineId: null,
+      note: expect.stringMatching(/grok/i),
+    });
   });
 });

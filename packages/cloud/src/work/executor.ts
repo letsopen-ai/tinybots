@@ -48,6 +48,8 @@ export function localAgentFromWireTool(wireName: string): WorkLocalAgent | null 
       return "opencode";
     case "agent_pi":
       return "pi";
+    case "agent_grok":
+      return "grok";
     default:
       return null;
   }
@@ -131,6 +133,7 @@ export interface RoutingMachineCapabilities {
     agentAntigravity: boolean;
     agentOpencode: boolean;
     agentPi: boolean;
+    agentGrok: boolean;
   };
   agentUsage?: readonly ApiMachineAgentUsage[];
 }
@@ -152,6 +155,7 @@ const CAPABILITY_AGENT_ENTRIES: readonly {
   { key: "agentAntigravity", agentId: "antigravity" },
   { key: "agentOpencode", agentId: "opencode" },
   { key: "agentPi", agentId: "pi" },
+  { key: "agentGrok", agentId: "grok" },
 ];
 
 function effectiveAgentUsage(

@@ -216,6 +216,7 @@ fn fresh_defaults_are_deny_lists_with_files_and_commands_on() {
             && !defaults.agents.antigravity
             && !defaults.agents.opencode
             && !defaults.agents.pi
+            && !defaults.agents.grok
     );
     assert!(defaults.commands.deny.is_empty());
     assert_eq!(defaults.commands.timeout_min, 30);
@@ -229,6 +230,7 @@ fn fresh_defaults_are_deny_lists_with_files_and_commands_on() {
         "~/.gemini/antigravity",
         "~/.config/opencode",
         "~/.pi/agent",
+        "~/.grok",
         "~/.aws",
     ] {
         assert!(
@@ -458,6 +460,13 @@ fn closed_groups_reject_their_tools_and_unknown_tools() {
             Some(&args(json!({"task": "x", "cwd": fixture.project_path()}))),
         ),
         "agent claude off",
+    );
+    assert_reject(
+        engine.evaluate(
+            "agent_grok",
+            Some(&args(json!({"task": "x", "cwd": fixture.project_path()}))),
+        ),
+        "agent grok off",
     );
 
     // Enabling screen exposes the injected cua tool but still rejects unknown tools.
@@ -1670,10 +1679,11 @@ fn agents_work_in_any_folder_not_denied_and_keep_switches() {
         "codex NUL task",
     );
 
-    // Flip the switches: claude on, codex off.
+    // Flip the switches: claude and grok on, codex off.
     settings.agents = AgentsSettings {
         codex: false,
         claude: true,
+        grok: true,
         timeout_min: 30,
         ..Default::default()
     };
@@ -1685,6 +1695,7 @@ fn agents_work_in_any_folder_not_denied_and_keep_switches() {
         .map(|tool| tool.def.name)
         .collect();
     assert!(names.contains("agent_claude"));
+    assert!(names.contains("agent_grok"));
     assert!(!names.contains("agent_codex"));
     assert_reject(
         engine.evaluate(
@@ -1701,6 +1712,22 @@ fn agents_work_in_any_folder_not_denied_and_keep_switches() {
             )),
         ),
         "claude enabled in home",
+    );
+    assert_allow(
+        engine.evaluate(
+            "agent_grok",
+            Some(&args(json!({"task": "hi", "cwd": fixture.project_path()}))),
+        ),
+        "grok enabled in project",
+    );
+    assert_reject(
+        engine.evaluate(
+            "agent_grok",
+            Some(&args(
+                json!({"task": "hi", "cwd": secret_dir.to_string_lossy()}),
+            )),
+        ),
+        "grok denied cwd",
     );
 }
 

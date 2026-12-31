@@ -532,7 +532,8 @@ function isAgentToolSpec(spec: Pick<AssembledMachineTool, "kind" | "wireName">):
     spec.wireName === "agent_claude" ||
     spec.wireName === "agent_antigravity" ||
     spec.wireName === "agent_opencode" ||
-    spec.wireName === "agent_pi"
+    spec.wireName === "agent_pi" ||
+    spec.wireName === "agent_grok"
   );
 }
 
@@ -586,7 +587,8 @@ function deadlineForTool(spec: AssembledMachineTool): number {
     spec.wireName === "agent_claude" ||
     spec.wireName === "agent_antigravity" ||
     spec.wireName === "agent_opencode" ||
-    spec.wireName === "agent_pi"
+    spec.wireName === "agent_pi" ||
+    spec.wireName === "agent_grok"
   ) {
     return DEADLINES.agent;
   }
@@ -1144,6 +1146,7 @@ export class MachineBroker {
             agentAntigravity: record.capabilities.agentAntigravity,
             agentOpencode: record.capabilities.agentOpencode,
             agentPi: record.capabilities.agentPi,
+            agentGrok: record.capabilities.agentGrok,
           },
           agentUsage: info?.agentUsage ?? [],
         });
@@ -3766,6 +3769,7 @@ export class MachineBroker {
           agentAntigravity: record.capabilities.agentAntigravity,
           agentOpencode: record.capabilities.agentOpencode,
           agentPi: record.capabilities.agentPi,
+          agentGrok: record.capabilities.agentGrok,
         };
         return {
           name: record.name,

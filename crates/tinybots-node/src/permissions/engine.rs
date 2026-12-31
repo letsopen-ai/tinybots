@@ -20,8 +20,8 @@ use super::settings::{
     Settings, SettingsState, SettingsStatus, clamp_concurrency, load_settings,
 };
 use super::tools::{
-    AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_OPENCODE, AGENT_PI, FS_LIST, FS_READ,
-    FS_WRITE, RUN_EXEC, SHARE_FILE, build_snapshot,
+    AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEX, AGENT_GROK, AGENT_OPENCODE, AGENT_PI, FS_LIST,
+    FS_READ, FS_WRITE, RUN_EXEC, SHARE_FILE, build_snapshot,
 };
 use super::watcher::{SettingsWatcher, WatcherOptions};
 
@@ -199,6 +199,7 @@ impl PermissionEngine {
             AGENT_ANTIGRAVITY => self.evaluate_agent(settings, args, settings.agents.antigravity),
             AGENT_OPENCODE => self.evaluate_agent(settings, args, settings.agents.opencode),
             AGENT_PI => self.evaluate_agent(settings, args, settings.agents.pi),
+            AGENT_GROK => self.evaluate_agent(settings, args, settings.agents.grok),
             other => self.evaluate_cua_tool(settings, other, args),
         }
     }

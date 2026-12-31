@@ -1604,6 +1604,16 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
           watching: false,
           measured_at: now - 120_000,
         },
+        {
+          agent_id: "grok",
+          ready: "yes",
+          status: "ok",
+          used_tokens: 42000,
+          source: "unknown",
+          confidence: "high",
+          watching: false,
+          measured_at: now,
+        },
       ],
     });
     node.send({ t: "ping", ts: 99 });
@@ -1616,6 +1626,7 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
     const info = await hub.getMachineInfo(pair.machine_id);
     const codex = info?.agentUsage?.find((entry) => entry.agentId === "codex");
     const claude = info?.agentUsage?.find((entry) => entry.agentId === "claude");
+    const grok = info?.agentUsage?.find((entry) => entry.agentId === "grok");
     expect(codex).toMatchObject({
       agentId: "codex",
       ready: "yes",
@@ -1631,6 +1642,15 @@ describe("Hub machines: pairing, node WSS, calls and lifecycle", () => {
       ready: "yes",
       status: "unknown",
       resetAt: null,
+    });
+    expect(grok).toMatchObject({
+      agentId: "grok",
+      ready: "yes",
+      status: "ok",
+      usedTokens: 42000,
+      source: "unknown",
+      confidence: "high",
+      watching: false,
     });
 
     // 5. Manual reset endpoint clears `exhausted` -> `status = 'ok'`, `source = 'manual'`, alarm stays null.

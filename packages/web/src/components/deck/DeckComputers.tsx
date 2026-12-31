@@ -31,6 +31,7 @@ const AGENT_LABELS: Record<AgentUsageId, string> = {
   antigravity: "Antigravity",
   opencode: "opencode",
   pi: "Pi",
+  grok: "Grok Build",
 };
 
 const LABEL_TO_AGENT_ID: Record<string, AgentUsageId> = {
@@ -39,6 +40,8 @@ const LABEL_TO_AGENT_ID: Record<string, AgentUsageId> = {
   antigravity: "antigravity",
   opencode: "opencode",
   pi: "pi",
+  grok: "grok",
+  "grok build": "grok",
 };
 
 interface AgentPillModel {

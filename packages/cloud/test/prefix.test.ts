@@ -48,6 +48,7 @@ function boundary(): PrefixBoundaryInput {
           agentAntigravity: false,
           agentOpencode: false,
           agentPi: false,
+          agentGrok: false,
         },
       },
     ],
@@ -117,6 +118,15 @@ describe("conversation boundary fingerprint", () => {
     ];
     expect(computeBoundaryFingerprint(capabilities)).not.toBe(base);
 
+    const grokCapability = boundary();
+    grokCapability.machines = [
+      {
+        ...grokCapability.machines[0]!,
+        capabilities: { ...grokCapability.machines[0]!.capabilities, agentGrok: true },
+      },
+    ];
+    expect(computeBoundaryFingerprint(grokCapability)).not.toBe(base);
+
     const added = boundary();
     added.machines = [
       ...added.machines,
@@ -135,6 +145,7 @@ describe("conversation boundary fingerprint", () => {
           agentAntigravity: false,
           agentOpencode: false,
           agentPi: false,
+          agentGrok: false,
         },
       },
     ];

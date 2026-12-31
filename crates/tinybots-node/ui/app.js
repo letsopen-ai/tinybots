@@ -738,6 +738,7 @@ export function createApp(options = {}) {
       antigravity_found: state.antigravity_found,
       opencode_found: state.opencode_found,
       pi_found: state.pi_found,
+      grok_found: state.grok_found,
       permissionSent: [...permissionsSentToSettings].sort(),
       permissionReturned: [...permissionsReturned].sort(),
     });

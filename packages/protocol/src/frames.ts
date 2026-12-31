@@ -390,7 +390,7 @@ export const UpdateStatusFrameSchema = z.strictObject({
 });
 export type UpdateStatusFrame = z.infer<typeof UpdateStatusFrameSchema>;
 
-export const AGENT_USAGE_IDS = ["codex", "claude", "antigravity", "opencode", "pi"] as const;
+export const AGENT_USAGE_IDS = ["codex", "claude", "antigravity", "opencode", "pi", "grok"] as const;
 export type AgentUsageId = (typeof AGENT_USAGE_IDS)[number];
 export const AgentUsageIdSchema = z.enum(AGENT_USAGE_IDS);
 
@@ -410,7 +410,7 @@ export const AGENT_USAGE_CONFIDENCES = ["high", "low"] as const;
 export type AgentUsageConfidence = (typeof AGENT_USAGE_CONFIDENCES)[number];
 export const AgentUsageConfidenceSchema = z.enum(AGENT_USAGE_CONFIDENCES);
 
-export const MAX_AGENT_USAGE_ENTRIES = 5;
+export const MAX_AGENT_USAGE_ENTRIES = 6;
 
 export const AgentUsageEntrySchema = z.strictObject({
   agent_id: AgentUsageIdSchema,

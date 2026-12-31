@@ -73,6 +73,8 @@ export function executorLabel(executor: WorkExecutor | string): string {
       return "opencode";
     case "pi":
       return "Pi";
+    case "grok":
+      return "Grok Build";
     default:
       return executor.charAt(0).toUpperCase() + executor.slice(1);
   }

@@ -99,6 +99,7 @@ function cuaMachine(): BrokerMachine {
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
     },
   };
 }

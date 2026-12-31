@@ -390,13 +390,12 @@ fn field_summary(tool: &str, key: &str) -> Option<FieldSummary> {
             "args" => Some(FieldSummary::Count),
             _ => None,
         },
-        "agent_codex" | "agent_claude" | "agent_antigravity" | "agent_opencode" | "agent_pi" => {
-            match key {
-                "cwd" => Some(FieldSummary::Value),
-                "task" | "prompt" => Some(FieldSummary::Chars),
-                _ => None,
-            }
-        }
+        "agent_codex" | "agent_claude" | "agent_antigravity" | "agent_opencode" | "agent_pi"
+        | "agent_grok" => match key {
+            "cwd" => Some(FieldSummary::Value),
+            "task" | "prompt" => Some(FieldSummary::Chars),
+            _ => None,
+        },
         "type_text" | "browser_type" | "clipboard_write" => match key {
             "text" | "content" => Some(FieldSummary::Chars),
             _ => screen_safe_field(key),
@@ -782,7 +781,8 @@ pub fn parse_activity_detail(tool: &str, raw_summary: &str) -> Option<ActivityDe
             detail.background = map.get("background").and_then(Value::as_bool);
             detail.args_count = map.get("args_count").and_then(Value::as_u64);
         }
-        "agent_codex" | "agent_claude" | "agent_antigravity" | "agent_opencode" | "agent_pi" => {
+        "agent_codex" | "agent_claude" | "agent_antigravity" | "agent_opencode" | "agent_pi"
+        | "agent_grok" => {
             detail.cwd = clean_display_string(map.get("cwd"));
             detail.task_chars = map
                 .get("task_chars")
