@@ -252,6 +252,7 @@ describe("desktop window", () => {
       antigravity: true,
       opencode: true,
       pi: false,
+      grok: true,
     });
     await tick();
     expect(document.getElementById("detailBody").textContent).not.toContain(
@@ -979,15 +980,15 @@ describe("desktop window", () => {
     expect(document.getElementById("globalMessageText").textContent).toBe("");
   });
 
-  it("groups all 5 agents inside one <dl class='rows agentRows'> with unified OpenCode casing", async () => {
+  it("groups all 6 agents inside one <dl class='rows agentRows'> with unified OpenCode casing", async () => {
     const { app } = setup(snapshot());
     await tick();
     app.openDetail("agents");
     const lists = [...document.querySelectorAll("#detailBody dl.rows.agentRows")];
-    // First <dl> holds all 5 local agents; second holds "Use my own setup".
+    // First <dl> holds all 6 local agents; second holds "Use my own setup".
     expect(lists).toHaveLength(2);
     const agentNames = [...lists[0].querySelectorAll("dt")].map((dt) => dt.textContent);
-    expect(agentNames).toEqual(["Codex", "Claude", "Antigravity", "OpenCode", "Pi"]);
+    expect(agentNames).toEqual(["Codex", "Claude", "Antigravity", "OpenCode", "Pi", "Grok Build"]);
     expect(document.getElementById("detailBody").textContent).not.toContain("opencode");
   });
 

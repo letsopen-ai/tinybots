@@ -26,7 +26,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
     };
     expect(body.ok).toBe(true);
     expect(body.object).toBe("HubDO");
-    expect(body.schemaVersion).toBe(39);
+    expect(body.schemaVersion).toBe(40);
     expect(typeof body.fts5).toBe("boolean");
     expect(body.cachedToolSets).toBe(0);
   });
@@ -43,7 +43,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
       for (const table of SCHEMA_TABLES) {
         expect(tableNames, `missing table ${table}`).toContain(table);
       }
-      expect(getSchemaVersion(sql)).toBe(39);
+      expect(getSchemaVersion(sql)).toBe(40);
 
       const migrations = sql
         .exec<{
@@ -51,7 +51,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
           name: string;
         }>("SELECT version, name FROM schema_migrations ORDER BY version")
         .toArray();
-      expect(migrations.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+      expect(migrations.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
       expect(["memories_fts5", "memories_fts5_skipped"]).toContain(migrations[1]!.name);
       expect(migrations[2]!.name).toBe("machine_connection_state");
       expect(["memories_fts5_trigram", "memories_fts5_trigram_skipped"]).toContain(
@@ -103,7 +103,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
     });
 
     expect((await stub.getBot(bot.id))?.name).toBe("Sunny");
@@ -221,7 +221,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         forceFtsFallback: true,
       });
       expect(result.fts5).toBe(false);
-      expect(result.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]);
+      expect(result.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]);
       expect(hasMemoriesFts(sql)).toBe(false);
 
       const skipped = sql
@@ -259,7 +259,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([18]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       const machineColumns = sql
         .exec<{ name: string }>("PRAGMA table_info(machines)")
         .toArray()
@@ -293,7 +293,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([7]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       const columns = sql
         .exec<{ name: string }>("PRAGMA table_info(usage_records)")
         .toArray()
@@ -339,7 +339,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([11]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       const tables = sql
         .exec<{ name: string }>(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('push_subscriptions', 'push_deliveries') ORDER BY name",
@@ -448,7 +448,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([13]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       const legacy = sql
         .exec<{
           sign_in_passkey_id: string | null;
@@ -495,7 +495,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([14]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
@@ -537,7 +537,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([15]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
@@ -642,7 +642,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([19, 20]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       // The real order adds these in versions 23 and 31, after the table was rebuilt.
       sql.exec("ALTER TABLE bots ADD COLUMN soul_version INTEGER NOT NULL DEFAULT 1");
       sql.exec("ALTER TABLE bots ADD COLUMN work_enabled INTEGER NOT NULL DEFAULT 0");
@@ -722,7 +722,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([4]);
-      expect(result.version).toBe(39);
+      expect(result.version).toBe(40);
       expect(result.fts5).toBe(true);
       const migrations = sql
         .exec<{ version: number; name: string }>(
@@ -769,6 +769,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         [37, "deleted_bots"],
         [38, "soul_change_evidence"],
         [39, "session_archive"],
+        [40, "machine_agent_usage_grok"],
       ]);
       const ftsSql = sql
         .exec<{ sql: string }>(
@@ -794,6 +795,91 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
       });
       expect(store.searchMemories("咖啡", { botId: "bot_upgrade" }).map((m) => m.id)).toEqual([
         "mem_upgrade",
+      ]);
+    });
+  });
+
+  it("upgrades a Hub at schema version 39 to allow grok in machine_agent_usage while preserving rows", async () => {
+    const stub = hubStub("schema-upgrade-v39-grok");
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`
+        INSERT INTO machines (id, name, state, platform, created_at, updated_at)
+        VALUES ('m_grok_mig', 'studio-mac', 'active', 'macos', 1, 1);
+
+        CREATE TABLE machine_agent_usage_v39 (
+          machine_id    TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+          agent_id      TEXT NOT NULL
+                        CHECK (agent_id IN ('codex', 'claude', 'antigravity', 'opencode', 'pi')),
+          ready         TEXT NOT NULL
+                        CHECK (ready IN ('yes', 'not_installed', 'signed_out', 'unknown')),
+          status        TEXT NOT NULL
+                        CHECK (status IN ('ok', 'low', 'exhausted', 'unknown')),
+          remaining_pct INTEGER CHECK (remaining_pct IS NULL OR (remaining_pct >= 0 AND remaining_pct <= 100)),
+          used_tokens   INTEGER CHECK (used_tokens IS NULL OR used_tokens >= 0),
+          reset_at      INTEGER CHECK (reset_at IS NULL OR reset_at >= 0),
+          source        TEXT NOT NULL
+                        CHECK (source IN ('probe', 'run_error', 'manual', 'unknown')),
+          confidence    TEXT NOT NULL
+                        CHECK (confidence IN ('high', 'low')),
+          watching      INTEGER NOT NULL DEFAULT 0 CHECK (watching IN (0, 1)),
+          measured_at   INTEGER NOT NULL,
+          PRIMARY KEY (machine_id, agent_id)
+        );
+        INSERT INTO machine_agent_usage_v39
+          (machine_id, agent_id, ready, status, remaining_pct, used_tokens, reset_at, source, confidence, watching, measured_at)
+        VALUES
+          ('m_grok_mig', 'codex', 'yes', 'ok', 80, 1234, NULL, 'unknown', 'high', 0, 100);
+        DROP TABLE machine_agent_usage;
+        ALTER TABLE machine_agent_usage_v39 RENAME TO machine_agent_usage;
+        DELETE FROM schema_migrations WHERE version = 40;
+      `);
+
+      // v39 table rejects 'grok'.
+      expect(() =>
+        sql.exec(
+          `INSERT INTO machine_agent_usage
+             (machine_id, agent_id, ready, status, source, confidence, watching, measured_at)
+           VALUES ('m_grok_mig', 'grok', 'yes', 'ok', 'unknown', 'high', 0, 200)`,
+        ),
+      ).toThrow();
+
+      const result = initializeSchema(sql, {
+        transactionSync: (fn) => state.storage.transactionSync(fn),
+      });
+      expect(result.appliedVersions).toEqual([40]);
+      expect(result.version).toBe(40);
+
+      // Existing row survived migration intact.
+      const existing = sql
+        .exec<{ agent_id: string; used_tokens: number; remaining_pct: number | null }>(
+          "SELECT agent_id, used_tokens, remaining_pct FROM machine_agent_usage WHERE machine_id = 'm_grok_mig'",
+        )
+        .toArray();
+      expect(existing).toEqual([{ agent_id: "codex", used_tokens: 1234, remaining_pct: 80 }]);
+
+      // v40 table now accepts 'grok' and still rejects unknown agent ids.
+      sql.exec(
+        `INSERT INTO machine_agent_usage
+           (machine_id, agent_id, ready, status, used_tokens, source, confidence, watching, measured_at)
+         VALUES ('m_grok_mig', 'grok', 'yes', 'ok', 5678, 'unknown', 'high', 0, 200)`,
+      );
+      expect(() =>
+        sql.exec(
+          `INSERT INTO machine_agent_usage
+             (machine_id, agent_id, ready, status, source, confidence, watching, measured_at)
+           VALUES ('m_grok_mig', 'bogus', 'yes', 'ok', 'unknown', 'high', 0, 200)`,
+        ),
+      ).toThrow();
+
+      const rows = sql
+        .exec<{ agent_id: string; used_tokens: number }>(
+          "SELECT agent_id, used_tokens FROM machine_agent_usage WHERE machine_id = 'm_grok_mig' ORDER BY agent_id",
+        )
+        .toArray();
+      expect(rows).toEqual([
+        { agent_id: "codex", used_tokens: 1234 },
+        { agent_id: "grok", used_tokens: 5678 },
       ]);
     });
   });

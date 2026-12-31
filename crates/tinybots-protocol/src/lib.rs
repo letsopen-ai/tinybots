@@ -215,6 +215,7 @@ pub enum AgentUsageId {
     Antigravity,
     Opencode,
     Pi,
+    Grok,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -251,7 +252,7 @@ pub enum AgentUsageConfidence {
     Low,
 }
 
-pub const MAX_AGENT_USAGE_ENTRIES: usize = 5;
+pub const MAX_AGENT_USAGE_ENTRIES: usize = 6;
 
 /// Privacy-safe local agent availability and usage snapshot.
 /// Fixed enums and numbers only: never carries task text, paths, outputs, or error strings.

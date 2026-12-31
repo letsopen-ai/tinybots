@@ -837,6 +837,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
             agentAntigravity: false,
             agentOpencode: false,
             agentPi: false,
+            agentGrok: false,
           },
         },
         {
@@ -850,6 +851,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
             agentAntigravity: false,
             agentOpencode: false,
             agentPi: false,
+            agentGrok: false,
           },
         },
         {
@@ -863,6 +865,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
             agentAntigravity: false,
             agentOpencode: false,
             agentPi: false,
+            agentGrok: false,
           },
         },
       ],

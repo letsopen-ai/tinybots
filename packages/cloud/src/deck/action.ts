@@ -15,6 +15,7 @@ const COMPUTER_ACTIONS: Record<string, string> = {
   agent_antigravity: "Working with Antigravity",
   agent_opencode: "Working with OpenCode",
   agent_pi: "Working with Pi",
+  agent_grok: "Working with Grok Build",
   run: "Running a command",
   fs_list: "Looking through files",
   fs_read: "Reading a file",

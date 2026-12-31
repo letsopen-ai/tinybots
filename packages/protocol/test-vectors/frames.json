@@ -415,6 +415,15 @@
             "confidence": "high",
             "watching": false,
             "measured_at": 1798372800000
+          },
+          {
+            "agent_id": "grok",
+            "ready": "signed_out",
+            "status": "unknown",
+            "source": "run_error",
+            "confidence": "high",
+            "watching": false,
+            "measured_at": 1798372800000
           }
         ]
       }
@@ -553,7 +562,7 @@
     {"name": "agent_usage free text rejected", "reason": "agent_usage must never carry free-text fields", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "exhausted", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000, "message": "raw error text"}]}},
     {"name": "agent_usage remaining_pct out of range", "reason": "remaining_pct must be 0..=100", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "remaining_pct": 105, "source": "probe", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
     {"name": "agent_usage duplicate agent_id", "reason": "agent_id entries must be unique", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}, {"agent_id": "codex", "ready": "yes", "status": "low", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1798372800000}]}},
-    {"name": "agent_usage too many rows", "reason": "at most 5 agent rows allowed", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "claude", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "antigravity", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "opencode", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "pi", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}]}},
+    {"name": "agent_usage too many rows", "reason": "at most 6 agent rows allowed", "frame": {"t": "agent_usage", "m": "m_1", "agents": [{"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "claude", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "antigravity", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "opencode", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "pi", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "grok", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}, {"agent_id": "codex", "ready": "yes", "status": "ok", "source": "run_error", "confidence": "high", "watching": false, "measured_at": 1}]}},
     {"name": "file_fetch empty token", "reason": "token must be non-empty", "frame": {"t": "file_fetch", "req_id": "req_1", "file_id": "fl_abc", "upload_url": "https://hub.example.test/upload", "token": ""}},
     {"name": "file_fetch empty file_id", "reason": "file_id must be non-empty", "frame": {"t": "file_fetch", "req_id": "req_1", "file_id": "", "upload_url": "https://hub.example.test/upload", "token": "tok"}},
     {"name": "file_fetch empty req_id", "reason": "req_id must be non-empty", "frame": {"t": "file_fetch", "req_id": "", "file_id": "fl_abc", "upload_url": "https://hub.example.test/upload", "token": "tok"}},

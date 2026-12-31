@@ -191,7 +191,7 @@ export function createWorkTools(deps: WorkToolDeps): Record<AnyWorkToolName, Too
       executor: opt(
         oneOf(WORK_EXECUTORS, {
           description:
-            "Optional executor override ('auto', 'cloud_pi', 'codex', 'claude', 'antigravity', 'opencode', 'pi'). Defaults to 'auto'.",
+            "Optional executor override ('auto', 'cloud_pi', 'codex', 'claude', 'antigravity', 'opencode', 'pi', 'grok'). Defaults to 'auto'.",
         }),
       ),
       when_done: opt(

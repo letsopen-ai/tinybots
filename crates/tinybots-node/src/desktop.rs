@@ -267,6 +267,7 @@ pub struct AppSnapshot {
     pub antigravity_found: bool,
     pub opencode_found: bool,
     pub pi_found: bool,
+    pub grok_found: bool,
     pub autostart_enabled: bool,
     pub test_build: bool,
     pub notice: Option<String>,
@@ -1064,6 +1065,7 @@ impl DesktopApp {
         let antigravity_found = self.native.program_found("agy").await;
         let opencode_found = self.native.program_found("opencode").await;
         let pi_found = self.native.program_found("pi").await;
+        let grok_found = self.native.program_found("grok").await;
         let autostart_enabled = self.autostart.is_enabled().unwrap_or(false);
         let conversion_notice = self
             .conversion_notice
@@ -1103,6 +1105,7 @@ impl DesktopApp {
             antigravity_found,
             opencode_found,
             pi_found,
+            grok_found,
             autostart_enabled,
             test_build: self.test_build,
             notice: None,

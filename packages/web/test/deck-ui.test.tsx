@@ -9,6 +9,7 @@ import type {
   ApiWorkItem,
 } from "@tinybots/protocol";
 import App from "../src/App";
+import { executorLabel } from "../src/components/deck/work-format";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
@@ -640,6 +641,51 @@ describe("Deck computers", () => {
     for (const image of box.querySelectorAll(".dkPc img")) {
       expect(image.getAttribute("loading")).toBe("lazy");
     }
+  });
+
+  it("shows Grok Build pills from agent_grok/usage and formats executorLabel('grok')", async () => {
+    expect(executorLabel("grok")).toBe("Grok Build");
+
+    const server = liveServer();
+    const now = Date.now();
+    server.machines = [
+      {
+        id: "m_grok",
+        name: "Studio Mac",
+        state: "active",
+        platform: "macos",
+        bots: null,
+        toolsHash: "hash-grok",
+        tools: [{ def: { name: "agent_grok", inputSchema: {} }, kind: "agent", readonly: false }],
+        agentUsage: [
+          {
+            agentId: "grok",
+            ready: "yes",
+            status: "ok",
+            remainingPct: null,
+            usedTokens: 12_000,
+            resetAt: null,
+            source: "unknown",
+            confidence: "high",
+            watching: false,
+            measuredAt: now,
+          },
+        ],
+        paused: false,
+        nodeVersion: "0.2.1",
+        online: true,
+        lastSeen: now,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const { user } = await openLive(server);
+    const box = section("Computers");
+    const pill = await within(box).findByRole("button", { name: "Grok Build" });
+    await user.click(pill);
+    const detail = within(box).getByRole("region", { name: "Studio Mac Grok Build status" });
+    expect(within(detail).getByText("Studio Mac · Grok Build")).toBeTruthy();
+    expect(within(detail).getByText(/12k tokens used by tinybots/)).toBeTruthy();
   });
 });
 

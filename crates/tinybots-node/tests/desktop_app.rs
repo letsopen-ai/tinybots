@@ -939,7 +939,7 @@ async fn pairing_errors_are_clear_and_success_connects_at_once_then_unpair_clean
     assert_eq!(initial.tray_state, "not_paired");
     assert!(!initial.settings.screen.enabled);
     assert!(!initial.autostart_enabled);
-    assert!(!initial.codex_found && !initial.claude_found);
+    assert!(!initial.codex_found && !initial.claude_found && !initial.grok_found);
 
     // Wrong or already-used code.
     let (wrong_url, _rx, task) = spawn_pair_server(
@@ -1540,6 +1540,7 @@ async fn each_setting_is_saved_by_atomic_writer_and_takes_effect() {
             && !initial.settings.agents.antigravity
             && !initial.settings.agents.opencode
             && !initial.settings.agents.pi
+            && !initial.settings.agents.grok
     );
     assert!(
         paths.settings_path.is_file(),

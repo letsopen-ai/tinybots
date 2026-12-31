@@ -60,6 +60,7 @@ pub const DEFAULT_FILES_DENY: &[&str] = &[
     "~/.config/opencode",
     "~/.local/share/opencode",
     "~/.pi/agent",
+    "~/.grok",
     "~/.aws",
     "~/.gnupg",
     "~/.kube",
@@ -82,6 +83,7 @@ pub const DEFAULT_FILES_DENY: &[&str] = &[
     "~/.gemini/antigravity",
     "~/.config/opencode",
     "~/.pi/agent",
+    "~/.grok",
     "~/.aws",
     "~/.azure",
     "~/.kube",
@@ -105,6 +107,7 @@ pub const DEFAULT_FILES_DENY: &[&str] = &[
     "~/.config/opencode",
     "~/.local/share/opencode",
     "~/.pi/agent",
+    "~/.grok",
     "~/.aws",
     "~/.gnupg",
     "~/.kube",
@@ -232,6 +235,7 @@ pub struct AgentsSettings {
     pub antigravity: bool,
     pub opencode: bool,
     pub pi: bool,
+    pub grok: bool,
     /// Local agents load the owner's own config, MCP servers and skills.
     /// Left out of the file while on, so older apps still read the file.
     #[serde(skip_serializing_if = "is_true")]
@@ -251,6 +255,7 @@ impl Default for AgentsSettings {
             antigravity: false,
             opencode: false,
             pi: false,
+            grok: false,
             use_own_setup: true,
             timeout_min: DEFAULT_AGENT_TIMEOUT_MIN,
         }

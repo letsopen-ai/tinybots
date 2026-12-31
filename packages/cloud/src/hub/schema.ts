@@ -1934,6 +1934,44 @@ export function initializeSchema(
     });
   }
 
+  // v40: allow 'grok' in machine_agent_usage. SQLite cannot alter a CHECK
+  // constraint in place, so rebuild the table with the expanded agent_id list
+  // while copying every existing row and preserving PK/FK constraints.
+  if (!applied.has(40)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE machine_agent_usage_v40 (
+          machine_id    TEXT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+          agent_id      TEXT NOT NULL
+                        CHECK (agent_id IN ('codex', 'claude', 'antigravity', 'opencode', 'pi', 'grok')),
+          ready         TEXT NOT NULL
+                        CHECK (ready IN ('yes', 'not_installed', 'signed_out', 'unknown')),
+          status        TEXT NOT NULL
+                        CHECK (status IN ('ok', 'low', 'exhausted', 'unknown')),
+          remaining_pct INTEGER CHECK (remaining_pct IS NULL OR (remaining_pct >= 0 AND remaining_pct <= 100)),
+          used_tokens   INTEGER CHECK (used_tokens IS NULL OR used_tokens >= 0),
+          reset_at      INTEGER CHECK (reset_at IS NULL OR reset_at >= 0),
+          source        TEXT NOT NULL
+                        CHECK (source IN ('probe', 'run_error', 'manual', 'unknown')),
+          confidence    TEXT NOT NULL
+                        CHECK (confidence IN ('high', 'low')),
+          watching      INTEGER NOT NULL DEFAULT 0 CHECK (watching IN (0, 1)),
+          measured_at   INTEGER NOT NULL,
+          PRIMARY KEY (machine_id, agent_id)
+        );
+        INSERT INTO machine_agent_usage_v40
+          (machine_id, agent_id, ready, status, remaining_pct, used_tokens,
+           reset_at, source, confidence, watching, measured_at)
+        SELECT machine_id, agent_id, ready, status, remaining_pct, used_tokens,
+               reset_at, source, confidence, watching, measured_at
+          FROM machine_agent_usage;
+        DROP TABLE machine_agent_usage;
+        ALTER TABLE machine_agent_usage_v40 RENAME TO machine_agent_usage;
+      `);
+      recordMigration(40, "machine_agent_usage_grok");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

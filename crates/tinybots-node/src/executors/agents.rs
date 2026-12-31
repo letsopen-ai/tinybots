@@ -1,5 +1,5 @@
 //! Local agent CLI tools: `agent_codex`, `agent_claude`, `agent_antigravity`,
-//! `agent_opencode`, and `agent_pi`.
+//! `agent_opencode`, `agent_pi`, and `agent_grok`.
 //!
 //! All use fixed non-interactive templates, deliver `task` only over stdin,
 //! run in any working folder that is not on the local deny list, use the
@@ -51,6 +51,7 @@ enum AgentKind {
     Antigravity,
     Opencode,
     Pi,
+    Grok,
 }
 
 impl AgentKind {
@@ -61,6 +62,7 @@ impl AgentKind {
             Self::Antigravity => "agy",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Grok => "grok",
         }
     }
 
@@ -71,6 +73,7 @@ impl AgentKind {
             Self::Antigravity => "Antigravity CLI",
             Self::Opencode => "opencode CLI",
             Self::Pi => "Pi CLI",
+            Self::Grok => "Grok Build",
         }
     }
 
@@ -81,6 +84,7 @@ impl AgentKind {
             Self::Antigravity => AgentUsageId::Antigravity,
             Self::Opencode => AgentUsageId::Opencode,
             Self::Pi => AgentUsageId::Pi,
+            Self::Grok => AgentUsageId::Grok,
         }
     }
 
@@ -91,6 +95,7 @@ impl AgentKind {
             "agent_antigravity" => Some(Self::Antigravity),
             "agent_opencode" => Some(Self::Opencode),
             "agent_pi" => Some(Self::Pi),
+            "agent_grok" => Some(Self::Grok),
             _ => None,
         }
     }
@@ -170,6 +175,7 @@ pub async fn execute(
         AgentKind::Antigravity => settings.agents.antigravity,
         AgentKind::Opencode => settings.agents.opencode,
         AgentKind::Pi => settings.agents.pi,
+        AgentKind::Grok => settings.agents.grok,
     };
     if !enabled {
         return tool_error(
@@ -685,6 +691,7 @@ fn build_args(
         AgentKind::Antigravity => &["--disable-slash-commands"],
         AgentKind::Opencode => &[],
         AgentKind::Pi => &["--no-mcp"],
+        AgentKind::Grok => &["--no-memory"],
     };
     // After the leading `exec` or `-p`. Antigravity starts with an option.
     let at = usize::from(kind != AgentKind::Antigravity);
@@ -772,6 +779,15 @@ fn base_args(
             "--no-session".to_string(),
             "--no-approve".to_string(),
         ],
+        AgentKind::Grok => vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "json".to_string(),
+            "--always-approve".to_string(),
+            "--permission-mode".to_string(),
+            "bypassPermissions".to_string(),
+            "--no-auto-update".to_string(),
+        ],
     }
 }
 
@@ -788,6 +804,7 @@ fn parse_agent_output(
         AgentKind::Antigravity => parse_antigravity_stream_json(&stdout.text, cap),
         AgentKind::Opencode => parse_opencode_json(&stdout.text, cap),
         AgentKind::Pi => parse_pi_json(&stdout.text, cap),
+        AgentKind::Grok => parse_grok_json(&stdout.text, cap),
     };
     if let Some(run) = parsed {
         return run;
@@ -896,6 +913,7 @@ fn extract_usage_tokens(obj: &Value) -> Option<u64> {
         .unwrap_or(0);
     let reasoning = obj
         .get("reasoning")
+        .or_else(|| obj.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let sum = input
@@ -1551,6 +1569,177 @@ fn parse_opencode_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
     })
 }
 
+fn parse_grok_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(trimmed).ok()?;
+    let event_type = value.get("type").and_then(Value::as_str)?;
+    let used_tokens = value.get("usage").and_then(extract_usage_tokens);
+
+    match event_type {
+        "result" => {
+            let is_error = value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let subtype = value.get("subtype").and_then(Value::as_str);
+            let failed = is_error
+                || subtype.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("error")
+                        || s.eq_ignore_ascii_case("failed")
+                        || s.to_ascii_lowercase().starts_with("error")
+                });
+            let text = value
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+
+            if !failed {
+                let final_answer = text
+                    .map(|t| cap_text(t, cap))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "(no output)".to_string());
+                return Some(ParsedAgentRun {
+                    final_answer,
+                    output_ok: Some(true),
+                    used_tokens,
+                    rate_limit_event: None,
+                    structured_errors: Vec::new(),
+                    parsed_structured: true,
+                });
+            }
+
+            let err_obj = value.get("error");
+            let err_from_error = match err_obj {
+                Some(Value::String(s)) => {
+                    let s = s.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                }
+                Some(Value::Object(map)) => map
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| map.get("error").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                _ => None,
+            };
+            let err_message = err_from_error
+                .or_else(|| {
+                    value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    value
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let code = err_obj
+                .and_then(|e| e.get("code").or_else(|| e.get("type")))
+                .or_else(|| value.get("code"))
+                .and_then(Value::as_str)
+                .or(subtype)
+                .or_else(|| {
+                    value
+                        .get("stopReason")
+                        .or_else(|| value.get("stop_reason"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string);
+            let status = err_obj
+                .and_then(|e| e.get("status").or_else(|| e.get("status_code")))
+                .or_else(|| value.get("status").or_else(|| value.get("status_code")))
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            let reset_at = err_obj
+                .and_then(extract_reset_field)
+                .or_else(|| extract_reset_field(&value));
+            let mut structured_errors = Vec::new();
+            if !err_message.is_empty() || code.is_some() {
+                structured_errors.push(StructuredError {
+                    code,
+                    message: err_message.clone(),
+                    status,
+                    reset_at,
+                });
+            }
+            let final_answer = if !err_message.is_empty() {
+                cap_text(&err_message, cap)
+            } else if let Some(t) = text {
+                cap_text(t, cap)
+            } else {
+                "(no output)".to_string()
+            };
+            let final_answer = if final_answer.is_empty() {
+                "(no output)".to_string()
+            } else {
+                final_answer
+            };
+            Some(ParsedAgentRun {
+                final_answer,
+                output_ok: Some(false),
+                used_tokens,
+                rate_limit_event: None,
+                structured_errors,
+                parsed_structured: true,
+            })
+        }
+        "error" => {
+            let mut structured_errors = Vec::new();
+            let err_message = if let Some(err) = extract_structured_error(&value) {
+                let msg = err.message.clone();
+                structured_errors.push(err);
+                msg
+            } else {
+                String::new()
+            };
+            let final_answer = if !err_message.is_empty() {
+                cap_text(&err_message, cap)
+            } else {
+                "(no output)".to_string()
+            };
+            let final_answer = if final_answer.is_empty() {
+                "(no output)".to_string()
+            } else {
+                final_answer
+            };
+            Some(ParsedAgentRun {
+                final_answer,
+                output_ok: Some(false),
+                used_tokens,
+                rate_limit_event: None,
+                structured_errors,
+                parsed_structured: true,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn final_answer(codex_output: Option<&Path>, stdout: &Tail, stderr: &Tail, cap: usize) -> String {
     if let Some(path) = codex_output
         && let Ok(tail) = read_tail_file(path, cap)
@@ -1602,8 +1791,10 @@ fn looks_unauthenticated_text(stdout: &str, stderr: &str) -> bool {
         || combined.contains("agy login")
         || combined.contains("opencode auth login")
         || combined.contains("pi auth login")
+        || combined.contains("grok login")
         || combined.contains("codex_api_key")
         || combined.contains("anthropic_api_key")
+        || combined.contains("xai_api_key")
         || combined.contains("no api key found")
         || combined.contains("authentication required")
         || combined.contains("login required")
@@ -1748,6 +1939,9 @@ fn missing_message(kind: AgentKind) -> String {
         AgentKind::Pi => {
             "pi is not installed on this computer or not found on PATH. Install Pi CLI on this computer, then try again.".to_string()
         }
+        AgentKind::Grok => {
+            "grok is not installed on this computer or not found on PATH. Install Grok Build on this computer, then try again.".to_string()
+        }
     }
 }
 
@@ -1767,6 +1961,9 @@ fn unauthenticated_message(kind: AgentKind) -> String {
         }
         AgentKind::Pi => {
             "pi is not signed in on this computer. Open a terminal and run `pi auth login`, then try again.".to_string()
+        }
+        AgentKind::Grok => {
+            "grok is not signed in on this computer. Open a terminal and run `grok login`, then try again.".to_string()
         }
     }
 }
@@ -1866,6 +2063,7 @@ mod tests {
             ),
             (AgentKind::Antigravity, "--disable-slash-commands"),
             (AgentKind::Pi, "--no-mcp"),
+            (AgentKind::Grok, "--no-memory"),
         ] {
             assert!(args(kind, false).contains(flags), "{}", args(kind, false));
             for flag in flags.split(' ') {
@@ -1887,6 +2085,15 @@ mod tests {
             assert!(agy.contains("--mode accept-edits"), "{agy}");
             assert!(agy.contains("--sandbox"), "{agy}");
             assert!(args(AgentKind::Pi, own_setup).contains("--no-approve"));
+            let grok = args(AgentKind::Grok, own_setup);
+            assert!(grok.starts_with("-p "), "{grok}");
+            assert!(grok.contains("--output-format json"), "{grok}");
+            assert!(grok.contains("--always-approve"), "{grok}");
+            assert!(
+                grok.contains("--permission-mode bypassPermissions"),
+                "{grok}"
+            );
+            assert!(grok.contains("--no-auto-update"), "{grok}");
         }
         assert!(args(AgentKind::Claude, true).contains("--setting-sources user"));
         assert_eq!(
@@ -2109,5 +2316,176 @@ mod tests {
         );
         assert!(!signal.limit_hit);
         assert_eq!(signal.observation.status, AgentUsageStatus::Unknown);
+    }
+
+    #[test]
+    fn grok_args_and_stdin_keep_prompt_out_of_argv_and_toggle_no_memory() {
+        let isolated = build_args(AgentKind::Grok, Path::new("/work"), None, 15, false);
+        assert_eq!(
+            isolated,
+            vec![
+                "-p",
+                "--no-memory",
+                "--output-format",
+                "json",
+                "--always-approve",
+                "--permission-mode",
+                "bypassPermissions",
+                "--no-auto-update",
+            ]
+        );
+        let own = build_args(AgentKind::Grok, Path::new("/work"), None, 15, true);
+        assert_eq!(
+            own,
+            vec![
+                "-p",
+                "--output-format",
+                "json",
+                "--always-approve",
+                "--permission-mode",
+                "bypassPermissions",
+                "--no-auto-update",
+            ]
+        );
+        let task = "refactor foo --version";
+        assert_eq!(build_stdin(AgentKind::Grok, task), task.as_bytes());
+        assert!(!isolated.iter().any(|arg| arg.contains("refactor")));
+        assert!(!own.iter().any(|arg| arg.contains("refactor")));
+    }
+
+    #[test]
+    fn grok_json_parses_pretty_printed_success_large_output_and_errors() {
+        let raw = serde_json::to_string_pretty(&serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "text": "Grok Build finished the task.",
+            "result": "fallback result",
+            "stopReason": "end_turn",
+            "sessionId": "sess_1",
+            "session_id": "sess_1",
+            "requestId": "req_1",
+            "cwd": "/work",
+            "num_turns": 2,
+            "total_cost_usd": 0.012,
+            "usage": {
+                "input_tokens": 1200,
+                "cache_read_input_tokens": 200,
+                "cache_creation_input_tokens": 100,
+                "output_tokens": 350,
+                "reasoning_tokens": 150,
+                "total_tokens": 2000
+            }
+        }))
+        .expect("pretty json");
+        let parsed = parse_grok_json(&raw, DEFAULT_MAX_OUTPUT_BYTES).expect("parsed");
+        assert_eq!(parsed.output_ok, Some(true));
+        assert_eq!(parsed.final_answer, "Grok Build finished the task.");
+        assert_eq!(parsed.used_tokens, Some(2000));
+        assert!(parsed.parsed_structured);
+        assert!(parsed.structured_errors.is_empty());
+
+        // Fallback to `result` when `text` is absent/empty.
+        let fallback_raw = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "text": "",
+            "result": "Answer from result field",
+            "usage": {"input_tokens": 400, "output_tokens": 100, "reasoning_tokens": 50}
+        })
+        .to_string();
+        let fallback = parse_grok_json(&fallback_raw, DEFAULT_MAX_OUTPUT_BYTES).expect("fallback");
+        assert_eq!(fallback.output_ok, Some(true));
+        assert_eq!(fallback.final_answer, "Answer from result field");
+        assert_eq!(fallback.used_tokens, Some(550));
+
+        // Large ~64 KiB output respects cap_text.
+        let big_text = format!("START-{}END", "g".repeat(DEFAULT_MAX_OUTPUT_BYTES + 2048));
+        let big_raw = serde_json::to_string_pretty(&serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "text": big_text,
+            "usage": {"total_tokens": 9000}
+        }))
+        .expect("big pretty json");
+        let big = parse_grok_json(&big_raw, DEFAULT_MAX_OUTPUT_BYTES).expect("big");
+        assert_eq!(big.output_ok, Some(true));
+        assert_eq!(big.used_tokens, Some(9000));
+        assert!(big.final_answer.contains("[truncated:"));
+        assert!(big.final_answer.ends_with("END"));
+        assert!(big.final_answer.len() <= DEFAULT_MAX_OUTPUT_BYTES + 128);
+
+        // Non-Grok JSON or plain text returns None so raw fallback applies.
+        assert!(parse_grok_json("plain text output", DEFAULT_MAX_OUTPUT_BYTES).is_none());
+        assert!(
+            parse_grok_json(r#"{"type":"other","text":"hi"}"#, DEFAULT_MAX_OUTPUT_BYTES).is_none()
+        );
+    }
+
+    #[test]
+    fn grok_json_parses_auth_and_usage_limit_errors_and_classifies_signal() {
+        let now = 1_798_372_800_000u64;
+
+        // Top-level type:"error" auth failure.
+        let unauth_raw = serde_json::json!({
+            "type": "error",
+            "message": "Not signed in. Run `grok login --device-code` or set XAI_API_KEY."
+        })
+        .to_string();
+        let unauth = parse_grok_json(&unauth_raw, DEFAULT_MAX_OUTPUT_BYTES).expect("unauth");
+        assert_eq!(unauth.output_ok, Some(false));
+        assert!(unauth.parsed_structured);
+        assert_eq!(unauth.structured_errors.len(), 1);
+        assert!(looks_unauthenticated_text(
+            &unauth.structured_errors[0].message,
+            ""
+        ));
+        assert!(looks_unauthenticated_text("Please run grok login", ""));
+        assert!(looks_unauthenticated_text("Missing XAI_API_KEY", ""));
+
+        // Result object with is_error: true and usage limit resetsAt.
+        let limit_raw = serde_json::to_string_pretty(&serde_json::json!({
+            "type": "result",
+            "subtype": "error",
+            "is_error": true,
+            "stopReason": "usage_limit",
+            "error": {
+                "code": "usage_limit_reached",
+                "message": "Usage limit reached. Resets at 2026-12-27T14:00:00Z",
+                "status": 429
+            },
+            "usage": {"total_tokens": 3200}
+        }))
+        .expect("limit json");
+        let limit = parse_grok_json(&limit_raw, DEFAULT_MAX_OUTPUT_BYTES).expect("limit");
+        assert_eq!(limit.output_ok, Some(false));
+        assert_eq!(limit.used_tokens, Some(3200));
+        assert!(limit.final_answer.contains("Usage limit reached"));
+        assert_eq!(limit.structured_errors.len(), 1);
+        assert_eq!(
+            limit.structured_errors[0].code.as_deref(),
+            Some("usage_limit_reached")
+        );
+        assert_eq!(limit.structured_errors[0].status, Some(429));
+
+        let signal = classify_agent_run_signal(
+            AgentUsageId::Grok,
+            false,
+            limit.used_tokens,
+            limit.rate_limit_event.as_ref(),
+            &limit.structured_errors,
+            "",
+            now,
+        );
+        assert!(signal.limit_hit);
+        assert_eq!(signal.observation.agent_id, AgentUsageId::Grok);
+        assert_eq!(signal.observation.status, AgentUsageStatus::Exhausted);
+        assert_eq!(signal.observation.confidence, AgentUsageConfidence::High);
+        assert_eq!(
+            signal.observation.reset_at,
+            parse_rfc3339_utc_ms("2026-12-27T14:00:00Z")
+        );
     }
 }

@@ -329,6 +329,8 @@ function friendlyAsyncToolLabel(toolName: string): string {
       return "opencode";
     case "agent_pi":
       return "Pi";
+    case "agent_grok":
+      return "Grok Build";
     case "run":
     case "run_exec":
       return "Command";

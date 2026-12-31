@@ -11011,7 +11011,8 @@ export class BotDO extends DurableObject<Env> {
         job.agent_id === "claude" ||
         job.agent_id === "antigravity" ||
         job.agent_id === "opencode" ||
-        job.agent_id === "pi"
+        job.agent_id === "pi" ||
+        job.agent_id === "grok"
       ) {
         triedAgents.add(job.agent_id);
       }

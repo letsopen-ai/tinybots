@@ -566,6 +566,7 @@ describe("tiles", () => {
               antigravity: true,
               opencode: true,
               pi: false,
+              grok: false,
               timeout_min: 30,
             },
           }),
@@ -578,11 +579,30 @@ describe("tiles", () => {
         snapshot({
           settings: settings({
             agents: {
+              codex: false,
+              claude: false,
+              antigravity: false,
+              opencode: false,
+              pi: false,
+              grok: true,
+              timeout_min: 30,
+            },
+          }),
+        }),
+        "agents"
+      )
+    ).toBe("Grok Build");
+    expect(
+      tileStatus(
+        snapshot({
+          settings: settings({
+            agents: {
               codex: true,
               claude: true,
               antigravity: true,
               opencode: false,
               pi: false,
+              grok: false,
               timeout_min: 30,
             },
           }),
@@ -600,6 +620,7 @@ describe("tiles", () => {
               antigravity: true,
               opencode: true,
               pi: true,
+              grok: false,
               timeout_min: 30,
             },
           }),
@@ -696,6 +717,7 @@ describe("activity wording", () => {
     expect(activityLabel("agent_antigravity")).toBe("Used Antigravity");
     expect(activityLabel("agent_opencode")).toBe("Used OpenCode");
     expect(activityLabel("agent_pi")).toBe("Used Pi");
+    expect(activityLabel("agent_grok")).toBe("Used Grok");
     expect(activityLabel("screenshot")).toBe("Used the screen");
     expect(activityLabel("browser_click")).toBe("Used the screen");
     expect(activityLabel("mystery_tool")).toBe("mystery_tool");

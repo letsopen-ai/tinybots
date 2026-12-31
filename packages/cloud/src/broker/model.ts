@@ -30,6 +30,7 @@ export interface BrokerMachine {
     agentAntigravity: boolean;
     agentOpencode: boolean;
     agentPi: boolean;
+    agentGrok: boolean;
   };
   agentUsage?: readonly ApiMachineAgentUsage[];
 }
@@ -367,6 +368,7 @@ export function capabilityLabels(capabilities: BrokerMachine["capabilities"]): s
   if (capabilities.agentAntigravity) labels.push("antigravity");
   if (capabilities.agentOpencode) labels.push("opencode");
   if (capabilities.agentPi) labels.push("pi");
+  if (capabilities.agentGrok) labels.push("grok");
   return labels;
 }
 

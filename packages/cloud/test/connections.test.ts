@@ -1666,6 +1666,7 @@ describe("model connections", () => {
             agentAntigravity: false,
             agentOpencode: false,
             agentPi: false,
+            agentGrok: false,
           },
         },
       ],

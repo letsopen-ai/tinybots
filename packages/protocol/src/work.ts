@@ -35,6 +35,7 @@ export const WORK_EXECUTORS = [
   "antigravity",
   "opencode",
   "pi",
+  "grok",
 ] as const;
 export type WorkExecutor = (typeof WORK_EXECUTORS)[number];
 
@@ -44,6 +45,7 @@ export const WORK_LOCAL_AGENTS = [
   "antigravity",
   "opencode",
   "pi",
+  "grok",
 ] as const;
 export type WorkLocalAgent = (typeof WORK_LOCAL_AGENTS)[number];
 

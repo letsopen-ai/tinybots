@@ -482,6 +482,7 @@ const LOCAL_AGENT_TOOL_LABELS: ReadonlyArray<
   ["agent_antigravity", "Antigravity", "antigravity"],
   ["agent_opencode", "opencode", "opencode"],
   ["agent_pi", "Pi", "pi"],
+  ["agent_grok", "Grok Build", "grok"],
 ];
 
 function mapApiMachine(machine: ApiMachine, now: number): Machine {
@@ -502,6 +503,7 @@ function mapApiMachine(machine: ApiMachine, now: number): Machine {
         name.includes("claude") ||
         name.includes("antigravity") ||
         name.includes("opencode") ||
+        name.includes("grok") ||
         name.includes("agent"),
     );
   const lastSeenHoursAgo =

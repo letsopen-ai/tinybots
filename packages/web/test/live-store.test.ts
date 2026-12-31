@@ -451,7 +451,7 @@ describe("live store", () => {
     expect(error).toBeNull();
     expect(store.getState().machines[0]?.name).toBe("Studio Mac");
 
-    // Local coding agent tools populate agentCli and friendly agentNames labels.
+    // Local coding agent tools populate agentCli, agentIds, and friendly agentNames labels.
     server.machines = [
       {
         ...server.machines[0]!,
@@ -461,6 +461,7 @@ describe("live store", () => {
           { def: { name: "agent_antigravity", inputSchema: {} }, kind: "agent", readonly: false },
           { def: { name: "agent_opencode", inputSchema: {} }, kind: "agent", readonly: false },
           { def: { name: "agent_pi", inputSchema: {} }, kind: "agent", readonly: false },
+          { def: { name: "agent_grok", inputSchema: {} }, kind: "agent", readonly: false },
         ],
       },
     ];
@@ -468,7 +469,8 @@ describe("live store", () => {
     await waitFor(() => store.getState().machines.some((m) => m.id === "mac_agents"));
     expect(store.getState().machines.find((m) => m.id === "mac_agents")).toMatchObject({
       tools: { screen: false, folders: false, commands: false, agentCli: true },
-      agentNames: ["Antigravity", "opencode", "Pi"],
+      agentNames: ["Antigravity", "opencode", "Pi", "Grok Build"],
+      agentIds: ["antigravity", "opencode", "pi", "grok"],
     });
     server.machines = [{ ...server.machines[0]!, id: "mac_1", name: "Studio Mac", tools: [] }];
     await store.loadMachines();

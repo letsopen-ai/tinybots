@@ -47,6 +47,7 @@ function machine(name: string, tools: ToolDescriptor[]): BrokerMachine {
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
     },
   };
 }

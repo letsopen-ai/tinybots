@@ -187,6 +187,7 @@ function machineLine(machine: PromptMachine, pinnedMachineId?: string | null): s
   if (machine.capabilities.agentAntigravity) groups.push("antigravity");
   if (machine.capabilities.agentOpencode) groups.push("opencode");
   if (machine.capabilities.agentPi) groups.push("pi");
+  if (machine.capabilities.agentGrok) groups.push("grok");
   const suffix = groups.length > 0 ? `; ${groups.join(" · ")}` : "; no tools enabled";
   const pin = machine.id === pinnedMachineId ? " · pinned" : "";
   return `${machine.name} (${PLATFORM_LABELS[machine.platform]}${suffix}${pin})`;

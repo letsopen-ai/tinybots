@@ -31,6 +31,7 @@ export interface MachineCapabilities {
   agentAntigravity: boolean;
   agentOpencode: boolean;
   agentPi: boolean;
+  agentGrok: boolean;
 }
 
 export interface SanitizedToolSet {
@@ -522,6 +523,7 @@ export function emptyMachineCapabilities(): MachineCapabilities {
     agentAntigravity: false,
     agentOpencode: false,
     agentPi: false,
+    agentGrok: false,
   };
 }
 
@@ -542,6 +544,7 @@ export function deriveMachineCapabilities(tools: readonly ToolDescriptor[]): Mac
     agentAntigravity: names.has("agent_antigravity"),
     agentOpencode: names.has("agent_opencode"),
     agentPi: names.has("agent_pi"),
+    agentGrok: names.has("agent_grok"),
   };
 }
 

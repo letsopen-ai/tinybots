@@ -168,6 +168,7 @@ const TOOL_WORDS = {
   agent_antigravity: { label: "Used Antigravity", icon: "model" },
   agent_opencode: { label: "Used OpenCode", icon: "model" },
   agent_pi: { label: "Used Pi", icon: "model" },
+  agent_grok: { label: "Used Grok", icon: "model" },
 };
 
 const SCREEN_TOOL_WORDS = {
@@ -219,6 +220,7 @@ export const LOCAL_AGENTS = [
   { key: "antigravity", label: "Antigravity", foundKey: "antigravity_found" },
   { key: "opencode", label: "OpenCode", foundKey: "opencode_found" },
   { key: "pi", label: "Pi", foundKey: "pi_found" },
+  { key: "grok", label: "Grok Build", foundKey: "grok_found" },
 ];
 
 export function platformOf(snapshot) {
@@ -273,6 +275,7 @@ const SETTING_KEYS = {
   antigravity: ["agents", "antigravity"],
   opencode: ["agents", "opencode"],
   pi: ["agents", "pi"],
+  grok: ["agents", "grok"],
   ownSetup: ["agents", "use_own_setup"],
 };
 

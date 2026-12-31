@@ -22,6 +22,7 @@ pub const AGENT_CLAUDE: &str = "agent_claude";
 pub const AGENT_ANTIGRAVITY: &str = "agent_antigravity";
 pub const AGENT_OPENCODE: &str = "agent_opencode";
 pub const AGENT_PI: &str = "agent_pi";
+pub const AGENT_GROK: &str = "agent_grok";
 
 fn object_schema(value: Value) -> Map<String, Value> {
     match value {
@@ -187,6 +188,9 @@ fn native_descriptors(settings: &Settings) -> Vec<ToolDescriptor> {
     }
     if settings.agents.pi {
         tools.push(agent_tool(AGENT_PI, "pi"));
+    }
+    if settings.agents.grok {
+        tools.push(agent_tool(AGENT_GROK, "grok"));
     }
 
     tools

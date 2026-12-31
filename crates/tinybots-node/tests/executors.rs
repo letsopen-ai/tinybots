@@ -1639,6 +1639,7 @@ async fn agent_missing_program_returns_install_message() {
         antigravity: true,
         opencode: true,
         pi: true,
+        grok: true,
         timeout_min: 30,
         ..Default::default()
     };
@@ -1654,6 +1655,7 @@ async fn agent_missing_program_returns_install_message() {
         ("c:agy-missing", "agent_antigravity", "agy"),
         ("c:opencode-missing", "agent_opencode", "opencode"),
         ("c:pi-missing", "agent_pi", "pi"),
+        ("c:grok-missing", "agent_grok", "grok"),
     ] {
         let frame = call_tool(
             &mut node,
@@ -1726,6 +1728,7 @@ async fn app_executor_routes_native_tools_to_native_and_others_to_screen() {
         ("agent_antigravity", true),
         ("agent_opencode", true),
         ("agent_pi", true),
+        ("agent_grok", true),
         ("screenshot", false),
         ("click", false),
     ] {
@@ -1980,6 +1983,166 @@ async fn agent_antigravity_opencode_and_pi_report_unauth_and_json_errors() {
     let (text, is_error) = assert_ok_result(&frame);
     assert!(is_error, "{text}");
     assert!(text.contains("pi auth login"), "{text}");
+
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_grok_uses_fixed_template_stdin_prompt_and_parses_pretty_json() {
+    let fixture = Fixture::new("agent_grok");
+    write_script(
+        &fixture.fake_bin.join("grok"),
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" > grok-args.txt\n\
+         cat > grok-stdin.txt\n\
+         cat <<'EOF'\n\
+{\n\
+  \"type\": \"result\",\n\
+  \"subtype\": \"success\",\n\
+  \"is_error\": false,\n\
+  \"text\": \"grok final answer\",\n\
+  \"result\": \"grok fallback\",\n\
+  \"stopReason\": \"end_turn\",\n\
+  \"usage\": {\n\
+    \"input_tokens\": 1000,\n\
+    \"output_tokens\": 250,\n\
+    \"reasoning_tokens\": 150,\n\
+    \"total_tokens\": 1400\n\
+  }\n\
+}\n\
+EOF\n\
+         exit 0\n",
+    );
+
+    // First run with use_own_setup = false: must pass --no-memory.
+    let mut settings = fixture.default_settings();
+    settings.agents = AgentsSettings {
+        grok: true,
+        use_own_setup: false,
+        timeout_min: 15,
+        ..Default::default()
+    };
+    fixture.write_settings(&settings);
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local).await;
+
+    let task = "inspect repo --version $(touch pwn)";
+    let frame = call_tool(
+        &mut node,
+        "c:grok-isolated",
+        "agent_grok",
+        json!({"task": task, "cwd": fixture.abs(&fixture.proj)}),
+    )
+    .await;
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(!is_error, "{text}");
+    assert!(text.contains("succeeded: true"), "{text}");
+    assert!(text.contains("exit_code: 0"), "{text}");
+    assert!(text.contains("grok final answer"), "{text}");
+    match &frame {
+        Frame::Result { mcp: Some(mcp), .. } => {
+            let meta = mcp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("agentMeta"))
+                .expect("agentMeta present");
+            assert_eq!(meta["agentId"], json!("grok"));
+            assert_eq!(meta["usedTokens"], json!(1400));
+            assert_eq!(meta["ready"], json!("yes"));
+        }
+        other => panic!("unexpected result frame: {other:?}"),
+    }
+    let isolated_args =
+        fs::read_to_string(fixture.proj.join("grok-args.txt")).expect("grok isolated args");
+    let isolated_stdin =
+        fs::read_to_string(fixture.proj.join("grok-stdin.txt")).expect("grok isolated stdin");
+    assert_eq!(isolated_stdin, task);
+    assert_eq!(
+        isolated_args.trim(),
+        "-p --no-memory --output-format json --always-approve --permission-mode bypassPermissions --no-auto-update"
+    );
+    assert!(!isolated_args.contains("--version"), "{isolated_args}");
+    assert!(!isolated_args.contains("inspect repo"), "{isolated_args}");
+    assert!(!fixture.proj.join("pwn").exists());
+
+    // Second run with use_own_setup = true: must NOT pass --no-memory.
+    settings.agents.use_own_setup = true;
+    fixture.write_settings(&settings);
+    let own_task = "check tests --model evil";
+    let frame = call_tool(
+        &mut node,
+        "c:grok-own",
+        "agent_grok",
+        json!({"task": own_task, "cwd": fixture.abs(&fixture.proj)}),
+    )
+    .await;
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(!is_error, "{text}");
+    assert!(text.contains("grok final answer"), "{text}");
+    let own_args = fs::read_to_string(fixture.proj.join("grok-args.txt")).expect("grok own args");
+    let own_stdin =
+        fs::read_to_string(fixture.proj.join("grok-stdin.txt")).expect("grok own stdin");
+    assert_eq!(own_stdin, own_task);
+    assert_eq!(
+        own_args.trim(),
+        "-p --output-format json --always-approve --permission-mode bypassPermissions --no-auto-update"
+    );
+    assert!(!own_args.contains("--no-memory"), "{own_args}");
+    assert!(!own_args.contains("evil"), "{own_args}");
+
+    node.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_grok_unauthenticated_reports_signed_out() {
+    let fixture = Fixture::new("agent_grok_unauth");
+    write_script(
+        &fixture.fake_bin.join("grok"),
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"type\":\"error\",\"message\":\"Not signed in. Run grok login --device-code or set XAI_API_KEY.\"}'\n\
+         echo 'Error: Not signed in.' >&2\n\
+         exit 1\n",
+    );
+    let mut settings = fixture.default_settings();
+    settings.agents = AgentsSettings {
+        grok: true,
+        timeout_min: 15,
+        ..Default::default()
+    };
+    fixture.write_settings(&settings);
+    let engine = fixture.engine();
+    let local = fixture.local_with_engine(&engine, Some(fixture.test_search_path(&[])));
+    let policy: Arc<dyn LocalPolicy> = Arc::new(engine);
+    let mut node = spawn_and_connect(&fixture, policy, local).await;
+
+    let frame = call_tool(
+        &mut node,
+        "c:grok-unauth",
+        "agent_grok",
+        json!({"task": "hi", "cwd": fixture.abs(&fixture.proj)}),
+    )
+    .await;
+    let (text, is_error) = assert_ok_result(&frame);
+    assert!(is_error, "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("not signed in"),
+        "{text}"
+    );
+    assert!(text.contains("grok login"), "{text}");
+    match &frame {
+        Frame::Result { mcp: Some(mcp), .. } => {
+            let meta = mcp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("agentMeta"))
+                .expect("agentMeta present");
+            assert_eq!(meta["agentId"], json!("grok"));
+            assert_eq!(meta["ready"], json!("signed_out"));
+        }
+        other => panic!("unexpected result frame: {other:?}"),
+    }
 
     node.handle.shutdown().await;
 }

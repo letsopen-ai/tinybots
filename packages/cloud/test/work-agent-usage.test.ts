@@ -29,6 +29,7 @@ function makeMachine(
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
       ...caps,
     },
     agentUsage,
@@ -195,6 +196,7 @@ describe("work local-agent usage routing, coarse context notes, and limit fallba
       agentClaude: true,
       agentOpencode: true,
       agentPi: true,
+      agentGrok: false,
     });
     const studio = makeMachine("m_studio", "studio", {
       agentCodex: true,

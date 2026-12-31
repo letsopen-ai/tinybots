@@ -653,6 +653,7 @@ describe("HubStore: tool-set cache, capabilities and per-bot ordering", () => {
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
     });
     expect(await stub.getMachineCapabilities("m_b")).toEqual({
       screen: true,
@@ -664,6 +665,7 @@ describe("HubStore: tool-set cache, capabilities and per-bot ordering", () => {
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
     });
     await runInDurableObject(stub, (_instance, state) => {
       expect(countToolSets(state.storage.sql)).toBe(2);
@@ -784,6 +786,7 @@ describe("HubStore: tool-set cache, capabilities and per-bot ordering", () => {
       nativeTool("agent_antigravity", "agent", false),
       nativeTool("agent_opencode", "agent", false),
       nativeTool("agent_pi", "agent", false),
+      nativeTool("agent_grok", "agent", false),
     ];
     await stub.reportMachineTools("m_full", "hash_full", fullTools);
     expect(await stub.getMachineCapabilities("m_full")).toEqual({
@@ -796,6 +799,7 @@ describe("HubStore: tool-set cache, capabilities and per-bot ordering", () => {
       agentAntigravity: true,
       agentOpencode: true,
       agentPi: true,
+      agentGrok: true,
     });
 
     await stub.reportMachineTools("m_fs", "hash_fs", [nativeTool("fs_read", "fs", true)]);
@@ -809,6 +813,7 @@ describe("HubStore: tool-set cache, capabilities and per-bot ordering", () => {
       agentAntigravity: false,
       agentOpencode: false,
       agentPi: false,
+      agentGrok: false,
     });
 
     // Machine listing exposes the same shared derivation for the Computers UI.
