@@ -1862,7 +1862,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(new Set(node.calls().map((call) => call.id)).size).toBe(3);
   });
 
-  it("passes sensible deadlines by tool (files < screen < commands < Codex)", async () => {
+  it("passes sensible deadlines by tool (files < screen < commands < Codex/Grok)", async () => {
     const s = await setupBot("deadlines");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
@@ -1882,19 +1882,80 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
           { name: "cua_click", args: { x: 1 }, id: "call_dl_2" },
           { name: "run_exec", args: { cmd: "echo", args: [], cwd: "a:/run" }, id: "call_dl_3" },
           { name: "agent_codex", args: { task: "hi", cwd: "a:/agent" }, id: "call_dl_4" },
-          { name: "agent_grok", args: { task: "hi", cwd: "a:/agent" }, id: "call_dl_5" },
+          { name: "agent_grok", args: { task: "hi", cwd: "a:/grok" }, id: "call_dl_5" },
         ],
       },
       { kind: "text", text: "Measured." },
     ]);
     await sendAndWait(s, "Deadlines");
     const byTool = new Map(node.calls().map((call) => [call.mcp.params.name, call.deadline_ms]));
+    expect(byTool.size).toBe(5);
     expect(byTool.get("fs_read")).toBe(30_000);
     expect(byTool.get("click")).toBe(60_000);
     expect(byTool.get("run_exec")).toBe(7_260_000);
     expect(byTool.get("agent_codex")).toBe(14_460_000);
     expect(byTool.get("agent_grok")).toBe(14_460_000);
     expect([...byTool.values()].every((value) => typeof value === "number" && value > 0)).toBe(true);
+  });
+
+  it("rejects a second same-folder agent call in one chat batch while the first agent job is parked", async () => {
+    const s = await setupBot("agent-folder-busy");
+    const identity = await generateIdentity();
+    const pair = await pairMachine(identity, "mbp.local");
+    let codexFrame: CallFrame | null = null;
+    const node = await connectNode(
+      identity,
+      pair.machine_id,
+      { tools: [AGENT_CODEX, AGENT_GROK] },
+      (frame) => {
+        if (frame.mcp.params.name === "agent_codex") {
+          codexFrame = frame;
+        } else {
+          node.ok(frame.id, "ok");
+        }
+      },
+    );
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCalls",
+        calls: [
+          { name: "agent_codex", args: { task: "hi", cwd: "a:/agent" }, id: "call_busy_codex" },
+          { name: "agent_grok", args: { task: "hi", cwd: "a:/agent" }, id: "call_busy_grok" },
+        ],
+      },
+      { kind: "text", text: "Codex is running." },
+    ]);
+    const result = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat",
+      text: "Run both agents in one folder",
+    });
+    expect(result.accepted).toBe(true);
+    if (!result.accepted) return;
+    await waitUntil(async () => codexFrame !== null, 5000);
+    // The parked Codex job keeps the folder reservation; Grok is refused without reaching the node.
+    await waitUntil(async () =>
+      (await s.stub.getToolCalls(s.botId, result.run.id)).some(
+        (call) => call.call_id === "call_busy_grok" && call.status === "error",
+      ),
+    );
+    expect(node.calls().map((call) => call.mcp.params.name)).toEqual(["agent_codex"]);
+    const grokCall = (await s.stub.getToolCalls(s.botId, result.run.id)).find(
+      (call) => call.call_id === "call_busy_grok",
+    );
+    expect(grokCall?.output).toContain("a:/agent");
+    expect(grokCall?.output).toContain("agent_codex");
+    node.ok(codexFrame!.id, "codex done");
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId, 0)).some(
+        (event) =>
+          event.type === "run.finished" &&
+          event.runId === result.run.id &&
+          event.status === "done",
+      ),
+      8000,
+    );
   });
 
   it("renews an expired run credential for a later computer tool call", async () => {
