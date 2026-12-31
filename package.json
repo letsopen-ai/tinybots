@@ -35,10 +35,26 @@
     "eval:cards": "node scripts/eval-reply-cards.mjs"
   },
   "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "@commitlint/lint": "21.3.0",
+    "@semantic-release/changelog": "7.0.0",
+    "@semantic-release/commit-analyzer": "13.0.1",
+    "@semantic-release/exec": "7.1.0",
+    "@semantic-release/git": "11.0.1",
+    "@semantic-release/release-notes-generator": "14.1.1",
     "@tauri-apps/cli": "2.13.1",
     "@types/node": "^24.0.0",
     "cf": "1.2.0",
+    "conventional-changelog-conventionalcommits": "10.4.3",
+    "conventional-changelog-conventionalcommits-v9": "npm:conventional-changelog-conventionalcommits@9.3.1",
+    "semantic-release": "25.0.9",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "ws": "8.23.4"
+    }
   }
 }

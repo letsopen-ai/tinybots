@@ -1,9 +1,18 @@
 name: Release
 
-# A pushed v* tag builds, signs (macOS), verifies and publishes a GitHub
-# Release. workflow_dispatch is a dry run: it runs the same gate, builds and
-# assembly checks, keeps the bundle as a workflow artifact, and never creates
-# or publishes a release.
+# Builds, signs (macOS), verifies and publishes a tinybots desktop GitHub
+# Release. This workflow is the sole publisher.
+#
+# Triggers and modes:
+# - Pushing a v* tag builds, verifies and publishes the GitHub Release.
+# - A bare workflow_dispatch (default publish=false) is a dry run: it runs the
+#   same gate, builds and assembly checks, keeps the bundle as a workflow
+#   artifact, and never creates or publishes a release.
+# - workflow_dispatch with an exact tag input (vX.Y.Z) and publish=true checks
+#   out that exact tag, verifies it matches the repository version, and
+#   publishes the GitHub Release for that tag. .github/workflows/auto-release.yml
+#   dispatches this workflow automatically with tag and publish=true after
+#   semantic-release creates and pushes a new tag.
 #
 # Signing material is never stored in the repository. The macOS job reads the
 # names documented in docs/release.md; it fails instead of falling back to an
@@ -16,12 +25,23 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Exact release tag to build and verify (vX.Y.Z); required when publish is true"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Publish a GitHub Release for the exact checked-out tag (false = dry run)"
+        required: false
+        type: boolean
+        default: false
 
 # One group per run, never a shared group per tag: a run can therefore never
 # block a newer tag run. The run id makes the group unique; cancel-in-progress
 # stays false so an in-flight release is not killed half way through.
 concurrency:
-  group: release-${{ github.repository }}-${{ github.ref_name }}-${{ github.run_id }}
+  group: release-${{ github.repository }}-${{ inputs.tag || github.ref_name }}-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -35,6 +55,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -69,9 +91,37 @@ jobs:
       - name: Check every copy of the version matches tauri.conf.json
         run: pnpm run version:check
 
-      - name: Check the tag matches the version
-        if: github.event_name == 'push'
-        run: node scripts/sync-version.mjs --check-tag "$GITHUB_REF_NAME"
+      - name: Resolve and verify release tag
+        id: release_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          version="$(node scripts/sync-version.mjs --print)"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_PUBLISH" = "true" ] && [ -z "$INPUT_TAG" ]; then
+              echo "::error title=Missing release tag::workflow_dispatch with publish=true requires an exact tag input (vX.Y.Z)."
+              exit 1
+            fi
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error title=Invalid release tag::Expected tag input in vX.Y.Z format, got '$INPUT_TAG'."
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+            else
+              tag="v${version}"
+            fi
+          else
+            echo "::error title=Unsupported event::Release workflow does not support event '$GITHUB_EVENT_NAME'."
+            exit 1
+          fi
+          node scripts/sync-version.mjs --check-tag "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Check third-party notices match the lockfiles
         run: pnpm run notices:check
@@ -113,6 +163,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -341,6 +393,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Require updater signing material
         shell: pwsh
@@ -409,6 +463,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Require updater signing material
         run: |
@@ -508,7 +564,7 @@ jobs:
           if-no-files-found: error
 
   assemble:
-    name: Assemble, verify and publish draft
+    name: Assemble, verify and publish
     needs:
       - gate
       - macos
@@ -516,8 +572,10 @@ jobs:
       - linux
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # No environment gate: only a write-access collaborator can push a v* tag,
-    # and that push is the intentional action that publishes the release.
+    # No environment gate: publishing runs only on a v* tag push or a
+    # workflow_dispatch with an exact tag and publish=true (dispatched by
+    # auto-release.yml after semantic-release pushes the tag, or by a
+    # maintainer with write access).
     permissions:
       contents: write
     env:
@@ -525,6 +583,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -569,18 +629,45 @@ jobs:
             exit 1
           fi
 
-      - name: Work out the tag and version
+      - name: Resolve release mode, tag and version
+        id: mode
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           version="$(node scripts/sync-version.mjs --print)"
+          publish="false"
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             tag="$GITHUB_REF_NAME"
+            publish="true"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_PUBLISH" = "true" ]; then
+              if [ -z "$INPUT_TAG" ]; then
+                echo "::error title=Missing release tag::workflow_dispatch with publish=true requires an exact tag input (vX.Y.Z)."
+                exit 1
+              fi
+              publish="true"
+            fi
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error title=Invalid release tag::Expected tag input in vX.Y.Z format, got '$INPUT_TAG'."
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+            else
+              tag="v${version}"
+            fi
           else
-            tag="v${version}"
+            echo "::error title=Unsupported event::Release workflow does not support event '$GITHUB_EVENT_NAME'."
+            exit 1
           fi
           node scripts/sync-version.mjs --check-tag "$tag"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Verify every expected asset, generate latest.json, SHA256SUMS and the notes
         run: |
@@ -597,7 +684,7 @@ jobs:
             --tag "$TAG"
 
       - name: Keep the dry-run bundle as a workflow artifact
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.mode.outputs.publish != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: release-dry-run
@@ -608,7 +695,7 @@ jobs:
           if-no-files-found: error
 
       - name: Report the dry run
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.mode.outputs.publish != 'true'
         run: |
           {
             echo "## Dry run for $TAG"
@@ -619,7 +706,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Refuse to overwrite a published release
-        if: github.event_name == 'push'
+        if: steps.mode.outputs.publish == 'true'
         run: |
           set -euo pipefail
           if gh release view "$TAG" --json isDraft --jq '.isDraft' > "$RUNNER_TEMP/is-draft.txt" 2>/dev/null; then
@@ -632,7 +719,7 @@ jobs:
           fi
 
       - name: Create the draft release
-        if: github.event_name == 'push'
+        if: steps.mode.outputs.publish == 'true'
         run: |
           set -euo pipefail
           title="$(node scripts/sync-version.mjs --print-title)"
@@ -643,11 +730,11 @@ jobs:
             --notes-file release-notes.md
 
       - name: Upload every asset to the draft
-        if: github.event_name == 'push'
+        if: steps.mode.outputs.publish == 'true'
         run: gh release upload "$TAG" dist/* --clobber
 
       - name: Verify the uploaded assets
-        if: github.event_name == 'push'
+        if: steps.mode.outputs.publish == 'true'
         run: |
           set -euo pipefail
           expected="$(cd dist && printf '%s\n' * | sort)"
@@ -673,7 +760,7 @@ jobs:
           done
 
       - name: Publish the release
-        if: github.event_name == 'push'
+        if: steps.mode.outputs.publish == 'true'
         run: |
           set -euo pipefail
           gh release edit "$TAG" --draft=false --latest
