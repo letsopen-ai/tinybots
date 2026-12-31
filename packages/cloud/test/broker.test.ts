@@ -1500,7 +1500,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     );
   });
 
-  it("allows at most sixteen active synchronous RPC calls per bot", async () => {
+  it("allows at most sixty-four active synchronous RPC calls per bot", async () => {
     const s = await setupBot("inflight");
     const macId = await generateIdentity();
     const winId = await generateIdentity();
@@ -1522,7 +1522,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         }
       }
     };
-    const calls = Array.from({ length: 17 }, (_, i) => ({
+    const calls = Array.from({ length: 65 }, (_, i) => ({
       name: "fs_read",
       args: { machine: i % 2 === 0 ? mac.name : win.name, path: `a:/${i + 1}` },
       id: `call_if_${i + 1}`,
@@ -1532,27 +1532,27 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         kind: "toolCalls",
         calls,
       },
-      { kind: "text", text: "All seventeen done." },
+      { kind: "text", text: "All sixty-five done." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Seventeen calls",
+      text: "Sixty-five calls",
     });
     expect(result.accepted).toBe(true);
-    await waitUntil(async () => totalCalls() >= 16);
+    await waitUntil(async () => totalCalls() >= 64);
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(totalCalls()).toBe(16);
+    expect(totalCalls()).toBe(64);
     respondAll();
-    await waitUntil(async () => totalCalls() >= 17);
+    await waitUntil(async () => totalCalls() >= 65);
     respondAll();
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId, 0)).some(
         (event) => event.type === "run.finished" && event.status === "done",
       ),
     );
-    expect(totalCalls()).toBe(17);
+    expect(totalCalls()).toBe(65);
   });
 
   it("returns a screenshot image to the model without storing its base64 in the database", async () => {

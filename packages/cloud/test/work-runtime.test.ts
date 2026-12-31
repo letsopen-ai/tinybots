@@ -22,6 +22,7 @@ import {
   type LocalAgentCandidate,
 } from "../src/work/executor";
 import { setConnectorFetchForTests } from "../src/connectors/client";
+import { DEFAULT_MAX_ACTIVE_WORKS, MAX_QUEUED_WORKS } from "../src/work/store";
 import { hubStub, realAccessProof } from "./helpers";
 import { envWithHost } from "./approval-helpers";
 
@@ -530,16 +531,17 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]!.state === "stopped");
   });
 
-  it("enforces the active Work limit, max 6 total runs with >=1 reserved for chat, and frees slot on pause", async () => {
+  it("enforces the active Work limit, admits unlimited chats alongside full Work slots, and frees a Work slot on pause", async () => {
     const s = await setupBot("caps");
     const chat2 = await s.hub.createSession({ id: "sess_caps_2", botId: s.botId, title: "Chat 2" });
     const chat3 = await s.hub.createSession({ id: "sess_caps_3", botId: s.botId, title: "Chat 3" });
-    await s.stub.ensureSession(s.botId, chat2.id, chat2.title);
-    await s.stub.ensureSession(s.botId, chat3.id, chat3.title);
     const chat4 = await s.hub.createSession({ id: "sess_caps_4", botId: s.botId, title: "Chat 4" });
     const chat5 = await s.hub.createSession({ id: "sess_caps_5", botId: s.botId, title: "Chat 5" });
-    await s.stub.ensureSession(s.botId, chat4.id, chat4.title);
-    await s.stub.ensureSession(s.botId, chat5.id, chat5.title);
+    const chat6 = await s.hub.createSession({ id: "sess_caps_6", botId: s.botId, title: "Chat 6" });
+    const chat7 = await s.hub.createSession({ id: "sess_caps_7", botId: s.botId, title: "Chat 7" });
+    for (const chat of [chat2, chat3, chat4, chat5, chat6, chat7]) {
+      await s.stub.ensureSession(s.botId, chat.id, chat.title);
+    }
 
     await s.stub.setWorkLimitsForTests({ maxActiveWorks: 2 });
     await s.stub.setHoldTool(null, true);
@@ -556,11 +558,14 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       // Work 1 and Work 2 each call held current_time.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w1" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w2" },
-      // Four chats call held current_time (total 6 concurrent runs).
+      // Seven chats call held current_time; chats have no per-bot cap.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c1" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c2" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c3" },
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c4" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c5" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c6" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_c7" },
       // Work 3 calls held current_time once Work 1 pauses.
       { kind: "toolCall", name: "current_time", args: {}, id: "c_hold_w3" },
       // The paused Work goes on once it has a place again.
@@ -579,33 +584,23 @@ describe("Work runtime foundation (work_enabled = true)", () => {
       return running.length === 2 && queued.length === 1 && debug.parkedTools.length === 2;
     });
 
-    // While 2 Works are running, 4 normal chats can also start (total 6 runs).
-    const c1 = await sendChat(s, "Chat 1 busy", s.sessionId);
-    expect(c1.accepted).toBe(true);
-    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 3);
-
-    const c2 = await sendChat(s, "Chat 2 busy", chat2.id);
-    expect(c2.accepted).toBe(true);
-    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 4);
-
-    const c3 = await sendChat(s, "Chat 3 busy", chat3.id);
-    expect(c3.accepted).toBe(true);
-    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 5);
-
-    const c4 = await sendChat(s, "Chat 4 busy", chat4.id);
-    expect(c4.accepted).toBe(true);
-    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 6);
-
-    // 7th concurrent run (Chat 5) is refused with too_many_runs.
-    const c5 = await sendChat(s, "Chat 5 over cap", chat5.id);
-    expect(c5.accepted).toBe(false);
-    if (!c5.accepted) {
-      expect(c5.blocked.reason).toBe("too_many_runs");
+    // While both Work slots are full, many normal chats still start concurrently.
+    const chats = [s.sessionId, chat2.id, chat3.id, chat4.id, chat5.id, chat6.id, chat7.id];
+    for (let index = 0; index < chats.length; index += 1) {
+      const result = await sendChat(s, `Chat ${index + 1} busy`, chats[index]!);
+      expect(result.accepted).toBe(true);
+      if (!result.accepted) return;
+      await waitUntil(
+        async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === index + 3,
+      );
     }
+    expect((await s.stub.getActiveRuns(s.botId)).length).toBe(9);
 
-    // Stop Chats 2 to 4 so total active drops to 3 (2 Works + 1 Chat), then pause Work 1:
+    // Stop six chats so active runs drop to main chat + 2 Works, then pause Work 1:
     // pausing Work 1 releases its active Work slot -> Work 3 automatically starts!
-    for (const chat of [chat2, chat3, chat4]) await s.stub.stop(s.botId, chat.id);
+    for (const chat of [chat2, chat3, chat4, chat5, chat6, chat7]) {
+      await s.stub.stop(s.botId, chat.id);
+    }
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 3);
 
     const worksBeforePause = await s.stub.listWorks(s.botId);
@@ -656,8 +651,9 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     );
   });
 
-  it("starts any number of Works from one message, runs four at once and queues the rest", async () => {
+  it("starts any number of Works from one message, runs four at once with maxActiveWorks 4 and queues the rest", async () => {
     const s = await setupBot("four-works");
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 4 });
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
       {
@@ -692,48 +688,203 @@ describe("Work runtime foundation (work_enabled = true)", () => {
     await waitUntil(async () => (await count("stopped")) === 6);
   });
 
-  it("always reserves at least 1 slot for normal chat when total run cap is tight", async () => {
-    const s = await setupBot("chat-reserve");
-    await runInDurableObject(s.stub as never, (_instance, state) => {
-      state.storage.sql.exec("INSERT INTO bot_kv (k, v) VALUES ('test_max_concurrent_runs', '2')");
+  it("uses default limits of 32 active Works and 1024 queued Works", async () => {
+    expect(DEFAULT_MAX_ACTIVE_WORKS).toBe(32);
+    expect(MAX_QUEUED_WORKS).toBe(1024);
+    const s = await setupBot("default-works");
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCalls",
+        calls: Array.from({ length: 33 }, (_, i) => ({
+          name: "start_work",
+          args: { title: `Default ${i}`, brief: `Task ${i}`, when_done: "continue" },
+          id: `default_work_${i}`,
+        })),
+      },
+      { kind: "text", text: "Started 33 Works." },
+      ...Array.from({ length: 34 }, (_, i) => ({
+        kind: "toolCall" as const,
+        name: "current_time",
+        args: {},
+        id: `default_hold_${i}`,
+      })),
+    ]);
+    const sent = await sendChat(s, "Start 33 Works");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+    const count = async (state: string) =>
+      (await s.stub.listWorks(s.botId)).filter((w) => w.state === state).length;
+    await waitUntil(async () => (await count("running")) === 32 && (await count("queued")) === 1, 60_000);
+
+    // Stopping one running Work lets the queued 33rd start.
+    const running = (await s.stub.listWorks(s.botId)).find((w) => w.state === "running")!;
+    await s.stub.controlWork(s.botId, running.id, "stop");
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return (
+        works.filter((w) => w.state === "running").length === 32 &&
+        works.filter((w) => w.state === "queued").length === 0 &&
+        works.some((w) => w.id === running.id && w.state === "stopped")
+      );
+    }, 30_000);
+
+    // Stop everything cleanly.
+    for (const w of await s.stub.listWorks(s.botId)) {
+      if (w.state === "running" || w.state === "queued" || w.state === "paused") {
+        await s.stub.controlWork(s.botId, w.id, "stop");
+      }
+    }
+    await s.stub.stop(s.botId, s.sessionId);
+    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0, 30_000);
+  }, 180_000);
+
+  it("queues Works up to 1024 and refuses the next with the limit error", async () => {
+    const s = await setupBot("queued-limit");
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Blocker", brief: "Hold the only Work slot", when_done: "card" },
+        id: "ql_blocker",
+      },
+      { kind: "text", text: "Blocker started." },
+      { kind: "toolCall", name: "current_time", args: {}, id: "ql_blocker_hold" },
+    ]);
+    const first = await sendChat(s, "Start blocker");
+    expect(first.accepted).toBe(true);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      const debug = await s.stub.getDebugState(s.botId);
+      return (
+        works.length === 1 &&
+        works[0]!.state === "running" &&
+        debug.parkedTools.some((tool) => tool.callId === "ql_blocker_hold")
+      );
     });
+
+    await runInDurableObject(s.stub as never, (_bot, state) => {
+      const sql = state.storage.sql;
+      const now = Date.now();
+      for (let i = 0; i < 1023; i += 1) {
+        sql.exec(
+          `INSERT INTO bot_work (id, title, brief, source, thread_session_id, state, created_at)
+           VALUES (?, ?, ?, 'chat', ?, 'queued', ?)`,
+          `seed_work_${i}`,
+          `Seed ${i}`,
+          `Seed task ${i}`,
+          `sess_seed_${i}`,
+          now + i,
+        );
+      }
+    });
+
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Filler", brief: "Queued as number 1024", when_done: "card" },
+        id: "ql_fill",
+      },
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Overflow", brief: "Should be refused", when_done: "card" },
+        id: "ql_overflow",
+      },
+      { kind: "echoLastToolResult" },
+    ]);
+    const second = await sendChat(s, "Fill queue");
+    expect(second.accepted).toBe(true);
+    if (!second.accepted || second.queued) return;
+    await waitUntil(async () =>
+      (await s.stub.listEvents(s.botId, 0)).some(
+        (event) => event.type === "run.finished" && event.runId === second.run.id,
+      ),
+    );
+    const counts = await runInDurableObject(s.stub as never, (_bot, state) =>
+      state.storage.sql
+        .exec<{ queued: number; overflow: number; filler: number }>(
+          `SELECT
+             (SELECT COUNT(*) FROM bot_work WHERE state = 'queued') AS queued,
+             (SELECT COUNT(*) FROM bot_work WHERE title = 'Overflow') AS overflow,
+             (SELECT COUNT(*) FROM bot_work WHERE title = 'Filler') AS filler`,
+        )
+        .one(),
+    );
+    expect(counts).toEqual({ queued: 1024, overflow: 0, filler: 1 });
+    const history = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    const assistant = history.messages
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.text)
+      .join("\n");
+    expect(assistant).toContain("Too many Works are already queued (limit 1024)");
+
+    // Clean up: stop the blocker and delete the seeded/queued Works via SQL.
+    for (const work of await s.stub.listWorks(s.botId)) {
+      if (work.state === "running") await s.stub.controlWork(s.botId, work.id, "stop");
+    }
+    await s.stub.stop(s.botId, s.sessionId);
+    await runInDurableObject(s.stub as never, (_bot, state) => {
+      state.storage.sql.exec(
+        "DELETE FROM bot_work WHERE id LIKE 'seed_work_%' OR title IN ('Filler', 'Overflow')",
+      );
+    });
+  });
+
+  it("allows normal chats while every active Work slot is full", async () => {
+    const s = await setupBot("chat-unlimited");
+    const chat2 = await s.hub.createSession({ id: "sess_chat_unlimited_2", botId: s.botId, title: "Chat 2" });
+    const chat3 = await s.hub.createSession({ id: "sess_chat_unlimited_3", botId: s.botId, title: "Chat 3" });
+    await s.stub.ensureSession(s.botId, chat2.id, chat2.title);
+    await s.stub.ensureSession(s.botId, chat3.id, chat3.title);
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
       {
         kind: "toolCalls",
         calls: [
-          { name: "start_work", args: { title: "W1", brief: "B1", when_done: "card" }, id: "cr_1" },
-          { name: "start_work", args: { title: "W2", brief: "B2", when_done: "card" }, id: "cr_2" },
+          { name: "start_work", args: { title: "W1", brief: "B1", when_done: "card" }, id: "cu_1" },
+          { name: "start_work", args: { title: "W2", brief: "B2", when_done: "card" }, id: "cu_2" },
         ],
       },
       { kind: "text", text: "Started." },
-      { kind: "toolCall", name: "current_time", args: {}, id: "cr_hold_w1" },
-      { kind: "text", text: "Main chat succeeded on reserved slot!" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "cu_hold_w1" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "cu_hold_chat1" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "cu_hold_chat2" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "cu_hold_chat3" },
     ]);
-
     const first = await sendChat(s, "Launch two works");
     expect(first.accepted).toBe(true);
 
-    // Wait for main chat to finish and W1 to start; W2 MUST stay queued so 1 slot stays reserved for chat.
+    // W1 holds the only active Work slot; W2 stays queued.
     await waitUntil(async () => {
       const works = await s.stub.listWorks(s.botId);
-      const runs = await s.stub.getActiveRuns(s.botId);
+      const debug = await s.stub.getDebugState(s.botId);
       return (
-        runs.length === 1 &&
         works.filter((w) => w.state === "running").length === 1 &&
-        works.filter((w) => w.state === "queued").length === 1
+        works.filter((w) => w.state === "queued").length === 1 &&
+        debug.parkedTools.some((tool) => tool.callId === "cu_hold_w1")
       );
     });
 
-    // Normal chat succeeds on the reserved slot!
-    const chatReply = await sendChat(s, "Are you responsive?");
-    expect(chatReply.accepted).toBe(true);
-    if (!chatReply.accepted || chatReply.queued) return;
-    await waitUntil(async () => {
-      const events = await s.stub.listEvents(s.botId);
-      return events.some((e) => e.type === "run.finished" && e.runId === chatReply.run.id);
-    });
+    // Normal chats still start even though the Work cap is full.
+    for (const [index, sessionId] of [s.sessionId, chat2.id, chat3.id].entries()) {
+      const chat = await sendChat(s, `Chat ${index + 1}`, sessionId);
+      expect(chat.accepted).toBe(true);
+      if (!chat.accepted) return;
+      await waitUntil(
+        async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === index + 2,
+      );
+    }
+    expect((await s.stub.listWorks(s.botId)).filter((w) => w.state === "queued")).toHaveLength(1);
 
+    for (const sessionId of [s.sessionId, chat2.id, chat3.id]) {
+      await s.stub.stop(s.botId, sessionId);
+    }
     for (const w of await s.stub.listWorks(s.botId)) {
       await s.stub.controlWork(s.botId, w.id, "stop");
     }

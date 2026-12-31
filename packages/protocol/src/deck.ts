@@ -78,7 +78,7 @@ export interface ApiWorkPage {
   seq: number;
   /** Server time, for clients whose clock is off. */
   at: number;
-  /** Every active run (bounded by the per-bot run limit). First page only. */
+  /** Every active run (Works are bounded by the per-bot active Work limit; chats are not). First page only. */
   active: ApiWorkItem[];
   /** Finished runs, newest first. */
   finished: ApiWorkItem[];

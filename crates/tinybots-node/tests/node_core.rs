@@ -1478,7 +1478,7 @@ async fn concurrency_limit_returns_busy_without_caching_the_call() {
 }
 
 #[tokio::test]
-async fn default_concurrency_16_runs_16_simultaneous_calls_and_clamps_ceiling_at_32() {
+async fn default_concurrency_64_runs_64_simultaneous_calls_and_clamps_ceiling_at_64() {
     use tinybots_node::permissions::{DEFAULT_CONCURRENCY, MAX_CONCURRENCY};
 
     async fn run_wave(policy_limit: usize, expected_cap: usize) {
@@ -1551,12 +1551,12 @@ async fn default_concurrency_16_runs_16_simultaneous_calls_and_clamps_ceiling_at
         handle.shutdown().await;
     }
 
-    assert_eq!(DEFAULT_CONCURRENCY, 16);
-    assert_eq!(MAX_CONCURRENCY, 32);
-    // 16 simultaneous calls succeed; 17th returns Busy.
-    run_wave(DEFAULT_CONCURRENCY, 16).await;
-    // Policy reporting above MAX_CONCURRENCY (64) is safely clamped to 32; 33rd returns Busy.
-    run_wave(64, MAX_CONCURRENCY).await;
+    assert_eq!(DEFAULT_CONCURRENCY, 64);
+    assert_eq!(MAX_CONCURRENCY, 64);
+    // 64 simultaneous calls succeed; 65th returns Busy.
+    run_wave(DEFAULT_CONCURRENCY, 64).await;
+    // Policy reporting above MAX_CONCURRENCY (100) is safely clamped to 64; 65th returns Busy.
+    run_wave(100, MAX_CONCURRENCY).await;
 }
 
 #[tokio::test]

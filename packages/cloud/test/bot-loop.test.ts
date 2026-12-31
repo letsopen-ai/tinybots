@@ -296,10 +296,10 @@ describe("Bot DO Pi loop", () => {
     ]);
   });
 
-  it("caps concurrent runs per bot at six chats and frees a slot when one ends", async () => {
-    const s = await setup("cap");
+  it("admits many chats of one bot concurrently without a per-bot cap", async () => {
+    const s = await setup("many-chats");
     const others = await Promise.all(
-      ["cap_2", "cap_3", "cap_4", "cap_5", "cap_6", "cap_7"].map(async (suffix) => {
+      ["cap_2", "cap_3", "cap_4", "cap_5", "cap_6", "cap_7", "cap_8"].map(async (suffix) => {
         const created = await s.hub.createSession({
           id: `sess_${suffix}`,
           botId: s.botId,
@@ -315,7 +315,7 @@ describe("Bot DO Pi loop", () => {
       await bot.setHoldTool(null, true);
     });
     await s.stub.scriptTurns([
-      ...[1, 2, 3, 4, 5, 6, 7].map((n) => ({
+      ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
         kind: "toolCall" as const,
         name: "current_time",
         args: {},
@@ -325,7 +325,7 @@ describe("Bot DO Pi loop", () => {
     ]);
     const sessions = [s.sessionId, ...others.map((session) => session.id)];
     const started: Array<{ sessionId: string; runId: string }> = [];
-    for (let index = 0; index < 6; index += 1) {
+    for (let index = 0; index < sessions.length; index += 1) {
       const result = await send(s, `Work in chat ${index + 1}`, sessions[index]!);
       expect(result.accepted).toBe(true);
       if (!result.accepted) return;
@@ -334,32 +334,30 @@ describe("Bot DO Pi loop", () => {
         async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === index + 1,
       );
     }
-
-    const refused = await send(s, "Work in chat 7", sessions[6]!);
-    expect(refused.accepted).toBe(false);
-    if (!refused.accepted) {
-      expect(refused.blocked.reason).toBe("too_many_runs");
-      expect(refused.blocked.message).toMatch(/too many chats running/i);
-      expect(refused.blocked.reason).not.toBe("bot_busy");
-    }
     expect((await s.stub.getActiveRuns(s.botId)).map((run) => run.id).sort()).toEqual(
       started.map((entry) => entry.runId).sort(),
     );
 
-    // Stopping one chat frees exactly one slot for the seventh chat.
+    // A second send in the same active chat still gets bot_busy.
+    const busy = await send(s, "Again in chat 1", sessions[0]!);
+    expect(busy.accepted).toBe(false);
+    if (!busy.accepted) {
+      expect(busy.blocked.reason).toBe("bot_busy");
+      expect(busy.blocked.message).toMatch(/already running/i);
+    }
+
+    // Stopping one chat does not affect the other active chats.
     await s.stub.stop(s.botId, started[0]!.sessionId);
     await waitForFinished(s, started[0]!.runId, "stopped");
-    await waitUntil(
-      async () => (await s.stub.getActiveRuns(s.botId)).length === 5,
+    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === sessions.length - 1);
+    expect((await s.stub.getActiveRuns(s.botId)).map((run) => run.id).sort()).toEqual(
+      started.slice(1).map((entry) => entry.runId).sort(),
     );
-    const seventh = await send(s, "Work in chat 7 now", sessions[6]!);
-    expect(seventh.accepted).toBe(true);
-    if (!seventh.accepted) return;
-    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 6);
+
     for (const entry of started.slice(1)) {
       await s.stub.stop(s.botId, entry.sessionId);
     }
-    await s.stub.stop(s.botId, sessions[6]!);
+    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
   });
 
   it("keeps parked tools separate when two chats use the same tool call id", async () => {

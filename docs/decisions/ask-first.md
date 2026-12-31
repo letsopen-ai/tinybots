@@ -50,7 +50,7 @@ after an owner allow.
    also ends when the bot asks a new question for the same computer, when the run
    stops, when the run ends, or on a passkey reset. If a pause lasts past the
    30 minutes, the bot must ask again. A chat or Work that waits for an answer does
-   not use one of the bot's run slots, so an old question never blocks other chats.
+   not block other chats.
 4. **Screen safety net (Hub):** Before dispatching a changing screen call, the Hub
    checks the target against stored looks for that `(machine, run, window)`
    (keeping the 5 most recent windows per run so switching windows does not wipe

@@ -12,7 +12,6 @@ interface BotRpc {
   setHoldTool(runId: string | null, hold: boolean): Promise<void>;
   releaseHeldTool(runId: string): Promise<void>;
   setWorkLimitsForTests(input: {
-    maxConcurrentRuns?: number | null;
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
   }): Promise<void>;
@@ -309,7 +308,7 @@ describe("Work wake delivery", () => {
     expect(delivered[0]!.delivered_at).not.toBeNull();
   });
 
-  it("T3 wakes the finished Work's chat after a full slot frees even when another chat held it", async () => {
+  it("T3 wakes the finished Work's chat even while another chat is running", async () => {
     const s = await setupBot("wake-slot");
     const chatB = await s.hub.createSession({
       id: "sess_ww_wake_slot_b",
@@ -317,7 +316,7 @@ describe("Work wake delivery", () => {
       title: "Chat B",
     });
     await s.stub.ensureSession(s.botId, chatB.id, chatB.title);
-    await s.stub.setWorkLimitsForTests({ maxConcurrentRuns: 2, maxActiveWorks: 1 });
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
     await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
       {
@@ -328,18 +327,10 @@ describe("Work wake delivery", () => {
       },
       { kind: "echoLastToolResult", suffix: " started" },
       { kind: "toolCall", name: "current_time", args: {}, id: "t3_w1_hold" },
-      {
-        kind: "toolCall",
-        name: "start_work",
-        args: { title: "Slot task two", brief: "Second slot task", when_done: "continue" },
-        id: "t3_start_w2",
-      },
       { kind: "toolCall", name: "current_time", args: {}, id: "t3_b_hold" },
       { kind: "text", text: "Work one finished." },
-      { kind: "toolCall", name: "current_time", args: {}, id: "t3_w2_hold" },
-      { kind: "text", text: "Work two finished." },
-      { kind: "text", text: "Final reply." },
-      { kind: "text", text: "Final reply." },
+      { kind: "text", text: "Wake delivered beside busy chat." },
+      { kind: "text", text: "Chat B finished." },
     ]);
 
     const aSend = await sendChat(s, "Start slot task one");
@@ -355,16 +346,13 @@ describe("Work wake delivery", () => {
       );
     });
 
-    const bSend = await sendChat(s, "Start slot task two", chatB.id);
+    // Another chat holds a tool while the Work runs.
+    const bSend = await sendChat(s, "Keep chat B busy", chatB.id);
     expect(bSend.accepted).toBe(true);
     if (!bSend.accepted || bSend.queued) return;
     await waitUntil(async () => {
-      const works = await workRows(s.botId);
       const parked = await parkedTools(s.botId);
-      return (
-        parked.some((tool) => tool.call_id === "t3_b_hold") &&
-        works.some((work) => work.origin_session_id === chatB.id && work.state === "queued")
-      );
+      return parked.some((tool) => tool.call_id === "t3_b_hold");
     });
 
     const w1Tool = (await parkedTools(s.botId)).find((tool) => tool.call_id === "t3_w1_hold")!;
@@ -372,41 +360,27 @@ describe("Work wake delivery", () => {
     await waitUntil(
       async () => !(await parkedTools(s.botId)).some((tool) => tool.call_id === "t3_w1_hold"),
     );
-    // Keep the next Work (W2) on its first tool so both slots stay full.
-    await s.stub.setHoldTool(null, true);
-    await waitUntil(async () => {
-      const works = await workRows(s.botId);
-      const parked = await parkedTools(s.botId);
-      const w1 = works.find((work) => work.origin_session_id === s.sessionId);
-      const w2 = works.find((work) => work.origin_session_id === chatB.id);
-      return (
-        w1?.state === "done" &&
-        w2?.state === "running" &&
-        parked.some((tool) => tool.call_id === "t3_w2_hold") &&
-        (await workNotes(s.botId)).length === 1
-      );
-    });
-    await sleep(150);
-    const blockedNotes = await workNotes(s.botId);
-    expect(blockedNotes[0]!.origin_session_id).toBe(s.sessionId);
-    expect(blockedNotes[0]!.needs_wake).toBe(1);
-    expect(blockedNotes[0]!.delivered_at).toBeNull();
 
-    const parked = await parkedTools(s.botId);
-    const w2Tool = parked.find((tool) => tool.call_id === "t3_w2_hold")!;
-    const bTool = parked.find((tool) => tool.call_id === "t3_b_hold")!;
-    await s.stub.releaseHeldTool(w2Tool.run_id);
-    await s.stub.releaseHeldTool(bTool.run_id);
-
+    // The wake note is delivered to the Work's origin chat even while chat B
+    // is still running its held tool. No per-bot chat cap blocks it.
     await waitUntil(async () =>
-      (await assistantTexts(s.botId, s.sessionId)).includes("Final reply."),
+      (await assistantTexts(s.botId, s.sessionId)).includes("Wake delivered beside busy chat."),
     );
     await sleep(100);
     const texts = await assistantTexts(s.botId, s.sessionId);
-    expect(texts.filter((text) => text === "Final reply.")).toHaveLength(1);
-    const delivered = await workNotes(s.botId);
-    expect(delivered[0]!.delivered_at).not.toBeNull();
-    expect(delivered[0]!.needs_wake).toBe(0);
+    expect(texts.filter((text) => text === "Wake delivered beside busy chat.")).toHaveLength(1);
+    const notes = await workNotes(s.botId);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.delivered_at).not.toBeNull();
+    expect(notes[0]!.needs_wake).toBe(0);
+    // Chat B is still active and parked; the wake did not wait for it.
+    expect((await parkedTools(s.botId)).some((tool) => tool.call_id === "t3_b_hold")).toBe(true);
+
+    const bTool = (await parkedTools(s.botId)).find((tool) => tool.call_id === "t3_b_hold")!;
+    await s.stub.releaseHeldTool(bTool.run_id);
+    await waitUntil(async () =>
+      (await assistantTexts(s.botId, chatB.id)).includes("Chat B finished."),
+    );
   });
 
   it("T4 clears needs_wake with no retry when the origin session is really gone", async () => {

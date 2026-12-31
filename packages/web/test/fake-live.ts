@@ -1053,16 +1053,6 @@ export class FakeLiveServer implements LiveTransport {
         return { accepted: false, blocked, draft: body.text };
       }
     }
-    if (this.activeRunsForBot(botId).length >= 3) {
-      const blocked: ApiBlocked = {
-        reason: "too_many_runs",
-        message:
-          "Too many chats running at once for this bot (limit 3). Stop one or wait for a chat to finish, then send again.",
-        recovery: "Try again",
-        nothingRan: true,
-      };
-      return { accepted: false, blocked, draft: body.text };
-    }
     const now = Date.now();
     const runId = this.id("run");
     const userMessage: ApiMessage = {

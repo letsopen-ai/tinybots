@@ -58,7 +58,11 @@ export const API_CONNECTION_STATUSES = [
 ] as const;
 export type ApiConnectionStatus = (typeof API_CONNECTION_STATUSES)[number];
 
-/** Why a turn did not start. The draft is always kept by the client. */
+/**
+ * Why a turn did not start. The draft is always kept by the client.
+ * `bot_busy` means this chat has an active run; `too_many_runs` means a Work
+ * could not be admitted because the bot already has the maximum active Works.
+ */
 export type ApiBlockedReason =
   | "no_connection"
   | "gateway_missing"

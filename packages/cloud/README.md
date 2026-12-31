@@ -104,9 +104,10 @@ A refused send keeps the draft and starts no run, memory write, or tool call.
 `chatgpt_expired`, `custom_missing_settings`, `custom_missing_key`,
 `opencode_go_missing_key`, `openrouter_missing_key`, `endpoint_unreachable`,
 `key_rejected`, `bot_busy`, or `too_many_runs`. A busy chat (`bot_busy`)
-includes the active run and its source session; other chats of the same bot can
-still send, up to the per-bot cap of 3 concurrent runs. A fourth chat gets
-`too_many_runs` with its own blocked result and draft, not `bot_busy`.
+includes the active run and its source session. Other chats of the same bot can
+still send: there is no per-bot chat cap, only one active run per chat.
+`too_many_runs` is only for admitting a Work when the bot already has the
+maximum number of active Works; queued Works wait for a Work slot.
 
 ### Model connections
 
@@ -305,9 +306,12 @@ Each Hub session maps to one Pi conversation, so transcripts are isolated.
 Pi owns run recovery: a resumed run does not repeat a completed tool call, and
 a parked tool resumes after eviction through the DO alarm.
 
-Each chat has at most one active run, and a bot runs at most 3 chats at once
-by default; a further chat gets a per-chat `too_many_runs` refusal. Chats of the
-same bot run in parallel against separate Pi conversations, so chat B stays
+Each chat has at most one active run, and a bot has no per-bot cap on chats:
+a send in another chat starts even while existing chats or Works are running,
+while an active run in the same chat gets `bot_busy`. A bot runs at most 32
+active Works at once (further Works queue, up to 1024 queued) and at most 64
+synchronous computer RPC calls (4 reserved for chat, 60 for background).
+Chats of the same bot run in parallel against separate Pi conversations, so chat B stays
 idle and can start its own run while chat A is working; run status, streaming,
 stop, pause and resume are scoped to one chat. Each run installs its own
 broker/connector Pi extension and uses its own usage document, run token, abort
@@ -325,7 +329,7 @@ Terminal or crashed runs prune their parked tool and connector-approval rows
 and release reservations only once usage is settled (or no run row exists).
 A transient Hub approval read keeps parked rows for up to six backoff retries
 and leaves them for the next startup if the Hub stays unavailable.
-Scheduled routine starts still wait until no chat is running. The registry is
+Scheduled routine starts wait only for their own chat session to be idle. The registry is
 typed and
 ships `current_time`, `memory_save` and `memory_forget` (the memory tools are
 hidden when a bot's automatic memory is off), with remote MCP and computer

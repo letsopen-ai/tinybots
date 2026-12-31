@@ -589,12 +589,9 @@ describe("ask_owner_first BotDO end-to-end and activation truth", () => {
     expect(runId).toBeTruthy();
   });
 
-  it("gives the run slot of a waiting chat to another chat", async () => {
+  it("lets another chat start while the first chat waits for approval", async () => {
     const s = await setupBot("slot");
     const mac = await connectMachine(s.hub, `mac_${crypto.randomUUID()}`, `sl-${crypto.randomUUID().slice(0, 6)}`);
-    await runInDurableObject(s.stub as never, (bot: BotDO) =>
-      bot.setWorkLimitsForTests({ maxConcurrentRuns: 1 }),
-    );
     await s.stub.scriptTurns([
       {
         kind: "tool",
