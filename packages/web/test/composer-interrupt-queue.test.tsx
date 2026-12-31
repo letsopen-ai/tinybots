@@ -388,6 +388,65 @@ describe("queue-only composer and queue-level Interrupt", () => {
     }
   });
 
+  it("keeps a budget notice outcome on every message of a flushed batch", async () => {
+    const { server, session } = serverWithBot();
+    const { store, user } = renderLive(server);
+    activeStore = store;
+    await waitReady();
+
+    const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    await user.type(input, "Long run");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sessionState(store).run).toBeTruthy());
+    const firstRunId = sessionState(store).run!.id;
+
+    await queueViaEnter(user, input, "Batch one");
+    await queueViaEnter(user, input, "Batch two");
+
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await user.click(
+      within(tray).getAllByRole("button", {
+        name: "Interrupt and send all 2 queued messages",
+      })[0]!,
+    );
+
+    await waitFor(() => {
+      const run = sessionState(store).run;
+      expect(run && run.id !== firstRunId).toBe(true);
+    });
+    const newRunId = sessionState(store).run!.id;
+
+    // Main's budget wrap-up emits run.finished with a trusted notice outcome.
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到时间上限，任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    act(() => {
+      server.emit("bot_1", {
+        type: "run.finished",
+        sessionId: session.id,
+        runId: newRunId,
+        status: "done",
+        outcome,
+      });
+      server.activeRuns.delete(session.id);
+    });
+    await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
+
+    // The notice applies to every queued message stored under the batch run,
+    // not only the last one, and offers Continue instead of Try again.
+    const flushed = sessionState(store).messages.filter((message) => message.runId === newRunId);
+    expect(flushed.map((message) => message.text)).toEqual(["Batch one", "Batch two"]);
+    for (const message of flushed) {
+      expect(message.outcome).toEqual(outcome);
+    }
+    expect(await screen.findAllByText(outcome.text)).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "继续" })).toHaveLength(2);
+    // Only the earlier run that interrupt-all stopped still offers Try again.
+    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+  });
+
   it("restores the queue and surfaces refusal or network failure, then recovers on retry", async () => {
     const { server, session } = serverWithBot();
     const { store, user } = renderLive(server);

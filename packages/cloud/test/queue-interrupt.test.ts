@@ -205,6 +205,50 @@ describe("BotDO interrupt & queue modes", () => {
     expect(chat.messages.at(-1)?.text).toBe("Done after pause.");
   });
 
+  it("interrupt-all during a budget-limited run starts the batch with a fresh budget", async () => {
+    const s = await setup("interrupt-budget", true);
+    await runInDurableObject(s.stub as never, async (bot: BotDO) => {
+      await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 20 });
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "held_interrupt" },
+      { kind: "text", text: "Batch answer." },
+    ]);
+    const first = await send(s, "First task");
+    if (!first.accepted || first.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 1);
+    const one = await send(s, "Queued one", { mode: "queue", clientId: "q_one" });
+    const two = await send(s, "Queued two", { mode: "queue", clientId: "q_two" });
+    expect(one.accepted && one.queued).toBe(true);
+    expect(two.accepted && two.queued).toBe(true);
+
+    const flushed = await s.stub.interruptQueuedMessages(s.botId, s.sessionId, "Chat");
+    if (!flushed.accepted) throw new Error("expected interrupt-all to be accepted");
+    expect(flushed.messages.map((message) => message.text)).toEqual(["Queued one", "Queued two"]);
+
+    await waitUntil(async () =>
+      (await events(s)).some(
+        (event) =>
+          event.type === "run.finished" && event.runId === flushed.run.id && event.status === "done",
+      ),
+    );
+    const chat = await history(s);
+    expect(chat.queuedMessages).toEqual([]);
+    expect(chat.messages.map((message) => message.text)).toEqual([
+      "First task",
+      "Queued one",
+      "Queued two",
+      "Batch answer.",
+    ]);
+    expect(chat.messages[0]?.outcome).toEqual({
+      status: "stopped",
+      text: "Stopped before an answer.",
+    });
+    expect(chat.messages[1]?.outcome).toBeUndefined();
+    expect(chat.messages[2]?.outcome).toBeUndefined();
+  });
+
   it("queues messages in FIFO order, persists across DO restart, and auto-drains on normal completion", async () => {
     const s = await setup("fifo-restart");
     await runInDurableObject(s.stub as never, async (bot: BotDO) => {
