@@ -1,0 +1,65 @@
+name: Release Please
+
+# Maintains the release pull request on pushes to main: CHANGELOG.md,
+# .release-please-manifest.json and every copy of the product version. It runs
+# in PR-only mode and never creates tags or GitHub Releases. The Release
+# workflow (.github/workflows/release.yml) remains the only publisher and is
+# started by pushing the matching vX.Y.Z tag on the merged main commit.
+#
+# Release-please authenticates with GITHUB_TOKEN. Tags and releases created
+# with GITHUB_TOKEN do not trigger other workflows, so release.yml would not
+# run if release-please tagged the release itself. The repository has no
+# GitHub App or PAT for release-please; see docs/release.md.
+
+on:
+  push:
+    branches:
+      - main
+
+# One release PR update at a time; never cancel an update half way through.
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    name: Release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # After a release PR is merged, the manifest is ahead of the newest tag
+      # until the owner pushes the tag. Running release-please in that window
+      # would look for commits after the old tag and open a duplicate release
+      # PR, so wait until the manifest's tag exists.
+      - name: Check the manifest version already has a tag
+        id: released
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import json; print(json.load(open(".release-please-manifest.json"))["."])')"
+          if git rev-parse --verify --quiet "refs/tags/v${version}" >/dev/null; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Tag v${version} exists; release-please will look for changes after it."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Waiting for v${version}::.release-please-manifest.json is at ${version} but tag v${version} does not exist yet. Push v${version} to start the Release workflow; release-please resumes on the next push to main."
+          fi
+
+      # v4.4.1 bundles release-please 17.3.0, the version pinned in
+      # package.json for the updater tests. skip-github-release keeps this
+      # workflow PR-only; release.yml builds, signs and publishes the release.
+      - name: Update the release pull request
+        if: steps.released.outputs.ready == 'true'
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          skip-github-release: true

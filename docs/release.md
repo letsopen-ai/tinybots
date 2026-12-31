@@ -11,6 +11,11 @@ The release workflow is `.github/workflows/release.yml`. It is the only path
 that publishes. Nothing in this document is a substitute for the workflow; if
 the two disagree, the workflow wins and this page is a bug.
 
+Version bumps and `CHANGELOG.md` are maintained by Release Please in
+`.github/workflows/release-please.yml`. That workflow opens and updates a
+release pull request only; it never tags or publishes. Publishing stays with
+the tag-triggered `release.yml`.
+
 ## Decisions this process implements
 
 Recorded by the owner on 21 December 2026, including the macOS runner choice
@@ -35,6 +40,56 @@ confirmed after the first dry run. They are final for this pipeline.
 
 The pipeline reflects these decisions. It does not add Intel or universal
 macOS builds, a Windows signature, a Linux signature, or mobile targets.
+
+## Conventional commits
+
+Release Please reads Conventional Commits on `main` to choose the next version
+and write `CHANGELOG.md`, so commit messages and pull request titles must
+follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+```text
+<type>(<optional-scope>)!: <description>
+```
+
+- **Types:** `feat`, `fix`, `perf`, `refactor`, `docs`, `style`, `test`,
+  `build`, `ci`, `chore`, `revert`.
+- **Scope:** optional. Use the area touched, for example `web`, `cloud`,
+  `node`, `desktop`, `release`; comma-separated scopes such as
+  `feat(cloud,node): ...` are already used in this repository.
+- **Description:** lower-case first word, no trailing period, and the whole
+  first line at most 120 characters.
+- **Breaking change:** put `!` after the type/scope (`feat(api)!: ...`) or add a
+  `BREAKING CHANGE:` footer. While tinybots is on `0.x`,
+  `bump-minor-pre-major` keeps breaking changes in a minor release instead of
+  jumping to `1.0.0`.
+- Body and footer paragraph line length is not enforced: GitHub squash commits
+  and PR descriptions often arrive as one long line per paragraph. The header
+  rules above are still enforced.
+- Release Please treats `feat` as a minor bump, `fix` and `perf` as patch
+  bumps, and breaking changes as minor while on `0.x`. Other types such as
+  `docs`, `ci`, `chore` and `test` do not bump the version on their own.
+
+Pull requests are squash-merged, so **the pull request title becomes the commit
+on `main`**. The stable CI check name is `Conventional Commits`
+(`.github/workflows/ci.yml`):
+
+- on `pull_request` it checks the PR title and every commit in the PR;
+- on `push` to `main` it checks only the landing commit (`head_commit`). Older
+  history on `main` predates this rule and is deliberately not re-checked.
+
+The rules live in `commitlint.config.mjs` (based on
+`@commitlint/config-conventional`; commitlint is pinned in `devDependencies`
+and `pnpm-lock.yaml`) and are covered by
+`scripts/test/commitlint-config.test.mjs`. Check locally with:
+
+```sh
+printf '%s\n' "feat(web): add the thing" | pnpm exec commitlint --verbose
+pnpm exec commitlint --from origin/main --to HEAD --verbose
+```
+
+No branch protection or ruleset is configured today. After the CI change is
+merged, make the `Conventional Commits` check required on `main` in GitHub
+repository settings; until then it reports failures but does not block merges.
 
 ## Version: one source of truth
 
@@ -77,63 +132,143 @@ node scripts/sync-version.mjs --check-tag v0.3.0
 release gate. `--check-tag` also runs in the release gate on a tag push, so a
 `v0.3.1` tag on a `0.3.0` tree fails before anything is built.
 
-Do not edit the generated copies by hand. Edit `tauri.conf.json`, run
-`version:sync`, and commit the result.
+The source of truth does not change, but nobody bumps it by hand: Release
+Please updates `crates/tinybots-node/tauri.conf.json` and every other copy in
+one release pull request. `scripts/sync-version.mjs` remains the checker and
+repair tool, and `pnpm run version:sync` must produce the same copies. The
+release-please config maps each copy explicitly:
+
+- `package.json` — the `node` release strategy's own updater;
+- `crates/tinybots-node/tauri.conf.json` — JSON extra file, `$.version`;
+- `Cargo.toml` — TOML extra file, `$.workspace.package.version`;
+- `Cargo.lock` — two TOML extra-file filters updating only the local
+  `tinybots-node` and `tinybots-protocol` package entries (registry packages
+  are never touched).
+
+`scripts/test/release-please-config.test.mjs` loads the real config and
+manifest, runs release-please 17.3.0 (the version bundled by the pinned action)
+against a temporary copy, applies its update, and asserts every version file
+is byte-for-byte what `version:sync` writes and that `version:check` and
+`--check-tag` pass. If a version copy is added later, update the release-please
+config and that test together. Do not edit `tauri.conf.json` or any generated
+copy by hand in a normal PR; change code and commits and let Release Please
+open the version PR. For local experiments, `pnpm run version:sync` still
+repairs drift.
+
+## Release Please (changelog and version PRs)
+
+`release-please-config.json` and `.release-please-manifest.json` configure a
+single root package named `tinybots`:
+
+- release type `node`, changelog `CHANGELOG.md`, tags `vX.Y.Z`
+  (`include-component-in-tag: false`, `include-v-in-tag: true`), matching the
+  existing `v0.3.1` tag and the release gate's tag format;
+- `bump-minor-pre-major: true`: while on `0.x`, features and breaking changes
+  bump the minor (`0.3.1` + `feat` → `0.4.0`), fixes bump the patch;
+- the version files listed in [Version: one source of truth](#version-one-source-of-truth);
+- manifest records the last released version (`{".": "0.3.1"}` when this
+  flow was introduced, matching tag `v0.3.1`). Commits already on `main` after
+  that tag (including `e94a6d7 feat(cloud,node): ...`) make the first release
+  PR a `0.4.0` minor release, not `0.3.2`.
+
+`.github/workflows/release-please.yml` runs on pushes to `main`. It uses
+`googleapis/release-please-action` pinned to v4.4.1 (commit
+`5c625bfb5d1ff62eadeeb3772007f7f66fdcf071`, which bundles release-please
+17.3.0) with `skip-github-release: true`; the config also sets
+`skip-github-release: true`. The workflow has only `contents: write` (push the
+release branch) and `pull-requests: write` (open/update the PR), and uses the
+built-in `GITHUB_TOKEN` with `concurrency: release-please-<ref>` and
+`cancel-in-progress: false`.
+
+**It runs in PR-only mode by design.** A tag or GitHub Release created with
+`GITHUB_TOKEN` does not trigger other workflows. If release-please created the
+`vX.Y.Z` tag itself, the `Release` workflow would never start, leaving an
+empty or unsigned release. This repository has no PAT or GitHub App token for
+release-please. Release Please therefore only opens or updates a release PR
+(`chore(main): release X.Y.Z`) containing `CHANGELOG.md`,
+`.release-please-manifest.json` and the version files. The tag-triggered
+`release.yml` remains the only builder, signer and publisher; the owner (or
+assistant) pushes the tag after merging the release PR. `CHANGELOG.md` is the
+repository changelog maintained by Release Please; the GitHub Release body is
+still generated from `scripts/release-assets.mjs` when `release.yml` runs.
+
+The workflow first checks that the manifest's current version has its
+matching tag, and skips release-please until it does. This avoids a duplicate
+release PR in the window after a release PR is merged and before its tag is
+pushed: without the check, release-please would still see the old tag and
+compute the next release from the old baseline. In steady state the manifest
+version has its tag; right after merging a release PR the workflow logs a
+notice and waits for the tag push, then resumes on the next push to `main`.
+
+Because release-please opens and updates its PR with `GITHUB_TOKEN`, GitHub
+does not start CI workflows for those `pull_request` events. After
+release-please opens or updates a release PR, close and reopen it (or run the
+checks locally) to run `Conventional Commits`, `version:check` and the tests on
+the final tree before merging. The tag-triggered `release.yml` gate checks the
+version, tag, notices and tests again before building.
 
 ## Cutting a release
 
-1. Start from an up-to-date `main` with a clean working tree.
+1. Merge changes to `main` as conventional commits (squash-merge PRs with
+   conventional titles; see [Conventional commits](#conventional-commits)).
+   Do not bump the version or edit `CHANGELOG.md` by hand.
 
-2. Change the version in `crates/*/tauri.conf.json` only. For example:
+2. The **Release Please** workflow runs on the push to `main` and opens or
+   updates a release pull request titled `chore(main): release X.Y.Z`. It
+   computes `X.Y.Z` from the conventional commits since the last release tag
+   and updates `CHANGELOG.md`, `.release-please-manifest.json`,
+   `crates/tinybots-node/tauri.conf.json`, root `package.json`, `Cargo.toml`
+   and `Cargo.lock`. On the first run after this setup, with the baseline at
+   `v0.3.1` and feat commits already on `main`, it opens `0.4.0`
+   (`chore(main): release 0.4.0`).
 
-   ```json
-   "version": "0.1.1"
-   ```
-
-3. Sync and check:
-
-   ```sh
-   pnpm run version:sync
-   pnpm run version:check
-   ```
-
-4. Run the checks the gate will run, as far as the machine allows:
+3. Review the release PR. Check that the proposed version matches the commits
+   (`feat` → minor, `fix`/`perf` → patch, breaking → minor while on `0.x`),
+   read `CHANGELOG.md`, and confirm `version:check` passes. CI does not run
+   automatically on PRs opened or updated with `GITHUB_TOKEN`; close and
+   reopen the release PR to trigger it, or run the checks locally:
 
    ```sh
    pnpm install --frozen-lockfile
-   pnpm run notices:check
+   pnpm run version:check
    pnpm run test:scripts
    pnpm test
-   pnpm run typecheck
-   cargo test --workspace
    ```
 
-5. Commit, open a pull request and merge it to `main` with the version change
-   included. A release tag must point at a commit that is on `main`.
+   Squash-merge the release PR with its conventional title so the landing
+   commit on `main` stays a valid `chore(main): release X.Y.Z` commit.
 
-6. Tag that commit and push the tag:
+4. Merge the release PR to `main`. This updates the version files, changelog
+   and manifest, but **does not publish anything**. The Release Please
+   workflow skips this push until the matching tag exists.
+
+5. Immediately tag the merged commit on `main` and push the tag:
 
    ```sh
    git checkout main
    git pull --ff-only
-   git tag -a v0.1.1 -m "tinybots 0.1.1"
-   git push origin v0.1.1
+   node scripts/sync-version.mjs --print   # confirm the version, e.g. 0.4.0
+   git tag -a v0.4.0 -m "tinybots 0.4.0"
+   git push origin v0.4.0
    ```
 
-   The tag must be exactly `v` plus the version in `tauri.conf.json`. The gate
-   refuses anything else.
+   The tag must be exactly `v` plus the version in `tauri.conf.json`; the
+   gate refuses anything else.
 
-   Pushing the `v*` tag is the owner's action: only admin/write collaborators
-   can push tags, and that push is the only trigger that publishes a release.
-   There is no tag ruleset configured today.
+   Pushing the `v*` tag is the owner's action (or the assistant's with
+   repository write access): only admin/write collaborators can push tags, and
+   that push is the only trigger that starts `release.yml`. Release Please
+   does not tag or publish because a tag created with `GITHUB_TOKEN` would not
+   trigger `release.yml`. There is no tag ruleset configured today.
 
-7. Watch the **Release** workflow. Once every gate and the post-upload
-   verification pass, a pushed `v*` tag builds and publishes without further
-   manual steps; there is no approval or environment gate. The workflow
-   creates a **draft** release, uploads every asset, verifies the uploaded set
-   and the checksums, and only then publishes it.
+6. Watch the **Release** workflow (not Release Please). Once every gate and
+   the post-upload verification pass, a pushed `v*` tag builds, signs (macOS)
+   and publishes without further manual steps; there is no approval or
+   environment gate. The workflow creates a **draft** release, uploads every
+   asset, verifies the uploaded set and the checksums using its own generated
+   release notes, and only then publishes it.
 
-8. After it publishes, install from the release page and check
+7. After it publishes, install from the release page and check
    `SHA256SUMS` before installing. Confirm the macOS app opens and the window
    works, and that the Windows installer and Linux packages install on the
    platforms you can reach.
@@ -147,10 +282,17 @@ published release appears there within about 30 minutes and a yanked one stops
 being offered within the same time. Users on 0.1.0 must install 0.2.0
 by hand once; see [upgrade.md](upgrade.md) for the upgrade and rollback limits.
 
+Cloud deploys are independent of desktop releases. Neither Release Please nor
+the tag-triggered Release workflow deploys the Cloudflare Worker or creates
+Hub secrets; deploy cloud changes separately as described in
+[deploy.md](deploy.md).
+
 ## What the workflow does
 
-The workflow runs on a pushed `v*` tag. `workflow_dispatch` is a dry run and
-never creates or publishes a release; see [Dry run](#dry-run).
+The **Release** workflow (`.github/workflows/release.yml`) runs on a pushed
+`v*` tag. `workflow_dispatch` is a dry run and never creates or publishes a
+release; see [Dry run](#dry-run). The separate Release Please workflow is
+described above and never publishes.
 
 ```text
 gate
@@ -600,6 +742,7 @@ all three platforms.
 | `TAURI_SIGNING_PRIVATE_KEY` | repository secret | Tauri updater signing key content for the macOS app archive, Windows NSIS installer and Linux AppImage. The public key is in `tauri.conf.json`. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | repository secret | Password for `TAURI_SIGNING_PRIVATE_KEY`. |
 | macOS runner label | one `runs-on:` line in `.github/workflows/release.yml` | Hosted `macos-15`, decided by the owner. Changing that line is how another runner would be used. It is not a repository variable. |
+| `GITHUB_TOKEN` (built-in) | workflow token | Release Please: `contents: write` and `pull-requests: write` to push the release branch and open/update the release PR. No PAT or GitHub App token is configured. |
 There is no release environment and no required-reviewer approval gate. There
 is no `MACOS_RELEASE_RUNNER` variable and no other repository variable;
 the runner is the single `runs-on:` line above. The workflow needs
@@ -612,11 +755,23 @@ tag. There is no tag ruleset configured today; pushing a `v*` tag already
 requires admin/write access, which only the repository owner holds. Protect
 the tag, not the ability to create drafts.
 
+No branch protection or ruleset is configured today either. After the
+Conventional Commits CI change lands, make the stable `Conventional Commits`
+check required on `main` in repository settings so non-conventional PR titles
+and commits cannot be merged. That is repository-side enforcement, separate
+from the workflow itself.
+
 ## Limits of this pipeline
 
-- It does not bump versions. A human edits `tauri.conf.json` and runs the sync.
-- It does not deploy the Cloudflare Worker or create Hub secrets. That is
-  [deploy.md](deploy.md).
+- Version bumps and `CHANGELOG.md` are prepared by Release Please in a release
+  PR. Release Please does not tag or publish; merging its PR requires the
+  owner (or assistant with write access) to push the matching `vX.Y.Z` tag to
+  start the Release workflow.
+- Release Please uses `GITHUB_TOKEN`. Its release PRs do not trigger CI
+  automatically, and tags/releases created with `GITHUB_TOKEN` would not
+  trigger `release.yml`; no PAT or GitHub App token is configured.
+- It does not deploy the Cloudflare Worker or create Hub secrets; cloud
+  deploys are independent of desktop releases. That is [deploy.md](deploy.md).
 - It does not Authenticode-sign Windows artifacts or code-sign Linux packages,
   build Intel or universal macOS, or build a native mobile app. It does sign
   the updater artifacts on all three platforms.
@@ -630,9 +785,35 @@ the tag, not the ability to create drafts.
 
 ## Troubleshooting
 
+- **`Conventional Commits` fails on a PR.** The PR title (which becomes the
+  squash commit on `main`) or one of the PR commits is not a valid
+  Conventional Commit. Rename the PR, or reword the offending commit with an
+  interactive rebase and force-push the branch; see
+  [Conventional commits](#conventional-commits). The main-branch run checks
+  only the landing commit, never old history.
+- **Release Please did not open or update a PR.** Read the Release Please
+  workflow log. Right after merging a release PR it intentionally waits until
+  the tag for `.release-please-manifest.json` exists; push that tag. Otherwise
+  check that the push landed on `main`, that the manifest's tag exists, and
+  that the workflow has `contents: write` and `pull-requests: write`.
+- **The release PR has no CI results.** PRs opened or updated with
+  `GITHUB_TOKEN` do not start `pull_request` workflows. Close and reopen the
+  release PR, or run the checks locally, before merging it.
+- **A duplicate release PR appeared after merging a release PR.** The matching
+  `vX.Y.Z` tag was not pushed yet, so Release Please computed the next release
+  from the old tag. Push the missing tag on the merged main commit and close
+  the duplicate PR and branch; the next push to `main` computes from the
+  pushed tag. Always push the tag immediately after merging the release PR.
+- **Pushing the tag did not start the Release workflow.** Tags pushed with
+  `GITHUB_TOKEN` (for example from inside a workflow) do not trigger other
+  workflows. Push the tag from an owner/assistant checkout with repository
+  write access, then check the **Release** workflow run.
 - **`version:check` fails in CI.** Someone edited `package.json`,
-  `Cargo.toml` or `Cargo.lock` by hand. Run `pnpm run version:sync` and commit
-  the generated files.
+  `Cargo.toml`, `Cargo.lock` or `tauri.conf.json` by hand. Run
+  `pnpm run version:sync` and commit the generated files. If it fails on a
+  release PR, treat it as a release-please config bug: update
+  `release-please-config.json` and `scripts/test/release-please-config.test.mjs`
+  rather than editing generated copies.
 - **The gate says the tag does not match.** The tag is not `v` plus
   `tauri.conf.json`'s version. Delete the tag and create it from the right
   commit, or bump the version.
