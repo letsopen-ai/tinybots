@@ -71,9 +71,11 @@ follow [Conventional Commits](https://www.conventionalcommits.org/):
 
 Pull requests are squash-merged, so **the pull request title becomes the commit
 on `main`**. The stable CI check name is `Conventional Commits`
-(`.github/workflows/ci.yml`):
+(`.github/workflows/commits.yml`):
 
-- on `pull_request` it checks the PR title and every commit in the PR;
+- on `pull_request` it checks the PR title and every commit in the PR. It runs
+  for `opened`, `synchronize`, `reopened` and `edited`, so editing a PR title
+  re-checks it without needing a new push;
 - on `push` to `main` it checks only the landing commit (`head_commit`). Older
   history on `main` predates this rule and is deliberately not re-checked.
 
@@ -199,6 +201,16 @@ pushed: without the check, release-please would still see the old tag and
 compute the next release from the old baseline. In steady state the manifest
 version has its tag; right after merging a release PR the workflow logs a
 notice and waits for the tag push, then resumes on the next push to `main`.
+
+Before running release-please, the workflow also clears `autorelease: pending`
+from merged release PRs whose matching `vX.Y.Z` tag already exists
+(`scripts/release-please-cleanup.mjs`, covered by
+`scripts/test/release-please-cleanup.test.mjs`). In normal mode release-please
+removes that label itself when it creates the release; with
+`skip-github-release` that path never runs, and release-please 17.3.0 refuses
+to open another release PR while a merged release PR still has the pending
+label. Clearing it once the tag exists — the same boundary the preflight uses
+— lets the next push to `main` open the next release PR.
 
 Because release-please opens and updates its PR with `GITHUB_TOKEN`, GitHub
 does not start CI workflows for those `pull_request` events. After
@@ -793,9 +805,13 @@ from the workflow itself.
   only the landing commit, never old history.
 - **Release Please did not open or update a PR.** Read the Release Please
   workflow log. Right after merging a release PR it intentionally waits until
-  the tag for `.release-please-manifest.json` exists; push that tag. Otherwise
-  check that the push landed on `main`, that the manifest's tag exists, and
-  that the workflow has `contents: write` and `pull-requests: write`.
+  the tag for `.release-please-manifest.json` exists; push that tag. A merged
+  release PR left with `autorelease: pending` makes release-please 17.3.0 abort
+  with "There are untagged, merged release PRs outstanding"; the workflow's
+  cleanup step removes that label once the matching tag exists, so push a
+  commit to `main` (or remove the label by hand) after the tag is in place.
+  Otherwise check that the push landed on `main`, that the manifest's tag
+  exists, and that the workflow has `contents: write` and `pull-requests: write`.
 - **The release PR has no CI results.** PRs opened or updated with
   `GITHUB_TOKEN` do not start `pull_request` workflows. Close and reopen the
   release PR, or run the checks locally, before merging it.
