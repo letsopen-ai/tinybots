@@ -1,10 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
+  APPROVAL_WINDOW_CHOICES,
+  isShorterApprovalWindow,
   approvalArgumentsDigest,
   approvalSignaturePayload,
   canonicalJson,
   isApprovalWindowMinutes,
 } from "../src/index";
+
+it("orders approval windows from every time through persistent trust", () => {
+  expect(APPROVAL_WINDOW_CHOICES).toEqual([0, 5, 15, "session", "trusted"]);
+  for (const [i, next] of APPROVAL_WINDOW_CHOICES.entries()) {
+    for (const [j, current] of APPROVAL_WINDOW_CHOICES.entries()) {
+      expect(isShorterApprovalWindow(next, current)).toBe(i < j);
+    }
+  }
+  // @ts-expect-error Validate untyped client input at runtime.
+  expect(isShorterApprovalWindow(-1, 5)).toBe(false);
+  // @ts-expect-error Validate untyped current settings too.
+  expect(isShorterApprovalWindow(5, 30)).toBe(false);
+});
 
 describe("approval proof payload", () => {
   it("gives equal data equal text, whatever the key order", () => {

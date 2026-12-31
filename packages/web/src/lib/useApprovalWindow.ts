@@ -7,7 +7,7 @@ import {
 
 export interface ApprovalWindowState {
   active: boolean;
-  /** Remaining ms for a timed window, or null when inactive or untimed ("session"). */
+  /** Remaining ms for a timed window, or null when inactive or untimed (session or trusted). */
   leftMs: number | null;
 }
 

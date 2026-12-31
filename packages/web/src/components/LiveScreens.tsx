@@ -4,6 +4,7 @@ import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { Button } from "@/components/ui/button";
 import {
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   isShorterApprovalWindow,
   MAX_BOT_NAME_CHARS,
   type ApiChatGptDeviceLogin,
@@ -448,10 +449,13 @@ const APPROVAL_WINDOW_LABELS: ReadonlyArray<[ApprovalWindowChoice, string]> = [
   [5, "Once every 5 minutes"],
   [15, "Once every 15 minutes"],
   [APPROVAL_WINDOW_SESSION, "Until restart or sign-out"],
+  [APPROVAL_WINDOW_TRUSTED, "Do not require passkey until logged out"],
 ];
 
 function parseApprovalWindowChoice(value: string): ApprovalWindowChoice {
-  return value === APPROVAL_WINDOW_SESSION ? APPROVAL_WINDOW_SESSION : (Number(value) as ApprovalWindowChoice);
+  return value === APPROVAL_WINDOW_SESSION || value === APPROVAL_WINDOW_TRUSTED
+    ? value
+    : (Number(value) as ApprovalWindowChoice);
 }
 
 /** Account-wide switch for requiring a passkey on approvals and widening changes. */
@@ -594,7 +598,15 @@ function ApprovalWindowSetting() {
         ))}
       </RadioGroup>
       {selected === APPROVAL_WINDOW_SESSION ? (
-        <p>Anyone using this unlocked device can approve.</p>
+        <p>
+          Anyone using this unlocked device can approve until this app restarts or you sign out.
+          Reloading asks for your passkey again.
+        </p>
+      ) : null}
+      {selected === APPROVAL_WINDOW_TRUSTED ? (
+        <p>
+          Anyone using this unlocked device can approve, even after reloading, until you sign out.
+        </p>
       ) : null}
       <p>
         {saving !== null

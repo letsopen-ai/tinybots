@@ -1639,7 +1639,7 @@ export function initializeSchema(
     });
   }
 
-  // v29: trusted device ("session") approval window. Adds
+  // v29: legacy page-memory ("session") approval window. Adds
   // `devices.approval_window_mode` without touching existing numeric choices,
   // and rebuilds `approval_delegations` so `expires_at` can be NULL for
   // no-expiry session delegations (keeping every existing row intact).
@@ -1969,6 +1969,19 @@ export function initializeSchema(
         ALTER TABLE machine_agent_usage_v40 RENAME TO machine_agent_usage;
       `);
       recordMigration(40, "machine_agent_usage_grok");
+    });
+  }
+
+  // v41: explicit trusted ("Do not require passkey until logged out") approval
+  // window persistence. Existing session windows stay memory-only until the
+  // owner opts in by choosing "trusted" with a fresh passkey check.
+  if (!applied.has(41)) {
+    transaction(() => {
+      sql.exec(`ALTER TABLE devices ADD COLUMN approval_window_persistent INTEGER NOT NULL DEFAULT 0
+        CHECK (approval_window_persistent IN (0, 1))`);
+      sql.exec(`ALTER TABLE approval_delegations ADD COLUMN persistent INTEGER NOT NULL DEFAULT 0
+        CHECK (persistent IN (0, 1))`);
+      recordMigration(41, "trusted_approval_window");
     });
   }
 

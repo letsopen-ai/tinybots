@@ -268,13 +268,13 @@ describe("Require passkey switch UI", () => {
     expect(startAuthentication).not.toHaveBeenCalled();
   });
 
-  it("never prompts or opens delegations for widening actions while OFF with windows 5, 15, or session", async () => {
-    for (const choice of [5, 15, "session"] as const) {
+  it("never prompts or opens delegations for widening actions while OFF with windows timed, session, or trusted", async () => {
+    for (const choice of [5, 15, "session", "trusted"] as const) {
       vi.mocked(startAuthentication).mockClear();
       const { server, store } = setup(false);
       server.approvalDevice = {
         id: "dev_self",
-        approvalWindowMinutes: choice === "session" ? 0 : choice,
+        approvalWindowMinutes: typeof choice === "number" ? choice : 0,
         approvalWindow: choice,
       };
       server.connectors.push({

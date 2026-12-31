@@ -380,7 +380,7 @@ describe("the window", () => {
 
   it("only opens the length saved for this device", async () => {
     const { publicKey } = await newKey();
-    for (const windowMinutes of [15, 60, -5, "5", null]) {
+    for (const windowMinutes of [15, 60, -5, "5", "session", "trusted", null]) {
       const begun = await owner.send("/api/auth/approval-delegations/options", {
         method: "POST",
         body: JSON.stringify({ publicKey, windowMinutes }),

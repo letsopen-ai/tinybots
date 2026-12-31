@@ -208,11 +208,13 @@ describe("asking for the passkey more often", () => {
   const change = (window: ApprovalWindowChoice) =>
     owner.change({
       kind: "approval-window",
-      ...(window === "session" ? { window } : { minutes: window }),
+      ...(typeof window === "string" ? { window } : { minutes: window }),
     });
   const shorten = (window: unknown) => post(owner, "/api/auth/approval-window/shorten", { window });
 
   it.each([
+    ["trusted", "session"],
+    ["trusted", 0],
     ["session", 15],
     [15, 5],
     [5, 0],
@@ -222,9 +224,10 @@ describe("asking for the passkey more often", () => {
     await runInDurableObject(rawHub(), (_hub, state) => {
       state.storage.sql.exec(
         `INSERT INTO approval_delegations
-           (id, device_id, passkey_id, credential_id, public_key, issued_at, expires_at)
-         SELECT 'adl_open', ?, id, credential_id, 'key', 1, NULL FROM passkeys LIMIT 1`,
+           (id, device_id, passkey_id, credential_id, public_key, issued_at, expires_at, persistent)
+         SELECT 'adl_open', ?, id, credential_id, 'key', 1, NULL, ? FROM passkeys LIMIT 1`,
         owner.deviceId,
+        from === "trusted" ? 1 : 0,
       );
     });
     const saved = await shorten(to);
@@ -243,6 +246,9 @@ describe("asking for the passkey more often", () => {
     [15, 15],
     [15, "session"],
     ["session", "session"],
+    ["session", "trusted"],
+    [15, "trusted"],
+    ["trusted", "trusted"],
   ] as Array<[ApprovalWindowChoice, ApprovalWindowChoice]>)("from %s to %s is refused", async (from, to) => {
     if (from !== (await windowOf())) await change(from);
     const refused = await shorten(to);

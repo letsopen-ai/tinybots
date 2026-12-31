@@ -1629,11 +1629,11 @@ export class FakeLiveServer implements LiveTransport {
     const id = this.approvalDevice?.id ?? "dev_self";
     this.approvalDevice = {
       id,
-      approvalWindowMinutes: next === "session" ? 0 : next,
+      approvalWindowMinutes: typeof next === "number" ? next : 0,
       approvalWindow: next,
     };
     this.devices = this.devices.map((device) =>
-      device.id === id ? { ...device, trusted: next === "session" } : device,
+      device.id === id ? { ...device, trusted: typeof next === "string" } : device,
     );
   }
 
@@ -1800,7 +1800,7 @@ export class FakeLiveServer implements LiveTransport {
 
   async beginApprovalWindow(
     publicKey: string,
-    window: number | "session",
+    window: ApprovalWindowChoice,
   ): Promise<{ options: PublicKeyCredentialRequestOptionsJSON }> {
     this.record("beginApprovalWindow", publicKey, window);
     this.requireAuth();
@@ -1818,7 +1818,7 @@ export class FakeLiveServer implements LiveTransport {
     return {
       delegation: {
         id: this.id("adl"),
-        expiresInMs: choice === "session" ? null : choice * 60_000,
+        expiresInMs: typeof choice === "number" ? choice * 60_000 : null,
       },
     };
   }

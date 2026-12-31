@@ -1,11 +1,10 @@
-// Trusted device ("session" / "Until restart or sign-out"): no time limit on
-// the open page's non-extractable delegation key, ended immediately on any
-// revocation event, never valid for passkey changes, capped at 10 newest rows
-// per device, and additive from schema v28. See docs/decisions/passkey-approvals.md.
+// Legacy sessions and explicitly trusted devices use distinct no-expiry
+// delegations. Both end on revocation and cannot authorize passkey changes.
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   accessChangeSignaturePayload,
   approvalArgumentsDigest,
   approvalSignaturePayload,
@@ -59,8 +58,8 @@ async function setWindow(
   auth?: { counter: number; authenticator: TestAuthenticator },
 ): Promise<Response> {
   const change =
-    choice === APPROVAL_WINDOW_SESSION
-      ? { kind: "approval-window", window: APPROVAL_WINDOW_SESSION }
+    typeof choice === "string"
+      ? { kind: "approval-window", window: choice }
       : { kind: "approval-window", minutes: choice };
   const begun = await session.send("/api/auth/passkey-changes/options", {
     method: "POST",
@@ -79,7 +78,7 @@ async function setWindow(
 
 async function openTrustedWindow(
   session: OwnerSession,
-  window: ApprovalWindowChoice = APPROVAL_WINDOW_SESSION,
+  window: ApprovalWindowChoice = APPROVAL_WINDOW_TRUSTED,
   auth?: { counter: number; authenticator: TestAuthenticator },
 ): Promise<TrustedWindow> {
   const key = await newKey();
@@ -227,39 +226,96 @@ beforeEach(async () => {
 });
 
 describe("trusted device approval window", () => {
-  it("defaults to 5 minutes, switches to session with a passkey check, and marks the device trusted", async () => {
-    const initial = (await (await owner.send("/api/auth/passkeys")).json()) as {
-      device: ApiApprovalDevice;
-    };
-    expect(initial.device.approvalWindowMinutes).toBe(5);
-    expect(initial.device.approvalWindow).toBe(5);
+  it.each([APPROVAL_WINDOW_SESSION, APPROVAL_WINDOW_TRUSTED])(
+    "defaults to 5 minutes, switches to %s with a passkey check, and marks the device trusted",
+    async (choice) => {
+      const initial = (await (await owner.send("/api/auth/passkeys")).json()) as {
+        device: ApiApprovalDevice;
+      };
+      expect(initial.device.approvalWindowMinutes).toBe(5);
+      expect(initial.device.approvalWindow).toBe(5);
 
-    const switched = await setWindow(owner, APPROVAL_WINDOW_SESSION);
-    expect(switched.status).toBe(200);
-    const body = (await switched.json()) as { device: ApiApprovalDevice };
-    // Older numeric field fails closed to 0 while the new field reports "session".
-    expect(body.device.approvalWindowMinutes).toBe(0);
-    // M06: verify raw SQL column is 0 (not left at 5/15 and merely masked by rowToDevice).
-    await runInDurableObject(rawHub(), (_hub, state) => {
-      const row = state.storage.sql
-        .exec<{ approval_window_mode: string; approval_window_minutes: number }>(
-          "SELECT approval_window_mode, approval_window_minutes FROM devices WHERE id = ?",
+      const switched = await setWindow(owner, choice);
+      expect(switched.status).toBe(200);
+      const body = (await switched.json()) as { device: ApiApprovalDevice };
+      // Older numeric field fails closed to 0 while the new field reports the full setting.
+      expect(body.device.approvalWindowMinutes).toBe(0);
+      // M06: verify raw SQL column is 0 (not left at 5/15 and merely masked by rowToDevice).
+      await runInDurableObject(rawHub(), (_hub, state) => {
+        const row = state.storage.sql
+          .exec<{ approval_window_mode: string; approval_window_minutes: number; approval_window_persistent: number }>(
+            "SELECT approval_window_mode, approval_window_minutes, approval_window_persistent FROM devices WHERE id = ?",
+            owner.deviceId,
+          )
+          .one();
+        expect(row.approval_window_mode).toBe("session");
+        expect(row.approval_window_persistent).toBe(choice === "trusted" ? 1 : 0);
+        expect(row.approval_window_minutes).toBe(0);
+      });
+      expect(body.device.approvalWindow).toBe(choice);
+
+      const devices = (await (await owner.send("/api/auth/devices")).json()) as {
+        devices: Array<{ id: string; trusted?: boolean }>;
+      };
+      expect(devices.devices.find((d) => d.id === owner.deviceId)?.trusted).toBe(true);
+    },
+  );
+
+  it("requires a passkey to persist and rejects delegations across modes", async () => {
+    expect((await setWindow(owner, "session")).status).toBe(200);
+    const legacy = await openTrustedWindow(owner, "session");
+    expect(legacy.expiresInMs).toBeNull();
+    const shorten = (window: ApprovalWindowChoice) =>
+      owner.send("/api/auth/approval-window/shorten", {
+        method: "POST",
+        body: JSON.stringify({ window }),
+      });
+    const denied = await shorten("trusted");
+    expect(denied.status).toBe(403);
+    expect(await errorCode(denied)).toBe("passkey_proof_required");
+    expect((await rawHub().getDevice(owner.deviceId))?.approvalWindow).toBe("session");
+    expect(await rawHub().usableDelegationIds(owner.deviceId)).toContain(legacy.id);
+    for (const choice of ["session", "trusted"] as const) {
+      const persistent = choice === "trusted";
+      const other = persistent ? "session" : "trusted";
+      const key = await newKey();
+      const refused = await owner.send("/api/auth/approval-delegations/options", {
+        method: "POST", body: JSON.stringify({ publicKey: key.publicKey, window: other }),
+      });
+      expect(refused.status).toBe(400);
+      expect(await errorCode(refused)).toBe("approval_window_invalid");
+      const active = persistent ? (await openTrustedWindow(owner)).id : legacy.id;
+      await runInDurableObject(rawHub(), (_hub, state) => {
+        const store = new HubStore(state.storage.sql, {
+          transactionSync: (fn) => state.storage.transactionSync(fn),
+        });
+        expect(store.usableDelegation(active, owner.deviceId)).toMatchObject({
+          persistent,
+          expiresAt: null,
+        });
+        state.storage.sql.exec(
+          "UPDATE devices SET approval_window_persistent = ? WHERE id = ?",
+          persistent ? 0 : 1,
           owner.deviceId,
-        )
-        .one();
-      expect(row.approval_window_mode).toBe("session");
-      expect(row.approval_window_minutes).toBe(0);
-    });
-    expect(body.device.approvalWindow).toBe(APPROVAL_WINDOW_SESSION);
-
-    const devices = (await (await owner.send("/api/auth/devices")).json()) as {
-      devices: Array<{ id: string; trusted?: boolean }>;
-    };
-    expect(devices.devices.find((d) => d.id === owner.deviceId)?.trusted).toBe(true);
+        );
+        expect(store.usableDelegation(active, owner.deviceId)).toBeNull();
+        state.storage.sql.exec(
+          "UPDATE devices SET approval_window_persistent = ? WHERE id = ?",
+          persistent ? 1 : 0,
+          owner.deviceId,
+        );
+      });
+      const result = persistent ? await shorten("session") : await setWindow(owner, "trusted");
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({
+        device: { approvalWindow: other, approvalWindowMinutes: 0 },
+      });
+      expect(await rawHub().usableDelegationIds(owner.deviceId)).toEqual([]);
+    }
   });
 
   it("stays usable after a long fake time and across a Hub restart, for approvals and access changes", async () => {
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const window = await openTrustedWindow(owner);
     expect(window.expiresInMs).toBeNull();
 
@@ -273,6 +329,7 @@ describe("trusted device approval window", () => {
       });
       const row = store.getDelegation(window.id);
       expect(row?.expiresAt).toBeNull();
+      expect(row?.persistent).toBe(true);
       const thirtyDaysLater = Date.now() + 30 * 24 * 60 * 60 * 1000;
       return store.usableDelegation(window.id, owner.deviceId, thirtyDaysLater)?.id ?? null;
     });
@@ -286,6 +343,16 @@ describe("trusted device approval window", () => {
       kind: "pairing-code",
     });
     expect(accessResult).toEqual({ ok: true, status: 201 });
+  });
+
+  it("rejects a persistent flag on a timed delegation", async () => {
+    const timed = await openTrustedWindow(owner, 5);
+    await runInDurableObject(rawHub(), (_hub, state) => {
+      const store = new HubStore(state.storage.sql);
+      expect(store.usableDelegation(timed.id, owner.deviceId)?.persistent).toBe(false);
+      state.storage.sql.exec("UPDATE approval_delegations SET persistent = 1 WHERE id = ?", timed.id);
+      expect(store.usableDelegation(timed.id, owner.deviceId)).toBeNull();
+    });
   });
 
   it("covers an invite and an export, each only for itself", async () => {
@@ -317,8 +384,8 @@ describe("trusted device approval window", () => {
   });
 
   it("ends immediately on sign-out, removal, passkey removal, passkey undo, setting change, and reset (including after Hub restart)", async () => {
-    // 1. Setting change from session -> 5 ends open delegation across restart.
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    // 1. Setting change from trusted -> 5 ends open delegation across restart.
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const wSetting = await openTrustedWindow(owner);
     expect((await setWindow(owner, 5)).status).toBe(200);
     await evictDurableObject(rawHub() as never);
@@ -326,15 +393,15 @@ describe("trusted device approval window", () => {
     expect(afterSetting.status).toBe(403);
     expect(await errorCode(afterSetting)).toBe("approval_delegation_invalid");
 
-    // 2. Setting change from session -> 15 and session -> 0 also end open delegations.
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    // 2. Setting change from trusted -> 15 and trusted -> 0 also end open delegations.
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const wTo15 = await openTrustedWindow(owner);
     expect((await setWindow(owner, 15)).status).toBe(200);
     expect(await errorCode(await signApproval(owner, wTo15, await newApproval()))).toBe(
       "approval_delegation_invalid",
     );
 
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const wTo0 = await openTrustedWindow(owner);
     expect((await setWindow(owner, 0)).status).toBe(200);
     expect(await errorCode(await signApproval(owner, wTo0, await newApproval()))).toBe(
@@ -343,8 +410,8 @@ describe("trusted device approval window", () => {
 
     // 3. Removing the passkey that created the delegation ends it immediately.
     const backup = await addSecondPasskey(owner, "Second");
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
-    const wPasskey = await openTrustedWindow(owner, APPROVAL_WINDOW_SESSION, backup);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
+    const wPasskey = await openTrustedWindow(owner, APPROVAL_WINDOW_TRUSTED, backup);
     const rmOpts = await owner.send("/api/auth/passkey-changes/options", {
       method: "POST",
       body: JSON.stringify({
@@ -368,9 +435,9 @@ describe("trusted device approval window", () => {
 
     // 4. Undoing the passkey that created the delegation ends it immediately.
     const undoOwner = await ownerSession(HOST, "dev_undo_owner");
-    expect((await setWindow(undoOwner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(undoOwner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const third = await addSecondPasskey(undoOwner, "Third");
-    const wUndo = await openTrustedWindow(undoOwner, APPROVAL_WINDOW_SESSION, third);
+    const wUndo = await openTrustedWindow(undoOwner, APPROVAL_WINDOW_TRUSTED, third);
     const notices = (await (await owner.send("/api/auth/passkeys")).json()) as {
       notices: ApiPasskeyNotice[];
     };
@@ -425,7 +492,7 @@ describe("trusted device approval window", () => {
 
     // 6. Removing a device ends its trusted delegation immediately.
     const other = await ownerSession(HOST, "dev_other");
-    expect((await setWindow(other, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(other, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const wOther = await openTrustedWindow(other);
     const removeDevChange = {
       kind: "sign-out",
@@ -468,7 +535,7 @@ describe("trusted device approval window", () => {
     ).toBeNull();
 
     // 7. Passkey reset clears all trusted delegations immediately.
-    expect((await setWindow(admin, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(admin, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const wReset = await openTrustedWindow(admin);
     await runInDurableObject(rawHub(), (_hub, state) => {
       const store = new HubStore(state.storage.sql, {
@@ -494,7 +561,7 @@ describe("trusted device approval window", () => {
   });
 
   it("refuses a trusted delegation for every passkey change", async () => {
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const window = await openTrustedWindow(owner);
     const changes: Array<Record<string, unknown>> = [
       { kind: "add" },
@@ -502,7 +569,7 @@ describe("trusted device approval window", () => {
       { kind: "undo", noticeId: "pkn_fake", passkeyIds: [], deviceIds: [] },
       { kind: "sign-out", deviceIds: ["dev_other"] },
       { kind: "approval-window", minutes: 5 },
-      { kind: "approval-window", window: APPROVAL_WINDOW_SESSION },
+      { kind: "approval-window", window: APPROVAL_WINDOW_TRUSTED },
     ];
     for (const change of changes) {
       const refused = await owner.send("/api/auth/passkey-changes", {
@@ -518,7 +585,7 @@ describe("trusted device approval window", () => {
 
   it("keeps trusted setting per-device and refuses cross-device delegation use", async () => {
     const other = await ownerSession(HOST, "dev_second");
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const window = await openTrustedWindow(owner);
 
     // Other device stays at the default 5 minutes (not trusted).
@@ -528,11 +595,11 @@ describe("trusted device approval window", () => {
     expect(devices.devices.find((d) => d.id === owner.deviceId)?.trusted).toBe(true);
     expect(devices.devices.find((d) => d.id === other.deviceId)?.trusted).toBe(false);
 
-    // Other device cannot open a session delegation while its own setting is 5.
+    // Other device cannot open a trusted delegation while its own setting is 5.
     const key = await newKey();
     const refusedBegin = await other.send("/api/auth/approval-delegations/options", {
       method: "POST",
-      body: JSON.stringify({ publicKey: key.publicKey, window: APPROVAL_WINDOW_SESSION }),
+      body: JSON.stringify({ publicKey: key.publicKey, window: APPROVAL_WINDOW_TRUSTED }),
     });
     expect(refusedBegin.status).toBe(400);
     expect(await errorCode(refusedBegin)).toBe("approval_window_invalid");
@@ -566,7 +633,7 @@ describe("trusted device approval window", () => {
   });
 
   it("keeps only the 10 newest delegations per device so reloads cannot pile up rows", async () => {
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     const windows: TrustedWindow[] = [];
     for (let i = 0; i < 11; i += 1) {
       windows.push(await openTrustedWindow(owner));
@@ -604,11 +671,12 @@ describe("trusted device approval window", () => {
     });
     expect(legacyBegin.status).toBe(200);
 
-    // Magic numbers and misplaced "session" strings are refused.
+    // Magic numbers and misplaced string choices are refused.
     for (const bad of [
       { kind: "approval-window", minutes: 999999 },
       { kind: "approval-window", window: 999999 },
       { kind: "approval-window", minutes: "session" },
+      { kind: "approval-window", minutes: "trusted" },
     ]) {
       const response = await owner.send("/api/auth/passkey-changes/options", {
         method: "POST",
@@ -616,6 +684,35 @@ describe("trusted device approval window", () => {
       });
       expect(response.status).toBe(400);
     }
+  });
+
+  it("keeps existing session devices and open delegations memory-only across the v41 migration", async () => {
+    await runInDurableObject(rawHub(), (_hub, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`
+        ALTER TABLE devices DROP COLUMN approval_window_persistent;
+        ALTER TABLE approval_delegations DROP COLUMN persistent;
+        DELETE FROM schema_migrations WHERE version = 41;
+        UPDATE devices SET approval_window_mode = 'session', approval_window_minutes = 0;
+      `);
+      sql.exec(
+        `INSERT INTO approval_delegations
+           (id, device_id, passkey_id, credential_id, public_key, issued_at, expires_at)
+         SELECT 'adl_old', ?, id, credential_id, 'key', 1, NULL FROM passkeys LIMIT 1`,
+        owner.deviceId,
+      );
+      const options = { transactionSync: <T>(fn: () => T) => state.storage.transactionSync(fn) };
+      expect(initializeSchema(sql, options).appliedVersions).toEqual([41]);
+      const store = new HubStore(sql, options);
+      expect(store.getDevice(owner.deviceId)?.approvalWindow).toBe("session");
+      expect(store.usableDelegation("adl_old", owner.deviceId)).toMatchObject({
+        persistent: false, expiresAt: null,
+      });
+      expect(sql.exec("SELECT approval_window_persistent FROM devices WHERE id = ?", owner.deviceId).one())
+        .toEqual({ approval_window_persistent: 0 });
+      expect(sql.exec("SELECT persistent FROM approval_delegations WHERE id = 'adl_old'").one())
+        .toEqual({ persistent: 0 });
+    });
   });
 
   it("upgrades cleanly from schema v28 without losing existing devices or timed delegations", async () => {
@@ -654,15 +751,15 @@ describe("trusted device approval window", () => {
         VALUES ('dev_legacy', 'Old Mac', 'legacy_tok', 1, 15);
         DROP TABLE devices;
         ALTER TABLE devices_v28 RENAME TO devices;
-        DELETE FROM schema_migrations WHERE version = 29;
+        DELETE FROM schema_migrations WHERE version IN (29, 41);
       `);
 
       const upgraded = initializeSchema(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
-      expect(upgraded.appliedVersions).toEqual([29]);
-      expect(upgraded.version).toBe(40);
-      expect(getSchemaVersion(sql)).toBe(40);
+      expect(upgraded.appliedVersions).toEqual([29, 41]);
+      expect(upgraded.version).toBe(41);
+      expect(getSchemaVersion(sql)).toBe(41);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
@@ -697,7 +794,7 @@ describe("trusted device approval window", () => {
     socket.send(JSON.stringify({ type: "sync", cursors: {} }));
     await expect.poll(() => seen).toContain("app.state");
 
-    expect((await setWindow(owner, APPROVAL_WINDOW_SESSION)).status).toBe(200);
+    expect((await setWindow(owner, APPROVAL_WINDOW_TRUSTED)).status).toBe(200);
     await expect.poll(() => seen).toContain("passkeys.changed");
     socket.close();
   });
