@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { isSessionWorking, sortedSessionsForBot } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
-import { serverNow } from "@/lib/deck";
+import { selectWorksV2, serverNow } from "@/lib/deck";
 import { avatarForTheme, BOT_TILE } from "@/lib/theme";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import { ChromeIcon } from "./Art";
@@ -72,6 +72,7 @@ export function JumpToSheet({
       <div className="mh-chats">
         {bots.map((candidate) => {
           const current = candidate.id === bot.id;
+          const works = selectWorksV2(state, candidate.id).all;
           const chats = sortedSessionsForBot(state.sessions, candidate.id).filter(
             (chat) => chat.id !== session.id,
           );
@@ -98,7 +99,7 @@ export function JumpToSheet({
                   <span className="mh-title">{chat.title}</span>
                   {sessionAwaitingApproval(chat, now) ? (
                     <span className="wkStateBadge is-needs_you">Approval needed</span>
-                  ) : isSessionWorking(chat) ? (
+                  ) : isSessionWorking(chat, works) ? (
                     <span className="wkStateBadge is-running">Working</span>
                   ) : null}
                 </button>

@@ -34,9 +34,11 @@ import type {
   ApiMachineUpdate,
   ApiScreenLeaseHolder,
   McpSetupProviderId,
+  ApiWorkV2,
   ApiWorkWaiting,
   SessionKind,
 } from "@tinybots/protocol";
+import { isWorkRunning } from "@tinybots/protocol";
 import type { ReplyBlock } from "@tinybots/protocol";
 import type { DeckData } from "./deck";
 import type { BotThemeToken } from "./theme";
@@ -1084,9 +1086,14 @@ export function hasCliAccess(machine: Machine): boolean {
   return machine.tools.agentCli && machine.tools.folders;
 }
 
-export function isSessionWorking(session: Session): boolean {
+export function isSessionWorking(session: Session, works: readonly ApiWorkV2[] = []): boolean {
   const run = session.run ?? null;
-  return run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping";
+  if (run !== null && !run.retrying && !run.paused && !run.waitingOn && run.status !== "stopping") {
+    return true;
+  }
+  return works.some(
+    (work) => work.originSessionId === session.id && work.botId === session.botId && isWorkRunning(work),
+  );
 }
 
 export function sessionAwaitingSecret(session: Session, now = Date.now()): boolean {

@@ -155,6 +155,7 @@ function DeckGlancePills({ bot }: { bot: Bot }) {
 function DeckChats({ bot }: { bot: Bot }) {
   const state = useAppState();
   const store = useAppStore();
+  const works = selectWorksV2(state, bot.id).all;
   const sessions = sortedSessionsForBot(state.sessions, bot.id);
   const routineSessions = new Set(
     (state.routines ?? [])
@@ -182,7 +183,7 @@ function DeckChats({ bot }: { bot: Bot }) {
       ) : (
         <div className="dkRows isPlain">
           {shown.map((session) => {
-            const working = isSessionWorking(session);
+            const working = isSessionWorking(session, works);
             const awaitingApproval = sessionAwaitingApproval(session);
             const awaitingSecret = sessionAwaitingSecret(session);
             const awaiting = awaitingApproval || awaitingSecret;
