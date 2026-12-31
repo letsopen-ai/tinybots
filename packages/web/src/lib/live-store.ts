@@ -33,7 +33,10 @@ import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
   answerApproval,
   clearApprovalKey,
-  dropApprovalKey,
+  beginApprovalDeviceCheck,
+  captureApprovalKeyBaseline,
+  invalidateApprovalKeys,
+  releaseApprovalKey,
   matchApprovalKey,
   runAccessChange,
 } from "./approve";
@@ -75,6 +78,7 @@ import {
 import { getTopSessionForBot } from "./selectors";
 import {
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   isShorterApprovalWindow,
   API_THEME_COLORS,
   MCP_SETUP_PROVIDERS,
@@ -703,7 +707,7 @@ function passkeyRegistrationMessage(error: unknown): string {
 type PasskeySettingChange =
   | { kind: "check" }
   | { kind: "approval-window"; minutes: ApprovalWindowMinutes }
-  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION };
+  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION | typeof APPROVAL_WINDOW_TRUSTED };
 
 /** Hands a file the app already has to the browser's downloads. */
 function saveFile(blob: Blob, fileName: string): void {
@@ -2975,13 +2979,13 @@ export function createLiveStore(
 
   async function loadPasskeys(): Promise<boolean> {
     const requestId = ++passkeyRequestCounter;
-    const askedAt = Date.now();
+    const check = beginApprovalDeviceCheck();
     try {
       const result = await transport.listPasskeys();
       // A newer read is on its way, and this one may miss the latest change.
       if (requestId !== passkeyRequestCounter) return true;
       if (result.requirePasskey === false) clearApprovalKey();
-      else matchApprovalKey(result.device ?? null, askedAt);
+      else matchApprovalKey(result.device ?? null, check);
       setState((draft) => {
         draft.passkeys = result.passkeys.map(mapLivePasskey);
         draft.approvalDevice = result.device ?? null;
@@ -3228,10 +3232,11 @@ export function createLiveStore(
     change: PasskeySettingChange,
   ): Promise<string | null> {
     try {
+      const baseline = change.kind === "approval-window" ? await captureApprovalKeyBaseline() : null;
       const result =
         (await askMoreOften(change)) ??
         (await transport.applyPasskeyChange(change, await answerFor(change)));
-      if (change.kind === "approval-window") clearApprovalKey();
+      if (baseline) await invalidateApprovalKeys(baseline);
       setState((draft) => {
         draft.approvalDevice = result.device;
         if (change.kind === "check" && draft.passkeyStep) draft.passkeyStep = "checked";
@@ -5273,7 +5278,7 @@ export function createLiveStore(
 
     destroy() {
       destroyed = true;
-      dropApprovalKey();
+      releaseApprovalKey();
       closeStreams();
       if (machineReloadTimer !== null) {
         clearTimeout(machineReloadTimer);
@@ -5620,8 +5625,8 @@ export function createLiveStore(
 
     setApprovalWindow(choice: ApprovalWindowChoice) {
       return changePasskeySetting(
-        choice === APPROVAL_WINDOW_SESSION
-          ? { kind: "approval-window", window: APPROVAL_WINDOW_SESSION }
+        typeof choice === "string"
+          ? { kind: "approval-window", window: choice }
           : { kind: "approval-window", minutes: choice },
       );
     },

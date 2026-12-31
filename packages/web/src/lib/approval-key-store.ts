@@ -1,11 +1,11 @@
-import { APPROVAL_WINDOW_SESSION } from "@tinybots/protocol";
+import { APPROVAL_WINDOW_TRUSTED } from "@tinybots/protocol";
 
 /**
- * Device-local storage for a trusted-session approval key.
+ * Device-local storage for a trusted approval key.
  *
- * Only the "session" window is ever written here: the non-extractable
+ * Only the "trusted" window is ever written here: the non-extractable
  * WebCrypto key itself (structured-cloned by IndexedDB) plus small metadata.
- * Nothing is serialized or exported as bytes. Timed windows never call save.
+ * Nothing is serialized or exported as bytes. Timed and legacy session windows never call save.
  *
  * Every operation is best-effort. When IndexedDB is unavailable (private
  * browsing, blocked storage) or fails, callers fall back to the in-memory key.
@@ -15,7 +15,7 @@ export interface StoredApprovalKey {
   delegationId: string;
   deviceId: string;
   savedAt: number;
-  windowChoice: typeof APPROVAL_WINDOW_SESSION;
+  windowChoice: typeof APPROVAL_WINDOW_TRUSTED;
   /** Non-extractable. IndexedDB clones the CryptoKey; it is never serialized. */
   privateKey: CryptoKey;
 }
@@ -210,16 +210,16 @@ function existingIsNewer(existing: unknown, incoming: StoredApprovalKey): boolea
   if (!existing || typeof existing !== "object") return false;
   const record = existing as Partial<StoredRecord>;
   return (
-    record.windowChoice === APPROVAL_WINDOW_SESSION &&
+    record.windowChoice === APPROVAL_WINDOW_TRUSTED &&
     typeof record.savedAt === "number" &&
     record.savedAt > incoming.savedAt
   );
 }
 
-/** Stores the session key. Never overwrites a newer key another tab saved. */
+/** Stores the trusted key. Never overwrites a newer key another tab saved. */
 export async function saveStoredApprovalKey(key: StoredApprovalKey): Promise<boolean> {
-  // Timed windows must never reach storage, even if a caller gets it wrong.
-  if (key.windowChoice !== APPROVAL_WINDOW_SESSION) return false;
+  // Timed and legacy session windows must never reach storage, even if a caller gets it wrong.
+  if (key.windowChoice !== APPROVAL_WINDOW_TRUSTED) return false;
   return updateStoredRecord((existing, store) => {
     if (existingIsNewer(existing, key)) return;
     const record: StoredRecord = { id: RECORD_ID, ...key };
@@ -240,7 +240,7 @@ export async function deleteStoredApprovalKey(delegationId: string): Promise<voi
   });
 }
 
-/** Removes any stored session key (sign-out, auth loss, passkey or setting changes). */
+/** Removes any stored trusted key (sign-out, auth loss, passkey changes). */
 export async function clearStoredApprovalKey(): Promise<void> {
   await updateStoredRecord((_existing, store) => {
     store.delete(RECORD_ID);

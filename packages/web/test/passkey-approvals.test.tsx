@@ -9,7 +9,7 @@ import {
   startRegistration,
 } from "@simplewebauthn/browser";
 import {
-  APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   approvalArgumentsDigest,
   approvalSignaturePayload,
   type ApiApproval,
@@ -17,7 +17,13 @@ import {
   type ApprovalWindowChoice,
 } from "@tinybots/protocol";
 import App from "../src/App";
-import { approvalWindowEndsAt, approvalWindowOpen, dropApprovalKey } from "../src/lib/approve";
+import {
+  approvalWindowEndsAt,
+  approvalWindowOpen,
+  captureApprovalKeyBaseline,
+  dropApprovalKey,
+  invalidateApprovalKeys,
+} from "../src/lib/approve";
 import { LiveApiError } from "../src/lib/live";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeIndexedDB } from "./fake-indexeddb";
@@ -95,7 +101,7 @@ function setup(windowChoice: ApprovalWindowChoice, ids = ["one", "two"]) {
   server.messages.set("sess_1", []);
   server.approvalDevice = {
     id: DEVICE,
-    approvalWindowMinutes: windowChoice === APPROVAL_WINDOW_SESSION ? 0 : windowChoice,
+    approvalWindowMinutes: typeof windowChoice === "number" ? windowChoice : 0,
     approvalWindow: windowChoice,
   };
   server.passkeys = [{ id: "pk_1", name: "Mac", createdAt: 1, lastUsedAt: null }];
@@ -342,7 +348,10 @@ describe("approving with a window", () => {
     await ready(store);
     let answer = () => {};
     server.config.listPasskeysWait = new Promise<void>((resolve) => (answer = resolve));
+    // The request starts before opening, even though its wall time is later.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 86_400_000);
     const loading = store.loadPasskeys();
+    clock.mockRestore();
     await new Promise((resolve) => setTimeout(resolve, 5));
     await store.decideApproval("bot_1", "one", "allow_once");
     answer();
@@ -365,8 +374,138 @@ describe("approving with a window", () => {
 });
 
 
-describe("trusted session approval key", () => {
-  it("stores the session key as a non-extractable CryptoKey only in IndexedDB", async () => {
+describe("trusted approval key", () => {
+  async function saveTrusted(id: string, savedAt = Date.now()) {
+    const { saveStoredApprovalKey } = await import("../src/lib/approval-key-store");
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
+      "sign", "verify",
+    ]);
+    const record = {
+      delegationId: id,
+      deviceId: DEVICE,
+      savedAt,
+      windowChoice: APPROVAL_WINDOW_TRUSTED,
+      privateKey: pair.privateKey,
+    };
+    expect(await saveStoredApprovalKey(record)).toBe(true);
+    return record;
+  }
+
+  it("keeps legacy session approvals in page memory and prompts again after reload", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup("session");
+    const store = open(server);
+    await ready(store);
+    await store.decideApproval("bot_1", "one", "allow_once");
+    expect(approvalWindowOpen()).toBe(true);
+    expect(approvalWindowEndsAt()).toBeNull();
+    expect(fake.writes).toBe(0);
+    expect(fake.records()).toHaveLength(0);
+    vi.resetModules();
+    const page = await import("../src/lib/approve");
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(false);
+    const { createAppStore } = await import("../src/lib/store");
+    const next = createAppStore({ transport: server, storage: { getItem: () => null, setItem() {}, removeItem() {} } });
+    stores.push(next);
+    await ready(next);
+    await next.decideApproval("bot_1", "two", "allow_once");
+    expect(calls(server, "beginApprovalWindow")).toHaveLength(2);
+    expect(fake.writes).toBe(0);
+  });
+
+  it("refuses to save or restore legacy session records", async () => {
+    const fake = installFakeIndexedDB();
+    const record = await saveTrusted("legacy");
+    const { saveStoredApprovalKey } = await import("../src/lib/approval-key-store");
+    // @ts-expect-error Simulate a pre-upgrade caller.
+    expect(await saveStoredApprovalKey({ ...record, windowChoice: "session" })).toBe(false);
+    storedRecords(fake)[0]!.windowChoice = "session";
+    vi.resetModules();
+    const page = await import("../src/lib/approve");
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(false);
+    await waitFor(() => expect(fake.records()).toHaveLength(0));
+  });
+
+  it.each([true, false])("reconciles future-dated hydration against the latest list (listed %s)", async (listed) => {
+    const fake = installFakeIndexedDB();
+    await saveTrusted("future", Date.now() + 86_400_000);
+    fake.latencyMs = 10;
+    vi.resetModules();
+    const page = await import("../src/lib/approve");
+    const device = { id: DEVICE, approvalWindowMinutes: 0, approvalWindow: "trusted" } as const;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    const stale = page.beginApprovalDeviceCheck();
+    clock.mockRestore();
+    const latest = page.beginApprovalDeviceCheck();
+    page.matchApprovalKey({ ...device, windowIds: listed ? ["future"] : [] }, latest);
+    page.matchApprovalKey({ ...device, windowIds: listed ? [] : ["future"] }, stale);
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(listed);
+    await waitFor(() => expect(fake.records()).toHaveLength(listed ? 1 : 0));
+    if (listed) {
+      page.matchApprovalKey({ ...device, windowIds: [] }, Date.now() - 1000);
+      expect(page.approvalWindowOpen()).toBe(false);
+      await waitFor(() => expect(fake.records()).toHaveLength(0));
+    }
+  });
+
+  it("invalidates only the ids captured before a setting change", async () => {
+    const fake = installFakeIndexedDB();
+    await saveTrusted("old");
+    const baseline = await captureApprovalKeyBaseline();
+    await saveTrusted("new");
+    await invalidateApprovalKeys(baseline);
+    expect(storedRecords(fake)[0]?.delegationId).toBe("new");
+    await invalidateApprovalKeys(await captureApprovalKeyBaseline());
+    expect(fake.records()).toHaveLength(0);
+  });
+
+  it("keeps a later in-memory window when an old baseline is invalidated", async () => {
+    const fake = installFakeIndexedDB();
+    await saveTrusted("previous");
+    const baseline = await captureApprovalKeyBaseline();
+    const store = open(setup("trusted"));
+    await ready(store);
+    await store.decideApproval("bot_1", "one", "allow_once");
+    const current = storedRecords(fake)[0]?.delegationId;
+    expect(current).toBeTruthy();
+    expect(current).not.toBe("previous");
+    expect(baseline.delegationIds).toEqual(["previous"]);
+    await invalidateApprovalKeys(baseline);
+    expect(approvalWindowOpen()).toBe(true);
+    expect(storedRecords(fake)[0]?.delegationId).toBe(current);
+  });
+
+  it("preserves another tab's new trusted key when a setting response arrives late", async () => {
+    const fake = installFakeIndexedDB();
+    const server = setup(5);
+    const store = open(server);
+    await ready(store);
+    await store.decideApproval("bot_1", "one", "allow_once");
+    const apply = server.applyPasskeyChange.bind(server);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(server, "applyPasskeyChange").mockImplementationOnce(async (...args) => {
+      const result = await apply(...args);
+      await gate;
+      return result;
+    });
+    const pending = store.setApprovalWindow("trusted");
+    await waitFor(() => expect(server.approvalDevice?.approvalWindow).toBe("trusted"));
+    await saveTrusted("adl_tab_b_new");
+    release();
+    expect(await pending).toBeNull();
+    expect(approvalWindowOpen()).toBe(false);
+    expect(storedRecords(fake)[0]?.delegationId).toBe("adl_tab_b_new");
+    vi.resetModules();
+    const page = await import("../src/lib/approve");
+    await page.ensureApprovalKeyLoaded();
+    expect(page.approvalWindowOpen()).toBe(true);
+  });
+
+  it("stores the trusted key as a non-extractable CryptoKey only in IndexedDB", async () => {
     const fake = installFakeIndexedDB();
     const generate = vi.spyOn(crypto.subtle, "generateKey");
     const setItem = vi.spyOn(Storage.prototype, "setItem");
@@ -378,7 +517,7 @@ describe("trusted session approval key", () => {
       vi.spyOn(console, level).mockImplementation(() => undefined),
     );
     const saved = vi.fn();
-    const server = setup(APPROVAL_WINDOW_SESSION);
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
     const store = createAppStore({
       transport: server,
       storage: { getItem: () => null, setItem: saved, removeItem() {} },
@@ -395,7 +534,7 @@ describe("trusted session approval key", () => {
     const records = storedRecords(fake);
     expect(records).toHaveLength(1);
     const record = records[0]!;
-    expect(record.windowChoice).toBe(APPROVAL_WINDOW_SESSION);
+    expect(record.windowChoice).toBe(APPROVAL_WINDOW_TRUSTED);
     expect(record.deviceId).toBe(DEVICE);
     expect(typeof record.delegationId).toBe("string");
     expect(typeof record.savedAt).toBe("number");
@@ -432,9 +571,9 @@ describe("trusted session approval key", () => {
     expect(sent.some((value) => value instanceof CryptoKey)).toBe(false);
   });
 
-  it("hydrates the stored session key after a reload and signs without another prompt", async () => {
+  it("hydrates the stored trusted key after a reload and signs without another prompt", async () => {
     const fake = installFakeIndexedDB();
-    const server = setup(APPROVAL_WINDOW_SESSION);
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
     const store = open(server);
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
@@ -443,6 +582,9 @@ describe("trusted session approval key", () => {
     expect(first.type).toBe("delegation");
     expect(storedRecords(fake)).toHaveLength(1);
 
+    store.destroy();
+    expect(approvalWindowOpen()).toBe(false);
+    expect(storedRecords(fake)).toHaveLength(1);
     // Re-import the modules as a fresh page would, keeping only IndexedDB.
     vi.resetModules();
     const reloadedApprove = await import("../src/lib/approve");
@@ -477,9 +619,9 @@ describe("trusted session approval key", () => {
     reloadedApprove.dropApprovalKey();
   });
 
-  it("signs an access change with the restored session key without another prompt", async () => {
+  it("signs an access change with the restored trusted key without another prompt", async () => {
     const fake = installFakeIndexedDB();
-    const server = setup(APPROVAL_WINDOW_SESSION);
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
     const store = open(server);
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
@@ -505,9 +647,9 @@ describe("trusted session approval key", () => {
     reloadedApprove.dropApprovalKey();
   });
 
-  it("deletes the stored session key when dropApprovalKey forgets it", async () => {
+  it("deletes the stored trusted key when dropApprovalKey forgets it", async () => {
     const fake = installFakeIndexedDB();
-    const store = open(setup(APPROVAL_WINDOW_SESSION));
+    const store = open(setup(APPROVAL_WINDOW_TRUSTED));
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
     expect(storedRecords(fake)).toHaveLength(1);
@@ -521,10 +663,10 @@ describe("trusted session approval key", () => {
     ["signing out", (store: AppStore) => store.logout()],
     ["changing the setting", (store: AppStore) => store.setApprovalWindow(0)],
     ["removing a passkey", (store: AppStore) => store.removePasskey("pk_1")],
-    ["closing the app", async (store: AppStore) => store.destroy()],
-  ])("clears the stored session key on %s", async (_name, act) => {
+    ["turning off Require passkey", (store: AppStore) => store.setRequirePasskey(false)],
+  ])("clears the stored trusted key on %s", async (_name, act) => {
     const fake = installFakeIndexedDB();
-    const store = open(setup(APPROVAL_WINDOW_SESSION));
+    const store = open(setup(APPROVAL_WINDOW_TRUSTED));
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
     expect(storedRecords(fake)).toHaveLength(1);
@@ -584,7 +726,7 @@ describe("trusted session approval key", () => {
     "falls back to memory when IndexedDB is %s and approval still works",
     async (_name, idb) => {
       vi.stubGlobal("indexedDB", idb);
-      const server = setup(APPROVAL_WINDOW_SESSION);
+      const server = setup(APPROVAL_WINDOW_TRUSTED);
       const store = open(server);
       await ready(store);
       await store.decideApproval("bot_1", "one", "allow_once");
@@ -599,9 +741,9 @@ describe("trusted session approval key", () => {
     },
   );
 
-  it("drops a restored session key that the Hub's windowIds no longer lists", async () => {
+  it("drops a restored trusted key that the Hub's windowIds no longer lists", async () => {
     const fake = installFakeIndexedDB();
-    const server = setup(APPROVAL_WINDOW_SESSION);
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
     const store = open(server);
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
@@ -611,7 +753,7 @@ describe("trusted session approval key", () => {
     server.approvalDevice = {
       id: DEVICE,
       approvalWindowMinutes: 0,
-      approvalWindow: APPROVAL_WINDOW_SESSION,
+      approvalWindow: APPROVAL_WINDOW_TRUSTED,
       windowIds: [],
     };
     fake.latencyMs = 20; // Let the device list arrive while IndexedDB still loads.
@@ -649,14 +791,14 @@ describe("trusted session approval key", () => {
       delegationId: "old",
       deviceId: DEVICE,
       savedAt: now - 1000,
-      windowChoice: APPROVAL_WINDOW_SESSION,
+      windowChoice: APPROVAL_WINDOW_TRUSTED,
       privateKey: oldPair.privateKey,
     });
     await saveStoredApprovalKey({
       delegationId: "new",
       deviceId: DEVICE,
       savedAt: now,
-      windowChoice: APPROVAL_WINDOW_SESSION,
+      windowChoice: APPROVAL_WINDOW_TRUSTED,
       privateKey: newPair.privateKey,
     });
     // Also an older save finishing late must not replace the newer key.
@@ -664,7 +806,7 @@ describe("trusted session approval key", () => {
       delegationId: "old",
       deviceId: DEVICE,
       savedAt: now - 500,
-      windowChoice: APPROVAL_WINDOW_SESSION,
+      windowChoice: APPROVAL_WINDOW_TRUSTED,
       privateKey: oldPair.privateKey,
     });
     await deleteStoredApprovalKey("old");
@@ -674,9 +816,9 @@ describe("trusted session approval key", () => {
     expect(record.privateKey.extractable).toBe(false);
     expect(storedRecords(fake)).toHaveLength(1);
   });
-  it("replaces a stored session key the Hub rejects, prompting once more", async () => {
+  it("replaces a stored trusted key the Hub rejects, prompting once more", async () => {
     const fake = installFakeIndexedDB();
-    const server = setup(APPROVAL_WINDOW_SESSION);
+    const server = setup(APPROVAL_WINDOW_TRUSTED);
     const store = open(server);
     await ready(store);
     await store.decideApproval("bot_1", "one", "allow_once");
@@ -978,12 +1120,14 @@ describe("the setting for this device", () => {
     return { store, user, group };
   }
 
-  it("offers four choices, and only asking less often needs a passkey", async () => {
+  it("offers five choices, and only asking less often needs a passkey", async () => {
     const server = setup(5, []);
     const { store, user, group } = await openSettings(server);
-    expect(within(group).getAllByRole("radio")).toHaveLength(4);
+    expect(within(group).getAllByRole("radio")).toHaveLength(5);
     const choice = (name: string) => within(group).getByRole<HTMLInputElement>("radio", { name });
     expect(choice("Once every 5 minutes").checked).toBe(true);
+    expect(choice("Until restart or sign-out").checked).toBe(false);
+    expect(choice("Do not require passkey until logged out").checked).toBe(false);
 
     closePromptOnce();
     await user.click(choice("Once every 15 minutes"));

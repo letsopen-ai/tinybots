@@ -6,6 +6,7 @@ import type {
 } from "@simplewebauthn/browser";
 import {
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   API_APP_EVENT_TYPES,
   API_EVENT_STREAM_PING,
   API_EVENT_STREAM_PONG,
@@ -111,7 +112,7 @@ export type LivePasskeyChange =
   | { kind: "add" }
   | { kind: "check" }
   | { kind: "approval-window"; minutes: ApprovalWindowMinutes }
-  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION }
+  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION | typeof APPROVAL_WINDOW_TRUSTED }
   | { kind: "remove"; passkeyIds: string[]; targetDeviceId: string | null }
   | { kind: "sign-out"; deviceIds: string[] }
   | { kind: "undo"; noticeId: string; passkeyIds: string[]; deviceIds: string[] };
@@ -1084,7 +1085,7 @@ export class LiveClient implements LiveTransport {
     return this.request("/api/auth/approval-delegations/options", {
       method: "POST",
       body: this.jsonBody(
-        window === APPROVAL_WINDOW_SESSION
+        typeof window === "string"
           ? { publicKey, window }
           : { publicKey, window, windowMinutes: window },
       ),

@@ -475,6 +475,7 @@ describe("item 7: key test gaps (M3, M8, M11, M15, M17, M18, M19)", () => {
           passkeyId: "pk_missing",
           credentialId: "cred_missing",
           publicKey: "pub_missing",
+          persistent: false,
           issuedAt: Date.now() - 1000,
           expiresAt: Date.now() + 60_000,
         },

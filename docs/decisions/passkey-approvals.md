@@ -18,9 +18,16 @@ approval.
   and turning the switch OFF always require a fresh passkey check (never a
   window or trusted key). Turning ON is free from any signed-in device if a
   passkey exists. `pnpm run deploy -- --reset-passkeys` sets it back to ON.
-- Each device chooses how often approving asks: every time, once per 5 minutes
-  (default), once per 15 minutes, or until logged out on this device (trusted
-  session, shown as **Do not require passkey until logged out**).
+- Each device has five choices for approving. **Every time** asks for a
+  passkey on every approval. The timed options ask once every 5 minutes
+  (default) or 15 minutes. **Until restart or sign-out** (`"session"`) keeps
+  the key in page memory. **Do not require passkey until logged out**
+  (`"trusted"`) keeps it across reloads and app restarts after one fresh
+  passkey approval.
+- Increasing the window requires a fresh passkey check, including switching
+  from session to trusted. Shortening it is free. Switching from trusted to
+  session closes the current window. The next approval asks for a passkey
+  and opens a memory-only window. Existing session devices keep that setting.
 - Allowing needs proof: allow once and always allow, from a chat card, the
   Deck's Inbox or anywhere else. Denying never does. One case has no approval at
   all: a step that the owner's current chat message orders in exact words. See
@@ -60,12 +67,12 @@ read back from that row, never from the answer.
 
 No temporary key exists in this mode.
 
-### Once per 5 or 15 minutes, or until logged out
+### Timed, session and trusted windows
 
-1. The page makes a P-256 key pair in WebCrypto. The private key is never
-   extractable. For timed windows (5 or 15 minutes) it lives only in page
-   memory and is never stored, so a reload, closed tab or app restart ends it.
-   For the trusted session (`"session"`), the page stores the non-extractable
+1. The page makes a P-256 key pair in WebCrypto. The private key is
+   non-extractable. Timed and legacy session keys live only in page memory.
+   Reloading, closing the tab or restarting the app loses them.
+   Only for `"trusted"` does the page store the non-extractable
    `CryptoKey` itself (structured clone, never raw bytes, JWK or an exportable
    key) with `{delegationId, deviceId, savedAt, windowChoice}` in this device's
    IndexedDB. It is never written to localStorage, sessionStorage, cookies,
@@ -76,7 +83,7 @@ No temporary key exists in this mode.
    device's saved setting.
 3. The passkey answers. The Hub stores a delegation: public key, device,
    passkey, issue time, and expiry by the Hub's clock (at most 15 minutes for
-   timed windows, or `NULL` for `"session"` / until logged out). To
+   timed windows, or `NULL` for both session and trusted). To
    keep dead rows from reloads from piling up, each device keeps only its 10
    newest delegations.
 4. Each approval in the window is signed with ECDSA P-256 and SHA-256 over this
@@ -98,35 +105,35 @@ No temporary key exists in this mode.
    hash in the challenge row or logs; they are bound into `changeDigest` with
    an HMAC-SHA256 under a derived server key.
 
-The setting is stored as `approval_window_mode` (`'timed'` or `'session'`)
-alongside the numeric `approval_window_minutes`. When a device is set to
-`"session"`, the legacy numeric column stays `0` so older clients that only read
-minutes fail closed and ask every time. Old clients sending only numeric values
-keep working.
+Schema v41 keeps `devices.approval_window_mode` and adds
+`devices.approval_window_persistent` and `approval_delegations.persistent`.
+Both flags default to zero so existing devices and unexpired delegations keep
+their original scope. The Hub accepts a delegation only for the issuing device
+and matching setting. Older numeric clients see zero for both untimed modes.
 
-A delegation ends at once on: sign-out or removal of the device, removal or undo
-of the passkey that made it, changing the setting (including moving from
-`"session"` to a timed choice), or a passkey reset. The Hub checks every one of
-those in the deciding transaction, not only in the page. A Hub restart does
-not end a trusted-device delegation.
+| Setting | Device mode | Minutes | Device persistent | Delegation expiry | Delegation persistent |
+| --- | --- | --- | --- | --- | --- |
+| Every time | timed | 0 | 0 | No delegation | — |
+| Timed | timed | 5 or 15 | 0 | Hub deadline | 0 |
+| session | session | 0 | 0 | NULL | 0 |
+| trusted | session | 0 | 1 | NULL | 1 |
 
-The page forgets the key when a timed window ends, on sign-out, when a passkey
-is removed, when the setting or a device is removed, when passkeys change, and
-when the account-wide Require passkey switch goes off. The Hub tells each page
-which of its windows are still open, so another tab drops its key too; an old
-tab's drop only clears the stored record if it is still that same delegation,
-so it cannot remove a newer key saved by another tab.
+The Hub ends delegations on sign-out, device removal, removal or undo of the
+issuing passkey, a window setting change, or passkey reset. A Hub restart
+preserves valid delegations. Devices shows **Trusted** for both untimed choices.
 
-For timed windows a reload loses the key, so the next approval asks for the
-passkey. For `"session"` the page loads the stored non-extractable key from
-IndexedDB as it starts (and before answering an approval or widening change),
-so a reload, reopened tab or app restart uses the still-valid Hub delegation
-without another prompt. The restored key is checked against this device and
-its setting; if the Hub's `windowIds` no longer includes it (or the Hub rejects
-it as invalid), the page clears the stored record and asks for the passkey
-once more. Nothing breaks: the next approval asks for the passkey and opens a
-fresh session. Devices shows **Trusted** on any device currently set to until
-logged out.
+On startup the page restores only a trusted key. It rejects stored legacy session
+records. The Hub's `windowIds` list is authoritative for restored keys even
+when the device clock moves backwards. Hydration also checks the latest device
+response if it arrived first. A page-local sequence orders requests and newly
+opened keys, so an earlier request cannot end a key opened while it was in flight.
+
+Before changing the setting, the page records the delegation IDs in memory and
+IndexedDB. After success it deletes only those IDs, comparing the stored ID in
+the same transaction as the deletion. A delayed response leaves a newer key
+from another tab intact. Closing the app releases memory. Sign-out, auth loss,
+device removal, passkey removal or undo, and turning off Require passkey clear
+all local approval key state.
 
 ### The decision
 
@@ -348,7 +355,7 @@ which the Hub has tied to that key.
 | Stolen device cookie | Can read, chat, deny and tighten settings. Cannot answer a card with Allow, widen access in settings (connectors, tool Allow, OAuth sign-in, pairing codes), make an invite, export the data, let this device ask less often, change passkeys or sign out other devices. If the owner has no passkey yet, it can add the first one |
 | Replayed or altered request | Refused: single-use challenges, one decision per approval, and signatures tied to the approval, decision and arguments |
 | Arguments changed after the owner looked | Refused with "This changed while you were looking" |
-| Browser storage copied from disk | Timed windows leave no approval key in storage. A trusted session leaves its non-extractable ECDSA key in IndexedDB next to the device's sign-in; copying that whole browser profile copies the key with it, so treat a profile copy like a signed-in, trusted device. The key still cannot be exported through WebCrypto or moved by itself, and the Hub refuses it after sign-out, passkey change, device removal or a passkey reset |
+| Browser storage copied from disk | Timed and legacy session windows leave no approval key in storage. The trusted setting leaves its non-extractable ECDSA key in IndexedDB next to the device's sign-in; copying that whole browser profile copies the key with it, so treat a profile copy like a signed-in, trusted device. The key still cannot be exported through WebCrypto or moved by itself, and the Hub refuses it after sign-out, passkey change, device removal or a passkey reset |
 | Lost device | Removing it ends its session and its windows at once. Remove its passkeys too |
 | Stolen setup link | It can sign in, add one passkey and approve. Every other device is told, and has a day in which its older passkeys cannot be removed and no device can be signed out by the new one. Undo removes the new passkey and all it vouched for, and signs out the devices behind them and all they invited |
 | A thief's passkey vouches for more passkeys | Undoing the first one takes them all, down the chain, and names them before the owner agrees |
@@ -363,7 +370,8 @@ which the Hub has tied to that key.
 
 - **An open window is trust in this device and its unlocked browser.** Until
   it ends, someone using that unlocked page, or a script injected into it, can
-  approve and make access changes. With **Do not require passkey until logged
+  approve and make access changes. Legacy session exposure ends on reload,
+  restart or sign-out. With **Do not require passkey until logged
   out**, that trust has no time limit and survives reloads, reopened tabs and
   app restarts: the non-extractable key persists in this device's IndexedDB
   until sign-out, auth loss, a passkey or setting change, device removal or a

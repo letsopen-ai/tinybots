@@ -1,3 +1,4 @@
+import { APPROVAL_WINDOW_SESSION, APPROVAL_WINDOW_TRUSTED } from "@tinybots/protocol";
 import type { HubDO } from "../hub-do";
 import type { DeviceRecord, DeviceSignInMethod } from "../hub/store";
 import type { Env } from "../env";
@@ -82,7 +83,7 @@ export function publicDevice(device: DeviceRecord): {
     createdAt: device.createdAt,
     lastSeenAt: device.lastSeenAt,
     revokedAt: device.revokedAt,
-    trusted: device.approvalWindow === "session",
+    trusted: device.approvalWindow === APPROVAL_WINDOW_SESSION || device.approvalWindow === APPROVAL_WINDOW_TRUSTED,
   };
 }
 

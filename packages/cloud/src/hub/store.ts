@@ -18,6 +18,7 @@ import {
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   MAX_APPROVAL_WINDOW_MS,
   SESSION_KINDS,
   STEP_GRANT_TTL_MS,
@@ -459,9 +460,9 @@ export interface DeviceRecord {
   signInPasskeyId: string | null;
   /** True for devices created before sign-in passkeys were recorded. */
   passkeySignInUnknown: boolean;
-  /** Numeric window length for older clients. 0 when set to "session". */
+  /** Numeric window length for older clients. 0 for both session and trusted. */
   approvalWindowMinutes: ApprovalWindowMinutes;
-  /** Full approval-window choice: 0, 5, 15, or "session" (trusted until restart or sign-out). */
+  /** 0, 5, 15, "session" (page memory) or "trusted" (persistent until logout). */
   approvalWindow: ApprovalWindowChoice;
   /** How a link signed this device in, until its passkey step is done. */
   passkeyStep: "setup" | "invite" | null;
@@ -497,7 +498,7 @@ export type PasskeyChange =
   /** Signs out exactly these devices and keeps the passkeys they added. */
   | { kind: "sign-out"; deviceIds: string[] }
   | { kind: "approval-window"; minutes: ApprovalWindowMinutes }
-  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION }
+  | { kind: "approval-window"; window: typeof APPROVAL_WINDOW_SESSION | typeof APPROVAL_WINDOW_TRUSTED }
   /** Reverses one recorded change; see HubStore.undoPasskeyEvent. */
   | ({ kind: "undo"; noticeId: string } & PasskeyUndoScope)
   /** Changes nothing by itself: one of the passkeys works on this device. */
@@ -626,7 +627,9 @@ export interface ApprovalDelegationRecord {
   /** Raw P-256 public key, base64url. */
   publicKey: string;
   issuedAt: number;
-  /** Epoch ms expiry for timed windows, or null for "session" (no time limit). */
+  /** Only delegations issued under the trusted setting may persist. */
+  persistent: boolean;
+  /** Epoch ms expiry for timed windows, or null for session and trusted. */
   expiresAt: number | null;
 }
 
@@ -1039,6 +1042,7 @@ type DeviceRow = {
   passkey_signin_unknown: number;
   approval_window_minutes: number;
   approval_window_mode: string;
+  approval_window_persistent: number;
   passkey_step: string | null;
   passkey_recovery_until: number | null;
   invited_by_device_id: string | null;
@@ -1094,6 +1098,7 @@ type PasskeyChallengeRow = {
 } & Record<string, SqlStorageValue>;
 
 type ApprovalDelegationRow = {
+  persistent: number;
   id: string;
   device_id: string;
   passkey_id: string;
@@ -1582,7 +1587,9 @@ function rowToDevice(row: DeviceRow): DeviceRecord {
           : 0,
     approvalWindow:
       row.approval_window_mode === "session"
-        ? APPROVAL_WINDOW_SESSION
+        ? row.approval_window_persistent === 1
+          ? APPROVAL_WINDOW_TRUSTED
+          : APPROVAL_WINDOW_SESSION
         : row.approval_window_mode === "timed" && isApprovalWindowMinutes(row.approval_window_minutes)
           ? row.approval_window_minutes
           : 0,
@@ -1680,6 +1687,7 @@ function heldBack(by: PasskeyRecord, target: PasskeyRecord, now: number): boolea
 
 function rowToDelegation(row: ApprovalDelegationRow): ApprovalDelegationRecord {
   return {
+    persistent: row.persistent === 1,
     id: row.id,
     deviceId: row.device_id,
     passkeyId: row.passkey_id,
@@ -4928,23 +4936,18 @@ export class HubStore {
     if (!isApprovalWindowChoice(choice)) {
       throw new HubError(
         "approval_window_invalid",
-        "choose every time, 5 minutes, 15 minutes or until restart or sign-out",
+        "choose every time, 5 minutes, 15 minutes, until restart or sign-out, or until logged out",
       );
     }
     this.sql.exec("DELETE FROM approval_delegations WHERE device_id = ?", deviceId);
-    if (choice === APPROVAL_WINDOW_SESSION) {
-      // Keep the numeric column at 0 so older clients fail closed to "every time".
-      this.sql.exec(
-        "UPDATE devices SET approval_window_mode = 'session', approval_window_minutes = 0 WHERE id = ?",
-        deviceId,
-      );
-    } else {
-      this.sql.exec(
-        "UPDATE devices SET approval_window_mode = 'timed', approval_window_minutes = ? WHERE id = ?",
-        choice,
-        deviceId,
-      );
-    }
+    this.sql.exec(
+      `UPDATE devices SET approval_window_mode = ?, approval_window_minutes = ?,
+         approval_window_persistent = ? WHERE id = ?`,
+      typeof choice === "number" ? "timed" : "session",
+      typeof choice === "number" ? choice : 0,
+      choice === APPROVAL_WINDOW_TRUSTED ? 1 : 0,
+      deviceId,
+    );
   }
 
   createDelegation(input: {
@@ -4962,7 +4965,7 @@ export class HubStore {
         throw new HubError("approval_window_invalid", "the passkey setting for this device changed");
       }
       let expiresAt: number | null = null;
-      if (input.window !== APPROVAL_WINDOW_SESSION) {
+      if (typeof input.window === "number") {
         const windowMs = Math.min(input.window * 60_000, MAX_APPROVAL_WINDOW_MS);
         if (windowMs <= 0) {
           throw new HubError("approval_window_invalid", "the passkey setting for this device changed");
@@ -4984,8 +4987,8 @@ export class HubStore {
       const id = newId("adl_");
       this.sql.exec(
         `INSERT INTO approval_delegations
-           (id, device_id, passkey_id, credential_id, public_key, issued_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           (id, device_id, passkey_id, credential_id, public_key, issued_at, expires_at, persistent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         device.id,
         passkey.id,
@@ -4993,6 +4996,7 @@ export class HubStore {
         input.publicKey,
         now,
         expiresAt,
+        input.window === APPROVAL_WINDOW_TRUSTED ? 1 : 0,
       );
       return this.getDelegation(id)!;
     });
@@ -5023,9 +5027,10 @@ export class HubStore {
     if (delegation.deviceId !== deviceId || device.approvalWindow === 0) return null;
     if (delegation.issuedAt > now) return null;
     if (delegation.expiresAt === null) {
-      if (device.approvalWindow !== APPROVAL_WINDOW_SESSION) return null;
+      const required = delegation.persistent ? APPROVAL_WINDOW_TRUSTED : APPROVAL_WINDOW_SESSION;
+      if (device.approvalWindow !== required) return null;
     } else {
-      if (device.approvalWindow === APPROVAL_WINDOW_SESSION) return null;
+      if (delegation.persistent || typeof device.approvalWindow !== "number") return null;
       if (delegation.expiresAt <= now) return null;
       if (delegation.expiresAt - delegation.issuedAt > MAX_APPROVAL_WINDOW_MS) return null;
     }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { browserSupportsWebAuthn, startAuthentication } from "@simplewebauthn/browser";
-import { APPROVAL_WINDOW_SESSION, type ApiApproval } from "@tinybots/protocol";
+import { APPROVAL_WINDOW_TRUSTED, type ApiApproval, type ApprovalWindowChoice } from "@tinybots/protocol";
 import App from "../src/App";
 import { PasskeyLine } from "../src/components/ApprovalCard";
 import { AppStoreContext } from "../src/lib/AppContext";
@@ -63,7 +63,7 @@ function approval(id: string): ApiApproval {
   } as unknown as ApiApproval;
 }
 
-function setup(windowChoice: 0 | 5 | 15 | "session" = 5) {
+function setup(windowChoice: ApprovalWindowChoice = 5) {
   const server = new FakeLiveServer();
   server.connections[0] = {
     ...server.connections[0]!,
@@ -94,7 +94,7 @@ function setup(windowChoice: 0 | 5 | 15 | "session" = 5) {
       lastSeenAt: 1,
       revokedAt: null,
       current: true,
-      trusted: windowChoice === APPROVAL_WINDOW_SESSION,
+      trusted: typeof windowChoice === "string",
     },
     {
       id: "dev_other",
@@ -108,7 +108,7 @@ function setup(windowChoice: 0 | 5 | 15 | "session" = 5) {
   ];
   server.approvalDevice = {
     id: DEVICE,
-    approvalWindowMinutes: windowChoice === APPROVAL_WINDOW_SESSION ? 0 : windowChoice,
+    approvalWindowMinutes: typeof windowChoice === "number" ? windowChoice : 0,
     approvalWindow: windowChoice,
   };
   server.passkeys = [{ id: "pk_1", name: "Mac", createdAt: 1, lastUsedAt: null }];
@@ -128,9 +128,9 @@ function calls(server: FakeLiveServer, method: string): unknown[][] {
 }
 
 describe("trusted device UI", () => {
-  it("shows the fourth picker choice, warning line only when selected, and marks trusted devices", async () => {
+  it("shows the five picker choices, warning line only when selected, and marks trusted devices", async () => {
     const user = userEvent.setup();
-    const { store } = setup(5);
+    const { server, store } = setup(5);
     render(<App store={store} />);
     await user.click(await screen.findByRole("button", { name: "App settings" }));
     await user.click(await screen.findByRole("button", { name: /Sign-in & security/ }));
@@ -143,6 +143,7 @@ describe("trusted device UI", () => {
         "Anyone using this unlocked device can approve, even after reloading, until you sign out.",
       ),
     ).toBeNull();
+    expect(screen.getAllByRole("radio")).toHaveLength(5);
     // Other trusted device is marked from this device.
     expect(screen.getByText("Device · Trusted")).toBeTruthy();
     expect(screen.getByText("This device")).toBeTruthy();
@@ -171,24 +172,67 @@ describe("trusted device UI", () => {
       ).toBeNull(),
     );
     await waitFor(() => expect(screen.getByText("This device")).toBeTruthy());
+    expect(calls(server, "shortenApprovalWindow")).toEqual([[5]]);
+    expect(startAuthentication).toHaveBeenCalledTimes(1);
   });
 
-  it("opens an untimed session window, keeps it across reload, and asks again once dropped", async () => {
+  it("requires a fresh passkey from session to trusted and shortens back for free", async () => {
     const fake = new FakeIndexedDB();
     vi.stubGlobal("indexedDB", fake);
-    const { server, store } = setup(APPROVAL_WINDOW_SESSION);
+    const { server, store } = setup("session");
+    const user = userEvent.setup();
+    render(<App store={store} />);
+    await user.click(await screen.findByRole("button", { name: "App settings" }));
+    await user.click(await screen.findByRole("button", { name: /Sign-in & security/ }));
+    const legacy = await screen.findByRole<HTMLInputElement>("radio", {
+      name: "Until restart or sign-out",
+    });
+    expect(legacy.checked).toBe(true);
+    expect(screen.getByText(/Reloading asks for your passkey again/)).toBeTruthy();
+    await user.click(screen.getByRole("radio", { name: "Do not require passkey until logged out" }));
+    await waitFor(() => expect(store.getState().approvalDevice?.approvalWindow).toBe("trusted"));
+    expect(startAuthentication).toHaveBeenCalledTimes(1);
+    expect(calls(server, "applyPasskeyChange").at(-1)?.[0]).toEqual({
+      kind: "approval-window",
+      window: "trusted",
+    });
+    expect(calls(server, "shortenApprovalWindow")).toEqual([]);
+    await act(async () => {
+      await store.decideApproval("bot_1", "one", "allow_once");
+    });
+    expect(fake.records()).toHaveLength(1);
+    await user.click(legacy);
+    await waitFor(() => expect(store.getState().approvalDevice?.approvalWindow).toBe("session"));
+    expect(calls(server, "shortenApprovalWindow")).toEqual([["session"]]);
+    expect(startAuthentication).toHaveBeenCalledTimes(2);
+    expect(approvalWindowOpen()).toBe(false);
+    expect(fake.records()).toHaveLength(0);
+    const writes = fake.writes;
+    await act(async () => {
+      await store.decideApproval("bot_1", "two", "allow_once");
+    });
+    expect(startAuthentication).toHaveBeenCalledTimes(3);
+    expect(approvalWindowOpen()).toBe(true);
+    expect(fake.writes).toBe(writes);
+    expect(fake.records()).toHaveLength(0);
+  });
+
+  it("opens an untimed trusted window, keeps it across reload, and asks again once dropped", async () => {
+    const fake = new FakeIndexedDB();
+    vi.stubGlobal("indexedDB", fake);
+    const { server, store } = setup(APPROVAL_WINDOW_TRUSTED);
     render(<App store={store} />);
     await waitFor(() => expect(store.getState().auth).toBe("ready"));
 
-    // First allow asks for the passkey once and opens a no-expiry session window.
+    // First allow asks for the passkey once and opens a no-expiry trusted window.
     await act(async () => {
       await store.decideApproval("bot_1", "one", "allow_once");
     });
     expect(startAuthentication).toHaveBeenCalledTimes(1);
     expect(approvalWindowOpen()).toBe(true);
     expect(approvalWindowEndsAt()).toBeNull();
-    expect(calls(server, "beginApprovalWindow").at(-1)?.[1]).toBe(APPROVAL_WINDOW_SESSION);
-    // The trusted session key is kept in this device's IndexedDB.
+    expect(calls(server, "beginApprovalWindow").at(-1)?.[1]).toBe(APPROVAL_WINDOW_TRUSTED);
+    // The trusted key is kept in this device's IndexedDB.
     expect(fake.records()).toHaveLength(1);
 
     // Second allow reuses the in-memory key without another passkey prompt.
@@ -197,7 +241,7 @@ describe("trusted device UI", () => {
     });
     expect(startAuthentication).toHaveBeenCalledTimes(1);
 
-    // A reload hydrates the stored session key and notifies listeners.
+    // A reload hydrates the stored trusted key and notifies listeners.
     vi.resetModules();
     const reloaded = await import("../src/lib/approve");
     let notified = 0;
@@ -225,7 +269,7 @@ describe("trusted device UI", () => {
   });
 
   it("drops the held window key when the server-side window choice changes (catches M14)", async () => {
-    const { store } = setup(APPROVAL_WINDOW_SESSION);
+    const { store } = setup(APPROVAL_WINDOW_TRUSTED);
     render(<App store={store} />);
     await waitFor(() => expect(store.getState().auth).toBe("ready"));
     await act(async () => {
@@ -233,7 +277,7 @@ describe("trusted device UI", () => {
     });
     expect(approvalWindowOpen()).toBe(true);
 
-    // Same delegation id still present, but approvalWindow changed from "session" to 15.
+    // Same delegation id still present, but approvalWindow changed from "trusted" to 15.
     matchApprovalKey(
       {
         id: DEVICE,
@@ -264,7 +308,7 @@ describe("trusted device UI", () => {
   });
 
   it("shows no countdown on the lock line when trusted window is open and hides it on pairing", async () => {
-    const { store } = setup(APPROVAL_WINDOW_SESSION);
+    const { store } = setup(APPROVAL_WINDOW_TRUSTED);
     const app = render(<App store={store} />);
     await waitFor(() => expect(store.getState().auth).toBe("ready"));
     await act(async () => {

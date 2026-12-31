@@ -10,14 +10,14 @@ import type { ApiApprovalDecision } from "./connectors";
 /** Minutes one passkey check lasts on a device. 0 asks every time. */
 export const APPROVAL_WINDOW_MINUTES = [0, 5, 15] as const;
 export type ApprovalWindowMinutes = (typeof APPROVAL_WINDOW_MINUTES)[number];
-/**
- * Trusted device / trusted session: after one passkey approval this device
- * approves without a passkey until sign-out or Hub invalidation. The web page
- * keeps the non-extractable key in this device's IndexedDB across reloads and
- * app restarts. Timed windows stay only in page memory and are lost on reload.
- */
+/** Legacy "Until restart or sign-out". Existing devices keep this page-memory
+ * window, lost on reload or restart and never stored in IndexedDB. */
 export const APPROVAL_WINDOW_SESSION = "session" as const;
-export const APPROVAL_WINDOW_CHOICES = [0, 5, 15, APPROVAL_WINDOW_SESSION] as const;
+/** "Do not require passkey until logged out". After a fresh passkey approval,
+ * the web app keeps a non-extractable key in this device's IndexedDB across
+ * reloads and app restarts until sign-out or Hub invalidation. */
+export const APPROVAL_WINDOW_TRUSTED = "trusted" as const;
+export const APPROVAL_WINDOW_CHOICES = [0, 5, 15, APPROVAL_WINDOW_SESSION, APPROVAL_WINDOW_TRUSTED] as const;
 export type ApprovalWindowChoice = (typeof APPROVAL_WINDOW_CHOICES)[number];
 export const DEFAULT_APPROVAL_WINDOW_MINUTES: ApprovalWindowMinutes = 5;
 /** The Hub never honours a longer timed window, whatever a client asks for. */
@@ -39,9 +39,11 @@ export function isShorterApprovalWindow(
   next: ApprovalWindowChoice,
   current: ApprovalWindowChoice,
 ): boolean {
-  const minutes = (choice: ApprovalWindowChoice) =>
-    choice === APPROVAL_WINDOW_SESSION ? Number.POSITIVE_INFINITY : choice;
-  return isApprovalWindowChoice(next) && minutes(next) < minutes(current);
+  return (
+    isApprovalWindowChoice(next) &&
+    isApprovalWindowChoice(current) &&
+    APPROVAL_WINDOW_CHOICES.indexOf(next) < APPROVAL_WINDOW_CHOICES.indexOf(current)
+  );
 }
 
 /** JSON with sorted keys, so equal data always gives equal text. */
@@ -163,9 +165,9 @@ export type ApiPasskeyStep = "add" | "recover" | "check";
 
 export interface ApiApprovalDevice {
   id: string;
-  /** Numeric window length for older clients. 0 when set to "session". */
+  /** Numeric window length for older clients. 0 for both session and trusted. */
   approvalWindowMinutes: ApprovalWindowMinutes;
-  /** Full setting: 0, 5, 15 or "session" (trusted until logged out on this device). */
+  /** 0, 5, 15, "session" (memory until restart or sign-out), or "trusted" (stored until logout). */
   approvalWindow?: ApprovalWindowChoice;
   /** Windows still open for this device. A page holding another one drops it. */
   windowIds?: string[];
@@ -173,7 +175,7 @@ export interface ApiApprovalDevice {
 
 export interface ApiApprovalDelegation {
   id: string;
-  /** Time left by the server clock when it answered, or null for "session". */
+  /** Time left by the server clock when it answered, or null for "session" and "trusted". */
   expiresInMs: number | null;
 }
 

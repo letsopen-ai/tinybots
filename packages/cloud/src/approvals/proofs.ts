@@ -1,6 +1,7 @@
 import { generateAuthenticationOptions } from "@simplewebauthn/server";
 import {
   APPROVAL_WINDOW_SESSION,
+  APPROVAL_WINDOW_TRUSTED,
   accessChangeSignaturePayload,
   approvalArgumentsDigest,
   approvalSignaturePayload,
@@ -102,8 +103,8 @@ export function parsePasskeyChange(value: unknown): RequestedChange | null {
       return { kind: raw.kind };
     case "approval-window":
       if ("window" in raw) {
-        if (raw.window === APPROVAL_WINDOW_SESSION) {
-          return { kind: "approval-window", window: APPROVAL_WINDOW_SESSION };
+        if (raw.window === APPROVAL_WINDOW_SESSION || raw.window === APPROVAL_WINDOW_TRUSTED) {
+          return { kind: "approval-window", window: raw.window };
         }
         return isApprovalWindowMinutes(raw.window)
           ? { kind: "approval-window", minutes: raw.window }
