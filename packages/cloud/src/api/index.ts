@@ -24,6 +24,7 @@ import {
   type ApiQueuedMessage,
   type ApiRun,
   type ApiMemoryEvidence,
+  type ApiInterruptQueueResult,
   type ApiSendMessageResult,
   type ApiSendMode,
   type ApiSendRequest,
@@ -170,6 +171,11 @@ interface BotRpc {
     sessionTitle: string,
     id: string,
   ): Promise<ApiSendResult>;
+  interruptQueuedMessages(
+    botId: string,
+    sessionId: string,
+    sessionTitle: string,
+  ): Promise<ApiInterruptQueueResult>;
   clickReply(input: {
     botId: string;
     session: SessionRecord;
@@ -1701,6 +1707,13 @@ export async function handleApi(
       if (parts[5] === "queue" && parts.length === 6) {
         if (method !== "DELETE") return json(errorBody("method_not_allowed", "method not allowed"), 405);
         return json(await stub.clearQueuedMessages(botId, sessionId));
+      }
+      if (parts[5] === "queue" && parts.length === 7 && parts[6] === "interrupt" && method === "POST") {
+        const result = await stub.interruptQueuedMessages(botId, sessionId, session.title);
+        if (!result.accepted) {
+          return json(result, result.blocked.reason === "invalid_request" ? 400 : 409);
+        }
+        return json(result, 202);
       }
       if (parts[5] === "queue" && parts.length === 7) {
         if (method !== "DELETE") return json(errorBody("method_not_allowed", "method not allowed"), 405);

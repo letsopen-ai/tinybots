@@ -45,6 +45,7 @@ import type {
   ApiGatewayList,
   ApiGatewayModelCatalog,
   ApiHistory,
+  ApiInterruptQueueResult,
   ApiMemory,
   ApiModelConnectionsResponse,
   ApiPushConfig,
@@ -268,6 +269,8 @@ export interface LiveTransport {
     sessionId: string,
     id: string,
   ): Promise<ApiSendResult>;
+  /** Interrupt the active run (if any) and send every queued message together. */
+  interruptQueuedMessages(botId: string, sessionId: string): Promise<ApiInterruptQueueResult>;
   setSessionPresence(
     botId: string,
     sessionId: string,
@@ -777,6 +780,14 @@ export class LiveClient implements LiveTransport {
   ): Promise<ApiSendResult> {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(id)}/interrupt`,
+      { method: "POST" },
+      [400, 409],
+    );
+  }
+
+  interruptQueuedMessages(botId: string, sessionId: string): Promise<ApiInterruptQueueResult> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/queue/interrupt`,
       { method: "POST" },
       [400, 409],
     );

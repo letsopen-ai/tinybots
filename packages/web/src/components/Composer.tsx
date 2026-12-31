@@ -15,7 +15,6 @@ export function ComposerBox({
   working = false,
   onChange,
   onSubmit,
-  onInterrupt,
 }: {
   botName: string;
   label?: string;
@@ -23,11 +22,10 @@ export function ComposerBox({
   value: string;
   /** Blocks sending. Typing stays possible. */
   disabled?: boolean;
-  /** True while this chat has an active run: shows Queue (Enter) + Interrupt controls. */
+  /** True while this chat has an active run: shows the Queue (Enter) control. */
   working?: boolean;
   onChange: (text: string) => void;
   onSubmit: (text: string) => void;
-  onInterrupt?: (text: string) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
@@ -50,12 +48,6 @@ export function ComposerBox({
     if (disabled) return;
     const text = value.trim();
     if (text) onSubmit(text);
-  }
-
-  function interrupt(): void {
-    if (disabled || !onInterrupt) return;
-    const text = value.trim();
-    if (text) onInterrupt(text);
   }
 
   return (
@@ -104,19 +96,8 @@ export function ComposerBox({
             composingRef.current = false;
           }}
         />
-        {working && onInterrupt ? (
+        {working ? (
           <div className="composerActions">
-            <button
-              type="button"
-              className="composerAction composerInterrupt"
-              aria-label="Interrupt and send"
-              title="Stop current task and send now"
-              disabled={disabled || !hasText}
-              onClick={interrupt}
-            >
-              <Icon name="zap" size={14} />
-              <span>Interrupt</span>
-            </button>
             <button
               type="submit"
               className="composerAction composerQueue"
@@ -157,7 +138,7 @@ export function Composer() {
       botName={bot.name}
       placeholder={
         hasRun
-          ? "Queue or interrupt…"
+          ? "Queue your next message…"
           : sending
             ? "Sending…"
             : bot.delegateToCodex
@@ -172,14 +153,6 @@ export function Composer() {
         store.sendMessage(text, session.id, hasRun ? "queue" : undefined);
         window.dispatchEvent(new Event("tinybots:composer-send"));
       }}
-      onInterrupt={
-        hasRun
-          ? (text) => {
-              store.sendMessage(text, session.id, "interrupt");
-              window.dispatchEvent(new Event("tinybots:composer-send"));
-            }
-          : undefined
-      }
     />
   );
 }

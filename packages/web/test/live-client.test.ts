@@ -307,8 +307,9 @@ describe("LiveClient app event stream", () => {
     await client.removeQueuedMessage("bot_1", "sess_1", "q_1");
     await client.clearQueuedMessages("bot_1", "sess_1");
     await client.dispatchQueuedMessage("bot_1", "sess_1", "q_2");
+    await client.interruptQueuedMessages("bot_1", "sess_1");
 
-    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(fetchMock).toHaveBeenCalledTimes(6);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "https://hub.example.test/api/bots/bot_1/sessions/sess_1/messages",
     );
@@ -334,6 +335,10 @@ describe("LiveClient app event stream", () => {
       "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue/q_2/interrupt",
     );
     expect(fetchMock.mock.calls[4]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[5]?.[0]).toBe(
+      "https://hub.example.test/api/bots/bot_1/sessions/sess_1/queue/interrupt",
+    );
+    expect(fetchMock.mock.calls[5]?.[1]?.method).toBe("POST");
   });
 });
 

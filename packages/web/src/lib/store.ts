@@ -161,6 +161,8 @@ export interface AppActions {
   removeQueuedMessage(sessionId: string, id: string): void;
   clearQueuedMessages(sessionId: string): void;
   dispatchQueuedMessage(sessionId: string, id: string): void;
+  /** Interrupt the active run (if any) and send every queued message together. */
+  interruptQueuedMessages(sessionId: string): void;
   pauseRun(botId?: string): void;
   resumeRun(botId?: string): void;
   stopRun(botId?: string): void;
@@ -1276,6 +1278,44 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         session.blocked = false;
         draft.toast = null;
         started = runDemoMessageInDraft(draft, bot, session, queued.text, now());
+      });
+      if (stoppedRunId) clearRunTimer(stoppedRunId);
+      if (started) {
+        const { botId, runId, delay } = started;
+        scheduleRun(botId, runId, delay);
+      }
+    },
+
+    interruptQueuedMessages(sessionId) {
+      let started: { botId: string; runId: string; delay: number } | null = null;
+      let stoppedRunId: string | null = null;
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const queued = (session?.queuedMessages ?? []).slice();
+        if (!session || queued.length === 0) return;
+        const bot = draft.bots.find((candidate) => candidate.id === session.botId);
+        if (!bot) return;
+        session.queuedMessages = [];
+        if (session.run) {
+          stoppedRunId = session.run.id;
+          script.delete(session.run.id);
+          finishDemoWork(draft, session.run, {
+            state: "stopped",
+            result: "Stopped before an answer.",
+            at: now(),
+          });
+          session.run = null;
+          syncDemoBotRun(draft, session.botId);
+        }
+        session.blocked = false;
+        draft.toast = null;
+        started = runDemoMessageInDraft(
+          draft,
+          bot,
+          session,
+          queued.map((item) => item.text).join("\n\n"),
+          now(),
+        );
       });
       if (stoppedRunId) clearRunTimer(stoppedRunId);
       if (started) {

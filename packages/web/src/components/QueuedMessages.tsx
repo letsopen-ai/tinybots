@@ -12,6 +12,7 @@ export function QueuedMessages() {
   const running = (session.run ?? null) !== null;
   const offline = state.mode === "live" && state.online === false;
   const count = queued.length;
+  const flushLabel = running ? "Interrupt" : count > 1 ? "Send all" : "Send now";
 
   return (
     <section
@@ -43,17 +44,33 @@ export function QueuedMessages() {
             <div className="queuedItemActions">
               <button
                 type="button"
-                className="queuedSendNow"
+                className="queuedInterrupt"
                 disabled={offline || session.sending === true}
-                aria-label={`Send now: ${item.text}`}
-                title={running ? "Stop current task and send now" : "Send now"}
+                aria-label={
+                  running
+                    ? count > 1
+                      ? `Interrupt and send all ${count} queued messages`
+                      : `Interrupt and send: ${item.text}`
+                    : count > 1
+                      ? `Send all ${count} queued messages now`
+                      : `Send now: ${item.text}`
+                }
+                title={
+                  running
+                    ? count > 1
+                      ? `Stop the current task and send all ${count} queued messages now`
+                      : "Stop the current task and send now"
+                    : count > 1
+                      ? `Send all ${count} queued messages now`
+                      : "Send now"
+                }
                 onClick={() => {
-                  store.dispatchQueuedMessage(session.id, item.id);
+                  store.interruptQueuedMessages(session.id);
                   window.dispatchEvent(new Event("tinybots:composer-send"));
                 }}
               >
                 <Icon name="zap" size={12} />
-                <span>Send now</span>
+                <span>{flushLabel}</span>
               </button>
               <button
                 type="button"

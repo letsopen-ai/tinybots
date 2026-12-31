@@ -122,6 +122,7 @@ import type {
   ApiConnector,
   ApiEvent,
   ApiHistory,
+  ApiInterruptQueueResult,
   ApiMachine,
   ApiMemory,
   ApiMemoryReceipt,
@@ -132,6 +133,7 @@ import type {
   ApiRunRoutineResult,
   ApiSendMessageResult,
   ApiSendMode,
+  ApiSendRefused,
   ApiSendResult,
   ApiSession,
   ApiUsageSettingsPatch,
@@ -3900,6 +3902,92 @@ export function createLiveStore(
     });
   }
 
+  function rollbackInterruptQueue(
+    botId: string,
+    sessionId: string,
+    items: readonly ApiQueuedMessage[],
+    previousRun: NonNullable<Session["run"]> | null,
+    options: { restoreQueue: boolean; blocked?: ApiSendRefused["blocked"]; toast?: string },
+  ): void {
+    setState((draft) => {
+      const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+      if (!session) return;
+      session.sending = false;
+      for (const item of items) discardOptimisticMessage(session, item.id);
+      if (options.restoreQueue) {
+        const current = session.queuedMessages ?? [];
+        const restoredIds = new Set(items.map((item) => item.id));
+        session.queuedMessages = [
+          ...items,
+          ...current.filter((item) => !restoredIds.has(item.id)),
+        ];
+      }
+      if (
+        previousRun &&
+        session.run &&
+        session.run.id === previousRun.id &&
+        session.run.status === "stopping"
+      ) {
+        session.run = previousRun;
+        syncBotRun(draft, botId);
+      }
+      if (options.blocked) {
+        session.blocked = true;
+        session.blockedResult = options.blocked;
+      }
+    });
+    if (options.toast) updateToast(options.toast);
+  }
+
+  function handleInterruptQueueResult(
+    botId: string,
+    sessionId: string,
+    result: ApiInterruptQueueResult,
+    items: readonly ApiQueuedMessage[],
+    previousRun: NonNullable<Session["run"]> | null,
+  ): void {
+    if (!result.accepted) {
+      rollbackInterruptQueue(botId, sessionId, items, previousRun, {
+        // invalid_request means the Hub no longer had those rows (for example
+        // a double click). Other refusals left the queue untouched.
+        restoreQueue: result.blocked.reason !== "invalid_request",
+        blocked: result.blocked,
+      });
+      return;
+    }
+    setState((draft) => {
+      const session = ensureSession(draft, botId, sessionId);
+      session.sending = false;
+      session.blocked = false;
+      delete session.blockedResult;
+      const flushedIds = new Set(items.map((item) => item.id));
+      if (session.queuedMessages?.length) {
+        session.queuedMessages = session.queuedMessages.filter((item) => !flushedIds.has(item.id));
+      }
+      const returned = new Set<string>();
+      result.messages.forEach((raw, index) => {
+        const message = mapApiMessage(raw);
+        const expected = items[index];
+        if (expected && message.id !== expected.id) discardOptimisticMessage(session, expected.id);
+        if (!message.id && expected) message.id = expected.id;
+        if (message.id) returned.add(message.id);
+        upsertMessage(session, message);
+      });
+      for (const item of items) {
+        if (!returned.has(item.id)) discardOptimisticMessage(session, item.id);
+      }
+      if (session.title === "New chat" && items[0]) {
+        const title = items[0].text.replace(/\s+/g, " ").trim().slice(0, 60);
+        if (title) session.title = title;
+      }
+      if (!finishedRunIds.has(result.run.id)) {
+        session.streamRunId = result.run.id;
+        session.run = mapApiRun(result.run, session.run);
+        syncBotRun(draft, botId);
+      }
+    });
+  }
+
   async function queueToSession(botId: string, sessionId: string, rawText: string): Promise<void> {
     const text = rawText.trim();
     if (!text) return;
@@ -4342,6 +4430,60 @@ export function createLiveStore(
             current.queuedMessages = previous;
           });
           updateToast(error instanceof Error ? error.message : "Could not send queued message.");
+        })
+        .finally(() => {
+          pendingSends.delete(sessionId);
+        });
+    },
+
+    interruptQueuedMessages(sessionId) {
+      const session = state.sessions.find((candidate) => candidate.id === sessionId);
+      const items = (session?.queuedMessages ?? []).slice();
+      if (!session || items.length === 0) return;
+      if (session.sending || pendingSends.has(sessionId)) return;
+      const botId = session.botId;
+      const previousRun = session.run ?? null;
+      pendingSends.set(sessionId, {
+        clientId: items[0]!.id,
+        text: items[0]!.text,
+        createdAt: items[0]!.createdAt,
+      });
+      const flushedIds = new Set(items.map((item) => item.id));
+      setState((draft) => {
+        const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (!current) return;
+        current.sending = true;
+        current.queuedMessages = (current.queuedMessages ?? []).filter(
+          (item) => !flushedIds.has(item.id),
+        );
+        // Every flushed message shows as its own Sending bubble in FIFO order
+        // while the old run stops and the new one starts.
+        for (const item of items) {
+          markSending(current, {
+            clientId: item.id,
+            text: item.text,
+            createdAt: item.createdAt,
+          });
+        }
+        if (current.run) {
+          current.run = { ...current.run, status: "stopping", title: "Stopping…" };
+          syncBotRun(draft, botId);
+        }
+      });
+      void transport
+        .interruptQueuedMessages(botId, sessionId)
+        .then((result) => {
+          handleInterruptQueueResult(botId, sessionId, result, items, previousRun);
+        })
+        .catch((error) => {
+          if (handleAuthError(error)) return;
+          rollbackInterruptQueue(botId, sessionId, items, previousRun, {
+            restoreQueue: true,
+            toast:
+              error instanceof Error && error.message
+                ? error.message
+                : "Could not send queued messages.",
+          });
         })
         .finally(() => {
           pendingSends.delete(sessionId);
