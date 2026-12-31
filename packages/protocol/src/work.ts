@@ -210,3 +210,8 @@ export interface ApiWorkControlResult {
 export function isTerminalWorkState(state: WorkState): boolean {
   return state === "done" || state === "failed" || state === "stopped";
 }
+
+/** True only while a Work is actively running and has not stalled. Queued, paused, waiting, stalled and terminal Work are not working. */
+export function isWorkRunning(work: Pick<ApiWorkV2, "state" | "stalled">): boolean {
+  return work.state === "running" && !work.stalled;
+}
