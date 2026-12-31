@@ -10196,6 +10196,7 @@ export class BotDO extends DurableObject<Env> {
     elementId: string;
     blockId?: string;
     option?: number;
+    clientId?: string;
   }): Promise<any> {
     await this.#ensureReady();
     const rejected = { accepted: false, blocked: blockedResult("invalid_request"), draft: "" };
@@ -10209,6 +10210,7 @@ export class BotDO extends DurableObject<Env> {
           sessionId: input.session.id,
           sessionTitle: input.session.title,
           text: click.message,
+          ...(input.clientId ? { clientId: input.clientId } : {}),
         },
         { origin: "chat", source: "owner_button", button: { label: click.label } },
       ),

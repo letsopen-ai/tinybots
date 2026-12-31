@@ -213,6 +213,7 @@ interface BotRpc {
     elementId: string;
     blockId?: string;
     option?: number;
+    clientId?: string;
   }): Promise<ApiSendResult>;
   submitForm(input: {
     botId: string;
@@ -1772,6 +1773,7 @@ export async function handleApi(
           elementId,
           ...(typeof body.blockId === "string" ? { blockId: body.blockId } : {}),
           ...(typeof body.option === "number" ? { option: body.option } : {}),
+          clientId: stringField(body.clientId),
         });
         return json(result, result.accepted ? 202 : 400);
       }

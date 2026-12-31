@@ -70,6 +70,7 @@ import {
   type Message,
   type PasskeyInfo,
   type ModelConnection,
+  type ReplyClickTarget,
   type Screen,
   type Session,
   type TaskRun,
@@ -159,6 +160,8 @@ interface PendingSend {
   attachments?: ApiAttachment[];
   /** Retry by cloning this earlier message's bound attachments. */
   reuseAttachmentMessageId?: string;
+  /** Set when the message comes from clicking a card instead of the composer. */
+  replyClick?: ReplyClickTarget;
 }
 
 function sameAttachmentIds(a: readonly string[], b: readonly string[]): boolean {
@@ -927,6 +930,7 @@ function upsertMessage(session: Session, message: Message): Message {
   // Server messages omit local fields, so a plain merge would leave a stale Retry.
   delete existing.delivery;
   delete existing.deliveryError;
+  delete existing.replyClick;
   return Object.assign(existing, message);
 }
 
@@ -956,6 +960,7 @@ function markSending(session: Session, pending: PendingSend): void {
   }
   message.delivery = "sending";
   delete message.deliveryError;
+  if (pending.replyClick) message.replyClick = pending.replyClick;
 }
 
 function markFailed(session: Session, pending: PendingSend, reason: string): void {
@@ -967,6 +972,7 @@ function markFailed(session: Session, pending: PendingSend, reason: string): voi
   }
   message.delivery = "failed";
   message.deliveryError = reason;
+  if (pending.replyClick) message.replyClick = pending.replyClick;
 }
 
 /** Remove a placeholder when the Hub queues it or assigns a different id. */
@@ -977,6 +983,7 @@ function discardOptimisticMessage(session: Session, clientId: string): void {
   if (message?.runId || message?.outcome) {
     delete message.delivery;
     delete message.deliveryError;
+    delete message.replyClick;
     return;
   }
   session.messages.splice(index, 1);
@@ -4087,15 +4094,18 @@ export function createLiveStore(
         session.blocked = true;
         session.blockedResult = result.blocked;
         const reason = result.blocked.message || result.blocked.reason || "Message was not sent.";
+        const pending = pendingSends.get(sessionId);
         markFailed(
           session,
-          {
-            clientId,
-            text: sentText,
-            createdAt: now(),
-            ...(sentAttachments?.length ? { attachments: sentAttachments } : {}),
-            ...(reuseAttachmentMessageId ? { reuseAttachmentMessageId } : {}),
-          },
+          pending?.clientId === clientId
+            ? pending
+            : {
+                clientId,
+                text: sentText,
+                createdAt: now(),
+                ...(sentAttachments?.length ? { attachments: sentAttachments } : {}),
+                ...(reuseAttachmentMessageId ? { reuseAttachmentMessageId } : {}),
+              },
           reason,
         );
         if (session.queuedMessages?.some((item) => item.id === clientId)) {
@@ -4363,8 +4373,8 @@ export function createLiveStore(
     mode?: ApiSendMode,
   ): Promise<void> {
     const { text, clientId, attachments, reuseAttachmentMessageId } = pending;
-    try {
-      const result = await transport.sendMessage(botId, sessionId, {
+    await deliverPending(botId, sessionId, pending, "Could not send.", () =>
+      transport.sendMessage(botId, sessionId, {
         text,
         ...(reuseAttachmentMessageId
           ? { reuseAttachmentMessageId }
@@ -4374,19 +4384,32 @@ export function createLiveStore(
         clientId,
         timeZone: timeZone(),
         ...(mode ? { mode } : {}),
-      });
+      }),
+    );
+  }
+
+  /** Settles an optimistic bubble with the Hub's answer, or marks it failed. */
+  async function deliverPending(
+    botId: string,
+    sessionId: string,
+    pending: PendingSend,
+    fallback: string,
+    request: () => Promise<ApiSendMessageResult | ApiSendResult>,
+  ): Promise<void> {
+    try {
+      const result = await request();
       handleSendResult(
         botId,
         sessionId,
         result,
-        text,
-        clientId,
-        attachments,
-        reuseAttachmentMessageId,
+        pending.text,
+        pending.clientId,
+        pending.attachments,
+        pending.reuseAttachmentMessageId,
       );
     } catch (error) {
       if (handleAuthError(error)) return;
-      const reason = (error instanceof Error && error.message) || "Could not send.";
+      const reason = (error instanceof Error && error.message) || fallback;
       setState((draft) => {
         const session = draft.sessions.find((candidate) => candidate.id === sessionId);
         if (!session) return;
@@ -4403,50 +4426,39 @@ export function createLiveStore(
   async function clickReplyInSession(
     botId: string,
     sessionId: string,
-    messageId: string,
-    elementId: string,
-    blockId?: string,
-    option?: number,
+    replyClick: ReplyClickTarget,
+    rawText: string,
+    retry?: { clientId: string; createdAt: number },
   ): Promise<void> {
+    const text = rawText.trim();
+    if (!text) return;
+    if (state.auth === "signin") return;
+    if (pendingSends.has(sessionId)) return;
+    const pending: PendingSend = {
+      clientId: retry?.clientId ?? randomId(),
+      text,
+      createdAt: retry?.createdAt ?? now(),
+      replyClick,
+    };
+    pendingSends.set(sessionId, pending);
+    if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
+    sendProblem = null;
     setState((draft) => {
       const session = ensureSession(draft, botId, sessionId);
       session.sending = true;
+      markSending(session, pending);
     });
-    try {
-      const result = await transport.clickReply(
+    await deliverPending(botId, sessionId, pending, "Could not send that reply.", () =>
+      transport.clickReply(
         botId,
         sessionId,
-        messageId,
-        elementId,
-        blockId,
-        option,
-      );
-      setState((draft) => {
-        const session = ensureSession(draft, botId, sessionId);
-        session.sending = false;
-        if (!result.accepted) {
-          session.blocked = true;
-          session.blockedResult = result.blocked;
-        }
-      });
-      if (result.accepted) {
-        handleSendResult(
-          botId,
-          sessionId,
-          result,
-          result.message.text,
-          result.message.id,
-          result.message.attachments,
-        );
-      }
-    } catch (error) {
-      if (handleAuthError(error)) return;
-      setState((draft) => {
-        const session = ensureSession(draft, botId, sessionId);
-        session.sending = false;
-      });
-      updateToast(error instanceof Error ? error.message : "Could not send that reply.");
-    }
+        replyClick.messageId,
+        replyClick.elementId,
+        replyClick.blockId,
+        replyClick.option,
+        pending.clientId,
+      ),
+    );
   }
 
   /** A refused form is reported to the form itself, which keeps its values. */
@@ -4835,6 +4847,13 @@ export function createLiveStore(
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message || message.role !== "user") return;
       if (message.delivery === "sending") return;
+      if (message.delivery === "failed" && message.replyClick) {
+        void clickReplyInSession(session.botId, session.id, message.replyClick, message.text, {
+          clientId: message.id,
+          createdAt: message.createdAt,
+        });
+        return;
+      }
       if (message.delivery === "failed") {
         void sendToSession(session.botId, session.id, message);
         return;
@@ -4872,10 +4891,16 @@ export function createLiveStore(
       sendProblem = null;
     },
 
-    clickReply(sessionId, messageId, elementId, blockId, option) {
+    clickReply(sessionId, messageId, elementId, message, blockId, option) {
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       if (!session) return;
-      void clickReplyInSession(session.botId, session.id, messageId, elementId, blockId, option);
+      const target: ReplyClickTarget = {
+        messageId,
+        elementId,
+        ...(blockId ? { blockId } : {}),
+        ...(option === undefined ? {} : { option }),
+      };
+      void clickReplyInSession(session.botId, session.id, target, message);
     },
 
     async submitForm(sessionId, messageId, body) {

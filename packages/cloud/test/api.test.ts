@@ -125,6 +125,65 @@ describe("authenticated /api surface", () => {
     });
   });
 
+  it("stores a reply click under its optional client id", async () => {
+    const botId = await createBot("api-click");
+    const { session } = await json<{ session: { id: string } }>(
+      await api(`/api/bots/${botId}/sessions`, {
+        method: "POST",
+        body: JSON.stringify({ title: "Clicks" }),
+      }),
+    );
+    const card = [
+      "```spec",
+      '{"op":"add","path":"/root","value":"card"}',
+      '{"op":"add","path":"/elements/card","value":{"type":"Card","props":{},"children":["go"]}}',
+      '{"op":"add","path":"/elements/go","value":{"type":"ActionButton","props":{"label":"Go"},"children":[],"on":{"press":{"action":"REPLY_ACTION","params":{"message":"Go on"}}}}}',
+      "```",
+    ].join("\n");
+    await runInDurableObject(botRpc(botId) as never, async (bot: unknown) => {
+      await (bot as { configureTestModel: (input: unknown) => Promise<void> }).configureTestModel({
+        turns: [card, "One.", "Two."].map((text) => ({ kind: "text", text })),
+      });
+    });
+    const path = `/api/bots/${botId}/sessions/${session.id}/messages`;
+    const history = async () =>
+      json<{
+        messages: Array<{
+          id: string;
+          role: string;
+          text: string;
+          blocks?: Array<{ id: string; type: string }>;
+        }>;
+      }>(await api(path));
+    const finished = (count: number) =>
+      waitUntil(async () => {
+        const { events } = await json<{ events: ApiEvent[] }>(
+          await api(`/api/bots/${botId}/events?after=0`),
+        );
+        return events.filter((event) => event.type === "run.finished").length === count;
+      });
+    await api(path, { method: "POST", body: JSON.stringify({ text: "Show me" }) });
+    await finished(1);
+    const reply = (await history()).messages.at(-1)!;
+    const blockId = reply.blocks!.find((block) => block.type === "ui")!.id;
+    const click = async (extra: object) => {
+      const response = await api(`${path}/${reply.id}/click`, {
+        method: "POST",
+        body: JSON.stringify({ elementId: "go", blockId, ...extra }),
+      });
+      expect(response.status).toBe(202);
+      return (await json<{ message: { id: string } }>(response)).message.id;
+    };
+
+    expect(await click({ clientId: "api-click-1" })).toBe("api-click-1");
+    await finished(2);
+    const generated = await click({});
+    expect(generated).not.toBe("api-click-1");
+    await finished(3);
+    const clicked = (await history()).messages.filter((message) => message.text === "Go on");
+    expect(clicked.map((message) => message.id)).toEqual(["api-click-1", generated]);
+  });
+
   it("accepts and stores a 20,000 character message", async () => {
     const botId = await createBot("api-long");
     const sessionResponse = await api(`/api/bots/${botId}/sessions`, {

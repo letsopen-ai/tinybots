@@ -396,6 +396,31 @@ describe("LiveClient app event stream", () => {
   });
 });
 
+it("sends a reply click with its client id and reports an archived chat's refusal", async () => {
+  const request = vi.fn(async (_url: string, _init?: RequestInit) =>
+    Response.json(
+      { error: { code: "session_archived", message: "this chat is archived; restore it first" } },
+      { status: 409 },
+    ),
+  );
+  vi.stubGlobal("fetch", request);
+  try {
+    const client = new LiveClient();
+    await expect(
+      client.clickReply("bot_1", "sess_1", "msg_1", "pick", "b1", 0, "cid_1"),
+    ).rejects.toThrow("this chat is archived; restore it first");
+    expect(request.mock.calls[0]?.[0]).toBe("/api/bots/bot_1/sessions/sess_1/messages/msg_1/click");
+    expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body))).toEqual({
+      elementId: "pick",
+      blockId: "b1",
+      option: 0,
+      clientId: "cid_1",
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("uses the archive, restore, permanent deletion and retention endpoints", async () => {
   const request = vi.fn(async (_url: string, _init?: RequestInit) => Response.json({}));
   vi.stubGlobal("fetch", request);

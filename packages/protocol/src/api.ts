@@ -876,6 +876,8 @@ export interface ApiReplyClickRequest {
   blockId?: string;
   /** Index of the tapped option, for a `Choices` element. */
   option?: number;
+  /** Client idempotency key: the same id never sends twice. */
+  clientId?: string;
 }
 
 /** Body for `POST .../messages/:messageId/submit`, the answer to a reply form. */

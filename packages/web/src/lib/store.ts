@@ -257,6 +257,8 @@ export interface AppActions {
     sessionId: string,
     messageId: string,
     elementId: string,
+    /** What the click sends, shown right away as the owner's message. */
+    message: string,
     blockId?: string,
     option?: number,
   ): void;
@@ -2005,7 +2007,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       if (session && index >= 0) session.messages.splice(index, 1);
     },
 
-    clickReply(sessionId, _messageId, _elementId) {
+    clickReply(sessionId, _messageId, _elementId, _message) {
       void sessionId;
     },
 

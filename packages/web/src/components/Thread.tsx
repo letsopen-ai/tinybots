@@ -118,7 +118,9 @@ function MessageEntry({
   isLast: boolean;
   sessionId: string;
   onReplyAction: (message: string) => void;
-  onReplyClick?: ((elementId: string, blockId?: string, option?: number) => void) | undefined;
+  onReplyClick?:
+    | ((elementId: string, text: string, blockId?: string, option?: number) => void)
+    | undefined;
   forms?: Parameters<typeof ReplyBlocks>[0]["forms"];
   receipts: MemoryReceipt[];
   /** It came in while this chat was open, not with the chat's history. */
@@ -181,9 +183,9 @@ function MessageEntry({
                       onReplyClick: (
                         blockId: string,
                         elementId: string,
-                        _message: string,
+                        text: string,
                         option?: number,
-                      ) => onReplyClick(elementId, blockId, option),
+                      ) => onReplyClick(elementId, text, blockId, option),
                     }
                   : {})}
                 {...(forms ? { forms } : {})}
@@ -196,7 +198,10 @@ function MessageEntry({
                 fallback={message.richFallback}
                 onReplyAction={onReplyAction}
                 {...(onReplyClick
-                  ? { onReplyClick: (elementId: string) => onReplyClick(elementId) }
+                  ? {
+                      onReplyClick: (elementId: string, text: string, option?: number) =>
+                        onReplyClick(elementId, text, undefined, option),
+                    }
                   : {})}
               />
             ) : message.text ? (
@@ -628,8 +633,8 @@ export function Thread() {
                 onReplyAction={(text) => store.sendMessage(text, session.id)}
                 onReplyClick={
                   state.mode === "live"
-                    ? (elementId, blockId, option) =>
-                        store.clickReply(session.id, message.id, elementId, blockId, option)
+                    ? (elementId, text, blockId, option) =>
+                        store.clickReply(session.id, message.id, elementId, text, blockId, option)
                     : undefined
                 }
                 forms={

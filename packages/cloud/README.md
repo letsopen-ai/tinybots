@@ -70,7 +70,7 @@ All bodies are JSON. Errors are `{ "error": { "code", "message" } }`.
 | `POST /api/bots/:botId/sessions/:sessionId/resume` | Resume this chat's paused run |
 | `PATCH /api/bots/:botId/sessions/:sessionId` | Rename a session |
 | `DELETE /api/bots/:botId/sessions/:sessionId` | Delete a session; `409 session_busy` while it has an active run |
-| `POST /api/bots/:botId/sessions/:sessionId/messages/:messageId/click` | Click `{ "elementId" }` in a stored, validated reply; it becomes a user message |
+| `POST /api/bots/:botId/sessions/:sessionId/messages/:messageId/click` | Click `{ "elementId", "blockId"?, "option"?, "clientId"? }` in a stored, validated reply; it becomes a user message. A repeated `clientId` returns the original result |
 | `GET /api/bots/:botId/memories` | Bot and global active memories (`{ memories }`) |
 | `POST /api/bots/:botId/memories` | Create a memory (`text`, `kind`, `scope`); filtered and deduplicated |
 | `PATCH /api/memories/:id` | Edit memory text; goes through the same secret filter |
