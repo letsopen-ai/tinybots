@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1](https://github.com/letsopen-ai/tinybots/compare/v0.4.0...v0.4.1) (2026-12-31)
+
+### Bug Fixes
+
+* **web,cloud:** persist trusted approval key across reloads and close cross-tab races ([#249](https://github.com/letsopen-ai/tinybots/issues/249)) ([#262](https://github.com/letsopen-ai/tinybots/issues/262)) ([f60cf98](https://github.com/letsopen-ai/tinybots/commit/f60cf98e45454293c5f14d98e6b3658b3cedd320))
+
 ## [0.4.0](https://github.com/letsopen-ai/tinybots/compare/v0.3.1...v0.4.0) (2026-12-31)
 
 ### Features
