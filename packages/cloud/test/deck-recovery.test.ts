@@ -108,13 +108,10 @@ describe("an undelivered try again", () => {
     }, 60_000);
   }
 
-  it("waits for a free slot, over a restart, and is delivered once", async () => {
+  it("waits for its own chat to be idle, over a restart, and is delivered once", async () => {
     const s = await setupBot("blocked-slot", ["main", "other"]);
     const runId = await lostRun(s);
-    await inBot(s.raw, (_bot, state) => {
-      state.storage.sql.exec("INSERT INTO bot_kv (k, v) VALUES ('test_max_concurrent_runs', '1')");
-    });
-    await startHeld(s, "other");
+    await startHeld(s, "main");
     expect((await api(itemPath(s, runId, "c1"), { decision: "retry" })).status).toBe(200);
     await settle();
     await evictDurableObject(s.raw as never);
@@ -122,7 +119,7 @@ describe("an undelivered try again", () => {
     expect((await notes(s))[0]!.delivered_at).toBeNull();
     await inBot(s.raw, async (bot) => {
       await bot.scriptTurns([{ kind: "text", text: "Done again." }]);
-      await bot.stop(s.botId, s.ids.other!);
+      await bot.stop(s.botId, s.ids.main!);
     });
     await waitUntil(async () => (await s.work()).finished.length === 3);
     await settle();

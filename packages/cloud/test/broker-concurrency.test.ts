@@ -426,57 +426,60 @@ describe("broker folder normalization and RPC permit pool", () => {
     ).toBeNull();
   });
 
-  it("reserves 2 of 16 RPC permits for chat and wakes chat waiters before background waiters", async () => {
-    expect(MAX_ACTIVE_RPC_CALLS).toBe(16);
-    expect(RESERVED_CHAT_RPC_PERMITS).toBe(2);
+  it("reserves 4 of 64 RPC permits for chat and wakes chat waiters before background waiters", async () => {
+    expect(MAX_ACTIVE_RPC_CALLS).toBe(64);
+    expect(RESERVED_CHAT_RPC_PERMITS).toBe(4);
     const pool = new RpcPermitPool(MAX_ACTIVE_RPC_CALLS, RESERVED_CHAT_RPC_PERMITS);
     const bgReleases: Array<() => void> = [];
 
-    // 14 background permits succeed immediately.
-    for (let i = 0; i < 14; i += 1) {
+    // 60 background permits succeed immediately (64 total minus 4 reserved for chat).
+    for (let i = 0; i < 60; i += 1) {
       bgReleases.push(await pool.acquire("background"));
     }
 
-    // 15th background caller must wait because 2 slots are reserved for chat.
-    let bg15Acquired = false;
-    let bg15Release: (() => void) | undefined;
-    const bg15Promise = pool.acquire("background").then((release) => {
-      bg15Acquired = true;
-      bg15Release = release;
+    // 61st background caller must wait because 4 slots are reserved for chat.
+    let bg61Acquired = false;
+    let bg61Release: (() => void) | undefined;
+    const bg61Promise = pool.acquire("background").then((release) => {
+      bg61Acquired = true;
+      bg61Release = release;
     });
     await Promise.resolve();
-    expect(bg15Acquired).toBe(false);
+    expect(bg61Acquired).toBe(false);
 
-    // 2 chat callers succeed immediately using the 2 reserved slots.
-    const chat1Release = await pool.acquire("chat");
-    const chat2Release = await pool.acquire("chat");
-    expect(bg15Acquired).toBe(false);
+    // 4 chat callers succeed immediately using the 4 reserved slots.
+    const chatReleases = [
+      await pool.acquire("chat"),
+      await pool.acquire("chat"),
+      await pool.acquire("chat"),
+      await pool.acquire("chat"),
+    ];
+    expect(bg61Acquired).toBe(false);
 
-    // 3rd chat caller waits, and when a background slot frees up it beats bg15!
+    // 5th chat caller waits, and when a background slot frees up it beats bg61!
     const wakeOrder: string[] = [];
-    const chat3Promise = pool.acquire("chat").then((release) => {
-      wakeOrder.push("chat3");
+    const chat5Promise = pool.acquire("chat").then((release) => {
+      wakeOrder.push("chat5");
       return release;
     });
-    const bg15Track = bg15Promise.then(() => {
-      wakeOrder.push("bg15");
+    const bg61Track = bg61Promise.then(() => {
+      wakeOrder.push("bg61");
     });
 
     bgReleases.shift()!();
-    const chat3Release = await chat3Promise;
-    expect(wakeOrder).toEqual(["chat3"]);
-    expect(bg15Acquired).toBe(false);
+    const chat5Release = await chat5Promise;
+    expect(wakeOrder).toEqual(["chat5"]);
+    expect(bg61Acquired).toBe(false);
 
-    // Releasing another background slot now wakes bg15.
+    // Releasing another background slot now wakes bg61.
     bgReleases.shift()!();
-    await bg15Track;
-    expect(wakeOrder).toEqual(["chat3", "bg15"]);
+    await bg61Track;
+    expect(wakeOrder).toEqual(["chat5", "bg61"]);
 
     // Clean up all permits.
-    chat1Release();
-    chat2Release();
-    chat3Release();
-    bg15Release?.();
+    for (const release of chatReleases) release();
+    chat5Release();
+    bg61Release?.();
     for (const release of bgReleases) release();
   });
 });
@@ -949,7 +952,7 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
     }, 10_000);
   });
 
-  it("reserves 2 active RPC permits for main chat when 14+ synchronous Work RPCs are in flight", async () => {
+  it("reserves 4 active RPC permits for main chat when 60+ synchronous Work RPCs are in flight", async () => {
     const s = await setupBot("chat-permit-reserve", { workEnabled: true });
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp-permits");
@@ -966,9 +969,9 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
       }
     });
 
-    // Work 1 fires 15 simultaneous synchronous fs_read calls: background quota caps it at 14 in flight,
-    // leaving 2 permits reserved exclusively for interactive chat.
-    const workCalls = Array.from({ length: 15 }, (_, i) => ({
+    // Work 1 fires 61 simultaneous synchronous fs_read calls: background quota caps it at 60 in flight,
+    // leaving 4 permits reserved exclusively for interactive chat.
+    const workCalls = Array.from({ length: 61 }, (_, i) => ({
       name: "fs_read",
       args: { path: `/work/file-${i + 1}.txt` },
       id: `call_bg_read_${i + 1}`,
@@ -990,18 +993,18 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
       text: "Start heavy reader",
     });
     expect(startRes.accepted).toBe(true);
-    await waitUntil(() => workReadFrames.length >= 14);
+    await waitUntil(() => workReadFrames.length >= 60);
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId, 0)).some(
         (event) => event.type === "run.finished" && startRes.accepted && event.runId === startRes.run.id,
       ),
     );
     await new Promise((resolve) => setTimeout(resolve, 150));
-    // 15th Work call must wait behind the 14-slot background ceiling!
-    expect(workReadFrames).toHaveLength(14);
+    // 61st Work call must wait behind the 60-slot background ceiling!
+    expect(workReadFrames).toHaveLength(60);
 
-    // Main chat issues fs_read while all 14 background permits are held:
-    // must immediately use one of the 2 reserved chat permits and finish!
+    // Main chat issues fs_read while all 60 background permits are held:
+    // must immediately use one of the 4 reserved chat permits and finish!
     await s.stub.scriptTurns([
       {
         kind: "toolCall",
@@ -1028,16 +1031,16 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
       ),
     );
     expect(chatReadFrame).not.toBeNull();
-    // 15th Work call is still waiting until one of the 14 background calls finishes.
-    expect(workReadFrames).toHaveLength(14);
+    // 61st Work call is still waiting until one of the 60 background calls finishes.
+    expect(workReadFrames).toHaveLength(60);
 
     // Release Work calls and verify Work finishes cleanly.
     await s.stub.scriptTurns([{ kind: "text", text: "Reader Work done." }]);
     for (const frame of [...workReadFrames]) {
       node.ok(frame.id, "ok");
     }
-    await waitUntil(() => workReadFrames.length === 15);
-    node.ok(workReadFrames[14]!.id, "ok");
+    await waitUntil(() => workReadFrames.length === 61);
+    node.ok(workReadFrames[60]!.id, "ok");
     await waitUntil(async () => {
       const works = await s.stub.listWorks(s.botId);
       return works.length === 1 && works[0]!.state === "done";

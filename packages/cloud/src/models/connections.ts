@@ -660,7 +660,7 @@ const BLOCKED_COPY: Record<ApiBlocked["reason"], { message: string; recovery: st
   },
   too_many_runs: {
     message:
-      "Too many chats running at once for this bot (limit 3). Stop one or wait for a chat to finish, then send again.",
+      "This bot already has the maximum number of active Works running. Stop one or wait for a Work to finish, then try again.",
     recovery: "Try again",
   },
   daily_limit: {

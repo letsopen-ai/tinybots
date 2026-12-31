@@ -1709,6 +1709,8 @@ fn handle_call(
         return;
     }
 
+    // Local tool concurrency is configurable from 1 to 64; clamp defensively
+    // against a policy reporting something above the ceiling.
     let limit = ctx.policy.concurrency();
     if limit == 0 || in_flight.len() >= limit.min(crate::permissions::settings::MAX_CONCURRENCY) {
         ctx.metrics.calls_busy.fetch_add(1, Ordering::SeqCst);

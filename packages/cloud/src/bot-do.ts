@@ -335,8 +335,6 @@ function isActiveRunStatus(status: string): boolean {
 }
 
 export const DEFAULT_CHAT_MAX_TURNS = 200;
-/** How many runs of one bot may be in flight at once. Works always leave one for chat. */
-export const DEFAULT_MAX_CONCURRENT_RUNS = 6;
 export const MAX_QUEUED_MESSAGES_PER_SESSION = 100;
 /** One event lists all queued text of a chat, and one stored row holds at most 2 MB. */
 export const MAX_QUEUED_BYTES_PER_SESSION = 1_000_000;
@@ -2834,15 +2832,6 @@ export class BotDO extends DurableObject<Env> {
     );
   }
 
-  #maxConcurrentRuns(): number {
-    const raw = this.#getKv("test_max_concurrent_runs");
-    const value = raw ? Number(raw) : NaN;
-    if (Number.isFinite(value) && value >= 1) {
-      return Math.floor(value);
-    }
-    return DEFAULT_MAX_CONCURRENT_RUNS;
-  }
-
   #maxActiveWorks(): number {
     const raw = this.#getKv("test_max_active_works");
     const value = raw ? Number(raw) : NaN;
@@ -2920,21 +2909,11 @@ export class BotDO extends DurableObject<Env> {
   }
 
   setWorkLimitsForTests(input: {
-    maxConcurrentRuns?: number | null;
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
     mainChatMaxExternalRounds?: number | null;
     mainChatMaxExternalMs?: number | null;
   }): void {
-    if (input.maxConcurrentRuns !== undefined) {
-      if (input.maxConcurrentRuns === null) this.#deleteKv("test_max_concurrent_runs");
-      else {
-        this.#setKv(
-          "test_max_concurrent_runs",
-          String(Math.max(1, Math.floor(input.maxConcurrentRuns))),
-        );
-      }
-    }
     if (input.maxActiveWorks !== undefined) {
       if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
       else this.#setKv("test_max_active_works", String(Math.max(1, Math.floor(input.maxActiveWorks))));
@@ -4695,7 +4674,7 @@ export class BotDO extends DurableObject<Env> {
 
   /**
    * "Try again" starts one turn in the chat it came from as soon as that chat is
-   * idle and a run slot is free. "It happened" needs no turn of its own, so that
+   * idle. "It happened" needs no turn of its own, so that
    * note waits for the next message. Either way a note is delivered once.
    */
   async #continueAfterUnknown(): Promise<void> {
@@ -4714,7 +4693,6 @@ export class BotDO extends DurableObject<Env> {
         ) {
           return;
         }
-        if (!this.#canAdmitChatRun()) return;
         await this.#sendMessage(
           {
             botId: this.botId,
@@ -5449,7 +5427,7 @@ export class BotDO extends DurableObject<Env> {
 
   /**
    * Starts one follow-up turn after a save, only when nothing is in the way: the
-   * turn that asked ended normally, this chat is idle, a run slot is free, and
+   * turn that asked ended normally, this chat is idle, and
    * the owner has not written since. Otherwise the note waits for the next turn.
    */
   async #continueAfterSecret(sessionId: string): Promise<void> {
@@ -5495,8 +5473,7 @@ export class BotDO extends DurableObject<Env> {
       if (!saved || !asked || asked.origin === "routine" || asked.status !== "done") return;
       if (
         this.#activeRunRowForSession(sessionId) ||
-        this.#queuedCountForSession(sessionId) > 0 ||
-        !this.#canAdmitChatRun()
+        this.#queuedCountForSession(sessionId) > 0
       ) {
         return;
       }
@@ -6919,7 +6896,7 @@ export class BotDO extends DurableObject<Env> {
   /**
    * Serialize sends/interrupts/queue-drains per session so interrupting one
    * session (such as a Work) never stalls main-chat sends across Hub RPCs.
-   * Cross-session concurrency limits are enforced synchronously via `#pendingAdmissions`.
+   * Concurrent Work admissions are counted synchronously via `#pendingAdmissions`.
    */
   async #withSessionLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
     const previous = this.#sessionLocks.get(sessionId) ?? Promise.resolve();
@@ -6968,18 +6945,13 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /**
-   * Counts active execution slots synchronously (DB + in-flight admissions).
-   * Paused Works, and Works and chats that wait for the owner's approval, do not
-   * consume an active execution slot: an approval may wait for 7 days.
+   * Counts active Work execution slots synchronously (DB + in-flight admissions).
+   * Paused Works, and Works that wait for the owner's approval, do not consume an
+   * active Work slot: an approval may wait for 7 days. Chats have no per-bot cap.
    */
-  #activeSlotCounts(): {
-    activeChatRuns: number;
-    activeWorkRuns: number;
-    totalExecRuns: number;
-  } {
+  #activeSlotCounts(): number {
     const activeRuns = this.#activeRunRows();
     const seenIds = new Set<string>();
-    let activeChatRuns = 0;
     let activeWorkRuns = 0;
 
     for (const run of activeRuns) {
@@ -6993,50 +6965,28 @@ export class BotDO extends DurableObject<Env> {
         if (!parkedOrPaused) {
           activeWorkRuns += 1;
         }
-      } else if (!this.#hasParkedApproval(run.id)) {
-        activeChatRuns += 1;
       }
     }
 
     for (const [runId, entry] of this.#pendingAdmissions) {
       if (seenIds.has(runId)) continue;
       if (entry.isWork) activeWorkRuns += 1;
-      else activeChatRuns += 1;
     }
 
-    return {
-      activeChatRuns,
-      activeWorkRuns,
-      totalExecRuns: activeChatRuns + activeWorkRuns,
-    };
-  }
-
-  #canAdmitChatRun(): boolean {
-    const { totalExecRuns } = this.#activeSlotCounts();
-    return totalExecRuns < this.#maxConcurrentRuns();
+    return activeWorkRuns;
   }
 
   #canAdmitWorkRun(workEnabled: boolean): boolean {
-    if (!workEnabled) return false;
-    const totalLimit = this.#maxConcurrentRuns();
-    const workLimit = this.#maxActiveWorks();
-    const { activeChatRuns, activeWorkRuns, totalExecRuns } = this.#activeSlotCounts();
-    if (activeWorkRuns >= workLimit) return false;
-    if (totalExecRuns >= totalLimit) return false;
-    // Always keep at least 1 slot reserved for normal chat when no chat is running.
-    if (activeChatRuns === 0 && totalExecRuns + 1 > totalLimit - 1) return false;
-    return true;
+    return workEnabled && this.#activeSlotCounts() < this.#maxActiveWorks();
   }
 
   #tryReserveRunSlot(
     runId: string,
     input: { isWork: boolean; workId?: string; workEnabled: boolean },
   ): boolean {
-    const allowed = input.isWork
-      ? this.#canAdmitWorkRun(input.workEnabled)
-      : this.#canAdmitChatRun();
-    if (!allowed) return false;
-    this.#pendingAdmissions.set(runId, { isWork: input.isWork, workId: input.workId });
+    if (!input.isWork) return true;
+    if (!this.#canAdmitWorkRun(input.workEnabled)) return false;
+    this.#pendingAdmissions.set(runId, { isWork: true, workId: input.workId });
     return true;
   }
 
@@ -7149,7 +7099,6 @@ export class BotDO extends DurableObject<Env> {
     if (this.#queuedCountForSession(sessionId) === 0) return;
     await this.#withSessionLock(sessionId, async () => {
       if (this.#activeRunRowForSession(sessionId)) return;
-      if (!this.#canAdmitChatRun()) return;
       const next = this.ctx.storage.sql
         .exec<QueuedMessageRow>(
           "SELECT * FROM bot_queued_messages WHERE session_id = ? ORDER BY seq ASC LIMIT 1",
@@ -7334,12 +7283,8 @@ export class BotDO extends DurableObject<Env> {
         input.occurrenceKey,
       );
     }
-    // Another chat of this bot does not hold a routine up. Its own chat does, and
-    // one place always stays free for the owner.
-    if (
-      this.#activeRunRowForSession(input.sessionId) ||
-      this.#activeSlotCounts().totalExecRuns >= Math.max(1, this.#maxConcurrentRuns() - 1)
-    ) {
+    // Another chat of this bot does not hold a routine up. Its own chat does.
+    if (this.#activeRunRowForSession(input.sessionId)) {
       return { status: "busy" };
     }
     const result = await this.#sendMessage(
@@ -7370,7 +7315,7 @@ export class BotDO extends DurableObject<Env> {
         sessionId: result.run.sessionId as string,
       };
     }
-    if (result.blocked?.reason === "bot_busy" || result.blocked?.reason === "too_many_runs") {
+    if (result.blocked?.reason === "bot_busy") {
       return { status: "busy" };
     }
     if (result.temporary) {
@@ -10887,7 +10832,7 @@ export class BotDO extends DurableObject<Env> {
       wakeNotes = wakeNotes.filter((note) => !tooDeep.includes(note));
       if (missed.length > 0) this.#postWorkResultsInChat(originSessionId, missed, "missed");
       if (tooDeep.length > 0) this.#postWorkResultsInChat(originSessionId, tooDeep, "depth");
-      if (wakeNotes.length === 0 || !this.#canAdmitChatRun()) return true;
+      if (wakeNotes.length === 0) return true;
       const nextChainDepth = Math.max(...wakeNotes.map((note) => note.chain_depth ?? 0)) + 1;
       const lastOriginRun = this.ctx.storage.sql
         .exec<{ timezone: string }>(

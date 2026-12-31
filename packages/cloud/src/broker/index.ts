@@ -177,9 +177,9 @@ const BROKER_OWN_TOOLS = [LIST_COMPUTERS_TOOL, MACHINE_NOTE_ADD_TOOL];
 /** Names the screen meta-tools need; a machine tool never takes them over. */
 const BROKER_RESERVED_TOOLS = [...BROKER_OWN_TOOLS, ...CUA_META_TOOL_NAMES];
 /** Active synchronous RPC permits per bot (released as soon as a long job parks). */
-export const MAX_ACTIVE_RPC_CALLS = 16;
+export const MAX_ACTIVE_RPC_CALLS = 64;
 /** Permits reserved exclusively for interactive chat so background Works/routines never starve it. */
-export const RESERVED_CHAT_RPC_PERMITS = 2;
+export const RESERVED_CHAT_RPC_PERMITS = 4;
 const MAX_HISTORY_OUTPUT_CHARS = 2000;
 /** Room for a few notes of the longest size. A note that does not fit is left out whole. */
 const MAX_PROMPT_NOTE_CHARS = 8_000;
@@ -291,9 +291,11 @@ interface PermitWaiter {
 }
 
 /**
- * Bounded permit pool for active synchronous RPC calls.
- * Reserves `reservedForChat` slots exclusively for interactive chat so background
- * Work/routine runs can never starve main chat, and always wakes chat waiters first.
+ * Bounded permit pool for active synchronous RPC calls (64 per bot by default,
+ * with 4 reserved for interactive chat; background runs are capped at the
+ * remaining 60). Reserving slots exclusively for interactive chat means
+ * background Work/routine runs can never starve main chat, and chat waiters are
+ * always woken first.
  */
 export class RpcPermitPool {
   #active = 0;

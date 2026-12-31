@@ -848,6 +848,10 @@ describe("routines in workerd with the fake model and controlled time", () => {
       await s.hub.setTestNow(due + 86_400_000);
       await fireAlarm(s.hub);
       expect(await runs(s)).toBe(1);
+      const fired = (await s.stub.listEvents(s.botId, 0)).filter(
+        (event) => event.type === "routine.fired" && event.status === "started",
+      );
+      expect(fired).toHaveLength(1);
       const after = (await s.hub.getRoutine(task.id))!;
       expect(after).toMatchObject({ nextRunAt: null, missedAt: null, cancelledAt: null });
       const work = await runInDurableObject(s.raw as never, (bot: BotDO) =>
@@ -920,10 +924,9 @@ describe("routines in workerd with the fake model and controlled time", () => {
     });
   });
 
-  /** Fills the bot with chats that hold a tool, so that no routine may start. */
+  /** Fills the bot with chats that hold a tool (other chats no longer block routines). */
   async function makeBusy(s: Awaited<ReturnType<typeof setupBot>>, chats = 1): Promise<() => Promise<void>> {
     await runInDurableObject(s.raw as never, async (bot: BotDO) => {
-      bot.setWorkLimitsForTests({ maxConcurrentRuns: chats + 1 });
       await bot.setHoldTool(null, true);
     });
     const ids: string[] = [];
@@ -959,6 +962,49 @@ describe("routines in workerd with the fake model and controlled time", () => {
       await runInDurableObject(s.raw as never, async (bot: BotDO) => bot.setHoldTool(null, false));
     };
   }
+  /** Holds the routine's own chat session on a tool so routine starts see it busy. */
+  async function holdRoutineSession(
+    s: Awaited<ReturnType<typeof setupBot>>,
+    routineId: string,
+  ): Promise<() => Promise<void>> {
+    const routine = (await s.hub.getRoutine(routineId))!;
+    const sessionId = routine.sessionId;
+    if (!sessionId) throw new Error("routine has no session yet");
+    const callId = `call_hold_routine_${routineId}`;
+    await runInDurableObject(s.raw as never, async (bot: BotDO) => {
+      await bot.setHoldTool(null, true);
+      await bot.scriptTurns([
+        { kind: "toolCall", name: "current_time", args: {}, id: callId },
+        { kind: "text", text: "Held routine session done." },
+      ]);
+    });
+    const sent = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId,
+      sessionTitle: routine.name,
+      text: "Keep this routine session busy",
+    });
+    expect(sent.accepted).toBe(true);
+    await waitUntil(async () => {
+      const state = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
+        bot.getDebugState(s.botId),
+      );
+      return state.parkedTools.some((tool: { callId: string }) => tool.callId === callId);
+    });
+    return async () => {
+      await s.stub.stop(s.botId, sessionId);
+      await waitUntil(async () => {
+        const state = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
+          bot.getDebugState(s.botId),
+        );
+        return state.activeRuns.length === 0;
+      });
+      await runInDurableObject(s.raw as never, async (bot: BotDO) =>
+        bot.setHoldTool(null, false),
+      );
+    };
+  }
+
   const nextTry = (s: Awaited<ReturnType<typeof setupBot>>, key: string) =>
     runInDurableObject(s.hub as never, async (hub, state) => {
       void hub;
@@ -976,9 +1022,6 @@ describe("routines in workerd with the fake model and controlled time", () => {
   it("runs beside another chat of the bot", async () => {
     const s = await setupBot("beside");
     const free = await makeBusy(s, 1);
-    await runInDurableObject(s.raw as never, (bot: BotDO) =>
-      bot.setWorkLimitsForTests({ maxConcurrentRuns: null }),
-    );
     const due = Date.parse("2026-12-18T08:00:00Z");
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, { prompt: "Do not wait." });
@@ -986,19 +1029,29 @@ describe("routines in workerd with the fake model and controlled time", () => {
     await s.hub.setTestNow(due);
     await fireAlarm(s.hub);
     await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    // The other chat is still held and active beside the routine's own run.
+    const debug = await runInDurableObject(s.raw as never, async (bot: BotDO) =>
+      bot.getDebugState(s.botId),
+    );
+    expect(debug.parkedTools.length).toBeGreaterThanOrEqual(1);
     await free();
   });
 
-  it("waits for a busy bot, retries after 30 seconds and then every 5 minutes", async () => {
+  it("waits for its own busy chat, retries after 30 seconds and then every 5 minutes", async () => {
     const s = await setupBot("busy");
-    const free = await makeBusy(s);
-    const due = Date.parse("2026-12-18T08:00:00Z");
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, {
       name: "Busy retry",
       prompt: "Run after chat.",
     });
+    const firstDue = routine.nextRunAt!;
+    await s.stub.scriptTurns([{ kind: "text", text: "First run." }]);
+    await s.hub.setTestNow(firstDue);
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    const due = (await s.hub.getRoutine(routine.id))!.nextRunAt!;
     const key = `${routine.id}:${due}`;
+    const free = await holdRoutineSession(s, routine.id);
     await s.hub.setTestNow(due);
     await fireAlarm(s.hub);
     expect(await nextTry(s, key)).toMatchObject({ retryAt: due + 30_000 });
@@ -1009,35 +1062,45 @@ describe("routines in workerd with the fake model and controlled time", () => {
     await s.hub.setTestNow(due + 3 * 3_600_000);
     await fireAlarm(s.hub);
     expect(await nextTry(s, key)).toMatchObject({ retryAt: due + 3 * 3_600_000 + 5 * 60_000 });
-    expect((await s.hub.getRoutine(routine.id))?.lastOutcome).toBeNull();
-    expect((await s.stub.listEvents(s.botId, 0)).some((e) => e.type === "routine.fired")).toBe(
-      false,
-    );
+    expect((await s.hub.getRoutine(routine.id))?.lastOutcome).toBe("finished");
+    expect(
+      (await s.stub.listEvents(s.botId, 0)).filter((e) => e.type === "routine.fired"),
+    ).toHaveLength(1);
 
     await free();
     await s.stub.scriptTurns([{ kind: "text", text: "Routine reply." }]);
     await s.hub.setTestNow(due + 4 * 3_600_000);
     await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    await waitUntil(async () => {
+      const after = await s.hub.getRoutine(routine.id);
+      return after?.lastReason === "started 4 hours late";
+    });
     const after = (await s.hub.getRoutine(routine.id))!;
-    expect(after.lastReason).toBe("started 4 hours late");
+    expect(after.lastOutcome).toBe("finished");
     const history = await s.stub.getHistory(
       s.botId,
       (await s.hub.getSession(after.sessionId!))!,
     );
-    expect(history.messages[1]?.text).toBe("Routine reply.");
+    expect(history.messages.filter((message) => message.role === "assistant").at(-1)?.text).toBe(
+      "Routine reply.",
+    );
   });
 
   it("skips a busy routine only when its next run is due, which then has its own turn", async () => {
     const s = await setupBot("busy-skip");
-    const free = await makeBusy(s);
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, {
       name: "Often",
       schedule: { kind: "every", minutes: 5 },
     });
-    const due = routine.nextRunAt!;
-    expect(due).toBe(T0 + 5 * 60_000);
+    const firstDue = routine.nextRunAt!;
+    expect(firstDue).toBe(T0 + 5 * 60_000);
+    await s.stub.scriptTurns([{ kind: "text", text: "First run." }]);
+    await s.hub.setTestNow(firstDue);
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    const due = (await s.hub.getRoutine(routine.id))!.nextRunAt!;
+    const free = await holdRoutineSession(s, routine.id);
     for (const at of [due, due + 30_000]) {
       await s.hub.setTestNow(at);
       await fireAlarm(s.hub);
@@ -1058,11 +1121,18 @@ describe("routines in workerd with the fake model and controlled time", () => {
     await waitForRoutineOutcome(s.hub, routine.id, "finished");
   });
 
-  it("keeps a Run now for a busy bot and starts it once when there is a place", async () => {
+  it("keeps a Run now for its busy own chat and starts it once when there is a place", async () => {
     const s = await setupBot("now-waits");
-    const free = await makeBusy(s);
     await s.hub.setTestNow(T0);
     const routine = await createRoutine(s.hub, s.botId, { id: "rt_now_waits" });
+    // Warm up once so the routine has its own chat session to hold busy.
+    await s.stub.scriptTurns([{ kind: "text", text: "Warm up." }]);
+    const warm = await s.hub.runRoutineNow(routine.id);
+    expect(warm.started).toBe(true);
+    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    const free = await holdRoutineSession(s, routine.id);
+    const requestAt = T0 + 1_000;
+    await s.hub.setTestNow(requestAt);
     const run = () => api(`/api/routines/${routine.id}/run`, { method: "POST" });
     for (let i = 0; i < 2; i += 1) {
       const response = await run();
@@ -1078,13 +1148,18 @@ describe("routines in workerd with the fake model and controlled time", () => {
     await s.stub.scriptTurns([{ kind: "text", text: "Ran after the wait." }]);
     await s.hub.setTestNow(T0 + 31_000);
     await fireAlarm(s.hub);
-    await waitForRoutineOutcome(s.hub, routine.id, "finished");
+    await waitUntil(async () => {
+      const started = (await s.stub.listEvents(s.botId, 0)).filter(
+        (event) => event.type === "routine.fired" && event.status === "started",
+      );
+      return started.length === 2;
+    });
     await s.hub.setTestNow(T0 + 120_000);
     await fireAlarm(s.hub);
     const runs = (await s.stub.listEvents(s.botId, 0)).filter(
       (event) => event.type === "routine.fired" && event.status === "started",
     );
-    expect(runs).toHaveLength(1);
+    expect(runs).toHaveLength(2);
     const waiting = await runInDurableObject(s.hub as never, (hub) =>
       (hub as unknown as { store: HubStore }).store.getSetting("routine_run_now_waiting"),
     );

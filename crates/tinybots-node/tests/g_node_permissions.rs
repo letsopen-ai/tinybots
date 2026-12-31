@@ -221,7 +221,7 @@ fn fresh_defaults_are_deny_lists_with_files_and_commands_on() {
     assert_eq!(defaults.commands.timeout_min, 30);
     assert_eq!(defaults.agents.timeout_min, 120);
     assert!(defaults.agents.use_own_setup);
-    assert_eq!(defaults.limits.concurrency, 16);
+    assert_eq!(defaults.limits.concurrency, 64);
     for expected in [
         "~/.ssh",
         "~/.codex",
@@ -306,7 +306,7 @@ fn missing_broken_and_disappearing_settings_close_every_group() {
         .expect("missing file has a plain reason");
     assert!(reason.contains("not found"), "unexpected reason: {reason}");
     assert!(engine.snapshot().tools.is_empty());
-    assert_eq!(engine.concurrency(), 16);
+    assert_eq!(engine.concurrency(), 64);
     let missing_reason = assert_reject(
         engine.evaluate("fs_list", Some(&args(json!({})))),
         "missing settings fs_list",
@@ -353,7 +353,7 @@ fn missing_broken_and_disappearing_settings_close_every_group() {
             engine.snapshot().tools.is_empty(),
             "{label}: snapshot must be empty"
         );
-        assert_eq!(engine.concurrency(), 16, "{label}: concurrency default");
+        assert_eq!(engine.concurrency(), 64, "{label}: concurrency default");
         let status = engine.settings_status();
         assert!(!status.valid, "{label}: status valid");
         assert!(status.reason.is_some(), "{label}: missing reason");
@@ -634,7 +634,7 @@ deny = ["git", "git"]
     ] {
         assert!(reason.contains(part), "missing {part}: {reason}");
     }
-    assert_eq!(state.settings.limits.concurrency, 16);
+    assert_eq!(state.settings.limits.concurrency, 64);
     assert_eq!(state.settings.files.deny, vec!["~/.ssh".to_string()]);
     assert_eq!(state.settings.commands.deny, vec!["git".to_string()]);
     assert!(write_settings_atomic(fixture.settings_path(), &state.settings).is_ok());

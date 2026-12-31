@@ -899,7 +899,7 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     }
   });
 
-  it("keeps legacy non-Work admission and approval failure when workEnabled is false", async () => {
+  it("lets a legacy non-Work routine run beside another chat and keeps approval failure when workEnabled is false", async () => {
     const server = new FakeMcpServer();
     server.tools = [{ name: "send_mail", description: "Send mail" }];
     setConnectorFetchForTests(server.fetch);
@@ -933,16 +933,19 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
       schedule: { kind: "daily", time: "10:00" },
       timezone: "UTC",
     });
-    await runInDurableObject(s.stub as never, (_bot, state) => {
-      state.storage.sql.exec("INSERT INTO bot_kv (k, v) VALUES ('test_max_concurrent_runs', '2')");
+    // Another chat no longer blocks a legacy routine: it starts beside the held chat.
+    await s.stub.scriptTurns([{ kind: "text", text: "Legacy routine ran beside chat." }]);
+    const besideAttempt = await s.hub.runRoutineNow(routine.id);
+    expect(besideAttempt.started).toBe(true);
+    expect(besideAttempt.waiting).toBeUndefined();
+    expect(besideAttempt.workId).toBeUndefined();
+    await waitUntil(async () => {
+      const updated = await s.hub.getRoutine(routine.id);
+      return updated?.lastOutcome === "finished";
     });
-    const busyAttempt = await s.hub.runRoutineNow(routine.id);
-    expect(busyAttempt.started).toBe(false);
-    expect(busyAttempt.waiting).toBe(true);
-    expect(busyAttempt.reason).toBe("bot_busy");
     expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
 
-    // Finish the chat run.
+    // Finish the held chat run.
     await s.stub.setHoldTool(null, false);
     await s.stub.releaseHeldTool(chatSent.run.id);
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);

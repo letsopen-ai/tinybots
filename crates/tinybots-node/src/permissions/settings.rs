@@ -19,13 +19,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_CONCURRENCY: usize = 16;
-pub const MAX_CONCURRENCY: usize = 32;
+pub const DEFAULT_CONCURRENCY: usize = 64;
+pub const MAX_CONCURRENCY: usize = 64;
 /// Current `settings.toml` schema version. Files without `schema_version` (or
 /// `< 2`) were written before `DEFAULT_CONCURRENCY` was raised from `1` to `16`
 /// and receive a one-time silent migration on load/startup. Version 3 raised
-/// the default time limits the same way.
-pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+/// the default time limits the same way. Version 4 raised the concurrency
+/// default from `16` to `64` and the ceiling from `32` to `64` (an old default
+/// of `16` in a version 2 or 3 file becomes `64` once).
+pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
 pub const DEFAULT_RUN_TIMEOUT_MIN: u32 = 30;
 pub const DEFAULT_AGENT_TIMEOUT_MIN: u32 = 120;
 /// Defaults written by apps before schema version 3.
@@ -33,7 +35,7 @@ const OLD_DEFAULT_RUN_TIMEOUT_MIN: u32 = 10;
 const OLD_DEFAULT_AGENT_TIMEOUT_MIN: u32 = 30;
 
 /// Clamps a positive concurrency limit into the supported `[1, MAX_CONCURRENCY]`
-/// safety range.
+/// (`1..=64`) safety range.
 pub fn clamp_concurrency(value: usize) -> usize {
     value.clamp(1, MAX_CONCURRENCY)
 }
@@ -599,6 +601,8 @@ pub fn parse_settings(input: &str) -> Result<Settings, String> {
 
 /// Raises time limits that still have the old default. Before version 3 the
 /// app had no control for them, so an old default is not the owner's choice.
+/// Only called for version < 3 files; version 3 already wrote the new defaults
+/// as real choices.
 fn raise_old_default_timeouts(settings: &mut Settings) {
     if settings.commands.timeout_min == OLD_DEFAULT_RUN_TIMEOUT_MIN {
         settings.commands.timeout_min = DEFAULT_RUN_TIMEOUT_MIN;
@@ -631,8 +635,13 @@ fn classify_settings(raw: &str) -> Classified {
             let settings = &mut parsed.settings;
             if version < 2 && settings.limits.concurrency == 1 {
                 settings.limits.concurrency = DEFAULT_CONCURRENCY;
+            } else if version >= 2 && settings.limits.concurrency == 16 {
+                // Versions 2 and 3 defaulted concurrency to 16.
+                settings.limits.concurrency = DEFAULT_CONCURRENCY;
             }
-            raise_old_default_timeouts(settings);
+            if version < 3 {
+                raise_old_default_timeouts(settings);
+            }
             settings.schema_version = SETTINGS_SCHEMA_VERSION;
             Classified::NeedsSchemaMigration(parsed)
         }
@@ -1211,7 +1220,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_install_gets_default_concurrency_16_and_current_schema_version() {
+    fn fresh_install_gets_default_concurrency_64_and_current_schema_version() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         assert_eq!(ensure_settings_at_startup(&path).expect("ensure"), None);
@@ -1219,9 +1228,10 @@ mod tests {
         assert!(loaded.state.valid, "{:?}", loaded.state.reason);
         assert_eq!(loaded.notice, None);
         assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(SETTINGS_SCHEMA_VERSION, 4);
         assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
-        assert_eq!(DEFAULT_CONCURRENCY, 16);
-        assert_eq!(MAX_CONCURRENCY, 32);
+        assert_eq!(DEFAULT_CONCURRENCY, 64);
+        assert_eq!(MAX_CONCURRENCY, 64);
     }
 
     #[test]
@@ -1254,7 +1264,7 @@ timeout_min = 30
 "#;
         fs::write(&path, legacy_default).expect("write legacy settings");
 
-        // First load/startup migrates untouched concurrency=1 -> 16 once without a banner or backup.
+        // First load/startup migrates untouched concurrency=1 -> 64 once without a banner or backup.
         assert_eq!(ensure_settings_at_startup(&path).expect("ensure"), None);
         assert!(!dir.path().join("settings.toml.v1.bak").exists());
         let first = load_settings_full(&path);
@@ -1289,6 +1299,54 @@ timeout_min = 30
         let reloaded_four = load_settings(&path);
         assert!(reloaded_four.valid, "{:?}", reloaded_four.reason);
         assert_eq!(reloaded_four.settings.limits.concurrency, 4);
+
+        // Post-migration explicit choice of the old default 16 is preserved.
+        let mut explicit_sixteen = first.state.settings.clone();
+        explicit_sixteen.limits.concurrency = 16;
+        write_settings_atomic(&path, &explicit_sixteen).expect("write explicit 16");
+        let reloaded_sixteen = load_settings(&path);
+        assert!(reloaded_sixteen.valid, "{:?}", reloaded_sixteen.reason);
+        assert_eq!(reloaded_sixteen.settings.limits.concurrency, 16);
+    }
+
+    #[test]
+    fn v3_old_default_concurrency_16_upgrades_once_without_rewriting_timeouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        fs::write(
+            &path,
+            "schema_version = 3\n[limits]\nconcurrency = 16\n[commands]\ntimeout_min = 10\n[agents]\ntimeout_min = 30\n",
+        )
+        .expect("write v3 settings");
+        let first = load_settings_full(&path);
+        assert!(first.state.valid, "{:?}", first.state.reason);
+        assert_eq!(first.notice, None);
+        assert_eq!(first.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(first.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(first.state.settings.limits.concurrency, 64);
+        // Version 3 already wrote 30/120 defaults, so its explicit 10/30 are choices.
+        assert_eq!(first.state.settings.commands.timeout_min, 10);
+        assert_eq!(first.state.settings.agents.timeout_min, 30);
+
+        let persisted = fs::read_to_string(&path).expect("read migrated settings");
+        assert!(persisted.contains("schema_version = 4"), "{persisted}");
+        assert!(persisted.contains("concurrency = 64"), "{persisted}");
+        assert!(persisted.contains("timeout_min = 10"), "{persisted}");
+        assert!(persisted.contains("timeout_min = 30"), "{persisted}");
+
+        // Explicit 16/10/30 chosen after migration stay as written.
+        let reloaded = load_settings(&path);
+        assert!(reloaded.valid, "{:?}", reloaded.reason);
+        assert_eq!(reloaded.settings.limits.concurrency, 64);
+        assert_eq!(reloaded.settings.commands.timeout_min, 10);
+        assert_eq!(reloaded.settings.agents.timeout_min, 30);
+
+        let mut explicit = reloaded.settings.clone();
+        explicit.limits.concurrency = 16;
+        write_settings_atomic(&path, &explicit).expect("write explicit 16");
+        let after = load_settings(&path);
+        assert!(after.valid, "{:?}", after.reason);
+        assert_eq!(after.settings.limits.concurrency, 16);
     }
 
     #[test]
@@ -1301,15 +1359,16 @@ timeout_min = 30
         assert_eq!(loaded.settings.schema_version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(loaded.settings.limits.concurrency, 4);
 
-        // Values above MAX_CONCURRENCY are clamped safely to 32.
+        // Values above MAX_CONCURRENCY are clamped safely to 64.
         fs::write(
             &path,
-            format!("schema_version = {SETTINGS_SCHEMA_VERSION}\n[limits]\nconcurrency = 64\n"),
+            format!("schema_version = {SETTINGS_SCHEMA_VERSION}\n[limits]\nconcurrency = 100\n"),
         )
         .expect("write over-max");
         let clamped = load_settings(&path);
         assert!(clamped.valid, "{:?}", clamped.reason);
         assert_eq!(clamped.settings.limits.concurrency, MAX_CONCURRENCY);
+        assert_eq!(MAX_CONCURRENCY, 64);
         assert_eq!(
             parse_settings("[limits]\nconcurrency = 999")
                 .expect("parse over-max")
@@ -1317,10 +1376,17 @@ timeout_min = 30
                 .concurrency,
             MAX_CONCURRENCY
         );
+
+        // Pre-v2 files defaulted to 1, so concurrency 16 there was an explicit choice.
+        fs::write(&path, "[limits]\nconcurrency = 16\n").expect("write old explicit 16");
+        let old_explicit = load_settings(&path);
+        assert!(old_explicit.valid, "{:?}", old_explicit.reason);
+        assert_eq!(old_explicit.settings.limits.concurrency, 16);
+        assert_eq!(old_explicit.settings.schema_version, SETTINGS_SCHEMA_VERSION);
     }
 
     #[test]
-    fn v1_legacy_file_with_default_concurrency_1_upgrades_to_16() {
+    fn v1_legacy_file_with_default_concurrency_1_upgrades_to_64() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         let v1 = r#"[limits]

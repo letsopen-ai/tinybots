@@ -17,10 +17,10 @@ import type {
 import { resultLine } from "../deck/result";
 import { describeDelay } from "../routines/schedule";
 
-/** Active Work execution cap per bot (proven safe under DO 128 MB RSS limit). */
-export const DEFAULT_MAX_ACTIVE_WORKS = 4;
+/** Active Work execution cap per bot. */
+export const DEFAULT_MAX_ACTIVE_WORKS = 32;
 /** Maximum queued Works per bot. */
-export const MAX_QUEUED_WORKS = 50;
+export const MAX_QUEUED_WORKS = 1024;
 /** One log line, and a note in the Work, each time it did this many more tool rounds without the owner. */
 export const WORK_ROUNDS_NOTE_EVERY = 500;
 /** Maximum continuation-wake chain depth before stopping auto-wakes. */

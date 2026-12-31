@@ -700,27 +700,62 @@ describe("continuing after the owner answers", () => {
     ]);
   });
 
-  it("does not start when every run slot is taken", async () => {
+  it("starts a secret follow-up beside another chat of the bot", async () => {
     const s = await setup();
     const request = await s.ask(github);
-    await runInDurableObject(s.raw, (_bot, state) => {
-      state.storage.sql.exec("INSERT INTO bot_kv (k, v) VALUES ('test_max_concurrent_runs', '1')");
+    const otherId = `${s.sessionId}_b`;
+    await s.hub.createSession({ id: otherId, botId: s.botId, title: "Other" });
+    await runInDurableObject(s.raw, (bot: BotDO) => bot.ensureSession(s.botId, otherId, "Other"));
+    let releaseOther!: () => void;
+    hold = new Promise((resolve) => {
+      releaseOther = resolve;
     });
-    await s.hub.createSession({ id: `${s.sessionId}_b`, botId: s.botId, title: "Other" });
-    let release!: () => void;
-    hold = new Promise((resolve) => (release = resolve));
     const before = await s.finished();
-    script = [{ text: "Slow." }];
+    const beforePrompts = prompts.length;
+    script = [{ text: "Slow other chat." }, { text: "Follow-up beside other chat." }];
     const other = await s.bot.sendMessage({
       botId: s.botId,
-      sessionId: `${s.sessionId}_b`,
+      sessionId: otherId,
       sessionTitle: "Other",
       text: "long task",
     });
     expect(other.accepted).toBe(true);
+    await until(async () => prompts.length > beforePrompts, "other chat model request started");
+    // Leave the other chat's captured hold pending, but let the follow-up call run.
+    hold = null;
     await save(request.id);
+    await until(async () => (await s.finished()) === before + 1, "follow-up beside other chat");
+    const active = await runInDurableObject(s.raw, (bot: BotDO) => bot.getActiveRuns(s.botId));
+    expect(active.map((run) => run.sessionId)).toContain(otherId);
+    expect(lastUser()).toContain("tinybots note");
+    releaseOther();
+    await until(async () => (await s.finished()) === before + 2, "other chat finishes");
+  });
+
+  it("does not start a secret follow-up while its own chat is busy", async () => {
+    const s = await setup();
+    const request = await s.ask(github);
+    let release!: () => void;
+    hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    const before = await s.finished();
+    const beforePrompts = prompts.length;
+    script = [{ text: "Owner message still replying." }, { text: "Should not auto-run." }];
+    const busy = await s.bot.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat",
+      text: "Owner is still writing",
+    });
+    expect(busy.accepted).toBe(true);
+    await until(async () => prompts.length > beforePrompts, "owner run started");
+    await save(request.id);
+    await settle();
+    expect(await s.finished()).toBe(before);
+    hold = null;
     release();
-    await until(async () => (await s.finished()) === before + 1, "other chat");
+    await until(async () => (await s.finished()) === before + 1, "owner reply finishes");
     await settle();
     expect(await s.finished()).toBe(before + 1);
   });
