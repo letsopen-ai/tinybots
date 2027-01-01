@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.0](https://github.com/letsopen-ai/tinybots/compare/v0.6.0...v0.7.0) (2027-01-01)
+
+### Features
+
+* **tray:** colour tray state accents and blink Working ([#274](https://github.com/letsopen-ai/tinybots/issues/274)) ([02be7ce](https://github.com/letsopen-ai/tinybots/commit/02be7ce6c991d6385e9f4bf2fcca456fae4170cb))
+
 ## [0.6.0](https://github.com/letsopen-ai/tinybots/compare/v0.5.0...v0.6.0) (2027-01-01)
 
 ### Features
