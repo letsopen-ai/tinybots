@@ -106,15 +106,16 @@ function AppView() {
   }, [state.mode, state.auth, bot.id, theme.id]);
 
   // Track the visual viewport so the mobile shell shrinks with the software
-  // keyboard instead of letting the composer hide behind it.
+  // keyboard instead of letting the composer hide behind it. iOS can also pan
+  // the visual viewport upward to keep a focused field visible; follow that
+  // offset so the shell stays anchored to what is actually on screen.
   useEffect(() => {
     const viewport = window.visualViewport;
     if (!viewport) return;
     const update = () => {
-      document.documentElement.style.setProperty(
-        "--mobile-vh",
-        `${Math.round(viewport.height)}px`,
-      );
+      const root = document.documentElement.style;
+      root.setProperty("--mobile-vh", `${Math.round(viewport.height)}px`);
+      root.setProperty("--mobile-vv-top", `${Math.max(0, Math.round(viewport.offsetTop))}px`);
     };
     update();
     viewport.addEventListener("resize", update);
@@ -123,6 +124,7 @@ function AppView() {
       viewport.removeEventListener("resize", update);
       viewport.removeEventListener("scroll", update);
       document.documentElement.style.removeProperty("--mobile-vh");
+      document.documentElement.style.removeProperty("--mobile-vv-top");
     };
   }, []);
 
