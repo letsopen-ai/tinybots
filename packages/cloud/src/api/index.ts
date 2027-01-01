@@ -1531,13 +1531,13 @@ export async function handleApi(
       if (!attachment) {
         return json(errorBody("attachment_not_found", "attachment not found"), 404);
       }
-      const isImage = attachment.kind === "image";
+      const inline = attachment.kind === "image" || attachment.kind === "video";
       return new Response(method === "HEAD" ? null : attachment.bytes, {
         status: 200,
         headers: {
-          "content-type": isImage ? attachment.mimeType : "application/octet-stream",
+          "content-type": inline ? attachment.mimeType : "application/octet-stream",
           "content-length": String(attachment.bytes.byteLength),
-          "content-disposition": attachmentContentDisposition(attachment.name, isImage),
+          "content-disposition": attachmentContentDisposition(attachment.name, inline),
           "cache-control": "private, no-store",
           "cross-origin-resource-policy": "same-origin",
           "x-content-type-options": "nosniff",

@@ -197,6 +197,71 @@ function AttachmentImageCard({
   );
 }
 
+function AttachmentVideoCard({
+  botId,
+  attachment,
+}: {
+  botId: string;
+  attachment: ApiAttachment;
+}) {
+  const { state, retry } = useAttachmentUrl(botId, attachment);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
+
+  useEffect(() => {
+    setPlaybackFailed(false);
+  }, [attachment.id]);
+
+  if (playbackFailed) {
+    // The bytes downloaded but this browser cannot decode the video (codec or
+    // container damage). Keep the attachment reachable as a download.
+    return (
+      <div className="attachmentVideoFallback">
+        <p className="attachmentVideoError" role="alert">
+          Could not play this video. Download it instead.
+        </p>
+        <AttachmentFileCard botId={botId} attachment={attachment} />
+      </div>
+    );
+  }
+
+  return (
+    <figure className="attachmentVideoFigure">
+      <div className="attachmentVideoFrame">
+        {state.status === "loading" ? (
+          <div className="attachmentImageState" role="status">
+            <span className="botImageSpinner" aria-hidden="true" />
+            Loading video…
+          </div>
+        ) : null}
+        {state.status === "failed" ? (
+          <div className="attachmentImageState" role="alert">
+            <span>Could not load video.</span>
+            <button type="button" className="attachmentRetry" onClick={retry}>
+              Retry
+            </button>
+          </div>
+        ) : null}
+        {state.status === "ready" ? (
+          <video
+            className="attachmentVideo"
+            src={state.url}
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={attachment.name}
+            onError={() => setPlaybackFailed(true)}
+          />
+        ) : null}
+      </div>
+      <figcaption className="attachmentVideoCaption">
+        <Icon name="video" size={14} />
+        <b title={attachment.name}>{attachment.name}</b>
+        <small>{formatBytes(attachment.size)}</small>
+      </figcaption>
+    </figure>
+  );
+}
+
 async function downloadAttachment(botId: string, attachment: ApiAttachment): Promise<void> {
   const response = await fetch(attachmentUrl(botId, attachment.id), {
     credentials: "same-origin",
@@ -272,13 +337,21 @@ export function MessageAttachments({
 }) {
   if (attachments.length === 0) return null;
   const images = attachments.filter((item) => item.kind === "image");
-  const files = attachments.filter((item) => item.kind !== "image");
+  const videos = attachments.filter((item) => item.kind === "video");
+  const files = attachments.filter((item) => item.kind === "file");
   return (
     <div className="messageAttachments">
       {images.length > 0 ? (
         <div className={`attachmentImageGrid${images.length > 1 ? " many" : ""}`}>
           {images.map((image) => (
             <AttachmentImageCard key={image.id} botId={botId} attachment={image} />
+          ))}
+        </div>
+      ) : null}
+      {videos.length > 0 ? (
+        <div className="attachmentVideoList">
+          {videos.map((video) => (
+            <AttachmentVideoCard key={video.id} botId={botId} attachment={video} />
           ))}
         </div>
       ) : null}

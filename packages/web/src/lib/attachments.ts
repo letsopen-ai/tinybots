@@ -4,6 +4,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_NAME_CHARS,
   OWNER_IMAGE_MIME_TYPES,
+  OWNER_VIDEO_MIME_TYPES,
   type ApiAttachment,
   type ApiAttachmentKind,
 } from "@tinybots/protocol";
@@ -42,8 +43,21 @@ const IMAGE_EXT_MIME: Record<string, string> = {
   webp: "image/webp",
   gif: "image/gif",
 };
+const VIDEO_EXT_MIME: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/x-m4v",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  "3gp": "video/3gpp",
+};
+const KNOWN_VIDEO_EXTENSIONS = new Set([
+  "mp4", "m4v", "mov", "webm", "3gp", "3g2",
+  "mkv", "avi", "wmv", "flv", "mpg", "mpeg", "ogv",
+]);
 
 export const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/gif";
+export const VIDEO_ACCEPT =
+  "video/mp4,video/quicktime,video/webm,video/x-m4v,video/3gpp,.mov,.mp4,.m4v,.webm,.3gp";
 export const FILE_ACCEPT =
   ".txt,.md,.markdown,.csv,.json,.jsonl,.yaml,.yml,.toml,.log,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,text/plain,text/markdown,text/csv,application/json,application/pdf";
 
@@ -60,12 +74,17 @@ function normalizedMime(type: string): string {
 export function inferredMimeForFile(file: Pick<File, "name" | "type">): string {
   const type = normalizedMime(file.type);
   if (type) return type;
-  return IMAGE_EXT_MIME[extensionOf(file.name)] ?? "application/octet-stream";
+  const ext = extensionOf(file.name);
+  return IMAGE_EXT_MIME[ext] ?? VIDEO_EXT_MIME[ext] ?? "application/octet-stream";
 }
 
 export function attachmentKindForFile(file: Pick<File, "name" | "type">): ApiAttachmentKind {
   const mime = inferredMimeForFile(file);
-  return (OWNER_IMAGE_MIME_TYPES as readonly string[]).includes(mime) ? "image" : "file";
+  if ((OWNER_IMAGE_MIME_TYPES as readonly string[]).includes(mime)) return "image";
+  if (mime.startsWith("video/") || KNOWN_VIDEO_EXTENSIONS.has(extensionOf(file.name))) {
+    return "video";
+  }
+  return "file";
 }
 
 export function attachmentProblem(
@@ -96,6 +115,12 @@ export function attachmentProblem(
     !(OWNER_IMAGE_MIME_TYPES as readonly string[]).includes(mime)
   ) {
     return "Only PNG, JPEG, WebP and GIF images are accepted.";
+  }
+  if (
+    (mime.startsWith("video/") || KNOWN_VIDEO_EXTENSIONS.has(ext)) &&
+    !(OWNER_VIDEO_MIME_TYPES as readonly string[]).includes(mime)
+  ) {
+    return "Only MP4, MOV, WebM, M4V and 3GP videos are accepted.";
   }
   return null;
 }

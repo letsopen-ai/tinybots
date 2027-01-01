@@ -2,6 +2,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_NAME_CHARS,
   OWNER_IMAGE_MIME_TYPES,
+  OWNER_VIDEO_MIME_TYPES,
   type ApiAttachment,
   type ApiAttachmentKind,
   type OwnerImageMimeType,
@@ -15,6 +16,8 @@ export const MAX_INLINE_TEXT_FILE_BYTES = 32 * 1024;
 export const MAX_INLINE_TEXT_TOTAL_BYTES = 64 * 1024;
 
 const ALLOWED_IMAGE_MIMES = new Set<string>(OWNER_IMAGE_MIME_TYPES);
+const ALLOWED_VIDEO_MIMES = new Set<string>(OWNER_VIDEO_MIME_TYPES);
+const QUICKTIME_LEGACY_ATOMS = new Set(["moov", "wide", "free", "mdat", "skip", "pnot"]);
 
 const DANGEROUS_EXTENSIONS = new Set([
   "html",
@@ -223,6 +226,30 @@ function looksDangerousBytes(bytes: Uint8Array): boolean {
   return /^(?:<\?xml[^>]*>\s*)?(?:<!doctype\s+html|<html\b|<svg\b|<script\b)/.test(head);
 }
 
+function looksLikeVideo(bytes: Uint8Array, mimeType: string): boolean {
+  if (mimeType === "video/webm") {
+    return (
+      bytes.length >= 4 &&
+      bytes[0] === 0x1a &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0xdf &&
+      bytes[3] === 0xa3
+    );
+  }
+  if (
+    mimeType === "video/mp4" ||
+    mimeType === "video/x-m4v" ||
+    mimeType === "video/quicktime" ||
+    mimeType === "video/3gpp"
+  ) {
+    if (bytes.length < 8) return false;
+    const atom = String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!);
+    if (atom === "ftyp") return true;
+    if (mimeType === "video/quicktime" && QUICKTIME_LEGACY_ATOMS.has(atom)) return true;
+  }
+  return false;
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) {
@@ -255,8 +282,8 @@ export function validateAttachmentUpload(
   options: { maxBytes?: number } = {},
 ): ValidateAttachmentResult {
   const maxBytes = options.maxBytes ?? MAX_ATTACHMENT_BYTES;
-  if (input.kind !== "image" && input.kind !== "file") {
-    return { ok: false, error: "kind must be 'image' or 'file'." };
+  if (input.kind !== "image" && input.kind !== "file" && input.kind !== "video") {
+    return { ok: false, error: "kind must be 'image', 'file' or 'video'." };
   }
   if (typeof input.data !== "string") {
     return { ok: false, error: "The attachment data is missing." };
@@ -291,6 +318,39 @@ export function validateAttachmentUpload(
       size: decoded.bytes.length,
       width: decoded.width,
       height: decoded.height,
+    };
+  }
+
+  if (input.kind === "video") {
+    if (!ALLOWED_VIDEO_MIMES.has(mimeType)) {
+      return { ok: false, error: "Only MP4, MOV, WebM, M4V and 3GP videos are accepted." };
+    }
+    const decoded = decodeBase64Payload(input.data);
+    if (!decoded) return { ok: false, error: "The attachment data is not valid base64." };
+    if (decoded.bytes.length === 0) return { ok: false, error: "The attachment is empty." };
+    if (decoded.bytes.length > maxBytes) {
+      return {
+        ok: false,
+        error: `The attachment is larger than ${Math.round(maxBytes / 1024)} KiB.`,
+        status: 413,
+      };
+    }
+    if (isDangerousFileType(name, mimeType) || looksDangerousBytes(decoded.bytes)) {
+      return {
+        ok: false,
+        error: "HTML, SVG, scripts and executables are not accepted as attachments.",
+      };
+    }
+    if (!looksLikeVideo(decoded.bytes, mimeType)) {
+      return { ok: false, error: "The video type does not match its bytes." };
+    }
+    return {
+      ok: true,
+      name,
+      mimeType,
+      kind: "video",
+      bytes: decoded.bytes,
+      size: decoded.bytes.length,
     };
   }
 
@@ -375,6 +435,10 @@ export function buildAttachmentPrompt(
       }
       return;
     }
+    if (attachment.kind === "video") {
+      lines.push("   Video file: its bytes are not included in the prompt.");
+      return;
+    }
     if (!isAttachmentTextLike(attachment.name, attachment.mimeType)) {
       lines.push("   Binary file: its bytes are not included in the prompt.");
       return;
@@ -424,7 +488,7 @@ export function toApiAttachment(row: {
     name: row.name,
     mimeType: row.mime_type,
     size: row.size,
-    kind: row.kind === "image" ? "image" : "file",
+    kind: row.kind === "image" ? "image" : row.kind === "video" ? "video" : "file",
     ...(row.width !== null ? { width: row.width } : {}),
     ...(row.height !== null ? { height: row.height } : {}),
     createdAt: row.created_at,

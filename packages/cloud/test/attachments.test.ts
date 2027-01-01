@@ -30,6 +30,28 @@ import { hubStub } from "./helpers";
 const PNG_1X1 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l8K0WQAAAABJRU5ErkJggg==";
 
+function bytesToB64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+const MP4_BYTES = new Uint8Array([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size + "ftyp"
+  0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00, // "isom"
+  0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31, // "isommp41"
+]);
+const MOV_LEGACY_BYTES = new Uint8Array([
+  0x00, 0x00, 0x00, 0x10, 0x6d, 0x6f, 0x6f, 0x76, // size + "moov"
+  0x00, 0x00, 0x00, 0x08, 0x6d, 0x64, 0x61, 0x74,
+]);
+const WEBM_BYTES = new Uint8Array([
+  0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81, 0x01,
+]);
+const MP4_B64 = bytesToB64(MP4_BYTES);
+const MOV_LEGACY_B64 = bytesToB64(MOV_LEGACY_BYTES);
+const WEBM_B64 = bytesToB64(WEBM_BYTES);
+
 function b64(text: string): string {
   return btoa(text);
 }
@@ -232,6 +254,111 @@ describe("owner attachment validation", () => {
     );
     expect(tooBig.ok).toBe(false);
     if (!tooBig.ok) expect(tooBig.status).toBe(413);
+
+    const badKind = validateAttachmentUpload({
+      name: "clip.mp4",
+      mimeType: "video/mp4",
+      kind: "audio",
+      data: MP4_B64,
+    });
+    expect(badKind).toEqual({ ok: false, error: "kind must be 'image', 'file' or 'video'." });
+  });
+
+  it("validates video attachments by MIME type, container magic bytes, size, and safety", () => {
+    const mp4 = validateAttachmentUpload({
+      name: "clip.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: MP4_B64,
+    });
+    expect(mp4.ok).toBe(true);
+    if (mp4.ok) {
+      expect(mp4).toMatchObject({
+        name: "clip.mp4",
+        mimeType: "video/mp4",
+        kind: "video",
+        size: MP4_BYTES.length,
+      });
+    }
+
+    const mov = validateAttachmentUpload({
+      name: "clip.mov",
+      mimeType: "video/quicktime",
+      kind: "video",
+      data: MOV_LEGACY_B64,
+    });
+    expect(mov.ok).toBe(true);
+    if (mov.ok) expect(mov).toMatchObject({ kind: "video", mimeType: "video/quicktime" });
+
+    const webm = validateAttachmentUpload({
+      name: "clip.webm",
+      mimeType: "video/webm",
+      kind: "video",
+      data: WEBM_B64,
+    });
+    expect(webm.ok).toBe(true);
+    if (webm.ok) expect(webm).toMatchObject({ kind: "video", mimeType: "video/webm" });
+
+    const unsupported = validateAttachmentUpload({
+      name: "clip.avi",
+      mimeType: "video/x-msvideo",
+      kind: "video",
+      data: MP4_B64,
+    });
+    expect(unsupported).toEqual({
+      ok: false,
+      error: "Only MP4, MOV, WebM, M4V and 3GP videos are accepted.",
+    });
+
+    const webmWithMp4 = validateAttachmentUpload({
+      name: "fake.webm",
+      mimeType: "video/webm",
+      kind: "video",
+      data: MP4_B64,
+    });
+    expect(webmWithMp4).toEqual({ ok: false, error: "The video type does not match its bytes." });
+
+    const mp4WithWebm = validateAttachmentUpload({
+      name: "fake.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: WEBM_B64,
+    });
+    expect(mp4WithWebm).toEqual({ ok: false, error: "The video type does not match its bytes." });
+
+    const mp4WithLegacyQuicktime = validateAttachmentUpload({
+      name: "legacy.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: MOV_LEGACY_B64,
+    });
+    expect(mp4WithLegacyQuicktime).toEqual({
+      ok: false,
+      error: "The video type does not match its bytes.",
+    });
+
+    const invalidBase64 = validateAttachmentUpload({
+      name: "bad.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: "not-valid-base64!!!",
+    });
+    expect(invalidBase64).toEqual({ ok: false, error: "The attachment data is not valid base64." });
+
+    const empty = validateAttachmentUpload({
+      name: "empty.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: "",
+    });
+    expect(empty.ok).toBe(false);
+
+    const tooLarge = validateAttachmentUpload(
+      { name: "big.mp4", mimeType: "video/mp4", kind: "video", data: MP4_B64 },
+      { maxBytes: 8 },
+    );
+    expect(tooLarge.ok).toBe(false);
+    if (!tooLarge.ok) expect(tooLarge.status).toBe(413);
   });
 
   it("builds bounded model context and only includes images for vision models", () => {
@@ -269,6 +396,23 @@ describe("owner attachment validation", () => {
     });
     expect(noVision.images).toHaveLength(0);
     expect(noVision.text).toContain("cannot view images");
+
+    const videoMeta: ApiAttachment = {
+      id: "att_vid",
+      name: "demo.mp4",
+      mimeType: "video/mp4",
+      size: MP4_BYTES.length,
+      kind: "video",
+      createdAt: 3,
+    };
+    const videoPrompt = buildAttachmentPrompt([{ ...videoMeta, bytes: MP4_BYTES }], {
+      supportsImages: true,
+    });
+    expect(videoPrompt.images).toEqual([]);
+    expect(videoPrompt.text).toContain('VIDEO "demo.mp4"');
+    expect(videoPrompt.text).toContain("type=video/mp4");
+    expect(videoPrompt.text).toContain("Video file: its bytes are not included in the prompt.");
+    expect(videoPrompt.text).not.toContain("ftypisom");
     expect(MAX_ATTACHMENT_BYTES).toBe(6 * 1024 * 1024);
     expect(MAX_ATTACHMENT_BYTES).toBeLessThan(8 * 1024 * 1024);
     expect(MAX_ATTACHMENTS_TOTAL_BYTES).toBe(24 * 1024 * 1024);
@@ -1121,5 +1265,88 @@ describe("BotDO owner attachments end to end", () => {
     expect(reply?.text).toContain("batch note marker");
     expect((await api(`/api/bots/${s.botId}/attachments/${png.id}`)).status).toBe(200);
     expect((await api(`/api/bots/${s.botId}/attachments/${note.id}`)).status).toBe(200);
+  });
+
+  it("uploads, binds, serves inline, and clones video attachments end to end", async () => {
+    const s = await setup("video-e2e");
+    await s.stub.scriptTurns([{ kind: "echoLastUser" }, { kind: "echoLastUser" }]);
+
+    const badUpload = await upload(s, {
+      name: "fake.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: WEBM_B64,
+    });
+    expect(badUpload.status).toBe(400);
+
+    const videoUpload = await upload(s, {
+      name: "clip.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      data: MP4_B64,
+    });
+    expect(videoUpload.status).toBe(201);
+    const video = videoUpload.body.attachment!;
+    expect(video).toMatchObject({
+      name: "clip.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+      size: MP4_BYTES.length,
+    });
+    expect(video).not.toHaveProperty("data");
+    expect(JSON.stringify(video)).not.toContain(MP4_B64);
+
+    const sent = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat",
+      text: "Watch this",
+      attachmentIds: [video.id],
+      clientId: "vid-msg-1",
+    });
+    expect(sent.accepted && !sent.queued).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+    expect(sent.message.attachments).toEqual([video]);
+
+    await waitUntil(async () =>
+      (await events(s)).some((event) => event.type === "run.finished" && event.status === "done"),
+    );
+    const h = await history(s);
+    expect(h.messages[0]?.attachments).toEqual([video]);
+    expect(JSON.stringify(h)).not.toContain(MP4_B64);
+    const reply = h.messages[1]?.text ?? "";
+    expect(reply).toContain('VIDEO "clip.mp4"');
+    expect(reply).toContain("Video file: its bytes are not included in the prompt.");
+    expect(reply).not.toContain("[image ");
+
+    const videoResponse = await api(`/api/bots/${s.botId}/attachments/${video.id}`);
+    expect(videoResponse.status).toBe(200);
+    expect(videoResponse.headers.get("content-type")).toBe("video/mp4");
+    expect(videoResponse.headers.get("content-disposition")).toMatch(/^inline;/);
+    expect(videoResponse.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(videoResponse.headers.get("content-security-policy")).toContain("sandbox");
+    expect(videoResponse.headers.get("cache-control")).toBe("private, no-store");
+    expect(videoResponse.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    const responseBytes = new Uint8Array(await videoResponse.arrayBuffer());
+    expect(Array.from(responseBytes)).toEqual(Array.from(MP4_BYTES));
+
+    // Reuse preserves video kind and serves the cloned bytes inline too.
+    const reused = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat",
+      text: "",
+      reuseAttachmentMessageId: "vid-msg-1",
+      clientId: "vid-msg-2",
+    });
+    expect(reused.accepted && !reused.queued).toBe(true);
+    if (!reused.accepted || reused.queued) return;
+    expect(reused.message.attachments?.[0]?.kind).toBe("video");
+    const clonedId = reused.message.attachments![0]!.id;
+    expect(clonedId).not.toBe(video.id);
+    const clonedResponse = await api(`/api/bots/${s.botId}/attachments/${clonedId}`);
+    expect(clonedResponse.status).toBe(200);
+    expect(clonedResponse.headers.get("content-type")).toBe("video/mp4");
+    expect(clonedResponse.headers.get("content-disposition")).toMatch(/^inline;/);
   });
 });

@@ -39,6 +39,7 @@ import type {
   ApiSoulReceipt,
   ApiImage,
   ApiAttachment,
+  ApiAttachmentKind,
   ApiMessage,
   ApiMessageOutcome,
   ApiApproval,
@@ -534,7 +535,7 @@ interface StoredAttachmentBytes {
   id: string;
   name: string;
   mimeType: string;
-  kind: "image" | "file";
+  kind: ApiAttachmentKind;
   size: number;
   width?: number;
   height?: number;
@@ -6553,7 +6554,7 @@ export class BotDO extends DurableObject<Env> {
       id: row.id,
       name: row.name,
       mimeType: row.mime_type,
-      kind: row.kind === "image" ? "image" : "file",
+      kind: row.kind === "image" ? "image" : row.kind === "video" ? "video" : "file",
       size: row.size,
       ...(row.width !== null ? { width: row.width } : {}),
       ...(row.height !== null ? { height: row.height } : {}),

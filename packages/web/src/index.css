@@ -1830,9 +1830,9 @@ footer {
   flex: none;
 }
 #composer {
-  padding: 9px 10px 9px 23px;
+  padding: 8px 10px 8px 20px;
   background: var(--frost);
-  border-radius: 50px;
+  border-radius: 28px;
   gap: 10px;
 }
 #message {
@@ -7828,7 +7828,7 @@ header .botText {
   }
 }
 
-/* ---------- Owner attachments in mobile chat ---------- */
+/* ---------- Owner attachments in chat ---------- */
 .composerAttachments {
   display: flex;
   align-items: stretch;
@@ -7917,22 +7917,77 @@ header .botText {
   background: var(--frost);
   color: var(--ink);
 }
-.composerAttachGroup {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.composerAttach {
+  width: 32px;
+  height: 32px;
   flex: none;
   align-self: flex-end;
-}
-.composerAttach {
-  width: 38px;
-  height: 38px;
-  background: var(--frost);
+  margin-bottom: 7px;
+  background: var(--paper);
   color: var(--ink);
   border: 1px solid var(--line);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
-.composerAttach:hover:not(:disabled) {
+#composer.working .composerAttach {
+  margin-bottom: 3px;
+}
+.composerAttach:hover:not(:disabled),
+.composerAttach[data-hovered]:not([data-disabled]) {
   background: var(--tint);
+}
+.composerAttach:focus-visible,
+.composerAttach[data-focus-visible] {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.composerAttach:disabled,
+.composerAttach[data-disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+.composerChooser {
+  min-width: 150px;
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.14);
+  z-index: 60;
+}
+:where([data-scheme="dark"]) .composerChooser {
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+}
+.composerChooserMenu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  outline: none;
+}
+.composerChooserItem {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px 8px 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+}
+.composerChooserItem svg {
+  flex: none;
+  color: var(--secondary);
+}
+.composerChooserItem[data-focused],
+.composerChooserItem[data-hovered] {
+  background: var(--frost);
+}
+.composerChooserItem[data-focused] svg,
+.composerChooserItem[data-hovered] svg {
+  color: var(--ink);
 }
 .composerError {
   margin: 0 4px 8px;
@@ -8042,6 +8097,75 @@ header .botText {
   margin: auto;
   object-fit: contain;
 }
+.attachmentVideoList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(320px, 72vw);
+  width: 100%;
+}
+.attachmentVideoFigure {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.attachmentVideoFrame {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--chat-bot-code-block-surface);
+  border: 1px solid var(--line);
+  aspect-ratio: 16 / 9;
+  max-width: min(320px, 72vw);
+  width: 100%;
+}
+.attachmentVideo {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.attachmentVideoCaption {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+  color: var(--secondary);
+  font-size: 11.5px;
+  min-width: 0;
+}
+.attachmentVideoCaption svg {
+  flex: none;
+}
+.attachmentVideoCaption b {
+  color: var(--ink);
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.attachmentVideoCaption small {
+  flex: none;
+  font-size: 11px;
+  color: var(--secondary);
+}
+.attachmentVideoFallback {
+  display: grid;
+  gap: 6px;
+  max-width: min(320px, 72vw);
+}
+.attachmentVideoError {
+  margin: 0;
+  padding: 0 2px;
+  color: #b44438;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
 .attachmentFileList {
   display: flex;
   flex-direction: column;
@@ -8109,9 +8233,17 @@ header .botText {
   color: var(--secondary);
   font-weight: 600;
 }
+@media (max-width: 800px) {
+  #composer .composerAttach {
+    margin-bottom: 4px;
+  }
+}
 @media (max-width: 560px) {
-  #composer .composerAttachGroup {
+  #composer .composerAttach,
+  #composer.working .composerAttach {
     margin-right: auto;
+    margin-bottom: 0;
+    align-self: center;
   }
 }
 

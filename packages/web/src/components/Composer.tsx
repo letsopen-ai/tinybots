@@ -1,4 +1,11 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  Button as AriaButton,
+  Menu,
+  MenuItem,
+  MenuTrigger,
+  Popover,
+} from "react-aria-components";
 import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
@@ -6,11 +13,12 @@ import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import {
   FILE_ACCEPT,
   IMAGE_ACCEPT,
+  VIDEO_ACCEPT,
   formatBytes,
   hasReadyAttachments,
   type PendingAttachment,
 } from "@/lib/attachments";
-import { COARSE_POINTER_QUERY, MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
+import { COARSE_POINTER_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { AttachmentThumb } from "./ChatAttachments";
 import { Icon } from "./Icon";
 
@@ -45,16 +53,20 @@ export function ComposerBox({
   onSubmit: (text: string) => void;
   attachments?: readonly PendingAttachment[];
   attachmentError?: string | null;
-  /** Mobile composer shows image/file pickers. */
+  /** Chat composer shows the attachment chooser (Deck omits it). */
   allowAttachments?: boolean;
   onAddFiles?: (files: File[]) => void;
   onRemoveAttachment?: (localId: string) => void;
   onRetryAttachment?: (localId: string) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const attachButtonRef = useRef<HTMLButtonElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const videoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const restoreAttachFocusRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
   const readyAttachments = hasReadyAttachments(attachments);
@@ -63,6 +75,19 @@ export function ComposerBox({
   const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
   const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
+
+  useEffect(() => {
+    if (attachMenuOpen || !restoreAttachFocusRef.current) return;
+    restoreAttachFocusRef.current = false;
+    attachButtonRef.current?.focus();
+  }, [attachMenuOpen]);
+
+  function handleAttachOpenChange(open: boolean): void {
+    // Focus restoration is explicit: only keyboard Escape and choosing an item
+    // set restoreAttachFocusRef. Outside pointer dismissal must leave focus on
+    // whatever the user clicked (e.g. the message textarea) so typing continues.
+    setAttachMenuOpen(open);
+  }
 
   useLayoutEffect(() => {
     const element = textareaRef.current;
@@ -136,7 +161,16 @@ export function ComposerBox({
                   />
                 ) : (
                   <span className="composerAttachmentFile" aria-hidden="true">
-                    <Icon name={item.kind === "image" ? "image" : "file"} size={18} />
+                    <Icon
+                      name={
+                        item.kind === "image"
+                          ? "image"
+                          : item.kind === "video"
+                            ? "video"
+                            : "file"
+                      }
+                      size={18}
+                    />
                   </span>
                 )}
                 <span className="composerAttachmentMeta">
@@ -215,7 +249,7 @@ export function ComposerBox({
           }}
         />
         {allowAttachments ? (
-          <div className="composerAttachGroup">
+          <>
             <input
               ref={imageInputRef}
               type="file"
@@ -227,6 +261,16 @@ export function ComposerBox({
               onChange={(event) => pickFiles(imageInputRef.current, event)}
             />
             <input
+              ref={videoInputRef}
+              type="file"
+              className="srOnly"
+              accept={VIDEO_ACCEPT}
+              multiple
+              tabIndex={-1}
+              aria-label="Choose videos"
+              onChange={(event) => pickFiles(videoInputRef.current, event)}
+            />
+            <input
               ref={fileInputRef}
               type="file"
               className="srOnly"
@@ -236,29 +280,55 @@ export function ComposerBox({
               aria-label="Choose files"
               onChange={(event) => pickFiles(fileInputRef.current, event)}
             />
-            <button
-              type="button"
-              className="composerAttach"
-              aria-label="Attach image"
-              title="Attach image"
-              tabIndex={-1}
-              disabled={disabled}
-              onClick={() => imageInputRef.current?.click()}
-            >
-              <Icon name="image" size={19} />
-            </button>
-            <button
-              type="button"
-              className="composerAttach"
-              aria-label="Attach file"
-              title="Attach file"
-              tabIndex={-1}
-              disabled={disabled}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Icon name="file" size={19} />
-            </button>
-          </div>
+            <MenuTrigger isOpen={attachMenuOpen} onOpenChange={handleAttachOpenChange}>
+              <AriaButton
+                ref={attachButtonRef}
+                className="composerAttach"
+                aria-label="Add attachment"
+                isDisabled={disabled}
+              >
+                <Icon name="plus" size={18} />
+              </AriaButton>
+              <Popover
+                placement="top start"
+                offset={8}
+                className="composerChooser"
+                isNonModal
+              >
+                <div
+                  onKeyDownCapture={(event) => {
+                    if (event.key === "Escape") restoreAttachFocusRef.current = true;
+                  }}
+                >
+                  <Menu
+                    className="composerChooserMenu"
+                    aria-label="Add attachment"
+                    onAction={(key) => {
+                      // Choosing a picker is a deliberate menu action: return focus
+                      // to the plus button after closing.
+                      restoreAttachFocusRef.current = true;
+                      if (key === "image") imageInputRef.current?.click();
+                      else if (key === "video") videoInputRef.current?.click();
+                      else if (key === "file") fileInputRef.current?.click();
+                    }}
+                  >
+                    <MenuItem id="image" textValue="Image" className="composerChooserItem">
+                      <Icon name="image" size={16} />
+                      <span>Image</span>
+                    </MenuItem>
+                    <MenuItem id="video" textValue="Video" className="composerChooserItem">
+                      <Icon name="video" size={16} />
+                      <span>Video</span>
+                    </MenuItem>
+                    <MenuItem id="file" textValue="File" className="composerChooserItem">
+                      <Icon name="file" size={16} />
+                      <span>File</span>
+                    </MenuItem>
+                  </Menu>
+                </div>
+              </Popover>
+            </MenuTrigger>
+          </>
         ) : null}
         {working ? (
           <div className="composerActions">
@@ -291,7 +361,6 @@ export function ComposerBox({
 export function Composer() {
   const state = useAppState();
   const store = useAppStore();
-  const isMobile = useMediaQuery(MOBILE_QUERY);
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
   const hasRun = (session.run ?? null) !== null;
@@ -302,7 +371,7 @@ export function Composer() {
     <ComposerBox
       botId={bot.id}
       botName={bot.name}
-      allowAttachments={isMobile}
+      allowAttachments
       attachments={session.pendingAttachments ?? []}
       attachmentError={session.attachmentError ?? null}
       onAddFiles={(files) => store.attachFiles(session.id, files)}

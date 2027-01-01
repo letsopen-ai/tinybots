@@ -3,6 +3,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENT_BYTES,
   OWNER_IMAGE_MIME_TYPES,
+  OWNER_VIDEO_MIME_TYPES,
   attachmentIdsFromInput,
   reuseAttachmentMessageIdFromInput,
   type ApiAttachment,
@@ -39,6 +40,34 @@ describe("owner attachment protocol", () => {
     expect(JSON.stringify(message)).not.toContain("base64");
     expect(MAX_ATTACHMENT_BYTES).toBe(6 * 1024 * 1024);
     expect(MAX_ATTACHMENT_BYTES).toBeLessThan(8 * 1024 * 1024);
+  });
+
+  it("exposes safe video mime types and keeps video attachments metadata-only", () => {
+    expect(OWNER_VIDEO_MIME_TYPES).toEqual([
+      "video/mp4",
+      "video/quicktime",
+      "video/webm",
+      "video/x-m4v",
+      "video/3gpp",
+    ]);
+    const video: ApiAttachment = {
+      id: "att_video_1",
+      name: "clip.mp4",
+      mimeType: "video/mp4",
+      size: 2048,
+      kind: "video",
+      createdAt: 3,
+    };
+    const message: ApiMessage = {
+      id: "msg_video_1",
+      sessionId: "sess_1",
+      role: "user",
+      text: "",
+      attachments: [video],
+      createdAt: 4,
+    };
+    expect(message.attachments?.[0]).toEqual(video);
+    expect(JSON.stringify(message)).not.toContain("base64");
   });
 
   it("validates attachment id lists for old and new clients", () => {

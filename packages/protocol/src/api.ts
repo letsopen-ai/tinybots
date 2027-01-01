@@ -191,7 +191,7 @@ export interface ApiImage {
   removed?: true;
 }
 
-/** Owner uploads: raster images are validated by bytes; other files by type/name. */
+/** Owner uploads: raster images and videos are validated by bytes; other files by type/name. */
 export const OWNER_IMAGE_MIME_TYPES = [
   "image/png",
   "image/jpeg",
@@ -199,7 +199,15 @@ export const OWNER_IMAGE_MIME_TYPES = [
   "image/gif",
 ] as const;
 export type OwnerImageMimeType = (typeof OWNER_IMAGE_MIME_TYPES)[number];
-export type ApiAttachmentKind = "image" | "file";
+export const OWNER_VIDEO_MIME_TYPES = [
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+  "video/x-m4v",
+  "video/3gpp",
+] as const;
+export type OwnerVideoMimeType = (typeof OWNER_VIDEO_MIME_TYPES)[number];
+export type ApiAttachmentKind = "image" | "file" | "video";
 
 /**
  * Metadata of an owner attachment. Bytes are stored by the bot's Durable
@@ -318,7 +326,7 @@ export interface ApiMessage {
   richFallback?: ApiReplyFallback;
   /** Images this reply showed with show_image. Metadata only, never bytes. */
   images?: ApiImage[];
-  /** Files or images the owner attached to this user message. Metadata only, never bytes. */
+  /** Files, images or videos the owner attached to this user message. Metadata only, never bytes. */
   attachments?: ApiAttachment[];
   /** Set on the user message when its run failed or was stopped. */
   outcome?: ApiMessageOutcome;
