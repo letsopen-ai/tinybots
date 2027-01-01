@@ -390,7 +390,7 @@ pub async fn execute(
                     None,
                 );
             }
-            let text = acp_result_text(succeeded, &outcome.final_answer);
+            let text = acp_result_text(succeeded, &outcome.final_answer, acp_detail);
             return respond_with_meta(
                 request,
                 text,
@@ -708,19 +708,22 @@ fn agent_meta_json(obs: &AgentRunObservation, limit_hit: bool) -> Value {
     Value::Object(map)
 }
 
-/// Strictly classifies a finished agent run into a privacy-safe status signal.
-///
-/// NEVER inspects assistant answer text: only structured CLI events
-/// (`rate_limit_event`, structured error events) or stderr on a failed run.
-/// Formats an ACP tool result, bounding the final answer with the same
-/// explicit truncation marker the CLI runtimes use.
-fn acp_result_text(succeeded: bool, final_answer: &str) -> String {
+/// Formats an ACP tool result, bounding the final answer and including the
+/// bounded failure detail on unsuccessful runs while preserving partial output.
+fn acp_result_text(succeeded: bool, final_answer: &str, error_detail: &str) -> String {
     let code = if succeeded { "0" } else { "1" };
-    let answer = cap_text(final_answer, DEFAULT_MAX_OUTPUT_BYTES);
-    format!("succeeded: {succeeded}
-exit_code: {code}
-
-{answer}")
+    let mut body = cap_text(final_answer, DEFAULT_MAX_OUTPUT_BYTES);
+    if !succeeded {
+        let detail = error_detail.trim();
+        if !detail.is_empty() {
+            let detail = cap_text(detail, DEFAULT_MAX_OUTPUT_BYTES);
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(&detail);
+        }
+    }
+    format!("succeeded: {succeeded}\nexit_code: {code}\n\n{body}")
 }
 
 /// Classifies an ACP run from its failure detail (the JSON-RPC error plus any
@@ -744,6 +747,10 @@ fn classify_acp_run_signal(
     )
 }
 
+/// Strictly classifies a finished agent run into a privacy-safe status signal.
+///
+/// NEVER inspects assistant answer text: only structured CLI events
+/// (`rate_limit_event`, structured error events) or stderr on a failed run.
 fn classify_agent_run_signal(
     agent_id: AgentUsageId,
     succeeded: bool,
@@ -2547,19 +2554,41 @@ mod tests {
     }
 
     #[test]
-    fn acp_result_text_bounds_large_final_answer() {
+    fn acp_result_text_bounds_large_final_answer_and_includes_failure_detail() {
         let big = format!("START-{}END", "a".repeat(DEFAULT_MAX_OUTPUT_BYTES + 4096));
-        let text = acp_result_text(true, &big);
+        let text = acp_result_text(true, &big, "ignored detail");
         assert!(text.contains("[truncated:"));
         assert!(text.ends_with("END"));
         assert!(!text.contains("START-"));
+        assert!(!text.contains("ignored detail"));
         assert!(text.len() <= DEFAULT_MAX_OUTPUT_BYTES + 256);
 
-        let small = acp_result_text(false, "short");
-        assert_eq!(small, "succeeded: false
-exit_code: 1
+        let small = acp_result_text(false, "short", "");
+        assert_eq!(small, "succeeded: false\nexit_code: 1\n\nshort");
+    }
 
-short");
+    #[test]
+    fn acp_result_text_includes_failure_diagnostics() {
+        let partial = acp_result_text(false, "partial answer", "agent error: quota exceeded");
+        assert_eq!(
+            partial,
+            "succeeded: false\nexit_code: 1\n\npartial answer\n\nagent error: quota exceeded"
+        );
+
+        let only_error = acp_result_text(false, "", "session/new failed: boom");
+        assert_eq!(
+            only_error,
+            "succeeded: false\nexit_code: 1\n\nsession/new failed: boom"
+        );
+
+        let ok = acp_result_text(true, "done", "ignored detail");
+        assert_eq!(ok, "succeeded: true\nexit_code: 0\n\ndone");
+
+        let huge_detail = format!("HEAD-{}TAIL", "e".repeat(DEFAULT_MAX_OUTPUT_BYTES + 512));
+        let bounded = acp_result_text(false, "", &huge_detail);
+        assert!(bounded.contains("[truncated:"));
+        assert!(bounded.ends_with("TAIL"));
+        assert!(bounded.len() <= DEFAULT_MAX_OUTPUT_BYTES + 256);
     }
 
     #[test]
