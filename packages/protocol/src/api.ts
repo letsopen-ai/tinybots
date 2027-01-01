@@ -150,8 +150,15 @@ export interface ApiInteractive {
 
 /** A short, trusted record of how a run ended. */
 export interface ApiMessageOutcome {
-  status: "failed" | "stopped" | "notice";
+  /**
+   * `interrupted`: the owner stopped or replaced the run. No retry is offered.
+   * `stopped`: the run stopped without an answer on its own or by system
+   * cleanup; it may still be retried. Older servers never send `interrupted`.
+   */
+  status: "failed" | "stopped" | "interrupted" | "notice";
   text: string;
+  /** Set when known: `"user"` when the owner interrupted the run. */
+  by?: "user";
   action?: { label: "继续"; message: "继续" };
 }
 
@@ -738,6 +745,10 @@ export type ApiEvent =
     })
   | (ApiEventBase & {
       type: "run.finished";
+      /**
+       * How the run ended. A user-stop carries `{ status: "interrupted", by: "user" }`;
+       * an unexpected stop keeps the older `stopped` outcome.
+       */
       outcome?: ApiMessageOutcome;
       sessionId: string;
       runId: string;

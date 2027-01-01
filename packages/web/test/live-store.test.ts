@@ -212,7 +212,7 @@ describe("live store", () => {
     expect(blocked.blockedResult?.reason).toBe("chatgpt_expired");
   });
 
-  it("surfaces failed and stopped outcomes and retries with the retained message", async () => {
+  it("surfaces a user interrupt without offering a retry, yet still retries the retained message", async () => {
     const { server } = serverWithBot();
     server.config.autoReply = false;
     const store = await liveStore(server);
@@ -222,7 +222,7 @@ describe("live store", () => {
     server.stop("bot_1", "sess_1");
     await waitFor(() => store.getState().bots[0]?.run === null);
     const stopped = store.getState().sessions[0]!.messages.find((message) => message.role === "user")!;
-    expect(stopped.outcome?.status).toBe("stopped");
+    expect(stopped.outcome).toEqual({ status: "interrupted", text: "Interrupted by you.", by: "user" });
 
     store.retryMessage("sess_1", stopped.id);
     await waitFor(() => server.calls.filter((call) => call.method === "sendMessage").length === 2);

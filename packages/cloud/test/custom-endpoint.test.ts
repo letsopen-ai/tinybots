@@ -558,7 +558,7 @@ describe("custom OpenAI-compatible connection", () => {
     expect(JSON.stringify(history)).not.toContain("no-secret");
   });
 
-  it("keeps a stopped run outcome separate from assistant text", async () => {
+  it("keeps a user-interrupted run outcome separate from assistant text", async () => {
     setModelFetchForTests(mockFetch);
     scenario = { kind: "tool", afterTool: "Never shown." };
     const s = await setupCustom("stopped");
@@ -578,8 +578,11 @@ describe("custom OpenAI-compatible connection", () => {
     );
     const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
     expect(history.messages).toHaveLength(1);
-    expect(history.messages[0]?.outcome?.status).toBe("stopped");
-    expect(history.messages[0]?.outcome?.text).toContain("Stopped");
+    expect(history.messages[0]?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
   });
 
   it("does not follow a redirect from the custom model endpoint during a run", async () => {

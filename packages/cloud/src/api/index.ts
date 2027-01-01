@@ -173,7 +173,7 @@ interface BotRpc {
   ensureSession(botId: string, sessionId: string, title: string): Promise<void>;
   getHistory(botId: string, session: SessionRecord): Promise<ApiHistory>;
   renameSession(botId: string, sessionId: string, title: string): Promise<void>;
-  stopAndWait(botId: string, sessionId: string): Promise<boolean>;
+  stopAndWait(botId: string, sessionId: string, cause?: "user" | "unexpected"): Promise<boolean>;
   deleteSession(botId: string, sessionId: string): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -1677,7 +1677,7 @@ export async function handleApi(
         return json({ session: toApiSession(updated) });
       }
       if (method === "DELETE") {
-        if (!(await stub.stopAndWait(botId, sessionId))) {
+        if (!(await stub.stopAndWait(botId, sessionId, "user"))) {
           return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
         }
         await hub.deleteSession(sessionId);
@@ -1705,7 +1705,7 @@ export async function handleApi(
         if (session.kind !== "chat") {
           return json(errorBody("invalid_session_kind", "only chat sessions can be archived"), 400);
         }
-        if (!(await stub.stopAndWait(botId, sessionId))) {
+        if (!(await stub.stopAndWait(botId, sessionId, "user"))) {
           return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
         }
         return json({ session: toApiSession(await hub.archiveSession(sessionId)) });

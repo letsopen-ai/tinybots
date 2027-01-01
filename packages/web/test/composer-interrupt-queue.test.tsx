@@ -349,7 +349,7 @@ describe("queue-only composer and queue-level Interrupt", () => {
     await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
   });
 
-  it("marks every flushed message stopped when the batch run is stopped", async () => {
+  it("marks every flushed message interrupted when the user stops the batch run", async () => {
     const { server, session } = serverWithBot();
     const { store, user } = renderLive(server);
     activeStore = store;
@@ -383,9 +383,10 @@ describe("queue-only composer and queue-level Interrupt", () => {
     const flushed = sessionState(store).messages.filter((message) => message.runId === newRunId);
     expect(flushed.map((message) => message.text)).toEqual(["Batch one", "Batch two"]);
     for (const message of flushed) {
-      expect(message.outcome?.status).toBe("stopped");
-      expect(message.outcome?.text).toBe("Stopped before an answer.");
+      expect(message.outcome).toEqual({ status: "interrupted", text: "Interrupted by you.", by: "user" });
     }
+    // The user's own interrupt never offers Try again on the flushed messages.
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   it("keeps a budget notice outcome on every message of a flushed batch", async () => {
@@ -443,8 +444,14 @@ describe("queue-only composer and queue-level Interrupt", () => {
     }
     expect(await screen.findAllByText(outcome.text)).toHaveLength(2);
     expect(screen.getAllByRole("button", { name: "继续" })).toHaveLength(2);
-    // Only the earlier run that interrupt-all stopped still offers Try again.
-    expect(screen.getAllByRole("button", { name: "Try again" })).toHaveLength(1);
+    // The earlier run was interrupted by the owner's interrupt-all: no Try again.
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    const earlier = sessionState(store).messages.find((message) => message.runId === firstRunId);
+    expect(earlier?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
   });
 
   it("restores the queue and surfaces refusal or network failure, then recovers on retry", async () => {
