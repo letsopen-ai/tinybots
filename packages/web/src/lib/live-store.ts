@@ -2058,10 +2058,12 @@ export function createLiveStore(
    * A socket that dropped may have missed finish events (for example, a Bot DO
    * restart lost or delayed its outbox). Refresh the histories that can carry
    * stale active-run or streaming state so the UI cannot stay stuck on
-   * Working / card ready.
+   * Working / card ready. Works are read again too, so a Work that started
+   * while the live event was missed gets its card in the origin chat.
    */
   function reconcileAfterReconnect(): void {
     if (destroyed) return;
+    for (const bot of state.bots) if (bot.workEnabled) void deck.loadWorks(bot.id);
     const targets = new Map<string, string>();
     for (const [botId, sessionId] of Object.entries(state.openSessionByBot)) {
       const session = state.sessions.find(
@@ -2875,8 +2877,11 @@ export function createLiveStore(
         });
       });
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
-      if (targetBot?.workEnabled && !state.decks?.[botId]?.loaded.works) {
-        void deck.loadWorks(botId);
+      const works = state.decks?.[botId];
+      if (targetBot?.workEnabled && (!works?.loaded.works || works.failed.works)) {
+        // A retry only joins a read already running (e.g. the reconnect refresh);
+        // that read is fresh enough and another queued read would be redundant.
+        void deck.loadWorks(botId, works?.loaded.works === true);
       }
     } catch (error) {
       if (handleAuthError(error)) return;
