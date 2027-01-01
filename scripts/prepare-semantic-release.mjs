@@ -3,8 +3,10 @@
 //
 // Updates crates/*/tauri.conf.json (the single source of truth), runs
 // syncVersions() so package.json, Cargo.toml, any explicit crate manifests and
-// local Cargo.lock entries match, and verifies checkVersions() reports zero
-// mismatches.
+// local Cargo.lock entries match, verifies checkVersions() reports zero
+// mismatches, then regenerates the third-party notices because the desktop
+// notices embed the Cargo.lock hash. Only notice files whose content changed
+// are written and returned.
 //
 // Usage:
 //   node scripts/prepare-semantic-release.mjs <version> [--root <dir>]
@@ -13,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { checkNotices, refreshNotices } from "./notices.mjs";
 import {
   REPO_ROOT,
   checkVersions,
@@ -75,6 +78,45 @@ export function prepareRelease(version, root = REPO_ROOT) {
     );
   }
 
+  // The desktop notices embed the Cargo.lock SHA-256, and Cargo.lock changes
+  // when the local crate versions bump. Regenerate with the same code path as
+  // `pnpm run notices` so the release commit is already consistent with
+  // `pnpm run notices:check`. Only files whose content changes are written.
+  const notices = refreshNotices({ root: resolvedRoot });
+  if (notices.incomplete) {
+    const detail = notices.missing
+      .map((entry) => {
+        const parts = [];
+        if (entry.identifier.length > 0) {
+          parts.push(`missing license identifier: ${entry.identifier.join(", ")}`);
+        }
+        if (entry.text.length > 0) {
+          parts.push(`missing license text: ${entry.text.join(", ")}`);
+        }
+        return `${entry.relative}: ${parts.join("; ")}`;
+      })
+      .join("\n");
+    throw new Error(
+      `third-party notices are incomplete after preparing ${nextVersion}:\n${detail}\n` +
+        "Add the missing text under third-party-licenses/, then run `pnpm run notices`.",
+    );
+  }
+  for (const file of notices.changed) {
+    if (!changed.includes(file)) changed.push(file);
+  }
+
+  const noticeErrors = [];
+  if (
+    !checkNotices({
+      root: resolvedRoot,
+      error: (message) => noticeErrors.push(String(message)),
+    })
+  ) {
+    throw new Error(
+      `third-party notices check failed after preparing ${nextVersion}:\n${noticeErrors.join("\n")}`,
+    );
+  }
+
   return {
     previousVersion,
     version: nextVersion,
@@ -89,7 +131,8 @@ function usage() {
     "",
     "Updates crates/*/tauri.conf.json to <version> (plain semver X.Y.Z),",
     "runs scripts/sync-version.mjs to synchronize package.json, Cargo.toml",
-    "and Cargo.lock, and verifies every copy matches.",
+    "and Cargo.lock, verifies every copy matches, and regenerates the",
+    "third-party notices whose embedded Cargo.lock hash changed.",
   ].join("\n");
 }
 

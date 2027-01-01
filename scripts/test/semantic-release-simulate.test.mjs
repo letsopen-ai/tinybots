@@ -12,6 +12,7 @@ import conventionalCommits from "conventional-changelog-conventionalcommits";
 import commitlintConfig from "../../commitlint.config.mjs";
 import { prepareRelease } from "../prepare-semantic-release.mjs";
 import { checkVersions, readReleaseIdentity } from "../sync-version.mjs";
+import { populateReleaseFixture } from "./release-fixture.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const SEMANTIC_RELEASE_BIN = path.join(
@@ -24,36 +25,17 @@ const SEMANTIC_RELEASE_BIN = path.join(
 const REMOTE_URL = "https://github.com/letsopen-ai/tinybots.git";
 const BASELINE_VERSION = "0.3.1";
 const BASELINE_TAG = `v${BASELINE_VERSION}`;
+// A valid lockfile change for a simulated web-only dependency commit; notice
+// regeneration parses pnpm-lock.yaml during release preparation.
+const PNPM_LOCK_WITH_WEB_CHANGE = `${fs.readFileSync(path.join(REPO_ROOT, "pnpm-lock.yaml"), "utf8")}# simulated web dependency change\n`;
 
 const { parser: commitlintParserOpts } = await conventionalCommits();
-
-const REAL_FILES_TO_COPY = [
-  ".releaserc.json",
-  "package.json",
-  "Cargo.toml",
-  "Cargo.lock",
-  "crates/tinybots-node/tauri.conf.json",
-  "crates/tinybots-node/Cargo.toml",
-  "crates/tinybots-protocol/Cargo.toml",
-  "scripts/sync-version.mjs",
-  "scripts/release-scope.mjs",
-  "scripts/semantic-release-node.mjs",
-  "scripts/prepare-semantic-release.mjs",
-  "scripts/semantic-release-result.mjs",
-];
 
 function writeFile(root, relativePath, content) {
   const target = path.join(root, relativePath);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, content, "utf8");
   return target;
-}
-
-function copyRealRepoFile(workDir, relativePath) {
-  const source = path.join(REPO_ROOT, relativePath);
-  const target = path.join(workDir, relativePath);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.copyFileSync(source, target);
 }
 
 function buildCleanEnv(githubOutputPath, emptyGitConfigPath) {
@@ -133,20 +115,13 @@ async function runSimulation(commitsToApply) {
     runGit(bareDir, ["init", "--bare"], env);
     runGit(bareDir, ["symbolic-ref", "HEAD", "refs/heads/main"], env);
 
-    // Copy real repo files and normalize baseline version to 0.3.1 so tests
-    // remain stable even after future releases advance the real repo version.
-    for (const rel of REAL_FILES_TO_COPY) {
-      copyRealRepoFile(workDir, rel);
-    }
+    // Copy real release inputs (including the notice inputs and scripts) and
+    // normalize baseline version to 0.3.1 so tests remain stable even after
+    // future releases advance the real repo version. node_modules is linked
+    // from the real workspace for notice generation and plugin/preset imports.
+    populateReleaseFixture(workDir);
     prepareRelease(BASELINE_VERSION, workDir);
     writeFile(workDir, ".gitignore", "node_modules/\n");
-
-    // Symlink node_modules from the real workspace for plugin/preset imports.
-    fs.symlinkSync(
-      path.join(REPO_ROOT, "node_modules"),
-      path.join(workDir, "node_modules"),
-      "junction",
-    );
 
     // Initialize working repo pointing at https://github.com/letsopen-ai/tinybots.git
     // rewritten via local git config to the temporary bare repo (zero network).
@@ -225,6 +200,16 @@ async function runSimulation(commitsToApply) {
     const pkgVersion = JSON.parse(fs.readFileSync(path.join(workDir, "package.json"), "utf8")).version;
     const cargoToml = fs.readFileSync(path.join(workDir, "Cargo.toml"), "utf8");
     const cargoLock = fs.readFileSync(path.join(workDir, "Cargo.lock"), "utf8");
+    const headFiles = runGit(workDir, ["show", "--pretty=format:", "--name-only", "HEAD"], env)
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .sort();
+    const noticesCheck = spawnSync(process.execPath, ["scripts/notices.mjs", "--check"], {
+      cwd: workDir,
+      env,
+      encoding: "utf8",
+      shell: false,
+    });
 
     return {
       stdout: cli.stdout,
@@ -240,6 +225,8 @@ async function runSimulation(commitsToApply) {
       pkgVersion,
       cargoToml,
       cargoLock,
+      headFiles,
+      noticesCheck,
     };
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -254,6 +241,38 @@ async function assertReleaseCommitLintable(message) {
     lintResult.valid,
     true,
     `release commit failed commitlint:\n${message}\n${JSON.stringify(lintResult.errors)}`,
+  );
+}
+
+const DESKTOP_NOTICE_FILES = [
+  "crates/tinybots-node/THIRD_PARTY_NOTICES.md",
+  "crates/tinybots-node/packaging/windows/THIRD_PARTY_NOTICES.md",
+  "crates/tinybots-node/packaging/linux/THIRD_PARTY_NOTICES.md",
+];
+const UNCHANGED_NOTICE_FILES = [
+  "packages/web/THIRD_PARTY_NOTICES.md",
+  "packages/web/public/THIRD_PARTY_NOTICES.md",
+  "packages/cloud/THIRD_PARTY_NOTICES.md",
+];
+
+// The release commit must carry the regenerated desktop notices (their
+// Cargo.lock hash changed with the version bump), must not touch notices whose
+// content did not change, and must pass the same notices check as the Gate.
+function assertReleaseNoticesCommitted(result) {
+  for (const file of DESKTOP_NOTICE_FILES) {
+    assert.ok(result.headFiles.includes(file), `release commit is missing ${file}: ${result.headFiles}`);
+  }
+  for (const file of UNCHANGED_NOTICE_FILES) {
+    assert.equal(result.headFiles.includes(file), false, `release commit should not touch ${file}`);
+  }
+  assert.equal(
+    result.noticesCheck.status,
+    0,
+    `notices:check failed after release:
+stdout:
+${result.noticesCheck.stdout}
+stderr:
+${result.noticesCheck.stderr}`,
   );
 }
 
@@ -280,6 +299,7 @@ test("semantic-release simulation: node feat bumps 0.3.1 -> 0.4.0 and syncs all 
   assert.match(result.changelog, /^# Changelog/);
   assert.match(result.changelog, /add tray status indicator/);
   assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
 
@@ -302,6 +322,7 @@ test("semantic-release simulation: node fix bumps 0.3.1 -> 0.3.2", async () => {
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /handle empty status frame/);
   assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
 
@@ -326,6 +347,7 @@ test("semantic-release simulation: breaking node commit on 0.3.1 caps to 0.4.0 i
   assert.match(result.changelog, /replace legacy pairing handshake/);
   assert.match(result.changelog, /legacy pairing handshake frames are removed/);
   assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
 
@@ -404,6 +426,7 @@ test("semantic-release simulation: mixed node feat + non-node feat/breaking rele
   assert.match(result.bareHeadMessage, /support custom download directory/);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
   assert.equal(result.bareHeadMessage.includes("drop legacy mobile route"), false);
+  assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
 
@@ -413,7 +436,7 @@ test("semantic-release simulation: web-only feat with package.json and pnpm-lock
       message: "feat(web): update browser dependency",
       files: {
         "packages/web/package.json": '{"name":"@tinybots/web","dependencies":{"left-pad":"1.3.0"}}\n',
-        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "pnpm-lock.yaml": PNPM_LOCK_WITH_WEB_CHANGE,
       },
     },
   ]);
@@ -437,7 +460,7 @@ test("semantic-release simulation: mixed node feat + web feat with pnpm-lock cha
       message: "feat(web): add dark mode switcher",
       files: {
         "packages/web/package.json": '{"name":"@tinybots/web","dependencies":{"left-pad":"1.3.0"}}\n',
-        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "pnpm-lock.yaml": PNPM_LOCK_WITH_WEB_CHANGE,
       },
     },
   ]);
@@ -456,6 +479,7 @@ test("semantic-release simulation: mixed node feat + web feat with pnpm-lock cha
   assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
   assert.match(result.bareHeadMessage, /support custom download directory/);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
+  assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
 
@@ -487,5 +511,6 @@ test("semantic-release simulation: standard Git revert with trailer bumps patch,
   assert.ok(trackedRevert.changelog !== null);
   assert.match(trackedRevert.changelog, /add tray status indicator/);
   assert.ok(trackedRevert.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assertReleaseNoticesCommitted(trackedRevert);
   await assertReleaseCommitLintable(trackedRevert.bareHeadMessage);
 });

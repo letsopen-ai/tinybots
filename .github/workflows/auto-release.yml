@@ -72,8 +72,19 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # prepare-semantic-release regenerates the desktop third-party notices,
+      # which reads installed crate metadata via `cargo metadata --offline`.
+      - name: Fetch Cargo crates
+        run: cargo fetch --locked
 
       - name: Configure git author
         run: |

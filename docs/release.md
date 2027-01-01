@@ -82,8 +82,11 @@ semantic-release (.releaserc.json)
      -> updates crates/tinybots-node/tauri.conf.json
      -> runs scripts/sync-version.mjs (package.json, Cargo.toml, Cargo.lock)
      -> verifies checkVersions() reports zero mismatches
+     -> regenerates third-party notices via scripts/notices.mjs
+        (desktop notices embed the Cargo.lock SHA-256; only changed files are written)
   4. @semantic-release/git
-     -> commits "chore(release): <version> [skip ci]" and pushes to main
+     -> commits "chore(release): <version> [skip ci]" (version files, CHANGELOG.md
+        and any changed THIRD_PARTY_NOTICES.md files) and pushes to main
   5. semantic-release creates and pushes tag v<version> on the release commit
   6. @semantic-release/exec (successCmd)
      -> node scripts/semantic-release-result.mjs <version> v<version>
@@ -227,9 +230,21 @@ Why the Tauri config and not `package.json`:
   never touched).
 
 During an automated release, `scripts/prepare-semantic-release.mjs` updates
-`crates/tinybots-node/tauri.conf.json`, calls `syncVersions()`, and verifies
-`checkVersions()` reports zero mismatches before `@semantic-release/git`
-commits the release with message:
+`crates/tinybots-node/tauri.conf.json`, calls `syncVersions()`, verifies
+`checkVersions()` reports zero mismatches, and regenerates the third-party
+notices with the same code path as `pnpm run notices`. The three desktop
+notices embed the `Cargo.lock` SHA-256, which changes with every version bump,
+so `refreshNotices()` writes only the notice files whose content actually
+changed (normally the macOS, Windows and Linux desktop notices) and returns
+them in its changed list. `@semantic-release/git` commits those notice files
+along with the version files, `CHANGELOG.md` and any other changed notices, so
+the dispatched Release Gate's `notices:check` passes on the release tag.
+Generating notices reads installed crate metadata (`cargo metadata --offline`)
+and `node_modules`, so `auto-release.yml` sets up Rust and runs
+`cargo fetch --locked` before `semantic-release`; `ci.yml` does the same before
+`pnpm run test:scripts`, whose regression tests run `prepareRelease` on a
+fixture and check the result. `@semantic-release/git` commits the release with
+message:
 
 ```text
 chore(release): <version> [skip ci]
@@ -358,8 +373,10 @@ cancelled half way through.
   provided, or `v<version>` on a bare dry run), rejects `publish=true` without
   an exact `vX.Y.Z` `tag` input, and runs `node scripts/sync-version.mjs
   --check-tag "$tag"` unconditionally.
-- Checks that the third-party notices match the lockfiles.
-- Runs the maintenance script tests, the pnpm workspace tests, and
+- Checks that the third-party notices match the lockfiles (`pnpm run
+  notices:check`); the release commit already refreshed them during prepare.
+- Runs the maintenance script tests (including `prepareRelease` notice
+  regeneration and semantic-release simulations), the pnpm workspace tests, and
   `cargo test --workspace`.
 
 Any failure stops the release before a build starts.

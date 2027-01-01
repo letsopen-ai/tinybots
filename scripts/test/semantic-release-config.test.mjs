@@ -131,6 +131,12 @@ test(".releaserc.json configures main branch, v-tag format, plugin order, assets
       "package.json",
       "Cargo.toml",
       "Cargo.lock",
+      "crates/tinybots-node/THIRD_PARTY_NOTICES.md",
+      "crates/tinybots-node/packaging/windows/THIRD_PARTY_NOTICES.md",
+      "crates/tinybots-node/packaging/linux/THIRD_PARTY_NOTICES.md",
+      "packages/web/THIRD_PARTY_NOTICES.md",
+      "packages/web/public/THIRD_PARTY_NOTICES.md",
+      "packages/cloud/THIRD_PARTY_NOTICES.md",
     ],
     message: "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}",
   });
