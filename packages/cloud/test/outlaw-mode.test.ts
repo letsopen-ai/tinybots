@@ -115,7 +115,7 @@ describe("Outlaw mode store grants and isolation", () => {
   it("auto-grants steps, connector asks, and computer gates only when outlaw_mode is on", async () => {
     await runInDurableObject(rawHub(), (_hub, state) => {
       initializeSchema(state.storage.sql);
-      const store = new HubStore(state.storage.sql, () => Date.now());
+      const store = new HubStore(state.storage.sql, { now: () => Date.now() });
       const rex = store.createBot({ name: "RexOutlaw" });
       const pip = store.createBot({ name: "PipNormal" });
       const rexSession = store.createSession({ botId: rex.id, title: "Main" });
@@ -333,7 +333,12 @@ describe("Outlaw mode store grants and isolation", () => {
           throw new Error("should not create pending approval");
         },
         grantFromOwnerWords: async () => null,
-        grantFromOutlawMode: async (input) => ({
+        grantFromOutlawMode: async (input: {
+          run: { id: string; sessionId: string };
+          callId: string;
+          argsSummary: string;
+          step: StepApprovalArguments;
+        }) => ({
           id: "apr_outlaw",
           runId: input.run.id,
           botId: "bot_1",
@@ -372,7 +377,7 @@ describe("Outlaw mode store grants and isolation", () => {
         activateStepGrant: async () => null,
         rememberStepApproval: () => {},
         forgetStepApproval: () => {},
-        appendApprovalEvent: (kind, approval) => {
+        appendApprovalEvent: (kind: "requested" | "resolved", approval: ApiApproval) => {
           events.push({ kind, approval });
         },
         approvalTtlMs: () => 60_000,
@@ -387,6 +392,7 @@ describe("Outlaw mode store grants and isolation", () => {
         target: "Send button",
       },
       { conversationId: "sess_1", callId: "call_1", taskId: 1, checkpoint: undefined } as never,
+      undefined as never,
     );
 
     expect(parked).toBe(false);
