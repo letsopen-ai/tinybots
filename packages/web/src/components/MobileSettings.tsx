@@ -15,7 +15,7 @@ import { cn } from "@/lib/utils";
 import { botStatus } from "./BotBits";
 import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
-import { OutlawAvatar, OutlawPill } from "./OutlawAura";
+import { OutlawAvatar, OutlawLabel, outlawLabelSuffix } from "./OutlawAura";
 import { BOT_SETTINGS_PAGES, BotPage } from "./bots/BotPages";
 import { SharedMemoryScreen, sharedMemoryCount } from "./bots/SharedMemoryScreen";
 import { APP_SETTINGS_GROUPS } from "./AppSettingsPanel";
@@ -84,7 +84,7 @@ export function MobileBotsPanel({
             <button
               type="button"
               className="mBotHead"
-              aria-label={`${bot.name} settings`}
+              aria-label={`${bot.name} settings${outlawLabelSuffix(bot.outlawMode)}`}
               aria-expanded={expanded}
               onClick={() => setOpenId(expanded ? null : bot.id)}
             >
@@ -94,7 +94,7 @@ export function MobileBotsPanel({
               <span className="grow">
                 <b>
                   {bot.name}
-                  {bot.outlawMode ? <OutlawPill /> : null}
+                  {bot.outlawMode ? <OutlawLabel /> : null}
                 </b>
                 <small>{botStatus(bot) || bot.role}</small>
               </span>

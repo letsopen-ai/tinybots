@@ -29,7 +29,7 @@ import { MachineStatus } from "../BotBits";
 import { askingReadTools, ReadTools, ToolNotes } from "../ReadTools";
 import { StepRules } from "../StepRules";
 import { Icon } from "../Icon";
-import { OutlawAvatar, OutlawPill } from "../OutlawAura";
+import { OutlawAvatar, OutlawLabel } from "../OutlawAura";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
 import { DreamStatus } from "./DreamStatus";
@@ -169,7 +169,7 @@ function IdentityPage({ bot }: { bot: Bot }) {
         <div className="grow">
           <b>
             {name.trim() || bot.name}
-            {bot.outlawMode ? <OutlawPill /> : null}
+            {bot.outlawMode ? <OutlawLabel /> : null}
           </b>
           <small>{personality.trim() || "Assistant"}</small>
           <span className="botPageChip">{getBotTheme(bot.theme).label}</span>
@@ -820,9 +820,7 @@ function AccessPage({ bot }: { bot: Bot }) {
           onClick={() => void toggleOutlawMode()}
         >
           <span className="grow">
-            <b>
-              Outlaw mode {bot.outlawMode ? <OutlawPill /> : null}
-            </b>
+            <b>Outlaw mode</b>
             <small>
               {outlawBusy && promptOpen
                 ? "Waiting for your passkey…"
@@ -1081,7 +1079,7 @@ export function BotPage({
           <div>
             <b>
               {bot.name}
-              {bot.outlawMode ? <OutlawPill /> : null}
+              {bot.outlawMode ? <OutlawLabel /> : null}
             </b>
             <h3>{label}</h3>
           </div>

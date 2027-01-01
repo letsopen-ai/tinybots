@@ -10,7 +10,7 @@ import { ChromeIcon } from "./Art";
 import { ArchiveChatButton } from "./ArchiveChatButton";
 import { Icon } from "./Icon";
 import { Stamp } from "./BotBits";
-import { OutlawPill } from "./OutlawAura";
+import { OutlawLabel, outlawLabelSuffix } from "./OutlawAura";
 
 const TOP_CHATS = 3;
 
@@ -59,7 +59,9 @@ export function BotCard({ bot }: { bot: Bot }) {
       <button
         type="button"
         className="botInfo"
-        aria-label={`${bot.name}’s Deck${waiting ? `, ${waiting} waiting for you` : ""}`}
+        aria-label={`${bot.name}’s Deck${
+          waiting ? `, ${waiting} waiting for you` : ""
+        }${outlawLabelSuffix(bot.outlawMode)}`}
         aria-current={onDeck ? "page" : undefined}
         onClick={() => store.openDeck(bot.id)}
       >
@@ -67,7 +69,7 @@ export function BotCard({ bot }: { bot: Bot }) {
         <span className="grow">
           <b>
             {bot.name}
-            {bot.outlawMode ? <OutlawPill /> : null}
+            {bot.outlawMode ? <OutlawLabel /> : null}
           </b>
           <small>{bot.role}</small>
         </span>

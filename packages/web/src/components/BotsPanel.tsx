@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import { botStatus } from "./BotBits";
 import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
-import { OutlawAvatar, OutlawPill } from "./OutlawAura";
+import { OutlawAvatar, OutlawLabel, outlawLabelSuffix } from "./OutlawAura";
 import { BOT_SETTINGS_PAGES, BotPage } from "./bots/BotPages";
 import { SharedMemoryScreen, sharedMemoryCount } from "./bots/SharedMemoryScreen";
 
@@ -39,7 +39,7 @@ function AccordionRow({
       <button
         type="button"
         className={cn("botAccordionHead", expanded && "active")}
-        aria-label={`${bot.name} settings`}
+        aria-label={`${bot.name} settings${outlawLabelSuffix(bot.outlawMode)}`}
         aria-expanded={expanded}
         aria-controls={`bot-subnav-${bot.id}`}
         onClick={() =>
@@ -58,7 +58,7 @@ function AccordionRow({
         <span className="botAccordionText">
           <b>
             {bot.name}
-            {bot.outlawMode ? <OutlawPill /> : null}
+            {bot.outlawMode ? <OutlawLabel /> : null}
           </b>
           <small>{botStatus(bot) || bot.role}</small>
         </span>
@@ -108,7 +108,7 @@ function BotsOverview() {
           <span className="grow">
             <b>
               {bot.name}
-              {bot.outlawMode ? <OutlawPill /> : null}
+              {bot.outlawMode ? <OutlawLabel /> : null}
               {state.activeBotId === bot.id ? (
                 <span className="botsCurrentChip">Current chat</span>
               ) : null}

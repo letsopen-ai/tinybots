@@ -7,7 +7,7 @@ import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
 import { ActiveComputerBadge, Stamp } from "./BotBits";
 import { MachinePicker } from "./MachinePicker";
-import { OutlawPill } from "./OutlawAura";
+import { OutlawLabel, outlawLabelSuffix } from "./OutlawAura";
 
 export function Header() {
   const state = useAppState();
@@ -32,13 +32,13 @@ export function Header() {
         className="bot"
         aria-label={`Bots and sessions, ${bot.name}${
           waiting ? ", waiting for your approval" : ""
-        }`}
+        }${outlawLabelSuffix(bot.outlawMode)}`}
         onClick={() => store.openRoot({ name: "bots" })}
       >
         <Stamp bot={bot} size={25} />
         <span className="botText">
           <b>
-            {bot.name} {bot.outlawMode ? <OutlawPill /> : null} <Icon name="down" size={17} />
+            {bot.name} {bot.outlawMode ? <OutlawLabel /> : null} <Icon name="down" size={17} />
           </b>
           <small>{waiting ? "Approval needed" : bot.role}</small>
         </span>

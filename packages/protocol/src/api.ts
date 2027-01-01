@@ -94,7 +94,7 @@ export interface ApiBlocked {
   activeRun?: ApiRun;
 }
 
-export const OUTLAW_MODE_PILL = "Outlaw";
+export const OUTLAW_MODE_TEXT = "Outlaw";
 export const OUTLAW_MODE_LABEL = "Outlaw mode on — this bot can act without asking";
 
 export interface ApiBot {

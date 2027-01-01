@@ -6,7 +6,7 @@ import { avatarForTheme, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
-import { OutlawAvatar, OutlawPill } from "./OutlawAura";
+import { OutlawAvatar, outlawLabelSuffix } from "./OutlawAura";
 import { Icon } from "./Icon";
 import { JumpToSheet } from "./JumpToSheet";
 import { MobileChatMenu } from "./MobileChatMenu";
@@ -167,7 +167,7 @@ export function MobileChatHeader() {
           <button
             type="button"
             className="mh-avatar"
-            aria-label={`${expanded ? "Close" : "Open"} chat menu, current ${bot.name}`}
+            aria-label={`${expanded ? "Close" : "Open"} chat menu, current ${bot.name}${outlawLabelSuffix(bot.outlawMode)}`}
             aria-controls="mobile-chat-menu"
             aria-expanded={expanded}
             onClick={() => setExpanded((value) => !value)}
@@ -189,10 +189,8 @@ export function MobileChatHeader() {
             }}
           >
             <span className="mh-names">
-              <span className="mh-bot">
-                {bot.name}
-                {bot.outlawMode ? <OutlawPill /> : null}
-              </span>
+              {/* No text cue here: it cut short names off. The cap and menu label carry it. */}
+              <span className="mh-bot">{bot.name}</span>
               <span className="mh-chat">
                 {session.title}
                 {stableSessions.length > 1 && stableSessions.length <= 4 ? (
