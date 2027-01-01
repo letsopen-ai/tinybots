@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.3](https://github.com/letsopen-ai/tinybots/compare/v0.4.2...v0.4.3) (2027-01-01)
+
+### Bug Fixes
+
+* **ci:** use deploy key for automatic releases ([#303](https://github.com/letsopen-ai/tinybots/issues/303)) ([#312](https://github.com/letsopen-ai/tinybots/issues/312)) ([5b414ac](https://github.com/letsopen-ai/tinybots/commit/5b414ac81e778abaa90637bb977db8501c7e5bf8))
+
 ## [0.4.2](https://github.com/letsopen-ai/tinybots/compare/v0.4.1...v0.4.2) (2027-01-01)
 
 ### Bug Fixes
