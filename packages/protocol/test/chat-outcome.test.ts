@@ -31,4 +31,3 @@ it("tells a user interrupt apart from an unexpected stop on the stored message a
   expect(JSON.parse(JSON.stringify(event)).outcome).toEqual(interrupted);
   expect(unexpected).not.toHaveProperty("by");
 });
-

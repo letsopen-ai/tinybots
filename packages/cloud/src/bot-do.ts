@@ -2439,13 +2439,17 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /** Stops the chat's run and waits for it. False when it is still stopping. */
-  async stopAndWait(botId: string, sessionId: string): Promise<boolean> {
+  async stopAndWait(
+    botId: string,
+    sessionId: string,
+    cause: RunStopCause = "unexpected",
+  ): Promise<boolean> {
     void botId;
     await this.#ensureReady();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        this.#stopAndWaitForSession(sessionId).then(
+        this.#stopAndWaitForSession(sessionId, cause).then(
           () => this.#activeRunRowForSession(sessionId) === null,
         ),
         new Promise<boolean>((resolve) => {
@@ -9708,12 +9712,18 @@ export class BotDO extends DurableObject<Env> {
           : "failed";
     // A stop the owner asked for is an interrupt, never a retryable failure.
     // Stops without a recorded owner cause keep the older unexpected wording.
+    const interruptedByUser = provisionalStatus === "stopped" && run.stop_cause === "user";
     const stoppedOutcome: ApiMessageOutcome | undefined =
       provisionalStatus !== "stopped"
         ? undefined
-        : run.stop_cause === "user"
+        : interruptedByUser
           ? { status: "interrupted", text: "Interrupted by you.", by: "user" }
           : { status: "stopped", text: "Stopped before an answer." };
+    // Work notes and routine outcomes are read by the model, where "you" is
+    // the bot; never put the owner-facing "Interrupted by you." there.
+    const stoppedSummary = interruptedByUser
+      ? "Interrupted by the owner."
+      : "Stopped before an answer.";
     const limitReason = boundary ? null : ceilingReason ?? run.limit_reason ?? null;
     const finishedAt = this.#now();
 
@@ -9861,12 +9871,9 @@ export class BotDO extends DurableObject<Env> {
           runId,
         );
       } else if (status === "stopped") {
-        const stoppedRecord = stoppedOutcome ?? {
-          status: "stopped" as const,
-          text: "Stopped before an answer.",
-        };
+        const stoppedRecord = stoppedOutcome!;
         const stoppedReason = stoppedRecord.text;
-        workResultSummary = stoppedReason;
+        workResultSummary = stoppedSummary;
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);
         this.#setRunOutcome(runId, stoppedRecord);
@@ -10025,11 +10032,7 @@ export class BotDO extends DurableObject<Env> {
       return;
     }
     if (status === "stopped") {
-      await this.#reportRoutineOutcome(
-        run,
-        "failed",
-        stoppedOutcome?.text ?? "Stopped before an answer.",
-      );
+      await this.#reportRoutineOutcome(run, "failed", stoppedSummary);
       return;
     }
     await this.#reportRoutineOutcome(run, "failed", reason);
@@ -11537,7 +11540,7 @@ export class BotDO extends DurableObject<Env> {
       return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
     }
     const finishedAt = this.#now();
-    const summary = "Stopped before an answer.";
+    const summary = cause === "user" ? "Interrupted by the owner." : "Stopped before an answer.";
     let event: ApiEvent | null = null;
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
@@ -12919,7 +12922,7 @@ export class BotDO extends DurableObject<Env> {
       // A paused run still holds its place in the old agent's turn.
       this.#restartingWorks.add(workId);
       try {
-        await this.#stopAndWaitForSession(row.thread_session_id);
+        await this.#stopAndWaitForSession(row.thread_session_id, "user");
       } finally {
         this.#restartingWorks.delete(workId);
       }

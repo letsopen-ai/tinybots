@@ -20,7 +20,7 @@ interface BotRpc {
   getHistory(botId: string, session: unknown): Promise<ApiHistory>;
   getDebugState(botId: string): Promise<{ parkedTools: unknown[] }>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
-  stopAndWait(botId: string, sessionId: string): Promise<boolean>;
+  stopAndWait(botId: string, sessionId: string, cause?: "user" | "unexpected"): Promise<boolean>;
 }
 
 async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
@@ -115,8 +115,8 @@ describe("run stop outcomes", () => {
     const s = await setupHeld("stop_unexpected");
     const outcome = { status: "stopped", text: "Stopped before an answer." } as const;
 
-    // stopAndWait is the system/maintenance abort path (archive, delete, cleanup),
-    // not the owner's Stop button.
+    // With no owner cause, stopAndWait is the system/maintenance abort path
+    // (retention sweep, cleanup), not the owner's Stop button.
     expect(await s.stub.stopAndWait(s.botId, s.sessionId)).toBe(true);
     await waitUntil(async () => (await s.finished()).length === 1);
     const [finish] = await s.finished();
@@ -135,5 +135,23 @@ describe("run stop outcomes", () => {
     await evictDurableObject(s.stub as never);
     const reloaded = await s.history();
     expect(reloaded.messages[0]?.outcome).toEqual(outcome);
+  });
+
+  it("treats an owner archive/delete stopAndWait as a user interrupt", async () => {
+    const s = await setupHeld("stop_archive");
+    expect(await s.stub.stopAndWait(s.botId, s.sessionId, "user")).toBe(true);
+    await waitUntil(async () => (await s.finished()).length === 1);
+    const [finish] = await s.finished();
+    expect(finish).toMatchObject({
+      status: "stopped",
+      text: "Interrupted by you.",
+      outcome: { status: "interrupted", text: "Interrupted by you.", by: "user" },
+    });
+    expect((await s.history()).messages[0]?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
+    expect(await s.stopCause()).toBe("user");
   });
 });

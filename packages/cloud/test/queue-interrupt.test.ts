@@ -1185,7 +1185,7 @@ describe("BotDO interrupt & queue modes", () => {
         "Queued one",
         "Queued two",
       ]);
-      expect(during.messages[0]?.outcome?.status).not.toBe("interrupted");
+      expect(during.messages[0]?.outcome).toBeUndefined();
 
       const duringEvents = await events(s);
       expect(

@@ -1592,8 +1592,18 @@ async function main() {
     await sleep(150);
     await page.clickByText("Stop", { exact: true });
     await page.waitFor(
-      `document.getElementById('thread')?.innerText.includes('Stopped before an answer.') && !document.querySelector('[aria-label="Task progress"]')`,
-      { label: "stopped run receipt", timeout: 15000 },
+      `document.getElementById('thread')?.innerText.includes('Interrupted by you.') && !document.querySelector('[aria-label="Task progress"]')`,
+      { label: "interrupted run receipt", timeout: 15000 },
+    );
+    const interruptedReceipt = await page.evaluate(
+      `(() => {
+        const row = document.querySelector('.outcome.interrupted');
+        return row ? { text: row.innerText, retry: !!row.querySelector('button') } : null;
+      })()`,
+    );
+    assert(
+      interruptedReceipt?.text.includes("Interrupted by you.") && interruptedReceipt.retry === false,
+      "a user-stopped run should say Interrupted by you with no Try again",
     );
     assert(
       !(await threadText()).includes("This stopped answer must never appear."),
@@ -1614,7 +1624,7 @@ async function main() {
     record(
       "5",
       "pass",
-      "Pause then Resume held and finished a running command; Stop cancelled a running command, killed its process and left a stopped receipt (Resume is only offered for Paused runs per PRD)",
+      "Pause then Resume held and finished a running command; Stop cancelled a running command, killed its process and left a user-interrupted receipt without Try again (Resume is only offered for Paused runs per PRD)",
     );
     // The stopped run never asked for its queued second turn; clear it before
     // the next scenario so the scripted model starts from a clean queue.
