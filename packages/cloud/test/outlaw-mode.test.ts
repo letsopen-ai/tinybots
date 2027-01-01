@@ -1,0 +1,421 @@
+import { runInDurableObject } from "cloudflare:test";
+import { beforeEach, describe, expect, it } from "vitest";
+import type { ApiApproval, ApiBot, StepApprovalArguments } from "@tinybots/protocol";
+import { askOwnerFirstTool } from "../src/ask-first/tool";
+import { toApiApproval } from "../src/connectors/approval";
+import { HubStore } from "../src/hub/store";
+import { initializeSchema } from "../src/hub/schema";
+import { buildStaticConversationPrompt } from "../src/bot/system-prompt";
+import { computeBoundaryFingerprint } from "../src/bot/prefix";
+import { ownerSession, rawHub, resetOwners, type OwnerSession } from "./approval-helpers";
+
+const HOST = "outlaw-test.example.test";
+let owner: OwnerSession;
+let botId: string;
+let otherBotId: string;
+
+function sendJson(
+  session: OwnerSession,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<Response> {
+  return session.send(path, {
+    method,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+async function passkeyProofFor(
+  session: OwnerSession,
+  change: Record<string, unknown>,
+): Promise<{ type: "passkey"; response: unknown }> {
+  const begun = await sendJson(session, "POST", "/api/auth/access-changes/options", { change });
+  expect(begun.status).toBe(200);
+  const body = (await begun.json()) as { mode: string; options: { challenge: string } };
+  expect(body.mode).toBe("passkey");
+  return { type: "passkey", response: await session.answer(body.options.challenge) };
+}
+
+beforeEach(async () => {
+  await resetOwners();
+  owner = await ownerSession(HOST, "outlaw-owner");
+  const res1 = await sendJson(owner, "POST", "/api/bots", { name: "Rex" });
+  expect(res1.status).toBe(201);
+  botId = ((await res1.json()) as { bot: ApiBot }).bot.id;
+
+  const res2 = await sendJson(owner, "POST", "/api/bots", { name: "Pip" });
+  expect(res2.status).toBe(201);
+  otherBotId = ((await res2.json()) as { bot: ApiBot }).bot.id;
+});
+
+describe("Outlaw mode API and passkey gating", () => {
+  it("defaults outlawMode to false and refuses generic PATCH changes", async () => {
+    const getRes = await owner.send(`/api/bots/${botId}`);
+    expect(getRes.status).toBe(200);
+    expect(((await getRes.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+
+    const listRes = await owner.send("/api/bots");
+    expect(listRes.status).toBe(200);
+    const list = ((await listRes.json()) as { bots: ApiBot[] }).bots;
+    expect(list.every((b) => b.outlawMode === false)).toBe(true);
+
+    const patchOn = await sendJson(owner, "PATCH", `/api/bots/${botId}`, { outlawMode: true });
+    expect(patchOn.status).toBe(400);
+    const afterPatch = await owner.send(`/api/bots/${botId}`);
+    expect(((await afterPatch.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+
+    const patchOff = await sendJson(owner, "PATCH", `/api/bots/${botId}`, { outlawMode: false });
+    expect(patchOff.status).toBe(400);
+  });
+
+  it("requires a passkey proof to turn on, and turns off immediately without one", async () => {
+    // Missing proof -> refused
+    const refused = await sendJson(owner, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: true,
+    });
+    expect(refused.status).toBe(403);
+    const stillOff = await owner.send(`/api/bots/${botId}`);
+    expect(((await stillOff.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+
+    // Proof bound to the other bot must be rejected
+    const wrongBotProof = await passkeyProofFor(owner, {
+      kind: "outlaw-mode",
+      botId: otherBotId,
+    });
+    const wrongRes = await sendJson(owner, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: true,
+      proof: wrongBotProof,
+    });
+    expect(wrongRes.status).toBe(403);
+
+    // Valid proof enables only the targeted bot
+    const proof = await passkeyProofFor(owner, { kind: "outlaw-mode", botId });
+    const enabledRes = await sendJson(owner, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: true,
+      proof,
+    });
+    expect(enabledRes.status).toBe(200);
+    expect(((await enabledRes.json()) as { bot: ApiBot }).bot.outlawMode).toBe(true);
+
+    // Other bot remains unaffected
+    const otherRes = await owner.send(`/api/bots/${otherBotId}`);
+    expect(((await otherRes.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+
+    // Disabling requires no passkey and takes effect immediately
+    const disabledRes = await sendJson(owner, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: false,
+    });
+    expect(disabledRes.status).toBe(200);
+    expect(((await disabledRes.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+  });
+});
+
+describe("Outlaw mode store grants and isolation", () => {
+  it("auto-grants steps, connector asks, and computer gates only when outlaw_mode is on", async () => {
+    await runInDurableObject(rawHub(), (_hub, state) => {
+      initializeSchema(state.storage.sql);
+      const store = new HubStore(state.storage.sql, () => Date.now());
+      const rex = store.createBot({ name: "RexOutlaw" });
+      const pip = store.createBot({ name: "PipNormal" });
+      const rexSession = store.createSession({ botId: rex.id, title: "Main" });
+      const pipSession = store.createSession({ botId: pip.id, title: "Main" });
+
+      const stepArgs: StepApprovalArguments = {
+        kind: "pay",
+        question: "Pay $42 to Acme?",
+        facts: [{ label: "Amount", value: "$42" }],
+        machineId: "mach_1",
+        machineName: "MacBook",
+        target: "Pay now",
+      };
+
+      // Pre-existing pending approval created BEFORE Outlaw mode is turned on
+      const pendingBefore = store.createApproval({
+        runId: "run_preexisting",
+        botId: rex.id,
+        machineId: "conn_1",
+        toolName: "send_email",
+        argsSummary: "Send invoice",
+        kind: "connector",
+        connectorId: "conn_1",
+        connectorName: "Mail",
+        sessionId: rexSession.id,
+        callId: "call_pre",
+        argumentsJson: "{}",
+      });
+      expect(pendingBefore.status).toBe("pending");
+
+      // Off by default: all three return null
+      expect(
+        store.grantStepFromOutlawMode({
+          runId: "run_off",
+          botId: rex.id,
+          sessionId: rexSession.id,
+          callId: "call_1",
+          machineId: "mach_1",
+          machineName: "MacBook",
+          argsSummary: "Pay: $42",
+          step: stepArgs,
+        }),
+      ).toBeNull();
+      expect(
+        store.createConnectorOutlawApproval({
+          runId: "run_off",
+          botId: rex.id,
+          connectorId: "conn_1",
+          connectorName: "Mail",
+          toolName: "send_email",
+          argsSummary: "Send email",
+          sessionId: rexSession.id,
+          callId: "call_2",
+          argumentsJson: "{}",
+        }),
+      ).toBeNull();
+      expect(
+        store.recordOutlawComputerGateStep({
+          runId: "run_off",
+          botId: rex.id,
+          sessionId: rexSession.id,
+          callId: "call_3",
+          machineId: "mach_1",
+          machineName: "MacBook",
+          stepKind: "delete",
+          target: "rm -rf build",
+          question: "Run recursive delete",
+        }),
+      ).toBeNull();
+
+      // Enable Outlaw mode only for Rex
+      store.setBotOutlawMode(rex.id, true);
+
+      // Step grant is pre-approved, marked outlaw_mode, single-use
+      const stepGrant = store.grantStepFromOutlawMode({
+        runId: "run_on",
+        botId: rex.id,
+        sessionId: rexSession.id,
+        callId: "call_step",
+        machineId: "mach_1",
+        machineName: "MacBook",
+        argsSummary: "Pay: Pay $42 to Acme?",
+        step: stepArgs,
+      });
+      expect(stepGrant).not.toBeNull();
+      expect(stepGrant!.status).toBe("approved");
+      expect(stepGrant!.proofType).toBe("outlaw_mode");
+      expect(stepGrant!.stepGrantExpiresAt).not.toBeNull();
+      const apiStep = toApiApproval(stepGrant!);
+      expect(apiStep.autoApprovedByOutlawMode).toBe(true);
+      expect(apiStep.step?.autoApprovedByOutlawMode).toBe(true);
+
+      // Consume once succeeds, second consume returns null
+      expect(
+        store.consumeStepGrant({
+          botId: rex.id,
+          sessionId: rexSession.id,
+          runId: "run_on",
+          machineId: "mach_1",
+          kinds: ["pay"],
+          callId: "call_click",
+          label: "Pay now",
+        }),
+      ).not.toBeNull();
+      expect(
+        store.consumeStepGrant({
+          botId: rex.id,
+          sessionId: rexSession.id,
+          runId: "run_on",
+          machineId: "mach_1",
+          kinds: ["pay"],
+          callId: "call_click_2",
+          label: "Pay now",
+        }),
+      ).toBeNull();
+
+      // Connector auto-approval is immediately approved and marked outlaw_mode
+      const connApproval = store.createConnectorOutlawApproval({
+        runId: "run_on",
+        botId: rex.id,
+        connectorId: "conn_1",
+        connectorName: "Mail",
+        toolName: "send_email",
+        argsSummary: "Send invoice",
+        sessionId: rexSession.id,
+        callId: "call_conn",
+        argumentsJson: JSON.stringify({ to: "a@b.test" }),
+      });
+      expect(connApproval).not.toBeNull();
+      expect(connApproval!.status).toBe("approved");
+      expect(connApproval!.proofType).toBe("outlaw_mode");
+      expect(toApiApproval(connApproval!).autoApprovedByOutlawMode).toBe(true);
+
+      // Computer safety-net gate records immediately as used
+      const gateAudit = store.recordOutlawComputerGateStep({
+        runId: "run_on",
+        botId: rex.id,
+        sessionId: rexSession.id,
+        callId: "call_gate",
+        machineId: "mach_1",
+        machineName: "MacBook",
+        stepKind: "delete",
+        target: "rm -rf tmp",
+        question: "Run recursive delete rm -rf tmp",
+      });
+      expect(gateAudit).not.toBeNull();
+      expect(gateAudit!.status).toBe("approved");
+      expect(gateAudit!.proofType).toBe("outlaw_mode");
+      expect(gateAudit!.stepGrantResult).toBe("used");
+
+      // Pip is completely unaffected
+      expect(
+        store.grantStepFromOutlawMode({
+          runId: "run_pip",
+          botId: pip.id,
+          sessionId: pipSession.id,
+          callId: "call_pip",
+          machineId: "mach_1",
+          machineName: "MacBook",
+          argsSummary: "Pay: $42",
+          step: stepArgs,
+        }),
+      ).toBeNull();
+
+      // Pre-existing pending approval stayed pending
+      expect(store.getApproval(pendingBefore.id)?.status).toBe("pending");
+
+      // Turning off takes effect immediately
+      store.setBotOutlawMode(rex.id, false);
+      expect(
+        store.grantStepFromOutlawMode({
+          runId: "run_after_off",
+          botId: rex.id,
+          sessionId: rexSession.id,
+          callId: "call_after",
+          machineId: "mach_1",
+          machineName: "MacBook",
+          argsSummary: "Pay: $42",
+          step: stepArgs,
+        }),
+      ).toBeNull();
+      // Pre-existing pending approval is still pending
+      expect(store.getApproval(pendingBefore.id)?.status).toBe("pending");
+    });
+  });
+
+  it("askOwnerFirstTool resolves immediately without parking when Outlaw grant succeeds", async () => {
+    const events: Array<{ kind: string; approval: ApiApproval }> = [];
+    let parked = false;
+    let createCalled = false;
+
+    const now = Date.now();
+    const fakeRun = {
+      id: "run_1",
+      sessionId: "sess_1",
+      origin: "chat" as const,
+      paused: false,
+    };
+
+    const tool = askOwnerFirstTool({
+      now: () => new Date(now),
+      currentRun: () => fakeRun,
+      verifyRunToken: () => true,
+      isPaused: () => false,
+      checkCeiling: async () => null,
+      parkTool: () => {
+        parked = true;
+      },
+      clearParkedTool: () => {},
+      recordToolCall: () => {},
+      stepApprovals: {
+        resolveStepMachine: async () => ({ ok: true, id: "mach_1", name: "MacBook" }),
+        createStepApproval: async () => {
+          createCalled = true;
+          throw new Error("should not create pending approval");
+        },
+        grantFromOwnerWords: async () => null,
+        grantFromOutlawMode: async (input) => ({
+          id: "apr_outlaw",
+          runId: input.run.id,
+          botId: "bot_1",
+          machineId: input.step.machineId,
+          toolName: "ask_owner_first",
+          argsSummary: input.argsSummary,
+          status: "approved",
+          decisionBy: "outlaw_mode",
+          createdAt: now,
+          resolvedAt: now,
+          kind: "step",
+          connectorId: null,
+          connectorName: input.step.machineName,
+          connectorHost: null,
+          sessionId: input.run.sessionId,
+          callId: input.callId,
+          argumentsJson: JSON.stringify(input.step),
+          decision: "allow_once",
+          expiresAt: now + 60_000,
+          decisionDeviceId: null,
+          decisionDeviceLabel: null,
+          proofType: "outlaw_mode",
+          proofCredentialId: null,
+          closedReason: null,
+          stepKind: input.step.kind,
+          stepGrantExpiresAt: now + 30 * 60_000,
+          stepGrantUsedAt: null,
+          stepGrantCallId: null,
+          stepGrantResult: null,
+          stepGrantSawUnknown: false,
+        }),
+        stepApp: async () => null,
+        getApproval: async () => null,
+        expireApproval: async () => null,
+        cancelApproval: async () => null,
+        activateStepGrant: async () => null,
+        rememberStepApproval: () => {},
+        forgetStepApproval: () => {},
+        appendApprovalEvent: (kind, approval) => {
+          events.push({ kind, approval });
+        },
+        approvalTtlMs: () => 60_000,
+      },
+    } as never);
+
+    const result = await tool.execute(
+      {
+        kind: "send",
+        question: "Send email to Bob?",
+        facts: [{ label: "To", value: "bob@example.com" }],
+        target: "Send button",
+      },
+      { conversationId: "sess_1", callId: "call_1", taskId: 1, checkpoint: undefined } as never,
+    );
+
+    expect(parked).toBe(false);
+    expect(createCalled).toBe(false);
+    expect("kind" in result).toBe(false);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.kind).toBe("resolved");
+    expect(events[0]!.approval.autoApprovedByOutlawMode).toBe(true);
+    expect(JSON.stringify(result)).toContain("Auto-approved by Outlaw mode");
+  });
+
+  it("updates prompt and boundary fingerprint only when outlawMode is on", () => {
+    const promptOff = buildStaticConversationPrompt({ machines: [], outlawMode: false });
+    const promptOn = buildStaticConversationPrompt({ machines: [], outlawMode: true });
+    expect(promptOff).not.toContain("Outlaw mode is ON");
+    expect(promptOn).toContain("Outlaw mode is ON");
+    expect(promptOn).toContain("request_secret");
+
+    const baseBot = {
+      name: "Rex",
+      personality: "Helpful",
+      soul: "",
+      autoMemory: true,
+      pinnedMachineId: null,
+    };
+    const fpOff = computeBoundaryFingerprint({ bot: { ...baseBot, outlawMode: false }, machines: [], connectors: [] });
+    const fpDefault = computeBoundaryFingerprint({ bot: baseBot, machines: [], connectors: [] });
+    const fpOn = computeBoundaryFingerprint({ bot: { ...baseBot, outlawMode: true }, machines: [], connectors: [] });
+    expect(fpOff).toBe(fpDefault);
+    expect(fpOn).not.toBe(fpOff);
+  });
+});
