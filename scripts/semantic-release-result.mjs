@@ -3,7 +3,9 @@
 //
 // Invoked by @semantic-release/exec's successCmd after semantic-release has
 // committed, tagged and pushed the release. Appends `version` and `tag` outputs
-// to $GITHUB_OUTPUT when set so the calling workflow can dispatch release.yml.
+// to $GITHUB_OUTPUT when set so the calling workflow (auto-release.yml) can
+// validate the version/tag, verify the remote tag and write its run summary.
+// The tag push itself starts release.yml; nothing here dispatches a workflow.
 //
 // Usage:
 //   node scripts/semantic-release-result.mjs <version> <tag>

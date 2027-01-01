@@ -13,12 +13,15 @@ Two workflows cooperate with a clean separation of duties:
 
 - `.github/workflows/auto-release.yml` runs `semantic-release` on pushes to
   `main` that touch desktop node release paths, bumps version files, updates
-  `CHANGELOG.md`, pushes the release commit and `vX.Y.Z` tag, and dispatches
-  `.github/workflows/release.yml`.
-- `.github/workflows/release.yml` is the **sole publisher**. It checks out the
-  exact tag, runs the release gate, builds and signs the desktop packages,
-  verifies every asset, updater signature, `latest.json` and `SHA256SUMS`, and
-  publishes the GitHub Release.
+  `CHANGELOG.md`, and pushes the release commit and `vX.Y.Z` tag over SSH using
+  the repository-scoped write deploy key (`RELEASE_DEPLOY_KEY`). The `v*` tag
+  push automatically triggers `.github/workflows/release.yml`; auto-release
+  never dispatches it explicitly.
+- `.github/workflows/release.yml` is the **sole publisher**. It triggers on
+  `v*` tag pushes (and keeps `workflow_dispatch` for dry runs and manual
+  recovery), checks out the exact tag, runs the release gate, builds and signs
+  the desktop packages, verifies every asset, updater signature, `latest.json`
+  and `SHA256SUMS`, and publishes the GitHub Release.
 
 Nothing in this document is a substitute for the workflows; if the two
 disagree, the workflows win and this page is a bug.
@@ -32,9 +35,11 @@ adopted in #282. They are final for this pipeline.
 - **Releases are fully automatic on merge to `main`.** There are no manual
   version-bump pull requests, no manual `git tag` commands in normal
   operation (recovery-only exceptions are documented under [Retry a failed
-  run](#retry-a-failed-run)), and no Personal Access Token (PAT). Merging a
-  Conventional Commit that touches desktop node release paths triggers
-  version calculation, changelog generation, tagging, and publication.
+  run](#retry-a-failed-run)), and no Personal Access Token (PAT). Automation
+  pushes use a repository-scoped SSH write deploy key, not `GITHUB_TOKEN`.
+  Merging a Conventional Commit that touches desktop node release paths
+  triggers version calculation, changelog generation, tagging, and
+  publication.
 - **macOS is Apple silicon only (arm64).** No Intel build and no universal
   build.
 - **The macOS runner is the hosted `macos-15` runner**, as decided by the
@@ -85,16 +90,22 @@ semantic-release (.releaserc.json)
      -> regenerates third-party notices via scripts/notices.mjs
         (desktop notices embed the Cargo.lock SHA-256; only changed files are written)
   4. @semantic-release/git
-     -> commits "chore(release): <version> [skip ci]" (version files, CHANGELOG.md
-        and any changed THIRD_PARTY_NOTICES.md files) and pushes to main
+     -> commits "chore(release): <version>" (version files, CHANGELOG.md and any
+        changed THIRD_PARTY_NOTICES.md files) WITHOUT [skip ci], and pushes to
+        main over SSH using the write deploy key
   5. semantic-release creates and pushes tag v<version> on the release commit
+     over SSH using the same write deploy key
   6. @semantic-release/exec (successCmd)
      -> node scripts/semantic-release-result.mjs <version> v<version>
      -> appends version=<version> and tag=v<version> to GITHUB_OUTPUT
     |
     v
-auto-release.yml checks remote tag exists (git ls-remote) and dispatches:
-  gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG" -f publish=true
+auto-release.yml validates version/tag, verifies the remote tag with
+  git ls-remote origin "refs/tags/$TAG", and writes a run summary
+  (no workflow dispatch, no GITHUB_TOKEN push)
+    |
+    v
+The v<version> tag push automatically triggers release.yml on: push: tags: ["v*"]
     |
     v
 .github/workflows/release.yml (sole publisher)
@@ -110,7 +121,7 @@ If no commit since the previous tag touches `NODE_RELEASE_PATHS` (or none of
 the matching commits has a releasable Conventional Commit type),
 `semantic-release` exits cleanly without creating a commit, tag, or
 `GITHUB_OUTPUT` values, and `auto-release.yml` reports that no release was
-needed without dispatching `release.yml`.
+needed without pushing a tag or starting `release.yml`.
 
 ## Version bump rules
 
@@ -238,19 +249,32 @@ so `refreshNotices()` writes only the notice files whose content actually
 changed (normally the macOS, Windows and Linux desktop notices) and returns
 them in its changed list. `@semantic-release/git` commits those notice files
 along with the version files, `CHANGELOG.md` and any other changed notices, so
-the dispatched Release Gate's `notices:check` passes on the release tag.
+the Release Gate's `notices:check` passes on the release tag.
 Generating notices reads installed crate metadata (`cargo metadata --offline`)
 and `node_modules`, so `auto-release.yml` sets up Rust and runs
 `cargo fetch --locked` before `semantic-release`; `ci.yml` does the same before
 `pnpm run test:scripts`, whose regression tests run `prepareRelease` on a
-fixture and check the result. `@semantic-release/git` commits the release with
-message:
+fixture and check the result. `@semantic-release/git` commits the release with message:
 
 ```text
-chore(release): <version> [skip ci]
+chore(release): <version>
 
 <generated release notes>
 ```
+
+The release commit deliberately has **no** `[skip ci]` or other skip token.
+GitHub suppresses **all** `on: push` workflows for a commit whose message
+contains a skip token, including tag pushes; keeping `[skip ci]` would stop the
+`vX.Y.Z` tag pushed on that commit from triggering `release.yml`. To avoid
+re-running automation on the release commit itself without skip tokens:
+
+- `.github/workflows/auto-release.yml` skips its job when
+  `github.event.head_commit.message` starts with `chore(release): `, so the
+  release commit push does not start a second release cycle.
+- `.github/workflows/ci.yml` and `.github/workflows/commits.yml` apply the same
+  job-level guard on `push` events (`github.event_name != 'push' ||
+  !startsWith(github.event.head_commit.message, 'chore(release): ')`), so
+  release commits do not rerun CI/Commits while `pull_request` runs still run.
 
 Do not bump version files manually in pull requests and do not tag releases by
 hand. Use `version:check` locally if you need to verify consistency:
@@ -266,55 +290,79 @@ node scripts/sync-version.mjs --check-tag v0.3.1
 release gate. `--check-tag` runs unconditionally in the release gate and
 assembly jobs.
 
-## GitHub branch protection and `GITHUB_TOKEN` setup
+## Repository ruleset and SSH deploy key setup
 
-`main` must be protected by a repository ruleset on `refs/heads/main` that
-preserves the required **Conventional Commits** status check, linear history,
-and pull request restrictions for human contributors. Classic branch protection
-must be removed/replaced; do not leave it overlapping the ruleset, because a
-ruleset bypass does not override a separate classic protection rule.
+`main` must be protected by repository ruleset ID `31020517` on
+`refs/heads/main` that preserves the required **Conventional Commits** status
+check, linear history, and pull request restrictions for human contributors.
+Classic branch protection must be removed/replaced; do not leave it
+overlapping the ruleset, because a ruleset bypass does not override a separate
+classic protection rule.
 
-`auto-release.yml` uses the built-in `GITHUB_TOKEN` with:
+The ruleset's bypass actor is serialized as a **DeployKey wildcard**:
+
+```json
+{"actor_type":"DeployKey","actor_id":null,"bypass_mode":"always"}
+```
+
+That means **any repository write deploy key** can bypass the `main` ruleset.
+Keep exactly one write deploy key on this repository; do not add extra write
+deploy keys, because the wildcard matches all of them. Currently the only
+write deploy key is deploy key ID `175168357`, title
+`tinybots-release-deploy-key`, with `read_only=false` (read/write), scoped to
+the single repository `letsopen-ai/tinybots`. The repository secret
+`RELEASE_DEPLOY_KEY` holds that deploy key's private key. Never print, log or
+commit the private key value. As with the ruleset, changing repository
+settings/secrets is a separate operational step from code changes in this
+repository.
+
+`auto-release.yml` checks out with the SSH deploy key and keeps credentials
+persisted:
+
+```yaml
+- name: Checkout
+  uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+    ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+    persist-credentials: true
+```
+
+`actions/checkout` installs the key and writes `core.sshCommand` into the
+local git config when persisting credentials (the default). `persist-credentials: true`
+is explicit because `persist-credentials: false` removes the deploy key and
+SSH config at the end of checkout, and the later `semantic-release` push would
+fail. `fetch-depth: 0` is required for full git history/tag analysis. An
+explicit step right after checkout sets and verifies the SSH origin:
+
+```sh
+git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+git remote get-url origin
+```
+
+The workflow keeps minimal permissions:
 
 ```yaml
 permissions:
-  contents: write
-  actions: write
+  contents: read
 ```
 
-No Personal Access Token (PAT) is used. Two GitHub behaviors matter here:
+It does **not** request `contents: write` or `actions: write`, and it does not
+use `GITHUB_TOKEN` to push. `GITHUB_TOKEN` is deliberately absent from the
+`Run semantic-release` step environment, because `semantic-release` only needs
+the SSH remote; if `GITHUB_TOKEN` is present it can fall back to HTTPS auth
+instead of the deploy key. No Personal Access Token (PAT) is used. The push
+of the release commit and `vX.Y.Z` tag is authenticated solely by the
+repository-scoped write deploy key and bypasses the ruleset through the
+DeployKey bypass actor.
 
-1. **Ruleset bypass for GitHub Actions.** Because `semantic-release` pushes the
-   `chore(release): X.Y.Z [skip ci]` commit and `vX.Y.Z` tag directly to
-   `main`, the repository ruleset for `refs/heads/main` must list the **GitHub
-   Actions** integration as a bypass actor with this exact actor entry:
-
-   ```json
-   {"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}
-   ```
-
-   Integration ID `15368` is GitHub Actions (`github-actions[bot]` /
-   `GITHUB_TOKEN`). Keep required checks, linear history and pull request
-   restrictions enabled for humans; only the automation integration gets the
-   bypass. Do **not** weaken protections for human contributors and do **not**
-   introduce a PAT. Classic branch protection must be removed/replaced, not
-   used as an alternative bypass route. This ruleset must be in place before
-   the automated release can push its release commit and tag; otherwise
-   `auto-release.yml` fails on the push. Applying the ruleset is a repository
-   setting change separate from the code changes in this repository.
-2. **Explicit `workflow_dispatch` to start `release.yml`.** GitHub Actions
-   intentionally prevents commits and tags pushed with `GITHUB_TOKEN` from
-   triggering `on: push` workflows (including `on: push: tags: ["v*"]`). That
-   is why `auto-release.yml` verifies the tag on `origin` with `git ls-remote`
-   and then explicitly calls:
-
-   ```sh
-   gh workflow run release.yml \
-     --repo "$GITHUB_REPOSITORY" \
-     --ref "$TAG" \
-     -f tag="$TAG" \
-     -f publish=true
-   ```
+Because the tag is pushed by a deploy key rather than `GITHUB_TOKEN` (which
+GitHub blocks from triggering `on: push` workflows), the `v*` tag push
+automatically starts `release.yml` via its `on: push: tags: ["v*"]` trigger.
+`auto-release.yml` only validates the version/tag, checks the remote tag with
+`git ls-remote`, and writes its run summary; it has no `gh workflow run`
+dispatch. `release.yml` keeps `workflow_dispatch` for manual recovery and dry
+runs (documented below).
 
 ## Automatic updates for end users
 
@@ -332,11 +380,11 @@ once; see [upgrade.md](upgrade.md) for the upgrade and rollback limits.
 `.github/workflows/release.yml` is the sole builder and publisher. It runs in
 two modes:
 
-- **Publish mode:** triggered automatically when `auto-release.yml` dispatches
-  it with `tag: vX.Y.Z` and `publish: true` (or if a `v*` tag push or
-  authorized `workflow_dispatch` supplies `tag` + `publish=true`). Every job
-  checks out `inputs.tag || github.ref` so the exact tagged commit is built and
-  verified.
+- **Publish mode:** triggered automatically by the `vX.Y.Z` tag push that
+  `auto-release.yml` pushes with the SSH deploy key (`on: push: tags: ["v*"]`),
+  or by `workflow_dispatch` with `tag: vX.Y.Z` and `publish=true` for manual
+  recovery. Every job checks out `inputs.tag || github.ref` so the exact
+  tagged commit is built and verified.
 - **Dry-run mode:** triggered by a bare `workflow_dispatch` (no inputs, default
   `publish=false`) or with `publish=false`. It runs the full gate, builds,
   signing, and verification without creating or publishing a GitHub Release;
@@ -513,15 +561,19 @@ test a packaging change, a signing secret, or the macOS path before merging.
 
 ## Retry a failed run
 
-- **Auto release failed before pushing the release commit.** Fix the underlying
-  issue (for example the ruleset bypass or a broken script) and re-run the
-  failed **Auto release** workflow job, or merge a follow-up commit to `main`.
-- **Auto release pushed the tag, but dispatching `release.yml` failed.** Do
-  **not** recreate or move the tag, and do **not** re-run **Auto release** once
-  the tag exists: it analyzes commits since the tag, finds zero commits, writes
-  no `tag`/`version` output, and cannot redispatch **Release**. Manually run
-  **Release** from the Actions tab with `tag` set to the exact `vX.Y.Z` tag and
-  `publish` set to `true`, or equivalently:
+- **Auto release failed before pushing the release commit (or tag).** Fix the
+  underlying issue (for example the deploy key/secret, the ruleset bypass, or
+  a broken script) and re-run the failed **Auto release** workflow job, or
+  merge a follow-up commit to `main`. A failed tag push leaves the release
+  commit on `main`; see the partial-failure case below before re-running.
+- **Auto release pushed the tag, but `release.yml` did not start (or a manual
+  recovery is needed).** Do **not** recreate or move the tag, and do **not**
+  re-run **Auto release** once the tag exists: it analyzes commits since the
+  tag, finds zero commits, writes no `tag`/`version` output, and cannot start
+  **Release**. First check **Actions → Release** for a run triggered by the tag
+  push (there may be a short delay) and that the workflow is enabled. If no
+  run started, manually run **Release** via `workflow_dispatch` with `tag` set
+  to the exact `vX.Y.Z` tag and `publish` set to `true`, or equivalently:
 
   ```sh
   gh workflow run release.yml \
@@ -532,19 +584,26 @@ test a packaging change, a signing secret, or the macOS path before merging.
   ```
 
 - **Partial failure between the release commit and the tag.**
-  `@semantic-release/git` pushes the `chore(release): X.Y.Z [skip ci]` commit to
-  `main` first; semantic-release then creates and pushes `vX.Y.Z` on that
-  commit. A failure in between can leave the release commit on `main` without
-  its tag. Check `git ls-remote --tags origin refs/tags/vX.Y.Z`. If the tag is
-  missing and `main` still points at that release commit, re-running **Auto
-  release** makes no second version commit and pushes the missing tag. If
-  `main` has advanced past the release commit, create and push `vX.Y.Z` on that
-  exact release commit after confirming its version files already say `X.Y.Z`
-  (for example `git tag vX.Y.Z <release-commit-sha> && git push origin vX.Y.Z`;
-  recovery-only manual tag — never move/retag or tag a different commit), then
-  manually dispatch **Release** with the exact tag and `publish=true` if no
-  tag-triggered run starts. Newer commits on `main` are left for the next
-  release.
+  `@semantic-release/git` pushes the `chore(release): X.Y.Z` commit to `main`
+  first; semantic-release then creates and pushes `vX.Y.Z` on that commit. A
+  failure in between can leave the release commit on `main` without its tag.
+  Check `git ls-remote --tags origin refs/tags/vX.Y.Z` (the Auto release summary
+  also fails with a missing-remote-tag error). Because the pushed head is now
+  a `chore(release): ` commit, re-running **Auto release** on it is skipped by
+  the release-commit guard; do not expect that rerun to create the tag. If the
+  tag is missing and `main` still points at that release commit (or even if
+  `main` has advanced past it), create and push `vX.Y.Z` on that exact release
+  commit after confirming its version files already say `X.Y.Z`, for example:
+
+  ```sh
+  git tag vX.Y.Z <release-commit-sha>
+  git push origin vX.Y.Z
+  ```
+
+  This recovery-only manual tag push triggers `release.yml` automatically; if
+  no tag-triggered run starts, manually run **Release** with the exact tag and
+  `publish=true` as above. Never move/retag or tag a different commit, and
+  leave newer commits on `main` for the next release.
 - **A build job in `release.yml` failed (transient runner or notarization
   issue).** Use **Re-run failed jobs** on that **Release** run. If a code fix
   is required, merge a `fix(...)` pull request to `main` so **Auto release**
@@ -801,13 +860,17 @@ next release carries the change.
 | `APPLE_KEYCHAIN_PROFILE` | repository secret | macOS notarization through a stored `notarytool` profile (runner caveat above). |
 | `TAURI_SIGNING_PRIVATE_KEY` | repository secret | Tauri updater signing key content for the macOS app archive, Windows NSIS installer and Linux AppImage. The public key is in `tauri.conf.json`. |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | repository secret | Password for `TAURI_SIGNING_PRIVATE_KEY`. |
-| GitHub Actions bypass on `main` | repository ruleset on `refs/heads/main` | Bypass actor `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}` allows `github-actions[bot]` (`GITHUB_TOKEN`) to push `chore(release): X.Y.Z [skip ci]` and `vX.Y.Z` to `main` without a PAT. Classic protection must be removed/replaced; required checks, linear history and PR restrictions remain for humans. |
+| `RELEASE_DEPLOY_KEY` | repository secret | Private key for the repository-scoped read/write SSH deploy key (deploy key ID `175168357`, title `tinybots-release-deploy-key`, `read_only=false`). Used by `auto-release.yml` checkout (`ssh-key`, `persist-credentials: true`) to push `chore(release): X.Y.Z` and `vX.Y.Z` over SSH without `GITHUB_TOKEN` or a PAT. Never print its value. |
+| Repository ruleset ID `31020517` on `refs/heads/main` | repository ruleset | Bypass actor serialized as `{"actor_type":"DeployKey","actor_id":null,"bypass_mode":"always"}` lets any repository write deploy key bypass the ruleset; currently only deploy key ID `175168357` (`tinybots-release-deploy-key`, `read_only=false`) exists, so do not add other write deploy keys. Classic protection must be removed/replaced; required checks, linear history and PR restrictions remain for humans. |
 | macOS runner label | one `runs-on:` line in `.github/workflows/release.yml` | Hosted `macos-15`, decided by the owner. Changing that line is how another runner would be used. It is not a repository variable. |
 
 There is no release environment, no required-reviewer approval gate, and no
-PAT. `auto-release.yml` uses `contents: write` and `actions: write`;
-`release.yml`'s `assemble` job uses `contents: write`. An organization policy
-that forbids those `GITHUB_TOKEN` permissions will stop automated releases.
+PAT. `auto-release.yml` uses only `contents: read`, requests no `actions: write`,
+does not use `GITHUB_TOKEN` to push, and pushes via the SSH deploy key.
+`release.yml`'s `assemble` job uses `contents: write` (and its `GITHUB_TOKEN`)
+to publish the GitHub Release. An organization policy that forbids the
+`contents: write` permission needed by `release.yml`'s assembly job will stop
+publication.
 
 ## Limits of this pipeline
 
@@ -823,37 +886,62 @@ that forbids those `GITHUB_TOKEN` permissions will stop automated releases.
   forward. It does not serve prereleases on the stable update channel.
 - A bare `workflow_dispatch` on `release.yml` (default `publish=false`) is a
   dry run only; `publish=true` requires an exact existing `vX.Y.Z` `tag` input
-  and is primarily used by `auto-release.yml`.
+  and is kept for manual recovery. Normal automatic releases trigger
+  `release.yml` from the `v*` tag push made by `auto-release.yml` with the SSH
+  deploy key; auto-release does not dispatch it.
 - It does not keep a copy of the release outside GitHub Releases.
 
 ## Troubleshooting
 
 - **How to watch an automated release.** After merging a desktop PR to `main`,
   open **Actions → Auto release** first. Once it pushes the release commit and
-  tag, it dispatches **Actions → Release** with `tag=vX.Y.Z` and
-  `publish=true`.
-- **Auto release ran, wrote no `tag` output, and did not dispatch Release.**
+  tag over SSH with the deploy key, the `v*` tag push automatically starts
+  **Actions → Release**; there is no explicit dispatch step.
+- **Auto release ran, wrote no `tag` output, and did not start Release.**
   That is normal when no commits since the last tag touch `NODE_RELEASE_PATHS`
   or when matching commits are non-releasing types (`chore`, `docs`, `ci`,
   `refactor`, `test`, etc.). Check the `Run semantic-release` step log for the
   filtered commit count.
-- **Auto release failed with `EGITNOPERMISSION` or protected-branch push
-  rejection.** `GITHUB_TOKEN` (`github-actions[bot]`) is blocked from pushing
-  the release commit or tag to `main`. Remove/replace classic branch protection
-  with the `refs/heads/main` repository ruleset and add the bypass actor
-  `{"actor_id":15368,"actor_type":"Integration","bypass_mode":"always"}`
-  as described in [GitHub branch protection and `GITHUB_TOKEN`
-  setup](#github-branch-protection-and-github_token-setup), confirm workflow
-  permissions allow `contents: write` and `actions: write`, and re-run the
-  failed job. Do not add a PAT or disable protections for humans.
+- **Auto release failed with `EGITNOPERMISSION`, `Permission denied (publickey)`
+  or protected-branch push rejection.** The push did not authenticate or bypass
+  the `main` ruleset. Check that the `RELEASE_DEPLOY_KEY` secret contains the
+  private key of deploy key ID `175168357` (`tinybots-release-deploy-key`,
+  `read_only=false`, scoped to `letsopen-ai/tinybots`), that checkout uses
+  `ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}` with `persist-credentials: true`
+  and the explicit SSH origin step (`git@github.com:letsopen-ai/tinybots.git`),
+  and that repository ruleset ID `31020517` on `refs/heads/main` still has
+  bypass actor `{"actor_type":"DeployKey","actor_id":null,"bypass_mode":"always"}`
+  with no overlapping classic branch protection, as described in [Repository
+  ruleset and SSH deploy key setup](#repository-ruleset-and-ssh-deploy-key-setup).
+  `auto-release.yml` intentionally uses only `contents: read` and no
+  `GITHUB_TOKEN` push; do not add `contents: write`/`actions: write`, a PAT, or
+  disable protections for humans. Re-run the failed job after fixing the setting.
+- **The tag exists, but `release.yml` did not start, or its run failed.** Tag
+  pushes by the deploy key trigger `release.yml` automatically through
+  `on: push: tags: ["v*"]`; check **Actions → Release** for a queued/triggered
+  run and that the workflow is enabled. If none started, manually run **Release**
+  via `workflow_dispatch` with the exact `vX.Y.Z` tag and `publish=true`
+  (`gh workflow run release.yml --repo letsopen-ai/tinybots --ref vX.Y.Z -f
+  tag=vX.Y.Z -f publish=true`). For a failed build/assembly job, use **Re-run
+  failed jobs** on that run; do not re-run Auto release once the tag exists and
+  do not move the tag.
+- **The tag is missing after Auto release pushed the release commit.** Check
+  `git ls-remote origin "refs/tags/vX.Y.Z"`. The release commit on `main` has
+  message `chore(release): X.Y.Z` (no skip token) and is skipped by Auto
+  release's own guard if re-run. If the tag is missing and the release commit's
+  version files already say `X.Y.Z`, create `vX.Y.Z` on that exact commit and
+  push it (`git tag vX.Y.Z <release-commit-sha> && git push origin vX.Y.Z`);
+  that tag push starts `release.yml` automatically. Never retag or tag a
+  different commit.
 - **`version:check` fails in CI.** Someone edited `package.json`,
   `Cargo.toml` or `Cargo.lock` by hand. Run `pnpm run version:sync` and commit
   the generated files.
 - **The gate says the tag does not match (`--check-tag`) or `publish=true` is
   missing `tag`.** `release.yml` refuses to publish unless `tag` is an exact
   `vX.Y.Z` matching the checked-out `tauri.conf.json`. Do not manually create
-  or move tags; let **Auto release** cut tags, or pass the exact tag pushed by
-  **Auto release** if re-dispatching.
+  or move tags in normal operation; let **Auto release** cut tags. For manual
+  recovery, pass the exact existing tag pushed by **Auto release** to
+  `workflow_dispatch` with `publish=true`.
 - **Need to test packaging or secrets without publishing.** Run **Actions →
   Release** with no inputs (leaving `tag` empty and `publish` unchecked). It
   runs a full dry run and uploads `release-dry-run` without touching GitHub

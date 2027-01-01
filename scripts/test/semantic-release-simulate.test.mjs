@@ -143,7 +143,7 @@ async function runSimulation(commitsToApply) {
 
     // Baseline release commit + v0.3.1 tag pushed to bare remote.
     runGit(workDir, ["add", "."], env);
-    runGit(workDir, ["commit", "-m", `chore(release): ${BASELINE_VERSION} [skip ci]`], env);
+    runGit(workDir, ["commit", "-m", `chore(release): ${BASELINE_VERSION}`], env);
     runGit(workDir, ["tag", BASELINE_TAG], env);
     runGit(workDir, ["push", "origin", "main", "--tags"], env);
 
@@ -298,7 +298,7 @@ test("semantic-release simulation: node feat bumps 0.3.1 -> 0.4.0 and syncs all 
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /^# Changelog/);
   assert.match(result.changelog, /add tray status indicator/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0\n"));
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -321,7 +321,7 @@ test("semantic-release simulation: node fix bumps 0.3.1 -> 0.3.2", async () => {
   assert.equal(result.versionReport.mismatches.length, 0);
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /handle empty status frame/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.3.2\n"));
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -346,7 +346,7 @@ test("semantic-release simulation: breaking node commit on 0.3.1 caps to 0.4.0 i
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /replace legacy pairing handshake/);
   assert.match(result.changelog, /legacy pairing handshake frames are removed/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0\n"));
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -422,7 +422,7 @@ test("semantic-release simulation: mixed node feat + non-node feat/breaking rele
   assert.equal(result.changelog.includes("drop legacy mobile route"), false);
   assert.equal(result.changelog.includes("legacy mobile route removed"), false);
 
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0\n"));
   assert.match(result.bareHeadMessage, /support custom download directory/);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
   assert.equal(result.bareHeadMessage.includes("drop legacy mobile route"), false);
@@ -476,7 +476,7 @@ test("semantic-release simulation: mixed node feat + web feat with pnpm-lock cha
   assert.equal(result.changelog.includes("add dark mode switcher"), false);
   assert.equal(result.changelog.includes("update browser dependency"), false);
 
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0\n"));
   assert.match(result.bareHeadMessage, /support custom download directory/);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
   assertReleaseNoticesCommitted(result);
@@ -510,7 +510,7 @@ test("semantic-release simulation: standard Git revert with trailer bumps patch,
   assert.equal(trackedRevert.identity.version, "0.3.2");
   assert.ok(trackedRevert.changelog !== null);
   assert.match(trackedRevert.changelog, /add tray status indicator/);
-  assert.ok(trackedRevert.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assert.ok(trackedRevert.bareHeadMessage.startsWith("chore(release): 0.3.2\n"));
   assertReleaseNoticesCommitted(trackedRevert);
   await assertReleaseCommitLintable(trackedRevert.bareHeadMessage);
 });
