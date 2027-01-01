@@ -2383,6 +2383,17 @@ export function createLiveStore(
     return new Map(results);
   }
 
+  /** How an approval was settled elsewhere, or null when that can not be read. */
+  async function recordedApproval(botId: string, approvalId: string): Promise<ApiApproval | null> {
+    try {
+      const { approvals } = await transport.listApprovals(botId);
+      return approvals.find(({ id, status }) => id === approvalId && status !== "pending") ?? null;
+    } catch (error) {
+      handleAuthError(error);
+      return null;
+    }
+  }
+
   function removePushParamsFromUrl(): void {
     if (typeof window === "undefined") return;
     try {
@@ -6680,6 +6691,7 @@ export function createLiveStore(
             );
         if ("error" in result) return secretRefusal(result);
         applySecretRequest(result.request);
+        deck.refreshWork(result.request.botId);
         await refreshSecretConsumers();
         return { ok: true, testedOk: result.request.testedOk };
       } catch (error) {
@@ -6693,6 +6705,7 @@ export function createLiveStore(
         const result = await transport.cancelSecretRequest(requestId);
         if ("error" in result) return secretRefusal(result).message;
         applySecretRequest(result.request);
+        deck.refreshWork(result.request.botId);
         return null;
       } catch (error) {
         return secretFailure(error);
@@ -6738,6 +6751,15 @@ export function createLiveStore(
         .flatMap((session) => session.approvals ?? [])
         .find((candidate) => candidate.id === approvalId);
       if (!shown) return "This is no longer waiting for you.";
+      const apply = (approval: ApiApproval): void =>
+        setState((draft) => {
+          for (const session of draft.sessions) {
+            if (session.botId !== botId) continue;
+            if (session.approvals?.some((candidate) => candidate.id === approvalId)) {
+              upsertApproval(session, approval);
+            }
+          }
+        });
       try {
         const approval = await answerApproval({
           transport,
@@ -6748,20 +6770,22 @@ export function createLiveStore(
           reloadDevice: loadPasskeys,
           prompt: authenticateWithPasskey,
         });
-        setState((draft) => {
-          for (const session of draft.sessions) {
-            if (session.botId !== botId) continue;
-            if (session.approvals?.some((candidate) => candidate.id === approvalId)) {
-              upsertApproval(session, approval);
-            }
-          }
-        });
+        apply(approval);
+        // Not awaited: the answer is saved, so its receipt must not wait for this read.
+        deck.refreshWork(botId, shown.runId);
         return null;
       } catch (error) {
         if (handleAuthError(error)) return null;
         if (error instanceof LiveApiError && error.status === 409) {
-          void loadHistory(botId, shown.sessionId);
-          if (error.code === "approval_already_resolved") return null;
+          const history = loadHistory(botId, shown.sessionId);
+          if (error.code === "approval_already_resolved") {
+            deck.refreshWork(botId, shown.runId);
+            // Awaited, so the caller can show what was really decided.
+            const recorded = await recordedApproval(botId, approvalId);
+            if (recorded) apply(recorded);
+            else await history;
+            return null;
+          }
         }
         return passkeyCheckMessage(error, "Nothing was allowed; this still waits for you.");
       }
