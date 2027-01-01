@@ -1023,6 +1023,18 @@ impl Bridge {
             // tinybots data dir, argument paths and command-wrapper targets.
             let home = bridge.cfg.home_dir.as_deref();
             let guard = crate::permissions::folders::PathGuard::new(&settings, home, bridge.cfg.config_dir.as_deref());
+            // Containment alone is not enough: the session root may hold a denied
+            // folder, and a command without arguments would otherwise run in it.
+            if let Some(reason) = guard.reason_for(&resolved_cwd) {
+                bridge.record_audit(
+                    "acp_terminal",
+                    "deny",
+                    "denied",
+                    summary,
+                    Some(reason.clone()),
+                );
+                return Err((ERR_DENIED, reason));
+            }
             if let Some(reason) = crate::permissions::commands::command_denied_reason(
                 &settings,
                 home,
@@ -1666,6 +1678,89 @@ mod tests {
             assert!(resolve_existing_contained_path(dir.path(), "escape_link").is_err());
             assert!(resolve_write_contained_path(dir.path(), "escape_link").is_err());
         }
+    }
+
+    struct ChannelResponder(tokio::sync::mpsc::UnboundedSender<Result<Value, (i64, String)>>);
+
+    impl RpcResponder for ChannelResponder {
+        fn send_result(&self, _id: Value, result: Value) {
+            let _ = self.0.send(Ok(result));
+        }
+
+        fn send_error(&self, _id: Value, code: i64, message: String) {
+            let _ = self.0.send(Err((code, message)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_create_denies_working_directory_on_deny_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let denied = dir.path().join(".ssh");
+        std::fs::create_dir_all(denied.join("keys")).expect("create denied dir");
+        std::fs::create_dir(dir.path().join("src")).expect("create allowed dir");
+        std::os::unix::fs::symlink(&denied, dir.path().join("link")).expect("symlink");
+
+        let mut settings = Settings::default();
+        settings.agents.antigravity = true;
+        settings.commands.enabled = true;
+        settings.files.deny = vec![denied.to_string_lossy().into_owned()];
+
+        let hub = crate::acp::hub::AcpHub::new();
+        let (handle, _controls) = hub.register_call("call-term-cwd");
+        let bridge = Bridge::new(
+            BridgeConfig {
+                agent_id: "antigravity".to_string(),
+                session_cwd: dir.path().to_path_buf(),
+                home_dir: None,
+                config_dir: None,
+                path_env: std::env::var_os("PATH"),
+                settings,
+                settings_path: None,
+                audit: None,
+                bot: "bot-1".to_string(),
+                origin: Origin::Chat,
+                call_id: "call-term-cwd".to_string(),
+                tool_name: "agent_antigravity".to_string(),
+            },
+            handle,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let responder: Arc<dyn RpcResponder> = Arc::new(ChannelResponder(tx));
+
+        for cwd in [".ssh", ".ssh/keys", "link"] {
+            bridge
+                .handle_terminal_create(
+                    json!(1),
+                    json!({ "command": "ls", "cwd": cwd }),
+                    Arc::clone(&responder),
+                )
+                .await;
+            let (code, message) = rx
+                .recv()
+                .await
+                .expect("reply")
+                .expect_err("denied cwd must be refused");
+            assert_eq!(code, ERR_DENIED);
+            assert!(message.contains("denied list"), "{cwd}: {message}");
+            assert!(bridge.terminals.lock().expect("terminals").is_empty());
+        }
+
+        bridge
+            .handle_terminal_create(
+                json!(2),
+                json!({ "command": "ls", "cwd": "src" }),
+                Arc::clone(&responder),
+            )
+            .await;
+        let result = rx
+            .recv()
+            .await
+            .expect("reply")
+            .expect("allowed cwd must succeed");
+        assert!(result.get("terminalId").and_then(Value::as_str).is_some());
+        assert_eq!(bridge.terminals.lock().expect("terminals").len(), 1);
+        bridge.shutdown();
     }
 
     #[test]
