@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Markdown } from "../src/components/Markdown";
@@ -119,6 +120,68 @@ describe("safe Markdown replies", () => {
       expect(container.textContent).toBe(input.replace("\n", ""));
       unmount();
     }
+  });
+
+  it("opens a raw Markdown table in fullscreen preview and closes it", async () => {
+    const user = userEvent.setup();
+    const header = "| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 |";
+    const sep = "| --- | --- | --- | --- | --- | --- |";
+    const rows = Array.from(
+      { length: 10 },
+      (_, i) => `| R${i + 1}C1 | R${i + 1}C2 | R${i + 1}C3 | R${i + 1}C4 | R${i + 1}C5 | R${i + 1}C6 |`,
+    );
+    render(<Markdown text={[header, sep, ...rows].join("\n")} />);
+
+    const trigger = screen.getByRole("button", { name: "Fullscreen table preview" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Table" });
+    const scroll = dialog.querySelector(".tablePreviewScroll");
+    expect(scroll).toBeTruthy();
+    expect(scroll?.classList.contains("replyTableScroll")).toBe(true);
+    expect(within(dialog).getAllByRole("row")).toHaveLength(11);
+    expect(within(dialog).getByText("R1C1")).toBeTruthy();
+    expect(within(dialog).getByText("R10C6")).toBeTruthy();
+
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("opens each Markdown table independently when a message has multiple tables", async () => {
+    const user = userEvent.setup();
+    const text = [
+      "| Name | Value |",
+      "| --- | --- |",
+      "| A | 1 |",
+      "| B | 2 |",
+      "",
+      "Between tables.",
+      "",
+      "| City | Country |",
+      "| --- | --- |",
+      "| Kyoto | Japan |",
+      "| Lisbon | Portugal |",
+    ].join("\n");
+    render(<Markdown text={text} />);
+
+    const triggers = screen.getAllByRole("button", { name: "Fullscreen table preview" });
+    expect(triggers).toHaveLength(2);
+
+    await user.click(triggers[0]!);
+    let dialog = await screen.findByRole("dialog", { name: "Table" });
+    expect(within(dialog).getByText("A")).toBeTruthy();
+    expect(within(dialog).getByText("B")).toBeTruthy();
+    expect(within(dialog).queryByText("Kyoto")).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(triggers[1]!);
+    dialog = await screen.findByRole("dialog", { name: "Table" });
+    expect(within(dialog).getByText("Kyoto")).toBeTruthy();
+    expect(within(dialog).getByText("Lisbon")).toBeTruthy();
+    expect(within(dialog).queryByText("A")).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });
 

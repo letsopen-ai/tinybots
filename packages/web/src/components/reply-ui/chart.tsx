@@ -4,6 +4,7 @@
  * table view, so no value depends on colour or a pointer.
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { TableFullscreenPreview, TablePreviewButton } from "../TablePreview";
 import type { ReplyProps } from "./text";
 
 type ChartProps = ReplyProps<"Chart">;
@@ -258,8 +259,36 @@ function Donut({ labels, series, unit, title }: ChartProps) {
 
 export function ReplyChart(props: ChartProps) {
   const [asTable, setAsTable] = useState(false);
+  const [preview, setPreview] = useState(false);
   const { kind, title, labels, series, unit } = props;
   const columns = kind === "donut" ? series.slice(0, 1) : series;
+  const tableTitle = title ?? "Chart data";
+  const table = asTable ? (
+    <table aria-label={tableTitle}>
+      <thead>
+        <tr>
+          <th />
+          {columns.map((item, index) => (
+            <th key={index} className="replyNumeric">
+              {item.name}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {labels.map((label, row) => (
+          <tr key={row}>
+            <th scope="row">{label}</th>
+            {columns.map((item, index) => (
+              <td key={index} className="replyNumeric">
+                {item.values[row] === undefined ? "–" : withUnit(item.values[row]!, unit)}
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : null;
   return (
     <figure className="replyChart replyWide">
       <div className="replyChartHead">
@@ -267,37 +296,32 @@ export function ReplyChart(props: ChartProps) {
           {title}
           {unit && kind !== "donut" ? <small> ({unit})</small> : null}
         </figcaption>
-        <button type="button" className="replyChip" aria-pressed={asTable} onClick={() => setAsTable(!asTable)}>
+        <button
+          type="button"
+          className="replyChip"
+          aria-pressed={asTable}
+          onClick={() => {
+            setAsTable(!asTable);
+            setPreview(false);
+          }}
+        >
           Table
         </button>
       </div>
       {asTable ? (
-        <div className="replyTableScroll" tabIndex={0}>
-          <table aria-label={title ?? "Chart data"}>
-            <thead>
-              <tr>
-                <th />
-                {columns.map((item, index) => (
-                  <th key={index} className="replyNumeric">
-                    {item.name}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {labels.map((label, row) => (
-                <tr key={row}>
-                  <th scope="row">{label}</th>
-                  {columns.map((item, index) => (
-                    <td key={index} className="replyNumeric">
-                      {item.values[row] === undefined ? "–" : withUnit(item.values[row]!, unit)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <>
+          <div className="replyTableFrame">
+            <div className="replyTableScroll" tabIndex={0}>
+              {table}
+            </div>
+            <TablePreviewButton label={tableTitle} onPress={() => setPreview(true)} />
+          </div>
+          {preview ? (
+            <TableFullscreenPreview title={tableTitle} onClose={() => setPreview(false)}>
+              {table}
+            </TableFullscreenPreview>
+          ) : null}
+        </>
       ) : labels.length === 0 || series.every((item) => item.values.length === 0) ? (
         <p className="replyEmpty">No data to draw.</p>
       ) : kind === "donut" ? (

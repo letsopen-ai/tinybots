@@ -3458,6 +3458,10 @@ h6.mdHeading {
   padding: 6px 8px;
   text-align: left;
   vertical-align: top;
+  /* The bubble breaks words anywhere; table cells keep whole words so a wide
+   * table scrolls inside .mdTableWrap instead of collapsing into letter stacks. */
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .markdown th {
   font-weight: 750;
@@ -4296,6 +4300,119 @@ ol.mdList {
   border-radius: 8px;
   background: white;
 }
+/* Full-screen table preview. */
+.replyTableFrame,
+.mdTableFrame {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.tablePreviewButton {
+  align-self: flex-end;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--chat-bot-rule);
+  border-radius: 8px;
+  background: var(--chat-bot-code-surface);
+  color: var(--chat-bot-text);
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 45%);
+}
+.tablePreviewButton:hover:not(:disabled) {
+  background: var(--chat-bot-rule);
+  filter: none;
+}
+button.tablePreviewButton:focus-visible {
+  outline: 2px solid var(--reply-info, #60a5fa);
+  outline-offset: 2px;
+}
+.tablePreviewOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: #0b0e11;
+  color: white;
+}
+.tablePreviewModal {
+  width: 100%;
+  height: 100%;
+  display: flex;
+}
+.tablePreview {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #0b0e11;
+  color: white;
+  outline: none;
+}
+.tablePreviewBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  padding-top: max(10px, env(safe-area-inset-top));
+  background: #0b0e11;
+  border-bottom: 1px solid rgb(255 255 255 / 9%);
+}
+.tablePreviewTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.tablePreviewClose {
+  margin-left: auto;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: white;
+  background: rgb(255 255 255 / 13%);
+  font-size: 22px;
+  line-height: 1;
+}
+.tablePreviewClose:focus-visible,
+.tablePreviewScroll:focus-visible {
+  outline: 2px solid var(--reply-info, #60a5fa);
+  outline-offset: 2px;
+}
+.tablePreviewScroll {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y pinch-zoom;
+}
+.tablePreviewScroll table {
+  width: max-content;
+  min-width: 100%;
+  font-size: 14px;
+}
+.tablePreviewScroll th,
+.tablePreviewScroll td {
+  max-width: min(32em, 80vw);
+  padding: 8px 12px;
+  overflow-wrap: break-word;
+}
+.tablePreviewScroll .replyCell {
+  max-width: min(28em, 80vw);
+}
 @media (max-width: 760px) {
   .bubble.imageOnlyBubble,
   .streamingBubble.imageOnlyBubble {
@@ -4312,6 +4429,10 @@ ol.mdList {
   }
   .imageViewerScroll {
     padding: 10px;
+  }
+  .tablePreviewClose {
+    width: 36px;
+    height: 36px;
   }
 }
 

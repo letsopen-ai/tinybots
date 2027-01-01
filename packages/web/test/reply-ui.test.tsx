@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { parseReplyText, parseStreamingReply, extractStreamingSpec } from "@tinybots/protocol";
 import { cardFixture, renderCardReply } from "../../protocol/test/fixtures/cards";
@@ -42,18 +42,69 @@ describe("Table", () => {
     await user.type(screen.getByRole("searchbox"), "zzz");
     expect(screen.getByText("No matching rows.")).toBeTruthy();
   });
+
+  it("opens a fullscreen table preview that mirrors search/sort and closes cleanly", async () => {
+    const user = userEvent.setup();
+    renderFixture("table_root");
+    const trigger = screen.getByRole("button", { name: "Fullscreen table preview: Hosting plans" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    const dialogTable = within(dialog).getByRole("table", { name: "Hosting plans" });
+    expect(firstColumn(dialogTable)).toEqual(["Starter", "Team", "Business"]);
+
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+
+    await user.click(trigger);
+    await screen.findByRole("dialog", { name: "Hosting plans" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+
+    // Mirror active sort and search filter in the fullscreen preview.
+    const inlineTable = screen.getByRole("table", { name: "Hosting plans" });
+    const price = within(inlineTable).getByRole("button", { name: "Price per month" });
+    await user.click(price);
+    await user.click(price);
+    await user.type(screen.getByRole("searchbox"), "email");
+
+    await user.click(trigger);
+    const filteredDialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    const filteredTable = within(filteredDialog).getByRole("table", { name: "Hosting plans" });
+    expect(firstColumn(filteredTable)).toEqual(["Business", "Team"]);
+  });
 });
 
 describe("Chart", () => {
   it("draws all four kinds and switches each to a table", async () => {
     const user = userEvent.setup();
     const { container } = renderFixture("charts");
-    expect(container.querySelectorAll(".replyChart svg")).toHaveLength(4);
+    expect(container.querySelectorAll(".replyChartPlot svg, .replyDonut svg")).toHaveLength(4);
     const toggles = screen.getAllByRole("button", { name: "Table" });
     for (const toggle of toggles) await user.click(toggle);
-    expect(container.querySelectorAll(".replyChart svg")).toHaveLength(0);
+    expect(container.querySelectorAll(".replyChartPlot svg, .replyDonut svg")).toHaveLength(0);
     const temperature = screen.getByRole("table", { name: "Temperature" });
     expect(temperature.textContent).toContain("-2 °C");
+  });
+
+  it("opens a fullscreen preview for a chart switched to Table view", async () => {
+    const user = userEvent.setup();
+    renderFixture("charts");
+    const toggles = screen.getAllByRole("button", { name: "Table" });
+    for (const toggle of toggles) await user.click(toggle);
+    const temperature = screen.getByRole("table", { name: "Temperature" });
+    const frame = temperature.closest(".replyTableFrame") as HTMLElement;
+    const trigger = within(frame).getByRole("button", { name: "Fullscreen table preview: Temperature" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Temperature" });
+    const dialogTable = within(dialog).getByRole("table", { name: "Temperature" });
+    expect(dialogTable.textContent).toContain("-2 °C");
+
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("reads values with the keyboard", () => {
