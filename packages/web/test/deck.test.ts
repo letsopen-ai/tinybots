@@ -6,17 +6,23 @@ import type {
   ApiLearnedSoul,
   ApiMemory,
   ApiRoutine,
+  ApiSecretRequest,
   ApiWorkItem,
+  ApiWorkV2,
 } from "@tinybots/protocol";
 import type { AppState } from "../src/lib/api";
 import {
+  applyWorksList,
+  emptyDeck,
   runElapsedMs,
   selectInbox,
   selectInboxCount,
   selectLearned,
   selectScheduled,
   selectWork,
+  selectWorksV2,
 } from "../src/lib/deck";
+import { LiveApiError } from "../src/lib/live";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 
@@ -370,6 +376,367 @@ describe("Inbox in the live store", () => {
       ok: true,
       repeatInChat: true,
     });
+  });
+});
+
+function workV2(id: string, extra: Partial<ApiWorkV2> = {}): ApiWorkV2 {
+  return {
+    id,
+    botId: "bot_1",
+    title: id,
+    brief: "",
+    source: "chat",
+    originSessionId: "bot_1_a",
+    originRunId: null,
+    originCallId: null,
+    originMessageId: null,
+    routineId: null,
+    occurrenceKey: null,
+    threadSessionId: `wt_${id}`,
+    state: "running",
+    needs: null,
+    whenDone: "continue",
+    executor: "codex",
+    executorLocked: false,
+    targetMachineId: null,
+    targetCwd: null,
+    currentRunId: `run_${id}`,
+    resultSummary: null,
+    resultMessageId: null,
+    toolRounds: 0,
+    chainDepth: 0,
+    reportedAt: null,
+    createdAt: 1,
+    startedAt: 1,
+    finishedAt: null,
+    ...extra,
+  };
+}
+
+const waitingWork = (id: string) => workV2(id, { state: "needs_you", needs: "approval" });
+
+const changedV2 = (work: ApiWorkV2) => ({
+  ...changed(workItem(`run_${work.id}`, { sessionId: work.threadSessionId })),
+  workId: work.id,
+  work,
+});
+
+describe("Work after an approval is answered", () => {
+  /** A loaded Deck with one Work that waits only for the approval `apr_1`. */
+  async function waiting() {
+    const base = await setup();
+    const { server, store } = base;
+    const expiresAt = Date.now() + 60_000;
+    const approval: ApiApproval = {
+      id: "apr_1",
+      runId: "run_w_1",
+      botId: "bot_1",
+      sessionId: "bot_1_a",
+      connectorId: "con_1",
+      connectorName: "Notion",
+      connectorHost: "notion.example",
+      toolName: "create_page",
+      arguments: {},
+      argsSummary: "",
+      status: "pending",
+      decision: null,
+      createdAt: 9,
+      expiresAt,
+      resolvedAt: null,
+    };
+    server.approvals.set(approval.id, approval);
+    server.inbox = [
+      {
+        type: "approval",
+        id: approval.id,
+        botId: "bot_1",
+        sessionId: approval.sessionId,
+        sessionTitle: "Chat a",
+        runId: approval.runId,
+        toolName: approval.toolName,
+        connectorName: approval.connectorName,
+        createdAt: 9,
+        expiresAt,
+      },
+    ];
+    server.works = [waitingWork("w_1")];
+    server.requirePasskey = false;
+    await store.loadPasskeys();
+    await store.loadDeck("bot_1");
+    const works = () => selectWorksV2(store.getState(), "bot_1").all;
+    const shownApproval = () =>
+      store
+        .getState()
+        .sessions.flatMap((session) => session.approvals ?? [])
+        .find(({ id }) => id === "apr_1");
+    /** The server settles it and the Work goes on, but no event reaches this device. */
+    const settleSilently = (status: "approved" | "denied", decision: ApiApproval["decision"]) => {
+      const settled: ApiApproval = { ...approval, status, decision, resolvedAt: Date.now() };
+      server.approvals.set(approval.id, settled);
+      server.works = [workV2("w_1")];
+      return { approval: { ...settled } };
+    };
+    expect(works()).toMatchObject([{ id: "w_1", state: "needs_you", needs: "approval" }]);
+    expect(shownApproval()?.status).toBe("pending");
+    return { ...base, works, shownApproval, settleSilently };
+  }
+
+  it.each([
+    ["allow_once", "approved"],
+    ["always_allow", "approved"],
+    ["deny", "denied"],
+  ] as const)("reads the Work again after %s, without any event", async (decision, status) => {
+    const { server, store, inbox, reads, works, shownApproval, settleSilently } = await waiting();
+    server.decideApproval = async () => settleSilently(status, decision);
+    const before = reads("listWorks");
+    expect(await store.decideApproval("bot_1", "apr_1", decision)).toBeNull();
+    expect(shownApproval()).toMatchObject({ status, decision });
+    expect(inbox().items).toEqual([]);
+    await waitFor(() => works()[0]?.state === "running");
+    expect(works()).toMatchObject([{ id: "w_1", state: "running", needs: null }]);
+    expect(reads("listWorks")).toBe(before + 1);
+  });
+
+  it("does not hold the answer back while the Work is read", async () => {
+    const { server, store, shownApproval, settleSilently } = await waiting();
+    server.decideApproval = async () => settleSilently("denied", "deny");
+    server.listWorks = () => new Promise(() => {});
+    expect(await store.decideApproval("bot_1", "apr_1", "deny")).toBeNull();
+    expect(shownApproval()?.status).toBe("denied");
+  });
+
+  it("keeps a saved answer saved when the Work can not be read", async () => {
+    const { server, store, works, shownApproval, settleSilently } = await waiting();
+    server.decideApproval = async () => settleSilently("denied", "deny");
+    server.listWorks = async () => {
+      throw new LiveApiError(503, "unavailable", "unavailable");
+    };
+    expect(await store.decideApproval("bot_1", "apr_1", "deny")).toBeNull();
+    await waitFor(() => store.getState().decks?.bot_1?.failed.works === true);
+    expect(shownApproval()?.status).toBe("denied");
+    expect(works()).toHaveLength(1);
+  });
+
+  // Either read is enough to learn what was decided, so each is tried alone.
+  it.each(["history", "approvals"])(
+    "shows what another device decided when the %s can not be read",
+    async (broken) => {
+      const { server, store, inbox, works, shownApproval, settleSilently } = await waiting();
+      settleSilently("approved", "allow_once");
+      server.decideApproval = async () => {
+        throw new LiveApiError(409, "approval_already_resolved", "approval already resolved");
+      };
+      if (broken === "approvals") server.config.failListApprovals = true;
+      else {
+        server.getHistory = async () => {
+          throw new LiveApiError(503, "unavailable", "unavailable");
+        };
+      }
+      expect(await store.decideApproval("bot_1", "apr_1", "deny")).toBeNull();
+      expect(shownApproval()).toMatchObject({ status: "approved", decision: "allow_once" });
+      expect(inbox().items).toEqual([]);
+      await waitFor(() => works()[0]?.state === "running");
+    },
+  );
+
+  it("leaves the approval and the Work waiting when the answer was not saved", async () => {
+    const { server, store, inbox, reads, works, shownApproval } = await waiting();
+    server.decideApproval = async () => {
+      throw new LiveApiError(500, "failed", "The server is away.");
+    };
+    const before = reads("listWorks");
+    expect(await store.decideApproval("bot_1", "apr_1", "deny")).toEqual(expect.any(String));
+    expect(shownApproval()?.status).toBe("pending");
+    expect(inbox().items).toHaveLength(1);
+    expect(works()).toMatchObject([{ state: "needs_you", needs: "approval" }]);
+    expect(reads("listWorks")).toBe(before);
+  });
+
+  it("catches up from approval.resolved alone, with one more read for a burst", async () => {
+    const { server, reads, works, settleSilently } = await waiting();
+    const { approval } = settleSilently("approved", "allow_once");
+    const before = reads("listWorks");
+    for (let n = 0; n < 5; n += 1) {
+      server.emit("bot_1", {
+        type: "approval.resolved",
+        sessionId: approval.sessionId,
+        runId: approval.runId,
+        approval,
+      });
+    }
+    await waitFor(() => works()[0]?.state === "running");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(reads("listWorks")).toBe(before + 2);
+  });
+
+  describe("when the server still shows it as waiting right after the answer", () => {
+    /** Answers `apr_1`, and lets the first read finish. Timers are fake from here. */
+    async function answered() {
+      const base = await waiting();
+      const { server, store, reads, settleSilently } = base;
+      server.decideApproval = async () => {
+        const result = settleSilently("approved", "allow_once");
+        server.works = [waitingWork("w_1")];
+        return result;
+      };
+      const before = reads("listWorks");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      expect(await store.decideApproval("bot_1", "apr_1", "allow_once")).toBeNull();
+      await vi.advanceTimersByTimeAsync(0);
+      const newReads = () => reads("listWorks") - before;
+      expect(newReads()).toBe(1);
+      expect(base.works()).toMatchObject([{ state: "needs_you", needs: "approval" }]);
+      return { ...base, newReads };
+    }
+
+    it("reads again until the waiting step resumed", async () => {
+      const { server, works, newReads } = await answered();
+      server.works = [workV2("w_1")];
+      await vi.advanceTimersByTimeAsync(250);
+      expect(works()).toMatchObject([{ state: "running", needs: null }]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(newReads()).toBe(2);
+    });
+
+    it("stops after two more reads when something else keeps it waiting", async () => {
+      const { works, newReads } = await answered();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(newReads()).toBe(2);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(newReads()).toBe(3);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(newReads()).toBe(3);
+      expect(works()).toMatchObject([{ state: "needs_you", needs: "approval" }]);
+    });
+
+    it("does not read again once the store is gone", async () => {
+      const { store, newReads } = await answered();
+      stores.splice(stores.indexOf(store), 1);
+      store.destroy();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(newReads()).toBe(1);
+    });
+  });
+});
+
+describe("Work after another Inbox item is answered", () => {
+  const secretRequest = (): ApiSecretRequest => ({
+    id: "sec_1",
+    botId: "bot_1",
+    sessionId: "bot_1_a",
+    runId: "run_w_1",
+    purpose: "To go on.",
+    target: {
+      kind: "model",
+      label: "Model",
+      url: "https://model.example/v1",
+      origin: "https://model.example",
+      hostname: "model.example",
+      verified: true,
+      sentAs: "API key · Bearer",
+    },
+    fields: [{ key: "secret", label: "API key", secret: true, optional: false, placeholder: "" }],
+    status: "pending",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+    resolvedAt: null,
+    testedOk: null,
+  });
+
+  it.each<[string, (store: AppStore) => Promise<unknown>, unknown]>([
+    [
+      "a saved secret",
+      (store) => store.fulfilSecretRequest("sec_1", { values: { secret: "value" } }),
+      { ok: true },
+    ],
+    ["a cancelled secret", (store) => store.cancelSecretRequest("sec_1"), null],
+    ["an unknown result", (store) => store.resolveUnknown("bot_1", "u_1", "happened"), { ok: true }],
+    ["a failed task", (store) => store.resolveTask("bot_1", "t_1", "retry"), null],
+  ])("reads the Work again after %s, without a Work event", async (_name, answer, result) => {
+    const { server, store } = await setup();
+    server.inbox = [
+      unknownItem("u_1"),
+      { type: "task", id: "t_1", botId: "bot_1", task: "work", workId: "w_1", attempts: 4, createdAt: 1 },
+    ];
+    server.works = [workV2("w_1", { state: "needs_you", needs: "secret" })];
+    await store.loadDeck("bot_1");
+    server.requestSecret(secretRequest());
+    const works = () => selectWorksV2(store.getState(), "bot_1").all;
+    expect(works()).toMatchObject([{ state: "needs_you" }]);
+
+    server.works = [workV2("w_1")];
+    const outcome = await answer(store);
+    if (result === null) expect(outcome).toBeNull();
+    else expect(outcome).toMatchObject(result as object);
+    await waitFor(() => works()[0]?.state === "running");
+  });
+});
+
+describe("Works read while they change", () => {
+  it("merges a list: newer rows stay, removed ones stay away, the server wins otherwise", () => {
+    const deck = emptyDeck();
+    deck.works = [workV2("newer", { state: "done" }), waitingWork("older"), workV2("dropped")];
+    const newer = new Set(["newer", "deleted", "wt_chat_gone"]);
+    applyWorksList(
+      deck,
+      [waitingWork("newer"), workV2("older"), workV2("deleted"), workV2("chat_gone"), workV2("added")],
+      (id) => newer.has(id),
+    );
+    expect(deck.works.map(({ id, state }) => [id, state])).toEqual([
+      ["newer", "done"],
+      ["older", "running"],
+      ["added", "running"],
+    ]);
+    expect(deck.loaded.works).toBe(true);
+  });
+
+  it("does not let a slow list undo events that came after it was asked for", async () => {
+    const { server, store } = await setup();
+    server.works = [waitingWork("w_1"), workV2("w_gone"), waitingWork("w_2")];
+    await store.loadDeck("bot_1");
+    const states = () =>
+      Object.fromEntries(
+        selectWorksV2(store.getState(), "bot_1").all.map(({ id, state }) => [id, state]),
+      );
+    const old = [waitingWork("w_1"), workV2("w_gone"), workV2("w_2")];
+    const real = server.listWorks.bind(server);
+    let release = (_: { works: ApiWorkV2[] }): void => {};
+    server.listWorks = () => new Promise((resolve) => (release = resolve));
+    const loading = store.loadDeck("bot_1");
+    server.emit("bot_1", changedV2(workV2("w_1", { state: "done", finishedAt: 5 })));
+    server.emit("bot_1", changedV2(workV2("w_new")));
+    server.emit("bot_1", { type: "work.removed", sessionId: "wt_w_gone" });
+    release({ works: old });
+    await loading;
+    expect(states()).toEqual({ w_1: "done", w_new: "running", w_2: "running" });
+
+    // A read that began after those events has the last word again.
+    server.listWorks = real;
+    server.works = [workV2("w_1")];
+    await store.loadDeck("bot_1");
+    expect(states()).toEqual({ w_1: "running" });
+  });
+
+  it("does not let slow details undo a newer event", async () => {
+    const { server, store } = await setup();
+    server.works = [waitingWork("w_1")];
+    await store.loadDeck("bot_1");
+    const real = server.getWorkDetail.bind(server);
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    server.getWorkDetail = async (...args) => {
+      const detail = await real(...args);
+      await held;
+      return detail;
+    };
+    const loading = store.loadWorkDetail("bot_1", "w_1");
+    server.emit("bot_1", changedV2(workV2("w_1")));
+    release();
+    await loading;
+    expect(selectWorksV2(store.getState(), "bot_1").all).toMatchObject([
+      { id: "w_1", state: "running", needs: null },
+    ]);
+    expect(store.getState().decks?.bot_1?.workMessages.w_1).toEqual([]);
   });
 });
 

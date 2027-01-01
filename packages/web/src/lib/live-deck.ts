@@ -40,6 +40,8 @@ import { LiveApiError, type LiveTransport } from "./live";
 
 const LISTS: readonly DeckList[] = ["work", "inbox", "learned"];
 const RETRY_ANSWER_MS = [500, 1500];
+/** Waits before each extra Works read while an answered approval still shows as waiting. */
+const RESUME_READS_MS = [250, 750];
 
 /** `repeatInChat`: nothing was tried again, because the exact call is gone. */
 export type UnknownAnswer = { ok: true; repeatInChat: boolean } | { ok: false; message: string };
@@ -67,6 +69,24 @@ export function createLiveDeck(deps: LiveDeckDeps) {
   const { transport, getState, setState } = deps;
   /** Reads in flight. `again` means something changed since that read began. */
   const reads = new Map<string, { again: boolean }>();
+  /** The same for the Works of each bot. `done` settles after the last read. */
+  const worksReads = new Map<string, { again: boolean; done: Promise<void> }>();
+  /** Runs, as `botId:runId`, whose Work is being read again until it leaves the approval. */
+  const resuming = new Set<string>();
+  /**
+   * How new each Work is here, by Work id, or by thread session id once that is
+   * removed. Events and the owner's own changes count from when they arrive, and
+   * reads from when they were asked for, so a slow read can not undo a change.
+   */
+  const workStamps = new Map<string, number>();
+  let workClock = 0;
+
+  const isWorkNewer = (id: string, askedAt: number): boolean => (workStamps.get(id) ?? 0) > askedAt;
+
+  /** Call it when a Work changes or goes away here for any reason but a read. */
+  function touchWork(id: string): void {
+    workStamps.set(id, ++workClock);
+  }
 
   function setCount(draft: AppState, botId: string, pending: number): void {
     draft.inboxCounts = { ...draft.inboxCounts, [botId]: pending };
@@ -160,16 +180,46 @@ export function createLiveDeck(deps: LiveDeckDeps) {
     if (current.again && !deps.isDestroyed()) await load(botId, list);
   }
 
-  async function loadWorks(botId: string): Promise<void> {
+  /** One read at a time. A call during a read makes it run once more, and waits for that. */
+  function loadWorks(botId: string): Promise<void> {
+    const running = worksReads.get(botId);
+    if (running) {
+      running.again = true;
+      return running.done;
+    }
+    const current = { again: false, done: Promise.resolve() };
+    worksReads.set(botId, current);
+    // Signing out removes the bots, so a read that waited its turn is dropped then.
+    const wanted = (): boolean =>
+      current.again && !deps.isDestroyed() && getState().bots.some((bot) => bot.id === botId);
+    current.done = (async () => {
+      try {
+        do {
+          current.again = false;
+          await readWorks(botId);
+        } while (wanted());
+      } finally {
+        worksReads.delete(botId);
+      }
+    })();
+    return current.done;
+  }
+
+  async function readWorks(botId: string): Promise<void> {
     if (!transport.listWorks) {
       setState((draft) => applyWorksList(deckFor(draft, botId), []));
       return;
     }
     const gone = (): boolean =>
       deps.isDestroyed() || !getState().bots.some((bot) => bot.id === botId);
+    const askedAt = ++workClock;
     try {
       const { works } = await transport.listWorks(botId);
-      if (!gone()) setState((draft) => applyWorksList(deckFor(draft, botId), works));
+      if (gone()) return;
+      setState((draft) =>
+        applyWorksList(deckFor(draft, botId), works, (id) => isWorkNewer(id, askedAt)),
+      );
+      for (const { id } of works) if (!isWorkNewer(id, askedAt)) workStamps.set(id, askedAt);
     } catch (error) {
       if (deps.handleAuthError(error)) return;
       if (error instanceof LiveApiError && error.status === 404) {
@@ -205,6 +255,47 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       for (const list of lists) if (deck.loaded[list] || deck.failed[list]) void load(botId, list);
       if (lists.includes("work") && (deck.loaded.works || deck.failed.works)) void loadWorks(botId);
       if (lists.includes("work") && (deck.loaded.outputs || deck.failed.outputs)) void loadOutputs(botId);
+    }
+  }
+
+  /**
+   * Reads one bot's Work again after the owner answered something in the Inbox.
+   * The event that normally says so can be missed, and is not sent when it was
+   * answered elsewhere. `runId` is the run an answered approval belongs to.
+   */
+  function refreshWork(botId: string, runId?: string): void {
+    const deck = getState().decks?.[botId];
+    if (deck?.loaded.works || deck?.failed.works || worksReads.has(botId)) {
+      const read = loadWorks(botId);
+      if (runId) void read.then(() => readUntilResumed(botId, runId));
+    }
+    if (deck?.loaded.work || deck?.failed.work || reads.has(`work:${botId}`)) void load(botId, "work");
+  }
+
+  /**
+   * A step approval is cleared only when the waiting tool resumes, a moment after
+   * the answer was saved, so the first read can still show the Work as waiting.
+   * It can also wait for another approval, so this gives up after a few reads.
+   */
+  async function readUntilResumed(botId: string, runId: string): Promise<void> {
+    const key = `${botId}:${runId}`;
+    if (resuming.has(key)) return;
+    const waits = (): boolean =>
+      !deps.isDestroyed() &&
+      getState().decks?.[botId]?.works.some(
+        (work) =>
+          work.currentRunId === runId && work.state === "needs_you" && work.needs === "approval",
+      ) === true;
+    resuming.add(key);
+    try {
+      for (const wait of RESUME_READS_MS) {
+        if (!waits()) return;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+        if (!waits()) return;
+        await loadWorks(botId);
+      }
+    } finally {
+      resuming.delete(key);
     }
   }
 
@@ -244,6 +335,8 @@ export function createLiveDeck(deps: LiveDeckDeps) {
 
     loadWorks,
 
+    refreshWork,
+
     loadOutputs,
 
     loadMore(botId: string, list: DeckList): Promise<void> {
@@ -279,6 +372,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
     /** Runs once per new event, before the chat's own bookkeeping. */
     onEvent(botId: string, event: ApiEvent): void {
       if (event.type === "work.changed") {
+        if (event.work) touchWork(event.work.id);
         setState((draft) => {
           applyToRun(draft, event.item);
           const deck = deckFor(draft, botId);
@@ -290,7 +384,14 @@ export function createLiveDeck(deps: LiveDeckDeps) {
           deck.workSeqByRun[event.runId] = event.seq;
           putWork(deck, event.item);
         });
+      } else if (event.type === "approval.resolved") {
+        // Answered on another device: a Work still shown as waiting may have missed its own event.
+        const waits = getState().decks?.[botId]?.works.some(
+          (work) => work.needs === "approval" || work.stalled?.reason === "approval",
+        );
+        if (waits) refreshWork(botId, event.runId);
       } else if (event.type === "work.removed") {
+        touchWork(event.sessionId);
         setState((draft) => {
           const deck = draft.decks?.[botId];
           if (!deck) return;
@@ -381,6 +482,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
             deck.inbox = deck.inbox.filter((item) => item.id !== itemId);
             setCount(draft, botId, pending);
           });
+          refreshWork(botId);
           return { ok: true, repeatInChat: repeatInChat === true };
         } catch (error) {
           if (deps.handleAuthError(error)) return { ok: false, message: "Signed out." };
@@ -412,6 +514,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
           deck.inbox = deck.inbox.filter((item) => item.id !== itemId);
           setCount(draft, botId, pending);
         });
+        refreshWork(botId);
         return null;
       } catch (error) {
         if (deps.handleAuthError(error)) return "Signed out.";
@@ -464,11 +567,17 @@ export function createLiveDeck(deps: LiveDeckDeps) {
 
     async getWorkDetail(botId: string, workId: string): Promise<ApiWorkDetailResponse | null> {
       if (!transport.getWorkDetail) return null;
+      const askedAt = ++workClock;
       try {
         const detail = await transport.getWorkDetail(botId, workId);
+        const isOld =
+          isWorkNewer(workId, askedAt) || isWorkNewer(detail.work.threadSessionId, askedAt);
+        if (!isOld) workStamps.set(workId, askedAt);
         setState((draft) => {
           const deck = deckFor(draft, botId);
-          putWorkV2(deck, detail.work);
+          if (!isOld) putWorkV2(deck, detail.work);
+          // Removed while this was read, so there is nothing to add details to.
+          else if (!deck.works.some((work) => work.id === workId)) return;
           deck.workMessages[workId] = detail.messages;
           deck.workJobs[workId] = detail.jobs;
         });
@@ -490,6 +599,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       }
       try {
         const result = await transport.sendWorkMessage(botId, workId, { text, mode });
+        if (result.work) touchWork(workId);
         setState((draft) => {
           const deck = deckFor(draft, botId);
           if (result.work) putWorkV2(deck, result.work);
@@ -522,6 +632,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       try {
         const result = await transport.controlWork(botId, workId, action);
         if (result.work) {
+          touchWork(workId);
           setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
         }
         return result;
@@ -558,6 +669,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       try {
         const result = await transport.switchWorkAgent(botId, workId, agent);
         if (result.work) {
+          touchWork(workId);
           setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
         }
         return result;
@@ -578,6 +690,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       try {
         const result = await transport.dismissWorkStall(botId, workId, since);
         if (result.work) {
+          touchWork(workId);
           setState((draft) => putWorkV2(deckFor(draft, botId), result.work!));
         }
         return result;
@@ -592,6 +705,7 @@ export function createLiveDeck(deps: LiveDeckDeps) {
       try {
         const { deleted } = await transport.deleteWork(botId, workId);
         if (deleted) {
+          touchWork(workId);
           setState((draft) => removeWorkV2(deckFor(draft, botId), workId));
         }
         return deleted;

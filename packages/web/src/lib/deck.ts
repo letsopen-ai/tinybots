@@ -204,8 +204,20 @@ export function removeWorkV2(deck: DeckData, workId: string): void {
   delete deck.workJobs[workId];
 }
 
-export function applyWorksList(deck: DeckData, works: readonly ApiWorkV2[]): void {
-  deck.works = works.slice();
+/**
+ * The server's list wins, except for what changed here after it was asked for.
+ * `isNewer` takes a Work id or a thread session id: a newer Work that is still
+ * here keeps its row, and one that is gone is not put back.
+ */
+export function applyWorksList(
+  deck: DeckData,
+  works: readonly ApiWorkV2[],
+  isNewer: (id: string) => boolean = () => false,
+): void {
+  deck.works = [
+    ...deck.works.filter((work) => isNewer(work.id)),
+    ...works.filter((work) => !isNewer(work.id) && !isNewer(work.threadSessionId)),
+  ];
   deck.loaded.works = true;
   deck.failed.works = false;
 }

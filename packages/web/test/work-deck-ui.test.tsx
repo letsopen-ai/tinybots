@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type {
+  ApiApproval,
   ApiInboxItem,
   ApiOutputItem,
   ApiRoutine,
@@ -9,6 +10,7 @@ import type {
   ApiWorkV2,
 } from "@tinybots/protocol";
 import App from "../src/App";
+import { LiveApiError } from "../src/lib/live";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
 
@@ -153,6 +155,123 @@ async function openDeck(server: FakeLiveServer) {
   await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
   return { store, user };
 }
+
+describe("Work on screen after an approval is answered", () => {
+  /** One Work that waits only for an approval. Answers reach the server, events never come back. */
+  function approvalServer() {
+    const server = workServer(true);
+    const approval: ApiApproval = {
+      id: "apr_1",
+      runId: "run_w1",
+      botId: "bot_1",
+      sessionId: "wt_w_apr",
+      connectorId: "con_1",
+      connectorName: "Notion",
+      connectorHost: "notion.example",
+      toolName: "create_page",
+      arguments: { title: "Trip plan" },
+      argsSummary: "Trip plan",
+      status: "pending",
+      decision: null,
+      createdAt: Date.now() - 5_000,
+      expiresAt: Date.now() + 3_600_000,
+      resolvedAt: null,
+    };
+    server.requirePasskey = false;
+    server.approvals.set(approval.id, approval);
+    server.inbox = [
+      {
+        type: "approval",
+        id: approval.id,
+        botId: "bot_1",
+        sessionId: approval.sessionId,
+        sessionTitle: "Work: Plan trip",
+        runId: approval.runId,
+        toolName: approval.toolName,
+        connectorName: approval.connectorName,
+        createdAt: approval.createdAt,
+        expiresAt: approval.expiresAt,
+      } as ApiInboxItem,
+    ];
+    server.works = [makeWork("w_apr", { title: "Plan trip", state: "needs_you", needs: "approval" })];
+    server.sessions.get("bot_1")!.push({
+      id: "wt_w_apr",
+      botId: "bot_1",
+      title: "Work: Plan trip",
+      kind: "work",
+      lastOpenedAt: 5,
+      createdAt: 1,
+      updatedAt: 5,
+    });
+    server.messages.set("wt_w_apr", []);
+    const settle = (decision: NonNullable<ApiApproval["decision"]>) => {
+      const settled: ApiApproval = {
+        ...approval,
+        status: decision === "deny" ? "denied" : "approved",
+        decision,
+        resolvedAt: Date.now(),
+      };
+      server.approvals.set(approval.id, settled);
+      server.works = [makeWork("w_apr", { title: "Plan trip" })];
+      return { approval: { ...settled } };
+    };
+    server.decideApproval = async (_botId, _approvalId, decision) => settle(decision);
+    return { server, settle };
+  }
+
+  const alreadyResolved = async (): Promise<never> => {
+    throw new LiveApiError(409, "approval_already_resolved", "approval already resolved");
+  };
+
+  it.each([
+    { name: "Allow", button: "Allow once", receipt: "Allowed once", elsewhere: false },
+    { name: "Always allow", button: "Always allow", receipt: "Always allowed", elsewhere: false },
+    { name: "Deny", button: "Deny", receipt: "Denied", elsewhere: false },
+    { name: "an answer given elsewhere", button: "Deny", receipt: "Allowed once", elsewhere: true },
+  ])(
+    "moves the Inbox, the Deck row and the chat card on after $name",
+    async ({ button, receipt, elsewhere }) => {
+      const { server, settle } = approvalServer();
+      const { store, user } = await openDeck(server);
+      await act(async () => void (await store.loadPasskeys()));
+      const inbox = screen.getByRole("region", { name: "Inbox" });
+      const workBox = screen.getByRole("region", { name: "Work" });
+      expect(await within(workBox).findByText("Needs approval")).toBeTruthy();
+      const answer = await within(inbox).findByRole("button", { name: button });
+      if (elsewhere) {
+        settle("allow_once");
+        server.decideApproval = alreadyResolved;
+      }
+
+      await user.click(answer);
+      expect(await within(inbox).findByText(receipt)).toBeTruthy();
+      expect(within(inbox).queryByRole("button", { name: "Allow once" })).toBeNull();
+      expect(await within(workBox).findByText("Running")).toBeTruthy();
+      expect(within(workBox).queryByText("Needs approval")).toBeNull();
+
+      act(() => store.closeDeck());
+      const card = await screen.findByRole("article", { name: "Work: Plan trip" });
+      expect(within(card).getByText("Running")).toBeTruthy();
+    },
+  );
+
+  it.each([false, true])("moves an open Work thread on (answered elsewhere: %s)", async (elsewhere) => {
+    const { server, settle } = approvalServer();
+    const { store } = await openDeck(server);
+    act(() => store.openWorkThread("bot_1", "w_apr"));
+    const dialog = await screen.findByRole("dialog", { name: "Plan trip" });
+    expect(await within(dialog).findByText("Needs approval")).toBeTruthy();
+    if (elsewhere) {
+      settle("allow_once");
+      server.decideApproval = alreadyResolved;
+    }
+    await act(async () => {
+      expect(await store.decideApproval("bot_1", "apr_1", "deny")).toBeNull();
+    });
+    expect(await within(dialog).findByText("Running")).toBeTruthy();
+    expect(within(dialog).queryByText("Needs approval")).toBeNull();
+  });
+});
 
 describe("Deck Redesign & Real Work UI", () => {
   it("auto-collapses empty Inbox, hides empty Outputs, and places Computers below Scheduled & Learned", async () => {
