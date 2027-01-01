@@ -262,7 +262,7 @@ export function ReplyChart(props: ChartProps) {
   const [preview, setPreview] = useState(false);
   const { kind, title, labels, series, unit } = props;
   const columns = kind === "donut" ? series.slice(0, 1) : series;
-  const tableTitle = title ?? "Chart data";
+  const tableTitle = title?.trim() || "Chart data";
   const table = asTable ? (
     <table aria-label={tableTitle}>
       <thead>

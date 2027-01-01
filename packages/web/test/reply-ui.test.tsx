@@ -4,6 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { parseReplyText, parseStreamingReply, extractStreamingSpec } from "@tinybots/protocol";
 import { cardFixture, renderCardReply } from "../../protocol/test/fixtures/cards";
 import { ReplyBlocks } from "../src/components/ReplyContent";
+import { ReplyChart } from "../src/components/reply-ui/chart";
+import { ReplyTable } from "../src/components/reply-ui/data";
 import { AppStoreContext } from "../src/lib/AppContext";
 import { createAppStore } from "../src/lib/store";
 
@@ -114,6 +116,36 @@ describe("Chart", () => {
     fireEvent.keyDown(plot, { key: "ArrowRight" });
     const tip = container.querySelector(".replyChartReadout");
     expect(tip?.textContent).toBe("TueWeb: 45Mobile: 22");
+  });
+});
+
+describe("blank table titles", () => {
+  it("falls back to a readable name for a whitespace caption and chart title", async () => {
+    const user = userEvent.setup();
+    const first = render(
+      <ReplyTable columns={["Name", "Value"]} rows={[["A", "1"]]} caption="   " />,
+    );
+    await user.click(screen.getByRole("button", { name: "Fullscreen table preview: Table" }));
+    let dialog = await screen.findByRole("dialog", { name: "Table" });
+    expect(within(dialog).getByText("Table")).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    first.unmount();
+
+    render(
+      <ReplyChart
+        kind="bar"
+        title="   "
+        labels={["Mon", "Tue"]}
+        series={[{ name: "Visits", values: [1, 2] }]}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Table" }));
+    await user.click(screen.getByRole("button", { name: "Fullscreen table preview: Chart data" }));
+    dialog = await screen.findByRole("dialog", { name: "Chart data" });
+    expect(within(dialog).getByText("Chart data")).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });
 

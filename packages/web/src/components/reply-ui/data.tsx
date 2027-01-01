@@ -98,7 +98,7 @@ export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"T
           ? null
           : { column, descending: true },
     );
-  const title = caption ?? "Table";
+  const title = caption?.trim() || "Table";
   const table = (
     <table aria-label={title}>
       <thead>

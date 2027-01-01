@@ -12,6 +12,7 @@ export function TableFullscreenPreview({
   children: ReactNode;
 }) {
   const titleId = useId();
+  const heading = title.trim() || "Table";
   const closeRef = useRef<HTMLButtonElement>(null);
   const [previousFocus] = useState<HTMLElement | null>(() =>
     typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null,
@@ -35,7 +36,7 @@ export function TableFullscreenPreview({
         <Dialog aria-labelledby={titleId} className="tablePreview">
           <div className="tablePreviewBar">
             <span id={titleId} className="tablePreviewTitle">
-              {title}
+              {heading}
             </span>
             <button
               ref={closeRef}
