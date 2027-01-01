@@ -14,7 +14,7 @@ tinybots is licensed under the MIT License. The Linux desktop package embeds the
 
 Generated from the lockfiles, installed package metadata and the committed license text store by `node scripts/notices.mjs`. Do not edit by hand.
 Target: `x86_64-unknown-linux-gnu`.
-Cargo.lock SHA-256: `911308c5034de269bf7393432aeccd18d508d9479c4b3312834ea2f891d0a907`.
+Cargo.lock SHA-256: `33a799d60f93d2587a87ea367a935a7c6c2674e15f032f093aa3a80c65d550ac`.
 It lists the Rust crates reachable from `tinybots-node` for this target in `Cargo.lock`, excluding dev-only and packaging build tools. License identifiers come from `cargo metadata --offline --filter-platform`; license texts come from the installed crate sources or, where the crate ships none, from `third-party-licenses/cargo/`.
 
 - `adler2 2.0.1` — `0BSD OR MIT OR Apache-2.0`
@@ -401,8 +401,8 @@ It lists the Rust crates reachable from `tinybots-node` for this target in `Carg
 - `xattr 1.7.0` — `MIT OR Apache-2.0`
 - `yoke 0.8.4` — `Unicode-3.0`
 - `yoke-derive 0.8.4` — `Unicode-3.0`
-- `zbus 5.19.1` — `MIT`
-- `zbus_macros 5.19.1` — `MIT`
+- `zbus 5.19.3` — `MIT`
+- `zbus_macros 5.19.3` — `MIT`
 - `zbus_names 4.3.5` — `MIT`
 - `zbus-secret-service-keyring-store 1.0.1` — `MIT OR Apache-2.0`
 - `zcheapstr 1.4.0` — `MIT`
@@ -418,9 +418,9 @@ It lists the Rust crates reachable from `tinybots-node` for this target in `Carg
 - `zmij 1.0.23` — `MIT`
 - `zune-core 0.5.5` — `MIT OR Apache-2.0 OR Zlib`
 - `zune-jpeg 0.5.17` — `MIT OR Apache-2.0 OR Zlib`
-- `zvariant 5.15.1` — `MIT`
+- `zvariant 5.15.3` — `MIT`
 - `zvariant_derive 5.15.1` — `MIT`
-- `zvariant_utils 4.2.0` — `MIT`
+- `zvariant_utils 4.2.2` — `MIT`
 
 ## License text sources
 
@@ -752,7 +752,7 @@ Used by:
 - `x11 2.21.0`
 - `x11-dl 2.21.0`
 - `zmij 1.0.23`
-- `zvariant_utils 4.2.0`
+- `zvariant_utils 4.2.2`
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -15980,10 +15980,10 @@ DEALINGS IN THE SOFTWARE.
 ### License text 239
 
 Used by:
-- `zbus 5.19.1`
-- `zbus_macros 5.19.1`
+- `zbus 5.19.3`
+- `zbus_macros 5.19.3`
 - `zbus_names 4.3.5`
-- `zvariant 5.15.1`
+- `zvariant 5.15.3`
 - `zvariant_derive 5.15.1`
 
 ```text

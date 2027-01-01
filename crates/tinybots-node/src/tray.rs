@@ -89,36 +89,73 @@ pub fn build_tray_model(
     }
 }
 
-/// macOS menu-bar icons are template images: only the alpha channel is used,
-/// so AppKit recolours the plush for light/dark menu bars, wallpaper tint and
-/// pressed states. Windows and Linux get the solid obsidian artwork instead.
-pub const fn tray_icon_is_template() -> bool {
-    cfg!(target_os = "macos")
+/// Which appearance the tray icon is drawn for. macOS keeps the plush ink
+/// monochrome and flips it between a light and a dark menu bar; the tiny
+/// coloured state badge is identical in both. Windows/Linux ignore this and
+/// always use the solid obsidian artwork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAppearance {
+    Light,
+    Dark,
 }
 
-const TEMPLATE_NOT_PAIRED: &[u8] = include_bytes!("../icons/tray/template-not-paired-44.png");
-const TEMPLATE_OFFLINE: &[u8] = include_bytes!("../icons/tray/template-offline-44.png");
-const TEMPLATE_ONLINE: &[u8] = include_bytes!("../icons/tray/template-online-44.png");
-const TEMPLATE_WORKING: &[u8] = include_bytes!("../icons/tray/template-working-44.png");
-const TEMPLATE_PAUSED: &[u8] = include_bytes!("../icons/tray/template-paused-44.png");
+impl TrayAppearance {
+    pub fn from_dark(dark: bool) -> Self {
+        if dark { Self::Dark } else { Self::Light }
+    }
+}
+
+const MACOS_LIGHT_NOT_PAIRED: &[u8] = include_bytes!("../icons/tray/macos-light-not-paired-44.png");
+const MACOS_LIGHT_OFFLINE: &[u8] = include_bytes!("../icons/tray/macos-light-offline-44.png");
+const MACOS_LIGHT_ONLINE: &[u8] = include_bytes!("../icons/tray/macos-light-online-44.png");
+const MACOS_LIGHT_WORKING: &[u8] = include_bytes!("../icons/tray/macos-light-working-44.png");
+const MACOS_LIGHT_WORKING_DIM: &[u8] =
+    include_bytes!("../icons/tray/macos-light-working-dim-44.png");
+const MACOS_LIGHT_PAUSED: &[u8] = include_bytes!("../icons/tray/macos-light-paused-44.png");
+
+const MACOS_DARK_NOT_PAIRED: &[u8] = include_bytes!("../icons/tray/macos-dark-not-paired-44.png");
+const MACOS_DARK_OFFLINE: &[u8] = include_bytes!("../icons/tray/macos-dark-offline-44.png");
+const MACOS_DARK_ONLINE: &[u8] = include_bytes!("../icons/tray/macos-dark-online-44.png");
+const MACOS_DARK_WORKING: &[u8] = include_bytes!("../icons/tray/macos-dark-working-44.png");
+const MACOS_DARK_WORKING_DIM: &[u8] = include_bytes!("../icons/tray/macos-dark-working-dim-44.png");
+const MACOS_DARK_PAUSED: &[u8] = include_bytes!("../icons/tray/macos-dark-paused-44.png");
 
 const SOLID_NOT_PAIRED: &[u8] = include_bytes!("../icons/tray/solid-not-paired-32.png");
 const SOLID_OFFLINE: &[u8] = include_bytes!("../icons/tray/solid-offline-32.png");
 const SOLID_ONLINE: &[u8] = include_bytes!("../icons/tray/solid-online-32.png");
 const SOLID_WORKING: &[u8] = include_bytes!("../icons/tray/solid-working-32.png");
+const SOLID_WORKING_DIM: &[u8] = include_bytes!("../icons/tray/solid-working-dim-32.png");
 const SOLID_PAUSED: &[u8] = include_bytes!("../icons/tray/solid-paused-32.png");
 
-fn template_icon_png(state: TrayState) -> &'static [u8] {
-    match state {
-        TrayState::NotPaired => TEMPLATE_NOT_PAIRED,
-        TrayState::Offline => TEMPLATE_OFFLINE,
-        TrayState::Online => TEMPLATE_ONLINE,
-        TrayState::Working => TEMPLATE_WORKING,
-        TrayState::Paused => TEMPLATE_PAUSED,
+fn macos_icon_png(state: TrayState, appearance: TrayAppearance, dim: bool) -> &'static [u8] {
+    if state == TrayState::Working && dim {
+        return match appearance {
+            TrayAppearance::Light => MACOS_LIGHT_WORKING_DIM,
+            TrayAppearance::Dark => MACOS_DARK_WORKING_DIM,
+        };
+    }
+    match appearance {
+        TrayAppearance::Light => match state {
+            TrayState::NotPaired => MACOS_LIGHT_NOT_PAIRED,
+            TrayState::Offline => MACOS_LIGHT_OFFLINE,
+            TrayState::Online => MACOS_LIGHT_ONLINE,
+            TrayState::Working => MACOS_LIGHT_WORKING,
+            TrayState::Paused => MACOS_LIGHT_PAUSED,
+        },
+        TrayAppearance::Dark => match state {
+            TrayState::NotPaired => MACOS_DARK_NOT_PAIRED,
+            TrayState::Offline => MACOS_DARK_OFFLINE,
+            TrayState::Online => MACOS_DARK_ONLINE,
+            TrayState::Working => MACOS_DARK_WORKING,
+            TrayState::Paused => MACOS_DARK_PAUSED,
+        },
     }
 }
 
-fn solid_icon_png(state: TrayState) -> &'static [u8] {
+fn solid_icon_png(state: TrayState, dim: bool) -> &'static [u8] {
+    if state == TrayState::Working && dim {
+        return SOLID_WORKING_DIM;
+    }
     match state {
         TrayState::NotPaired => SOLID_NOT_PAIRED,
         TrayState::Offline => SOLID_OFFLINE,
@@ -128,25 +165,37 @@ fn solid_icon_png(state: TrayState) -> &'static [u8] {
     }
 }
 
-fn tray_icon_png(state: TrayState) -> &'static [u8] {
-    if tray_icon_is_template() {
-        template_icon_png(state)
+fn tray_icon_png(state: TrayState, appearance: TrayAppearance, dim: bool) -> &'static [u8] {
+    let dim = dim && state == TrayState::Working;
+    if cfg!(target_os = "macos") {
+        macos_icon_png(state, appearance, dim)
     } else {
-        solid_icon_png(state)
+        solid_icon_png(state, dim)
     }
 }
 
-/// RGBA icon for one tray state. The macOS asset is 44x44 (22pt @2x) and the
-/// plush itself occupies a centred 18pt art box, matching Apple's menu-bar
-/// guidance. Windows/Linux use the 32x32 solid icon. The PNGs are generated by
-/// `scripts/generate-tray-icons.mjs`; decoding them here gives Tauri the raw
+/// RGBA icon for one tray state and animation frame. macOS uses a 44x44
+/// (22pt @2x) asset whose plush is monochrome ink chosen for the menu-bar
+/// appearance and whose only colour is the tiny state badge. Windows/Linux use
+/// the 32x32 solid icon. `working_dim` selects the dimmer second frame of the
+/// Working blink; it is ignored for every other state. The PNGs are generated
+/// by `scripts/generate-tray-icons.mjs`; decoding them here gives Tauri the raw
 /// pixels its tray API expects.
-pub fn tray_icon_rgba(state: TrayState) -> (Vec<u8>, u32, u32) {
-    let decoded =
-        image::load_from_memory(tray_icon_png(state)).expect("embedded tray icon PNG must decode");
+pub fn tray_icon_frame(
+    state: TrayState,
+    appearance: TrayAppearance,
+    working_dim: bool,
+) -> (Vec<u8>, u32, u32) {
+    let decoded = image::load_from_memory(tray_icon_png(state, appearance, working_dim))
+        .expect("embedded tray icon PNG must decode");
     let image = decoded.to_rgba8();
     let (width, height) = image.dimensions();
     (image.into_raw(), width, height)
+}
+
+/// Steady icon for one tray state (the bright Working frame on Working).
+pub fn tray_icon_rgba(state: TrayState) -> (Vec<u8>, u32, u32) {
+    tray_icon_frame(state, TrayAppearance::Light, false)
 }
 
 #[cfg(test)]
@@ -248,9 +297,31 @@ mod tests {
         }
     }
 
+    fn tinted_badge_pixels(image: &RgbaImage) -> Vec<(u32, u32, [u8; 4])> {
+        image
+            .enumerate_pixels()
+            .filter(|(_, _, pixel)| {
+                let [r, g, b, a] = pixel.0;
+                a > 32 && r.max(g).max(b) - r.min(g).min(b) > 20
+            })
+            .map(|(x, y, pixel)| (x, y, pixel.0))
+            .collect()
+    }
+
+    fn green_energy(image: &RgbaImage) -> u64 {
+        image
+            .pixels()
+            .filter(|pixel| {
+                let [r, g, b, a] = pixel.0;
+                a > 32 && g > r.saturating_add(20) && g > b.saturating_add(20)
+            })
+            .map(|pixel| pixel.0[1] as u64 * pixel.0[3] as u64)
+            .sum()
+    }
+
     #[test]
     fn every_tray_icon_state_has_distinct_visible_pixels() {
-        let expected_size = if tray_icon_is_template() { 44 } else { 32 };
+        let expected_size = if cfg!(target_os = "macos") { 44 } else { 32 };
         let mut icons = Vec::new();
         for state in STATES {
             let (rgba, width, height) = tray_icon_rgba(state);
@@ -267,115 +338,224 @@ mod tests {
     }
 
     #[test]
-    fn macos_uses_the_template_asset_and_other_platforms_use_the_solid_one() {
-        assert_eq!(tray_icon_is_template(), cfg!(target_os = "macos"));
+    fn macos_uses_coloured_appearance_assets_and_other_platforms_use_the_solid_ones() {
         let (_, width, height) = tray_icon_rgba(TrayState::Online);
         let expected = if cfg!(target_os = "macos") { 44 } else { 32 };
         assert_eq!((width, height), (expected, expected));
+        let (_, light_width, _) = tray_icon_frame(TrayState::Online, TrayAppearance::Light, false);
+        let (_, dark_width, _) = tray_icon_frame(TrayState::Online, TrayAppearance::Dark, false);
+        assert_eq!((light_width, dark_width), (expected, expected));
     }
 
     #[test]
     fn all_embedded_icon_assets_decode_at_the_expected_sizes() {
         for state in STATES {
-            let template = decode(template_icon_png(state));
-            assert_eq!(template.dimensions(), (44, 44), "{state:?} template");
-            let solid = decode(solid_icon_png(state));
-            assert_eq!(solid.dimensions(), (32, 32), "{state:?} solid");
-        }
-    }
-
-    #[test]
-    fn template_icons_are_monochrome_alpha_masks() {
-        for state in STATES {
-            let image = decode(template_icon_png(state));
-            let mut transparent = 0;
-            let mut opaque = 0;
-            for pixel in image.pixels() {
-                if pixel[3] == 0 {
-                    transparent += 1;
-                    continue;
-                }
-                opaque += 1;
+            assert_eq!(decode(solid_icon_png(state, false)).dimensions(), (32, 32));
+            for appearance in [TrayAppearance::Light, TrayAppearance::Dark] {
                 assert_eq!(
-                    (pixel[0], pixel[1], pixel[2]),
-                    (pixel[0], pixel[0], pixel[0]),
-                    "{state:?} template pixel is not monochrome"
+                    decode(macos_icon_png(state, appearance, false)).dimensions(),
+                    (44, 44),
+                    "{state:?} {appearance:?}"
                 );
+                if state == TrayState::Working {
+                    assert_eq!(
+                        decode(macos_icon_png(state, appearance, true)).dimensions(),
+                        (44, 44),
+                        "{state:?} {appearance:?} dim"
+                    );
+                }
             }
-            assert!(transparent > 100, "{state:?} template has no transparency");
-            assert!(opaque > 500, "{state:?} template has too little artwork");
+        }
+        assert_eq!(decode(SOLID_WORKING_DIM).dimensions(), (32, 32));
+    }
+
+    #[test]
+    fn macos_icons_adapt_the_monochrome_plush_and_keep_colour_in_the_tiny_badge() {
+        for appearance in [TrayAppearance::Light, TrayAppearance::Dark] {
+            let ink: [u8; 3] = match appearance {
+                TrayAppearance::Light => [29, 34, 40],
+                TrayAppearance::Dark => [244, 244, 246],
+            };
+            for state in STATES {
+                for dim in [false, true] {
+                    if dim && state != TrayState::Working {
+                        continue;
+                    }
+                    let image = decode(macos_icon_png(state, appearance, dim));
+                    assert_eq!(image.dimensions(), (44, 44));
+                    let mut ink_pixels = 0;
+                    for (x, y, pixel) in image.enumerate_pixels() {
+                        let [r, g, b, a] = pixel.0;
+                        if a <= 32 {
+                            continue;
+                        }
+                        let spread = r.max(g).max(b) - r.min(g).min(b);
+                        if [r, g, b] == ink {
+                            ink_pixels += 1;
+                        }
+                        let in_badge = (29..=41).contains(&x) && (29..=41).contains(&y);
+                        if spread > 20 {
+                            // Only the small badge in the lower-right corner
+                            // carries colour; the plush itself is monochrome ink.
+                            assert!(in_badge, "{appearance:?} {state:?} colour at ({x}, {y})");
+                        } else if !in_badge {
+                            assert!(
+                                spread <= 16,
+                                "{appearance:?} {state:?} plush pixel at ({x}, {y}) is tinted"
+                            );
+                        }
+                    }
+                    assert!(
+                        ink_pixels > 500,
+                        "{appearance:?} {state:?} did not use the expected plush ink"
+                    );
+                    let coloured = tinted_badge_pixels(&image);
+                    assert!(
+                        !coloured.is_empty(),
+                        "{appearance:?} {state:?} badge lost colour"
+                    );
+                    assert!(
+                        coloured.len() < 100,
+                        "{appearance:?} {state:?} colour is not limited to a tiny badge"
+                    );
+                }
+            }
         }
     }
 
     #[test]
-    fn template_icons_keep_clear_half_lidded_eye_and_pupil_negative_space() {
-        let image = decode(template_icon_png(TrayState::Online));
-        // The half-lidded eye whites are transparent D-shaped windows cut out
-        // of the template. The pupils stay opaque islands and both sit on the
-        // same slightly-left side (no cross-eye), so the deadpan face reads in
-        // both light and dark menu bars.
-        for (x, y) in [(19, 22), (31, 22)] {
-            assert!(
-                image.get_pixel(x, y)[3] < 32,
-                "eye white at ({x}, {y}) should be transparent"
-            );
-        }
-        for (x, y) in [(16, 24), (28, 24)] {
-            assert!(
-                image.get_pixel(x, y)[3] > 200,
-                "pupil at ({x}, {y}) should be opaque"
-            );
-        }
-        // The top ~40% of each eye is covered by the opaque upper eyelid.
-        for (x, y) in [(16, 20), (28, 20)] {
-            assert!(
-                image.get_pixel(x, y)[3] > 200,
-                "eyelid at ({x}, {y}) should be opaque"
-            );
+    fn macos_icons_keep_the_eighteen_point_art_box_and_readable_eyes() {
+        for appearance in [TrayAppearance::Light, TrayAppearance::Dark] {
+            for state in STATES {
+                let image = decode(macos_icon_png(state, appearance, false));
+                let (min_x, min_y, max_x, max_y) = alpha_bounds(&image);
+                let width = max_x - min_x + 1;
+                let height = max_y - min_y + 1;
+                assert!(
+                    (34..=38).contains(&width),
+                    "{appearance:?} {state:?} width {width}"
+                );
+                assert!(
+                    (34..=38).contains(&height),
+                    "{appearance:?} {state:?} height {height}"
+                );
+                assert!(min_x >= 2 && min_y >= 2);
+                assert!(max_x <= 41 && max_y <= 41);
+            }
+            let online = decode(macos_icon_png(TrayState::Online, appearance, false));
+            // Eye whites are negative space cut out of the plush; pupils stay
+            // opaque islands, so the deadpan face reads in either appearance.
+            for (x, y) in [(19, 22), (31, 22)] {
+                assert!(online.get_pixel(x, y)[3] < 32, "eye white at ({x}, {y})");
+            }
+            for (x, y) in [(16, 24), (28, 24), (16, 20), (28, 20)] {
+                assert!(online.get_pixel(x, y)[3] > 200, "eye ink at ({x}, {y})");
+            }
         }
     }
 
     #[test]
-    fn template_icons_keep_an_eighteen_point_art_box_inside_the_canvas() {
-        for state in STATES {
-            let image = decode(template_icon_png(state));
-            let (min_x, min_y, max_x, max_y) = alpha_bounds(&image);
-            let width = max_x - min_x + 1;
-            let height = max_y - min_y + 1;
-            // 44px at 22pt is 2x; the art is about 36px tall, i.e. 18pt.
+    fn working_indicator_is_green_and_blinks_to_a_dimmer_green_frame() {
+        let pairs = [
+            (
+                decode(solid_icon_png(TrayState::Working, false)),
+                decode(solid_icon_png(TrayState::Working, true)),
+                "solid",
+            ),
+            (
+                decode(macos_icon_png(
+                    TrayState::Working,
+                    TrayAppearance::Light,
+                    false,
+                )),
+                decode(macos_icon_png(
+                    TrayState::Working,
+                    TrayAppearance::Light,
+                    true,
+                )),
+                "macOS light",
+            ),
+            (
+                decode(macos_icon_png(
+                    TrayState::Working,
+                    TrayAppearance::Dark,
+                    false,
+                )),
+                decode(macos_icon_png(
+                    TrayState::Working,
+                    TrayAppearance::Dark,
+                    true,
+                )),
+                "macOS dark",
+            ),
+        ];
+        for (bright, dim, label) in pairs {
+            assert_ne!(bright.as_raw(), dim.as_raw(), "{label} has no blink frames");
+            let bright_energy = green_energy(&bright);
+            let dim_energy = green_energy(&dim);
+            assert!(bright_energy > 0, "{label} working badge is not green");
+            assert!(dim_energy > 0, "{label} dim frame lost its green");
             assert!(
-                (34..=38).contains(&width),
-                "{state:?} art width {width} is not an 18pt box"
+                bright_energy > dim_energy * 3 / 2,
+                "{label} blink is not a visible pulse ({bright_energy} vs {dim_energy})"
             );
-            assert!(
-                (34..=38).contains(&height),
-                "{state:?} art height {height} is not an 18pt box"
-            );
-            assert!(min_x >= 2 && min_y >= 2, "{state:?} art touches the edge");
-            assert!(max_x <= 41 && max_y <= 41, "{state:?} art touches the edge");
+            for (frame, phase) in [(&bright, "bright"), (&dim, "dim")] {
+                for (x, y, [r, g, b, _]) in tinted_badge_pixels(frame) {
+                    assert!(
+                        g > r && g > b,
+                        "{label} {phase} working badge at ({x}, {y}) is not green: ({r}, {g}, {b})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_state_accents_match_the_mapping_in_both_macos_appearances() {
+        for appearance in [TrayAppearance::Light, TrayAppearance::Dark] {
+            let online = decode(macos_icon_png(TrayState::Online, appearance, false));
+            for (_, _, [r, g, b, _]) in tinted_badge_pixels(&online) {
+                assert!(g > r && g > b, "online is not green");
+            }
+            let paused = decode(macos_icon_png(TrayState::Paused, appearance, false));
+            for (_, _, [r, g, b, _]) in tinted_badge_pixels(&paused) {
+                assert!(r > g && g > b, "paused is not amber");
+            }
+            for state in [TrayState::NotPaired, TrayState::Offline] {
+                let image = decode(macos_icon_png(state, appearance, false));
+                for (_, _, [r, g, b, _]) in tinted_badge_pixels(&image) {
+                    let spread = r.max(g).max(b) - r.min(g).min(b);
+                    assert!(spread <= 24, "{state:?} is not a restrained neutral accent");
+                }
+            }
         }
     }
 
     #[test]
     fn solid_icons_are_colored_and_keep_the_state_badge_visible() {
         for state in STATES {
-            let image = decode(solid_icon_png(state));
-            let mut has_colour = false;
-            for pixel in image.pixels() {
-                if pixel[3] > 0 && (pixel[0] != pixel[1] || pixel[1] != pixel[2]) {
-                    has_colour = true;
-                    break;
+            for dim in [false, true] {
+                if dim && state != TrayState::Working {
+                    continue;
                 }
+                let image = decode(solid_icon_png(state, dim));
+                let mut has_colour = false;
+                for pixel in image.pixels() {
+                    if pixel[3] > 32 && (pixel[0] != pixel[1] || pixel[1] != pixel[2]) {
+                        has_colour = true;
+                        break;
+                    }
+                }
+                assert!(has_colour, "{state:?} solid icon has no state colour");
+                assert!(
+                    image.pixels().any(|pixel| pixel[3] == 0),
+                    "{state:?} solid icon should keep transparent corners"
+                );
+                assert!(
+                    image.pixels().any(|pixel| pixel[3] == 255),
+                    "{state:?} solid icon should have opaque artwork"
+                );
             }
-            assert!(has_colour, "{state:?} solid icon has no state colour");
-            assert!(
-                image.pixels().any(|pixel| pixel[3] == 0),
-                "{state:?} solid icon should keep transparent corners"
-            );
-            assert!(
-                image.pixels().any(|pixel| pixel[3] == 255),
-                "{state:?} solid icon should have opaque artwork"
-            );
         }
     }
 }

@@ -8,8 +8,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const TRAY = path.join(ROOT, "crates/tinybots-node/icons/tray");
 const STATES = ["not-paired", "offline", "online", "working", "paused"];
 const ASSETS = [
-  ["template", 44],
-  ["template", 36],
+  ["macos-light", 44],
+  ["macos-dark", 44],
+  ["solid", 32],
+];
+const WORKING_DIM_ASSETS = [
+  ["macos-light", 44],
+  ["macos-dark", 44],
   ["solid", 32],
 ];
 
@@ -38,21 +43,30 @@ test("every tray state has the committed macOS and Windows/Linux PNG sizes", () 
       assert.equal(height, size, `${path.basename(file)} height`);
     }
   }
+  for (const [kind, size] of WORKING_DIM_ASSETS) {
+    const file = path.join(TRAY, `${kind}-working-dim-${size}.png`);
+    const { width, height } = readPngHeader(file);
+    assert.equal(width, size, `${path.basename(file)} width`);
+    assert.equal(height, size, `${path.basename(file)} height`);
+  }
 });
 
 test("the hand-tuned SVG masters match the raster sizes", () => {
+  const files = [];
   for (const state of STATES) {
-    for (const kind of ["template", "solid"]) {
-      const file = path.join(TRAY, "svg", `${kind}-${state}.svg`);
-      const svg = fs.readFileSync(file, "utf8");
-      assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-      assert.match(svg, /width="44" height="44" viewBox="0 0 44 44"/);
-      // The template master must include the alpha masks that make the plush
-      // eyes negative space and separate the state badge from the head.
-      if (kind === "template") {
-        assert.match(svg, /<mask id="eyes"/);
-        assert.match(svg, /<mask id="badgeGap"/);
-      }
+    for (const [kind] of ASSETS) files.push([kind, state]);
+  }
+  for (const [kind] of WORKING_DIM_ASSETS) files.push([kind, "working-dim"]);
+  for (const [kind, state] of files) {
+    const file = path.join(TRAY, "svg", `${kind}-${state}.svg`);
+    const svg = fs.readFileSync(file, "utf8");
+    assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+    assert.match(svg, /width="44" height="44" viewBox="0 0 44 44"/);
+    // The macOS masters cut the plush eyes out as negative space and reserve
+    // a gap around the tiny coloured state badge.
+    if (kind.startsWith("macos-")) {
+      assert.match(svg, /<mask id="eyes"/);
+      assert.match(svg, /<mask id="badgeGap"/);
     }
   }
 });

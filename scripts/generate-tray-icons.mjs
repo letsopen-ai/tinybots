@@ -3,19 +3,21 @@
 //
 // The artwork is a hand-tuned vector silhouette of the Obsidian plush: short
 // stubby floppy ears folded outward, soft cheek tufts, and half-lidded deadpan
-// D-shaped eyes with both pupils slightly left (never cross-eyed). macOS gets a
-// monochrome template image (alpha only), so the icon is recoloured
-// automatically for light menu bars, dark menu bars, wallpaper tint and the
-// pressed state. Windows and Linux get a solid obsidian version with a soft
-// warm light rim and coloured state badge so it stays legible on both dark
-// taskbars and light panels.
+// D-shaped eyes with both pupils slightly left (never cross-eyed). macOS keeps
+// the plush monochrome in ink matching the menu-bar appearance (dark ink on a
+// light bar, light ink on a dark bar) and limits colour to the tiny state
+// badge. Working uses bright and dim green frames for the blink. Windows and
+// Linux get a solid obsidian version with a soft warm light rim and the same
+// coloured state badge so it stays legible on both dark taskbars and light
+// panels.
 //
 // Outputs (checked in):
-//   crates/tinybots-node/icons/tray/svg/template-<state>.svg   44x44 master
-//   crates/tinybots-node/icons/tray/svg/solid-<state>.svg      44x44 master
-//   crates/tinybots-node/icons/tray/template-<state>-44.png    22pt @2x (macOS)
-//   crates/tinybots-node/icons/tray/template-<state>-36.png    18pt @2x master
-//   crates/tinybots-node/icons/tray/solid-<state>-32.png       16pt @2x (Windows/Linux)
+//   crates/tinybots-node/icons/tray/svg/macos-<appearance>-<state>.svg    44x44 masters
+//   crates/tinybots-node/icons/tray/svg/solid-<state>.svg                 44x44 master
+//   crates/tinybots-node/icons/tray/macos-<appearance>-<state>-44.png     22pt @2x (macOS)
+//   crates/tinybots-node/icons/tray/macos-<appearance>-working-dim-44.png blink frame
+//   crates/tinybots-node/icons/tray/solid-<state>-32.png                  16pt @2x (Windows/Linux)
+//   crates/tinybots-node/icons/tray/solid-working-dim-32.png              blink frame
 //
 // The 44px macOS asset is drawn by Tauri at 22pt (its menu-bar cap). The art
 // itself is 36px tall inside that canvas, so it reads at the same 18pt visual
@@ -64,20 +66,19 @@ const BODY = `
       <path d="M36.6 28.8 C38.4 29.8 40.0 30.3 40.9 29.5 C41.7 28.7 40.9 27.3 39.8 27.5 C38.6 27.7 37.5 28.3 36.7 28.7 Z"/>
 `.trim();
 
-// Badge geometry. Same position and silhouette across template and solid
-// variants so the state language stays coherent on every platform.
+// Badge geometry. Same position and silhouette on macOS and solid variants
+// so the state language stays coherent on every platform.
 const BADGE_CENTER = 35;
-const BADGE_RADIUS = 4.2;
 const GAP_RADIUS = 5.8;
 const SPARKLE =
   "M35 29.8 L36.4 33.6 L40.2 35 L36.4 36.4 L35 40.2 L33.6 36.4 L29.8 35 L33.6 33.6 Z";
+const WORKING_GREEN = "#05CA47";
+const WORKING_DIM_GREEN = "#0B6B2E";
 
 const STATES = [
   {
     key: "not_paired",
     file: "not-paired",
-    templateGlyph: `<path fill-rule="evenodd" d="M35 30.8 A4.2 4.2 0 1 0 35 39.2 A4.2 4.2 0 1 0 35 30.8 Z M35 33.1 A1.9 1.9 0 1 1 35 36.9 A1.9 1.9 0 1 1 35 33.1 Z"/>`,
-    templateGlyphMask: "",
     solidBadge: `
   <circle cx="35" cy="35" r="5.4" fill="#18171C"/>
   <path fill-rule="evenodd" d="M35 30.8 A4.2 4.2 0 1 0 35 39.2 A4.2 4.2 0 1 0 35 30.8 Z M35 33.1 A1.9 1.9 0 1 1 35 36.9 A1.9 1.9 0 1 1 35 33.1 Z" fill="#9AA3AF"/>`,
@@ -85,12 +86,6 @@ const STATES = [
   {
     key: "offline",
     file: "offline",
-    templateGlyph: `<circle cx="35" cy="35" r="4.2" mask="url(#badgeGlyph)"/>`,
-    templateGlyphMask: `
-    <mask id="badgeGlyph" maskUnits="userSpaceOnUse" x="0" y="0" width="44" height="44">
-      <rect width="44" height="44" fill="#fff"/>
-      <rect x="32.4" y="34.2" width="5.2" height="1.6" rx="0.8" fill="#000"/>
-    </mask>`,
     solidBadge: `
   <circle cx="35" cy="35" r="5.4" fill="#18171C"/>
   <circle cx="35" cy="35" r="4.2" fill="#8A93A0"/>
@@ -99,8 +94,6 @@ const STATES = [
   {
     key: "online",
     file: "online",
-    templateGlyph: `<circle cx="35" cy="35" r="4.2"/>`,
-    templateGlyphMask: "",
     solidBadge: `
   <circle cx="35" cy="35" r="5.4" fill="#18171C"/>
   <circle cx="35" cy="35" r="4.2" fill="#05CA47"/>`,
@@ -108,21 +101,12 @@ const STATES = [
   {
     key: "working",
     file: "working",
-    templateGlyph: `<path d="${SPARKLE}"/>`,
-    templateGlyphMask: "",
     solidBadge: `
-  <path d="${SPARKLE}" fill="#F6A35D" stroke="#18171C" stroke-width="1.0" stroke-linejoin="round"/>`,
+  <path d="${SPARKLE}" fill="${WORKING_GREEN}" stroke="#18171C" stroke-width="1.0" stroke-linejoin="round"/>`,
   },
   {
     key: "paused",
     file: "paused",
-    templateGlyph: `<circle cx="35" cy="35" r="4.2" mask="url(#badgeGlyph)"/>`,
-    templateGlyphMask: `
-    <mask id="badgeGlyph" maskUnits="userSpaceOnUse" x="0" y="0" width="44" height="44">
-      <rect width="44" height="44" fill="#fff"/>
-      <rect x="32.9" y="32.5" width="1.4" height="5.0" rx="0.7" fill="#000"/>
-      <rect x="35.7" y="32.5" width="1.4" height="5.0" rx="0.7" fill="#000"/>
-    </mask>`,
     solidBadge: `
   <circle cx="35" cy="35" r="5.4" fill="#18171C"/>
   <circle cx="35" cy="35" r="4.2" fill="#E8BE47"/>
@@ -150,32 +134,35 @@ const BADGE_GAP_MASK = `
       <circle cx="${BADGE_CENTER}" cy="${BADGE_CENTER}" r="${GAP_RADIUS}" fill="#000"/>
     </mask>`;
 
-function templateSvg(state) {
-  const badge = state.templateGlyph.includes("mask=")
-    ? `<circle cx="${BADGE_CENTER}" cy="${BADGE_CENTER}" r="${BADGE_RADIUS}" fill="#111" mask="url(#badgeGlyph)"/>`
-    : state.templateGlyph.replace(
-        /^<path /,
-        '<path fill="#111" ',
-      ).replace(
-        /^<circle /,
-        '<circle fill="#111" ',
-      );
+function badge(state, dim = false) {
+  return state.key === "working" && dim
+    ? state.solidBadge.replace(WORKING_GREEN, WORKING_DIM_GREEN)
+    : state.solidBadge;
+}
+
+/**
+ * Coloured macOS menu-bar art. The plush itself stays monochrome and follows
+ * the menu-bar appearance (dark ink on a light bar, light ink on a dark bar);
+ * only the small state badge carries colour.
+ */
+function macSvg(state, appearance, dim = false) {
+  const ink = appearance === "dark" ? "#F4F4F6" : "#1D2228";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">
-  <defs>${EYES_MASK}${BADGE_GAP_MASK}${state.templateGlyphMask}
+  <defs>${EYES_MASK}${BADGE_GAP_MASK}
   </defs>
   <g mask="url(#badgeGap)">
     <g transform="translate(22 22) scale(0.95) translate(-21.5 -24.2)">
-      <g fill="#111" mask="url(#eyes)">
+      <g fill="${ink}" mask="url(#eyes)">
 ${BODY}
       </g>
     </g>
   </g>
-  ${badge}
+  ${badge(state, dim)}
 </svg>
 `;
 }
 
-function solidSvg(state) {
+function solidSvg(state, dim = false) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44">
   <g transform="translate(22 22) scale(0.95) translate(-21.5 -24.2)">
     <!-- light rim, then the obsidian fill, keeps the plush readable on dark panels -->
@@ -192,7 +179,7 @@ ${BODY}
     <circle cx="15.2" cy="26.1" r="1.9" fill="#18171C"/>
     <circle cx="28.2" cy="26.1" r="1.9" fill="#18171C"/>
   </g>
-${state.solidBadge}
+${badge(state, dim)}
 </svg>
 `;
 }
@@ -242,19 +229,30 @@ function main() {
   try {
     execFileSync("swiftc", ["-O", RENDERER, "-o", renderer], { stdio: "inherit" });
     for (const state of STATES) {
-      const template = templateSvg(state);
       const solid = solidSvg(state);
-      fs.writeFileSync(path.join(SVG_DIR, `template-${state.file}.svg`), template);
       fs.writeFileSync(path.join(SVG_DIR, `solid-${state.file}.svg`), solid);
-
-      // macOS: 44px is displayed at 22pt and holds an 18pt art box.
-      render(renderer, template, path.join(OUT_DIR, `template-${state.file}-44.png`), 44, 44, 44, "0 0 44 44");
-      // 18pt @2x master for scale-aware tray APIs; cropped tight around the art.
-      render(renderer, template, path.join(OUT_DIR, `template-${state.file}-36.png`), 36, 36, 36, "3 3 38 38");
       // Windows/Linux: 32px (16pt @2x) with the light rim fully inside the canvas.
       render(renderer, solid, path.join(OUT_DIR, `solid-${state.file}-32.png`), 32, 32, 32, "2.2 2.2 39.6 39.6");
 
-      console.log(`generated ${state.file} (template + solid)`);
+      for (const appearance of ["light", "dark"]) {
+        // macOS: 44px is displayed at 22pt and holds an 18pt art box.
+        const mac = macSvg(state, appearance);
+        fs.writeFileSync(path.join(SVG_DIR, `macos-${appearance}-${state.file}.svg`), mac);
+        render(renderer, mac, path.join(OUT_DIR, `macos-${appearance}-${state.file}-44.png`), 44, 44, 44, "0 0 44 44");
+      }
+
+      if (state.key === "working") {
+        const solidDim = solidSvg(state, true);
+        fs.writeFileSync(path.join(SVG_DIR, "solid-working-dim.svg"), solidDim);
+        render(renderer, solidDim, path.join(OUT_DIR, "solid-working-dim-32.png"), 32, 32, 32, "2.2 2.2 39.6 39.6");
+        for (const appearance of ["light", "dark"]) {
+          const macDim = macSvg(state, appearance, true);
+          fs.writeFileSync(path.join(SVG_DIR, `macos-${appearance}-working-dim.svg`), macDim);
+          render(renderer, macDim, path.join(OUT_DIR, `macos-${appearance}-working-dim-44.png`), 44, 44, 44, "0 0 44 44");
+        }
+      }
+
+      console.log(`generated ${state.file} (solid + macOS light/dark)`);
     }
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
