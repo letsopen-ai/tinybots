@@ -158,6 +158,18 @@ describe("chat attachments", () => {
       await user.click(await screen.findByRole("menuitem", { name: "File" }));
       expect(fileSpy).toHaveBeenCalledTimes(1);
 
+      // Clicking the message box while the chooser is open dismisses it without
+      // stealing focus from the textarea, so typing continues in the draft.
+      const messageBox = screen.getByLabelText("Message") as HTMLTextAreaElement;
+      await user.click(plus);
+      expect(await screen.findByRole("menu")).toBeTruthy();
+      await user.click(messageBox);
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(document.activeElement).toBe(messageBox);
+      await user.keyboard("still typing");
+      expect(messageBox.value).toBe("still typing");
+      await user.clear(messageBox);
+
       // Keyboard: Enter opens, Escape closes and returns focus to plus.
       plus.focus();
       await user.keyboard("{Enter}");

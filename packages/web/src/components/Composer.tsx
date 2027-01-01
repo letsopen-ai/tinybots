@@ -66,7 +66,7 @@ export function ComposerBox({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
-  const wasAttachMenuOpenRef = useRef(false);
+  const restoreAttachFocusRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
   const readyAttachments = hasReadyAttachments(attachments);
@@ -77,11 +77,17 @@ export function ComposerBox({
   const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
 
   useEffect(() => {
-    if (wasAttachMenuOpenRef.current && !attachMenuOpen) {
-      attachButtonRef.current?.focus();
-    }
-    wasAttachMenuOpenRef.current = attachMenuOpen;
+    if (attachMenuOpen || !restoreAttachFocusRef.current) return;
+    restoreAttachFocusRef.current = false;
+    attachButtonRef.current?.focus();
   }, [attachMenuOpen]);
+
+  function handleAttachOpenChange(open: boolean): void {
+    // Focus restoration is explicit: only keyboard Escape and choosing an item
+    // set restoreAttachFocusRef. Outside pointer dismissal must leave focus on
+    // whatever the user clicked (e.g. the message textarea) so typing continues.
+    setAttachMenuOpen(open);
+  }
 
   useLayoutEffect(() => {
     const element = textareaRef.current;
@@ -274,7 +280,7 @@ export function ComposerBox({
               aria-label="Choose files"
               onChange={(event) => pickFiles(fileInputRef.current, event)}
             />
-            <MenuTrigger isOpen={attachMenuOpen} onOpenChange={setAttachMenuOpen}>
+            <MenuTrigger isOpen={attachMenuOpen} onOpenChange={handleAttachOpenChange}>
               <AriaButton
                 ref={attachButtonRef}
                 className="composerAttach"
@@ -283,29 +289,43 @@ export function ComposerBox({
               >
                 <Icon name="plus" size={18} />
               </AriaButton>
-              <Popover placement="top start" offset={8} className="composerChooser">
-                <Menu
-                  className="composerChooserMenu"
-                  aria-label="Add attachment"
-                  onAction={(key) => {
-                    if (key === "image") imageInputRef.current?.click();
-                    else if (key === "video") videoInputRef.current?.click();
-                    else if (key === "file") fileInputRef.current?.click();
+              <Popover
+                placement="top start"
+                offset={8}
+                className="composerChooser"
+                isNonModal
+              >
+                <div
+                  onKeyDownCapture={(event) => {
+                    if (event.key === "Escape") restoreAttachFocusRef.current = true;
                   }}
                 >
-                  <MenuItem id="image" textValue="Image" className="composerChooserItem">
-                    <Icon name="image" size={16} />
-                    <span>Image</span>
-                  </MenuItem>
-                  <MenuItem id="video" textValue="Video" className="composerChooserItem">
-                    <Icon name="video" size={16} />
-                    <span>Video</span>
-                  </MenuItem>
-                  <MenuItem id="file" textValue="File" className="composerChooserItem">
-                    <Icon name="file" size={16} />
-                    <span>File</span>
-                  </MenuItem>
-                </Menu>
+                  <Menu
+                    className="composerChooserMenu"
+                    aria-label="Add attachment"
+                    onAction={(key) => {
+                      // Choosing a picker is a deliberate menu action: return focus
+                      // to the plus button after closing.
+                      restoreAttachFocusRef.current = true;
+                      if (key === "image") imageInputRef.current?.click();
+                      else if (key === "video") videoInputRef.current?.click();
+                      else if (key === "file") fileInputRef.current?.click();
+                    }}
+                  >
+                    <MenuItem id="image" textValue="Image" className="composerChooserItem">
+                      <Icon name="image" size={16} />
+                      <span>Image</span>
+                    </MenuItem>
+                    <MenuItem id="video" textValue="Video" className="composerChooserItem">
+                      <Icon name="video" size={16} />
+                      <span>Video</span>
+                    </MenuItem>
+                    <MenuItem id="file" textValue="File" className="composerChooserItem">
+                      <Icon name="file" size={16} />
+                      <span>File</span>
+                    </MenuItem>
+                  </Menu>
+                </div>
               </Popover>
             </MenuTrigger>
           </>
