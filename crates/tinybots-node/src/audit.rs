@@ -1,4 +1,5 @@
-//! Local JSONL audit log (design v7 §5.4, §9.1). Kept for 30 days, never uploaded.
+//! Local JSONL audit log (design v7 §5.4, §9.1). Kept for up to 30 days or
+//! 300 MB total (evicting oldest records first), never uploaded.
 
 use std::fs;
 use std::io::{self, Write};
@@ -13,8 +14,10 @@ use tinybots_protocol::{Origin, ResultStatus};
 
 use crate::clock::Clock;
 use crate::fsutil::{open_private_append, write_private_file};
+use crate::history::{DEFAULT_HISTORY_MAX_AGE_MS, DEFAULT_HISTORY_MAX_BYTES, HistoryRetention};
 
-pub const AUDIT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const AUDIT_RETENTION_MS: u64 = DEFAULT_HISTORY_MAX_AGE_MS;
+pub const AUDIT_MAX_TOTAL_BYTES: u64 = DEFAULT_HISTORY_MAX_BYTES;
 pub const MAX_ARGUMENT_SUMMARY_CHARS: usize = 200;
 const PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
@@ -950,7 +953,7 @@ struct AuditCache {
 pub struct AuditLog {
     path: PathBuf,
     clock: Arc<dyn Clock>,
-    retention_ms: u64,
+    policy: HistoryRetention,
     last_prune_ms: AtomicU64,
     cache: Mutex<Option<AuditCache>>,
     #[cfg(test)]
@@ -961,14 +964,14 @@ impl std::fmt::Debug for AuditLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditLog")
             .field("path", &self.path)
-            .field("retention_ms", &self.retention_ms)
+            .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
 }
 
 impl AuditLog {
     pub fn new(path: impl Into<PathBuf>, clock: Arc<dyn Clock>) -> Self {
-        Self::with_retention(path, clock, AUDIT_RETENTION_MS)
+        Self::with_policy(path, clock, HistoryRetention::default())
     }
 
     pub fn with_retention(
@@ -976,10 +979,22 @@ impl AuditLog {
         clock: Arc<dyn Clock>,
         retention_ms: u64,
     ) -> Self {
+        Self::with_policy(
+            path,
+            clock,
+            HistoryRetention::new(retention_ms, AUDIT_MAX_TOTAL_BYTES),
+        )
+    }
+
+    pub fn with_policy(
+        path: impl Into<PathBuf>,
+        clock: Arc<dyn Clock>,
+        policy: HistoryRetention,
+    ) -> Self {
         Self {
             path: path.into(),
             clock,
-            retention_ms,
+            policy,
             last_prune_ms: AtomicU64::new(0),
             cache: Mutex::new(None),
             #[cfg(test)]
@@ -1009,33 +1024,37 @@ impl AuditLog {
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
+        drop(file);
+        if fs::metadata(&self.path)?.len() > self.policy.max_total_bytes {
+            let _ = self.prune();
+        }
         Ok(())
     }
 
-    /// Deletes lines older than the retention window (default 30 days).
-    /// Rewrites atomically while preserving 0600 permissions on Unix.
+    /// Deletes lines outside the retention window (default 30 days) or over the
+    /// total-size budget (default 300 MB), evicting oldest records first, and
+    /// drops malformed lines. Rewrites atomically while preserving 0600
+    /// permissions on Unix.
     pub fn prune(&self) -> io::Result<()> {
         let content = match fs::read_to_string(&self.path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err),
         };
-        let now = self.clock.now_ms();
-        let cutoff = now.saturating_sub(self.retention_ms);
-        let mut kept = String::new();
-        for line in content.lines() {
-            let Ok(record) = serde_json::from_str::<AuditRecord>(line) else {
-                continue;
-            };
-            if record.timestamp >= cutoff {
-                kept.push_str(line);
-                kept.push('\n');
-            }
-        }
-        if kept.len() == content.len() {
+        let entries = content.lines().filter_map(|line| {
+            serde_json::from_str::<AuditRecord>(line)
+                .ok()
+                .map(|record| (record.timestamp, line))
+        });
+        let kept = self.policy.retain_jsonl(entries, self.clock.now_ms());
+        if kept == content {
             return Ok(());
         }
-        write_private_file(&self.path, kept.as_bytes())
+        write_private_file(&self.path, kept.as_bytes())?;
+        if let Ok(mut cache) = self.cache.lock() {
+            *cache = None;
+        }
+        Ok(())
     }
 
     /// Reads and parses the log once per file version. The cache is keyed by
@@ -1351,6 +1370,138 @@ mod tests {
                 .iter()
                 .all(|r| r.timestamp >= clock.now_ms() - AUDIT_RETENTION_MS)
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn prune_enforces_size_budget_evicting_oldest_records_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let now = 1_800_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(now));
+
+        let fresh_records: Vec<AuditRecord> = (1..=5u64)
+            .map(|i| {
+                let mut rec = sample_record(now - (6 - i) * 1_000, "allow", "ok");
+                rec.call_id = format!("run_1:tc_{i}");
+                rec
+            })
+            .collect();
+        let lines: Vec<String> = fresh_records
+            .iter()
+            .map(|r| serde_json::to_string(r).expect("json"))
+            .collect();
+        let line_bytes = (lines[0].len() + 1) as u64;
+        assert!(lines.iter().all(|l| (l.len() + 1) as u64 == line_bytes));
+
+        // Seed 5 fresh records, enforce a budget of exactly 3 lines.
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("seed");
+        let budget = line_bytes * 3;
+        let log = AuditLog::with_policy(
+            &path,
+            clock.clone(),
+            HistoryRetention::new(AUDIT_RETENTION_MS, budget),
+        );
+        log.prune().expect("prune");
+
+        let file_len = std::fs::metadata(&path).expect("metadata").len();
+        assert!(file_len <= budget, "file_len={file_len} > budget={budget}");
+        let kept = log.read_all().expect("read_all");
+        assert_eq!(kept, fresh_records[2..5].to_vec());
+
+        // Age + size together: an expired record is dropped even when it would
+        // fit within the size budget, while excess fresh records are evicted
+        // oldest-first.
+        let mut expired = sample_record(now - AUDIT_RETENTION_MS - 1_000, "allow", "ok");
+        expired.call_id = "run_1:tc_0".to_string();
+        let expired_line = serde_json::to_string(&expired).expect("json");
+        assert_eq!((expired_line.len() + 1) as u64, line_bytes);
+
+        // First: expired + 1 fresh with budget for 3 -> expired still dropped.
+        std::fs::write(&path, format!("{expired_line}\n{}\n", lines[4])).expect("seed age");
+        log.prune().expect("prune age");
+        assert_eq!(
+            log.read_all().expect("read age"),
+            vec![fresh_records[4].clone()]
+        );
+
+        // Second: expired + 4 fresh with budget for 2 -> expired dropped and
+        // oldest 2 fresh records evicted, leaving newest 2 in order.
+        let combined = format!(
+            "{expired_line}\n{}\n{}\n{}\n{}\n",
+            lines[0], lines[1], lines[2], lines[3]
+        );
+        std::fs::write(&path, combined).expect("seed combined");
+        let tighter = AuditLog::with_policy(
+            &path,
+            clock,
+            HistoryRetention::new(AUDIT_RETENTION_MS, line_bytes * 2),
+        );
+        tighter.prune().expect("prune combined");
+        assert!(std::fs::metadata(&path).expect("metadata").len() <= line_bytes * 2);
+        assert_eq!(
+            tighter.read_all().expect("read combined"),
+            fresh_records[2..4].to_vec()
+        );
+    }
+
+    #[test]
+    fn append_keeps_history_within_size_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config").join("audit.jsonl");
+        let base_ts = 1_800_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+
+        let records: Vec<AuditRecord> = (1..=4u64)
+            .map(|i| {
+                let mut rec = sample_record(base_ts + i * 1_000, "allow", "ok");
+                rec.call_id = format!("run_1:tc_{i}");
+                rec
+            })
+            .collect();
+        let line_bytes = (serde_json::to_string(&records[0]).expect("json").len() + 1) as u64;
+        assert!(
+            records
+                .iter()
+                .all(|r| (serde_json::to_string(r).expect("json").len() + 1) as u64 == line_bytes)
+        );
+
+        let budget = line_bytes * 2;
+        let log = AuditLog::with_policy(
+            &path,
+            clock.clone(),
+            HistoryRetention::new(AUDIT_RETENTION_MS, budget),
+        );
+
+        for (idx, record) in records.iter().enumerate() {
+            // Stay well inside the hourly PRUNE_INTERVAL_MS window.
+            clock.set(record.timestamp);
+            log.append(record).expect("append");
+            let file_len = std::fs::metadata(&path).expect("metadata").len();
+            assert!(
+                file_len <= budget,
+                "after append #{idx}: file_len={file_len} > budget={budget}"
+            );
+            if idx == 0 {
+                assert_eq!(
+                    log.read_all().expect("read after first"),
+                    vec![record.clone()]
+                );
+            }
+        }
+
+        let final_records = log.read_all().expect("read final");
+        assert_eq!(final_records, vec![records[2].clone(), records[3].clone()]);
 
         #[cfg(unix)]
         {

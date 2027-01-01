@@ -19,6 +19,7 @@ pub mod file_registry;
 pub mod file_relay;
 pub mod fsutil;
 pub mod gate;
+pub mod history;
 pub mod hub_open;
 pub mod identity;
 pub mod machine_report;
