@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +28,7 @@ import {
   recordReleaseResult,
 } from "../semantic-release-result.mjs";
 import { checkVersions, readReleaseIdentity } from "../sync-version.mjs";
+import { populateReleaseFixture } from "./release-fixture.mjs";
 
 function writeFile(root, relativePath, content) {
   const fullPath = path.join(root, relativePath);
@@ -264,8 +266,23 @@ test("listCommitFiles, commitTouchesNode and filterNodeCommits classify root, re
   }
 });
 
-test("prepareRelease updates tauri.conf.json, syncs every version copy and passes checkVersions", async () => {
-  await withVersionFixture((root) => {
+test("prepareRelease updates tauri.conf.json, syncs every version copy and regenerates changed notices", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tinybots-prepare-release-"));
+  const desktopNotices = [
+    "crates/tinybots-node/THIRD_PARTY_NOTICES.md",
+    "crates/tinybots-node/packaging/windows/THIRD_PARTY_NOTICES.md",
+    "crates/tinybots-node/packaging/linux/THIRD_PARTY_NOTICES.md",
+  ];
+  try {
+    populateReleaseFixture(root);
+    // Normalize the copied real tree to the baseline used by this test.
+    prepareRelease("0.3.1", root);
+    const webNoticesBefore = [
+      "packages/web/THIRD_PARTY_NOTICES.md",
+      "packages/web/public/THIRD_PARTY_NOTICES.md",
+      "packages/cloud/THIRD_PARTY_NOTICES.md",
+    ].map((file) => fs.readFileSync(path.join(root, file), "utf8"));
+
     const result = prepareRelease("0.4.0", root);
     assert.equal(result.previousVersion, "0.3.1");
     assert.equal(result.version, "0.4.0");
@@ -274,20 +291,38 @@ test("prepareRelease updates tauri.conf.json, syncs every version copy and passe
     assert.deepEqual([...result.changed.slice(1)].sort(), [
       "Cargo.lock",
       "Cargo.toml",
+      ...desktopNotices,
       "package.json",
-    ]);
+    ].sort());
 
     const tauriRaw = fs.readFileSync(path.join(root, "crates/tinybots-node/tauri.conf.json"), "utf8");
     assert.ok(tauriRaw.endsWith("\n"));
     assert.match(tauriRaw, /\n  "version": "0\.4\.0",/);
     assert.equal(readReleaseIdentity(root).version, "0.4.0");
     assert.equal(checkVersions(root).mismatches.length, 0);
+    const webNoticesAfter = [
+      "packages/web/THIRD_PARTY_NOTICES.md",
+      "packages/web/public/THIRD_PARTY_NOTICES.md",
+      "packages/cloud/THIRD_PARTY_NOTICES.md",
+    ].map((file) => fs.readFileSync(path.join(root, file), "utf8"));
+    assert.deepEqual(webNoticesAfter, webNoticesBefore);
 
-    // CLI invocation also works with --root.
+    // CLI invocation also works with --root and gets a fresh Cargo.lock hash.
     assert.equal(prepareMain(["0.4.1", "--root", root]), 0);
     assert.equal(readReleaseIdentity(root).version, "0.4.1");
     assert.equal(checkVersions(root).mismatches.length, 0);
-  });
+    const lockHash = createHash("sha256")
+      .update(fs.readFileSync(path.join(root, "Cargo.lock")))
+      .digest("hex");
+    for (const file of desktopNotices) {
+      assert.ok(
+        fs.readFileSync(path.join(root, file), "utf8").includes(`Cargo.lock SHA-256: \`${lockHash}\``),
+        `${file} was not regenerated for the new Cargo.lock`,
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 
   assert.equal(validateReleaseVersion("1.2.3"), "1.2.3");
   assert.throws(() => validateReleaseVersion("v0.4.0"), /invalid release version/);

@@ -27,8 +27,17 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Fetch Cargo crates
+        run: cargo fetch --locked
 
       - name: Check every copy of the version matches tauri.conf.json
         run: pnpm run version:check

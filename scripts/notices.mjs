@@ -6,6 +6,10 @@
 // packages whose installed copy has no license file. --check reads only the
 // lockfiles, the store and the committed notices, so it needs neither Rust nor
 // node_modules and never uses the network.
+//
+// `refreshNotices({ root })` and `checkNotices({ root })` expose the same logic
+// to scripts/prepare-semantic-release.mjs. refreshNotices writes only files
+// whose content changed and returns their relative paths.
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -13,8 +17,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// Generation and checks are synchronous, so a scoped root is safe to swap in
+// and restore around one call (used by release preparation on a temp copy).
+let ROOT = DEFAULT_ROOT;
 const CHECK = process.argv.includes("--check");
+
+function withRoot(root, fn) {
+  const previous = ROOT;
+  ROOT = path.resolve(root);
+  try {
+    return fn();
+  } finally {
+    ROOT = previous;
+  }
+}
 
 const GENERATED_BY = "Generated from the lockfiles, installed package metadata and the committed license text store by `node scripts/notices.mjs`. Do not edit by hand.";
 const LICENSE_FILE_RE = /^(LICEN[CS]E|COPYING|UNLICEN[CS]E|NOTICE)([-._].*)?$/i;
@@ -49,6 +66,15 @@ const PLATFORMS = [
       "The Linux preview package bundles the official pinned x86_64 release archive, checked against the SHA-256 in `cua-driver.pin.linux.json`.",
   },
 ];
+
+// Every file written by `node scripts/notices.mjs`. Release preparation must
+// commit any of these that change with the version bump.
+const NOTICE_FILES = Object.freeze([
+  ...PLATFORMS.map((platform) => platform.notices),
+  "packages/web/THIRD_PARTY_NOTICES.md",
+  "packages/web/public/THIRD_PARTY_NOTICES.md",
+  "packages/cloud/THIRD_PARTY_NOTICES.md",
+]);
 
 // Licenses already accepted for shipped packages. A license outside this list
 // stops `notices:check` until someone reviews it, so a copyleft or unknown
@@ -1379,93 +1405,127 @@ function checkStore(storeEntries, noticePackageSets) {
   return ok;
 }
 
+function checkNotices({ root = ROOT, log = () => {}, error = () => {} } = {}) {
+  return withRoot(root, () => {
+    const cargoKeys = new Set(
+      parseCargoLock(read("Cargo.lock")).map((pkg) => packageKey(pkg.name, pkg.version)),
+    );
+    const storeEntries = listStoreEntries();
+    const webPackages = pnpmPackagesFor("packages/web", "web");
+    const cloudPackages = pnpmPackagesFor("packages/cloud", "cloud");
+    const noticePackageSets = {
+      cargo: new Set(),
+      npm: new Set([
+        ...webPackages.map((pkg) => packageKey(pkg.name, pkg.version)),
+        ...cloudPackages.map((pkg) => packageKey(pkg.name, pkg.version)),
+      ]),
+    };
+    let ok = true;
+    for (const platform of PLATFORMS) {
+      const target = path.join(ROOT, platform.notices);
+      if (fs.existsSync(target)) {
+        for (const entry of extractNoticePackages(fs.readFileSync(target, "utf8"))) {
+          noticePackageSets.cargo.add(entry.key);
+        }
+      }
+      if (!checkDesktop(platform, cargoKeys, storeEntries)) ok = false;
+    }
+    if (!checkOne("packages/web/THIRD_PARTY_NOTICES.md", webPackages, ["Plus Jakarta Sans font"], storeEntries)) {
+      ok = false;
+    }
+    if (!checkOne("packages/cloud/THIRD_PARTY_NOTICES.md", cloudPackages, [], storeEntries)) {
+      ok = false;
+    }
+    if (!checkStore(storeEntries, noticePackageSets)) ok = false;
+
+    const webNotices = path.join(ROOT, "packages/web/THIRD_PARTY_NOTICES.md");
+    const publicNotices = path.join(ROOT, "packages/web/public/THIRD_PARTY_NOTICES.md");
+    if (!fs.existsSync(publicNotices)) {
+      error("missing: packages/web/public/THIRD_PARTY_NOTICES.md");
+      ok = false;
+    } else if (
+      fs.existsSync(webNotices) &&
+      fs.readFileSync(webNotices, "utf8") !== fs.readFileSync(publicNotices, "utf8")
+    ) {
+      error("out of date: packages/web/public/THIRD_PARTY_NOTICES.md");
+      ok = false;
+    }
+    if (!ok) {
+      error("Run `pnpm run notices` to regenerate the notices.");
+      return false;
+    }
+    log("Third-party notices are up to date.");
+    return true;
+  });
+}
+
+// Regenerate every notice from the lockfiles, installed package metadata and
+// committed license store. Only files whose content changes are written, and
+// only those relative paths are returned.
+function refreshNotices({ root = ROOT, log = () => {} } = {}) {
+  return withRoot(root, () => {
+    const storeIndex = loadStoreIndex();
+    const outputs = new Map();
+    const reports = [];
+    for (const platform of PLATFORMS) {
+      const report = desktopNotices(platform, storeIndex);
+      outputs.set(platform.notices, report.content);
+      reports.push([platform.notices, report]);
+    }
+    const web = webNotices(storeIndex);
+    outputs.set("packages/web/THIRD_PARTY_NOTICES.md", web.content);
+    outputs.set("packages/web/public/THIRD_PARTY_NOTICES.md", web.content);
+    reports.push(["packages/web/THIRD_PARTY_NOTICES.md", web]);
+    const cloud = cloudNotices(storeIndex);
+    outputs.set("packages/cloud/THIRD_PARTY_NOTICES.md", cloud.content);
+    reports.push(["packages/cloud/THIRD_PARTY_NOTICES.md", cloud]);
+
+    const changed = [];
+    for (const [relative, content] of outputs) {
+      const target = path.join(ROOT, relative);
+      let current = null;
+      try {
+        current = fs.readFileSync(target, "utf8");
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      if (current === content) continue;
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+      changed.push(relative);
+      log(`wrote ${relative}`);
+    }
+    const missing = [];
+    for (const [relative, report] of reports) {
+      if (report.missingIdentifier.length === 0 && report.missingText.length === 0) continue;
+      missing.push({
+        relative,
+        identifier: [...report.missingIdentifier],
+        text: [...report.missingText],
+      });
+    }
+    return { changed, incomplete: missing.length > 0, missing };
+  });
+}
+
 const invokedDirectly =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (invokedDirectly && CHECK) {
-  const cargoKeys = new Set(
-    parseCargoLock(read("Cargo.lock")).map((pkg) => packageKey(pkg.name, pkg.version)),
-  );
-  const storeEntries = listStoreEntries();
-  const webPackages = pnpmPackagesFor("packages/web", "web");
-  const cloudPackages = pnpmPackagesFor("packages/cloud", "cloud");
-  const noticePackageSets = {
-    cargo: new Set(),
-    npm: new Set([
-      ...webPackages.map((pkg) => packageKey(pkg.name, pkg.version)),
-      ...cloudPackages.map((pkg) => packageKey(pkg.name, pkg.version)),
-    ]),
-  };
-  let ok = true;
-  for (const platform of PLATFORMS) {
-    const target = path.join(ROOT, platform.notices);
-    if (fs.existsSync(target)) {
-      for (const entry of extractNoticePackages(fs.readFileSync(target, "utf8"))) {
-        noticePackageSets.cargo.add(entry.key);
-      }
-    }
-    if (!checkDesktop(platform, cargoKeys, storeEntries)) ok = false;
-  }
-  if (!checkOne("packages/web/THIRD_PARTY_NOTICES.md", webPackages, ["Plus Jakarta Sans font"], storeEntries)) {
-    ok = false;
-  }
-  if (!checkOne("packages/cloud/THIRD_PARTY_NOTICES.md", cloudPackages, [], storeEntries)) {
-    ok = false;
-  }
-  if (!checkStore(storeEntries, noticePackageSets)) ok = false;
-
-  const webNotices = path.join(ROOT, "packages/web/THIRD_PARTY_NOTICES.md");
-  const publicNotices = path.join(ROOT, "packages/web/public/THIRD_PARTY_NOTICES.md");
-  if (!fs.existsSync(publicNotices)) {
-    console.error("missing: packages/web/public/THIRD_PARTY_NOTICES.md");
-    ok = false;
-  } else if (
-    fs.existsSync(webNotices) &&
-    fs.readFileSync(webNotices, "utf8") !== fs.readFileSync(publicNotices, "utf8")
-  ) {
-    console.error("out of date: packages/web/public/THIRD_PARTY_NOTICES.md");
-    ok = false;
-  }
-  if (!ok) {
-    console.error("Run `pnpm run notices` to regenerate the notices.");
+  if (!checkNotices({ log: console.log, error: console.error })) {
     process.exit(1);
   }
-  console.log("Third-party notices are up to date.");
 } else if (invokedDirectly) {
-  const storeIndex = loadStoreIndex();
-  const outputs = new Map();
-  const reports = [];
-  for (const platform of PLATFORMS) {
-    const report = desktopNotices(platform, storeIndex);
-    outputs.set(platform.notices, report.content);
-    reports.push([platform.notices, report]);
-  }
-  const web = webNotices(storeIndex);
-  outputs.set("packages/web/THIRD_PARTY_NOTICES.md", web.content);
-  outputs.set("packages/web/public/THIRD_PARTY_NOTICES.md", web.content);
-  reports.push(["packages/web/THIRD_PARTY_NOTICES.md", web]);
-  const cloud = cloudNotices(storeIndex);
-  outputs.set("packages/cloud/THIRD_PARTY_NOTICES.md", cloud.content);
-  reports.push(["packages/cloud/THIRD_PARTY_NOTICES.md", cloud]);
-
-  for (const [relative, content] of outputs) {
-    const target = path.join(ROOT, relative);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, content);
-    console.log(`wrote ${relative}`);
-  }
-  let incomplete = false;
-  for (const [relative, report] of reports) {
-    if (report.missingIdentifier.length > 0) {
-      console.log(`missing license identifier (${relative}): ${report.missingIdentifier.join(", ")}`);
-      incomplete = true;
+  const result = refreshNotices({ log: console.log });
+  for (const entry of result.missing) {
+    if (entry.identifier.length > 0) {
+      console.log(`missing license identifier (${entry.relative}): ${entry.identifier.join(", ")}`);
     }
-    if (report.missingText.length > 0) {
-      console.log(`missing license text (${relative}): ${report.missingText.join(", ")}`);
-      incomplete = true;
+    if (entry.text.length > 0) {
+      console.log(`missing license text (${entry.relative}): ${entry.text.join(", ")}`);
     }
   }
-  if (incomplete) {
+  if (result.incomplete) {
     console.error(
       "Add the missing text under third-party-licenses/ with its source URL and tag or commit, then run `pnpm run notices` again.",
     );
@@ -1475,11 +1535,13 @@ if (invokedDirectly && CHECK) {
 
 export {
   ALLOWED_LICENSES,
+  NOTICE_FILES,
   PLATFORMS,
   assertEveryPackageHasFullText,
   assertEveryPackageHasText,
   assertMplSourceLinks,
   checkLicenseAllowed,
+  checkNotices,
   checkStore,
   extractNoticePackages,
   extractNoticeTextUsers,
@@ -1489,4 +1551,5 @@ export {
   mplSourceRow,
   noticeHasMissingText,
   packageKey,
+  refreshNotices,
 };
