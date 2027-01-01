@@ -100,7 +100,9 @@ describe("the line in a chat", () => {
     act(() => tidy(server));
     expect(document.querySelectorAll(".memoryNotice")).toHaveLength(1);
     expect(line().textContent).toBe(`Memory updated ${TEXT}UndoView${NOTE}`);
-    const order = [...document.querySelectorAll("#thread .entry")].map((entry) => entry.textContent);
+    const order = [...document.querySelectorAll("#thread .entry")].map(
+      (entry) => entry.querySelector(".bubble")?.textContent ?? entry.textContent,
+    );
     expect(order).toEqual(["I moved.", "Noted.", line().textContent]);
     expect(store.getState().sessions.filter((item) => item.memoryBatches)).toHaveLength(1);
     // Nothing is read until the owner looks.
