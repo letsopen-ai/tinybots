@@ -750,9 +750,7 @@ pub async fn run_acp_call(
         BridgeConfig {
             agent_id: cfg.agent_id.clone(),
             session_cwd: cfg.session_cwd.clone(),
-            home_dir: std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from),
+            home_dir: crate::permissions::engine::default_home_dir(),
             config_dir: cfg
                 .settings_path
                 .as_ref()
