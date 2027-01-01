@@ -64,6 +64,7 @@ import type {
   ApiMachine,
   ApiMemory,
   ApiMessage,
+  ApiMessageOutcome,
   ApiModelConnectionsResponse,
   ApiPushConfig,
   ApiPushSubscription,
@@ -1528,14 +1529,39 @@ export class FakeLiveServer implements LiveTransport {
     this.requireAuth();
     const run = this.activeRuns.get(sessionId);
     if (!run || run.botId !== botId) return { stopped: false };
+    this.finishStopped(botId, sessionId, run, {
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
+    return { stopped: true, runId: run.id };
+  }
+
+  /** Test hook: the run stopped unexpectedly on its own, not by the owner. */
+  unexpectedStop(botId: string, sessionId: string): void {
+    this.requireAuth();
+    const run = this.activeRuns.get(sessionId);
+    if (!run || run.botId !== botId) return;
+    this.finishStopped(botId, sessionId, run, {
+      status: "stopped",
+      text: "Stopped before an answer.",
+    });
+  }
+
+  private finishStopped(botId: string, sessionId: string, run: ApiRun, outcome: ApiMessageOutcome): void {
     run.status = "stopping";
     this.activeRuns.delete(sessionId);
     for (const message of this.messages.get(sessionId) ?? []) {
-      if (message.role === "user" && message.runId === run.id) {
-        message.outcome = { status: "stopped", text: "Stopped before an answer." };
-      }
+      if (message.role === "user" && message.runId === run.id) message.outcome = { ...outcome };
     }
-    this.emit(botId, { type: "run.finished", sessionId, runId: run.id, status: "stopped", text: "Stopped before an answer." });
+    this.emit(botId, {
+      type: "run.finished",
+      sessionId,
+      runId: run.id,
+      status: "stopped",
+      text: outcome.text,
+      outcome,
+    });
     // The real Bot DO cancels waiting approvals with the run.
     for (const approval of this.approvals.values()) {
       if (approval.botId !== botId || approval.runId !== run.id || approval.status !== "pending") {
@@ -1550,7 +1576,6 @@ export class FakeLiveServer implements LiveTransport {
         approval: { ...approval },
       });
     }
-    return { stopped: true, runId: run.id };
   }
 
   async pause(botId: string, sessionId: string): Promise<{ paused: boolean; runId?: string }> {

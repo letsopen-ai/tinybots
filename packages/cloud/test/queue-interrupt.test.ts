@@ -242,8 +242,9 @@ describe("BotDO interrupt & queue modes", () => {
       "Batch answer.",
     ]);
     expect(chat.messages[0]?.outcome).toEqual({
-      status: "stopped",
-      text: "Stopped before an answer.",
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
     });
     expect(chat.messages[1]?.outcome).toBeUndefined();
     expect(chat.messages[2]?.outcome).toBeUndefined();
@@ -369,7 +370,11 @@ describe("BotDO interrupt & queue modes", () => {
       ["user", "Stop that and do this"],
       ["assistant", "Immediate reply after interrupt."],
     ]);
-    expect(finalHistory.messages[0]?.outcome?.status).toBe("stopped");
+    expect(finalHistory.messages[0]?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
   });
 
   it("handles two rapid interrupts without dropping messages or failing with bot_busy", async () => {
@@ -894,7 +899,11 @@ describe("BotDO interrupt & queue modes", () => {
       ["user", "Third follow-up"],
       ["assistant", "Handled all three."],
     ]);
-    expect(finalHistory.messages[0]?.outcome?.status).toBe("stopped");
+    expect(finalHistory.messages[0]?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
     const allEvents = await events(s);
     expect(
       allEvents.some(
@@ -1176,7 +1185,7 @@ describe("BotDO interrupt & queue modes", () => {
         "Queued one",
         "Queued two",
       ]);
-      expect(during.messages[0]?.outcome?.status).not.toBe("stopped");
+      expect(during.messages[0]?.outcome?.status).not.toBe("interrupted");
 
       const duringEvents = await events(s);
       expect(

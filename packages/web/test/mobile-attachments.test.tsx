@@ -296,7 +296,7 @@ describe("mobile chat attachments", () => {
       attachmentIds: string[];
     };
     await waitFor(() => expect(store!.getState().sessions[0]?.run).toBeTruthy());
-    server.stop("bot_1", session.id);
+    server.unexpectedStop("bot_1", session.id);
     await screen.findByRole("button", { name: "Try again" });
 
     let release!: () => void;
@@ -353,7 +353,7 @@ describe("mobile chat attachments", () => {
       attachmentIds: string[];
     };
     await waitFor(() => expect(store!.getState().sessions[0]?.run).toBeTruthy());
-    server.stop("bot_1", session.id);
+    server.unexpectedStop("bot_1", session.id);
     await screen.findByRole("button", { name: "Try again" });
 
     server.config.nextBlocked = {

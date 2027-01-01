@@ -702,7 +702,11 @@ describe("Bot DO Pi loop", () => {
       s.botId,
       (await s.hub.getSession(s.sessionId))!,
     )) as ApiHistory;
-    expect(finalA.messages.at(-1)?.outcome?.status).toBe("stopped");
+    expect(finalA.messages.at(-1)?.outcome).toEqual({
+      status: "interrupted",
+      text: "Interrupted by you.",
+      by: "user",
+    });
   });
 
   it("keeps memory shared while each chat's tool writes belong to its own run", async () => {

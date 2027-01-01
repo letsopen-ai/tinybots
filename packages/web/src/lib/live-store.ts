@@ -1964,6 +1964,8 @@ export function createLiveStore(
             }
             for (const target of targets) {
               if (event.outcome) target.outcome = event.outcome;
+              // An older Worker sends `stopped` without an outcome: it stays a
+              // retryable unexpected stop, never a user interrupt.
               else if (event.status !== "done") target.outcome = { status: event.status, text };
             }
           }

@@ -49,7 +49,7 @@ describe("Deck work", () => {
     await inBot(s.raw, (bot) => bot.stop(s.botId, s.ids.recap!));
     await waitUntil(async () => (await s.find(recap))!.state === "stopped");
     expect((await s.find(flights))!.state).toBe("paused");
-    expect((await s.find(recap))!.result).toBe("Stopped before an answer.");
+    expect((await s.find(recap))!.result).toBe("Interrupted by you.");
   });
 
   it("stops the clock while paused, across a restart, and banks it at the end", async () => {

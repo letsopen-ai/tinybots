@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { parseStreamingReply, type ApiMemoryUse, type ReplyBlock } from "@tinybots/protocol";
+import {
+  parseStreamingReply,
+  type ApiMemoryUse,
+  type ApiMessageOutcome,
+  type ReplyBlock,
+} from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import {
@@ -21,7 +26,7 @@ import { ReplyBlocks, ReplyContent } from "./ReplyContent";
 import { SpecPreview } from "./SpecPreview";
 import { BotActor } from "./BotActor";
 import { StateMascot } from "./BotBits";
-import { Icon } from "./Icon";
+import { Icon, type IconName } from "./Icon";
 import { ApprovalCard } from "./ApprovalCard";
 import { MemoryNotice } from "./MemoryBatch";
 import { SoulNotice } from "./SoulNotice";
@@ -96,6 +101,20 @@ function FlightTicket() {
       </div>
     </div>
   );
+}
+
+/** The icon of a message outcome. A user interrupt is a plain stop; anything
+ * that ended on its own without an answer is a warning. */
+function outcomeIcon(status: ApiMessageOutcome["status"]): IconName {
+  if (status === "notice") return "clock";
+  if (status === "failed" || status === "stopped") return "warning";
+  return "stop";
+}
+
+/** Only endings the owner did not ask for can be tried again. */
+function outcomeCanRetry(outcome: ApiMessageOutcome): boolean {
+  if (outcome.status === "notice" || outcome.status === "interrupted") return false;
+  return outcome.by !== "user";
 }
 
 function MessageEntry({
@@ -249,10 +268,7 @@ function MessageEntry({
       ) : null}
       {message.outcome ? (
         <div className={`outcome ${message.outcome.status}`} role="status">
-          <Icon
-            name={message.outcome.status === "notice" ? "clock" : message.outcome.status === "failed" ? "warning" : "stop"}
-            size={14}
-          />
+          <Icon name={outcomeIcon(message.outcome.status)} size={14} />
           <span>{message.outcome.text}</span>
           {action ? (
             <button
@@ -262,7 +278,7 @@ function MessageEntry({
             >
               {action.label}
             </button>
-          ) : message.outcome.status !== "notice" ? (
+          ) : outcomeCanRetry(message.outcome) ? (
             <button
               type="button"
               className="metaAction retry"

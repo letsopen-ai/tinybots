@@ -429,6 +429,9 @@ type ScriptedTurn =
       readonly usage?: ScriptedUsage;
     };
 
+/** Who caused a run to enter `stopping`: the owner, or anything else. */
+type RunStopCause = "user" | "unexpected";
+
 interface RunRow extends Record<string, SqlStorageValue> {
   id: string;
   bot_id: string;
@@ -436,6 +439,8 @@ interface RunRow extends Record<string, SqlStorageValue> {
   session_title: string;
   operation_id: string;
   status: string;
+  /** Set when the run is stopped: `user` for an owner interrupt, else unexpected. */
+  stop_cause: string | null;
   paused: number;
   started_at: number;
   updated_at: number;
@@ -1533,6 +1538,7 @@ export class BotDO extends DurableObject<Env> {
         session_title TEXT NOT NULL,
         operation_id TEXT NOT NULL,
         status TEXT NOT NULL,
+        stop_cause TEXT,
         paused INTEGER NOT NULL DEFAULT 0,
         started_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
@@ -1775,6 +1781,7 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_runs ADD COLUMN result_text TEXT",
       "ALTER TABLE bot_runs ADD COLUMN soul_hash TEXT",
       "ALTER TABLE bot_runs ADD COLUMN soul_version INTEGER",
+      "ALTER TABLE bot_runs ADD COLUMN stop_cause TEXT",
       "ALTER TABLE bot_async_jobs ADD COLUMN folder_key TEXT",
     ]) {
       try {
@@ -7755,9 +7762,10 @@ export class BotDO extends DurableObject<Env> {
     });
   }
 
-  async #abortRun(run: RunRow): Promise<void> {
+  async #abortRun(run: RunRow, cause: RunStopCause = "unexpected"): Promise<void> {
     this.ctx.storage.sql.exec(
-      "UPDATE bot_runs SET status = 'stopping', paused = 0, updated_at = ? WHERE id = ? AND status IN ('running', 'paused')",
+      "UPDATE bot_runs SET status = 'stopping', paused = 0, stop_cause = ?, updated_at = ? WHERE id = ? AND status IN ('running', 'paused')",
+      cause,
       this.#now(),
       run.id,
     );
@@ -7784,13 +7792,16 @@ export class BotDO extends DurableObject<Env> {
    * finalizing, releasing broker/connectors/extensions, and freeing piSession.
    * Must only be called for `sessionId`'s own run; never acquires #sendLock.
    */
-  async #stopAndWaitForSession(sessionId: string): Promise<void> {
+  async #stopAndWaitForSession(
+    sessionId: string,
+    cause: RunStopCause = "unexpected",
+  ): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const active = this.#activeRunRowForSession(sessionId);
       const sessionLoop = this.#sessionLoops.get(sessionId);
       if (!active && !sessionLoop) return;
       if (active) {
-        await this.#abortRun(active);
+        await this.#abortRun(active, cause);
         const loop = this.#loops.get(active.id) ?? this.#sessionLoops.get(sessionId);
         if (loop) {
           await loop.catch(() => undefined);
@@ -8748,7 +8759,7 @@ export class BotDO extends DurableObject<Env> {
       }
 
       if (interrupting) {
-        await this.#stopAndWaitForSession(input.sessionId);
+        await this.#stopAndWaitForSession(input.sessionId, "user");
       }
 
       const stillActive = this.#activeRunRowForSession(input.sessionId);
@@ -9695,6 +9706,14 @@ export class BotDO extends DurableObject<Env> {
         : boundary || result.status === "done"
           ? "done"
           : "failed";
+    // A stop the owner asked for is an interrupt, never a retryable failure.
+    // Stops without a recorded owner cause keep the older unexpected wording.
+    const stoppedOutcome: ApiMessageOutcome | undefined =
+      provisionalStatus !== "stopped"
+        ? undefined
+        : run.stop_cause === "user"
+          ? { status: "interrupted", text: "Interrupted by you.", by: "user" }
+          : { status: "stopped", text: "Stopped before an answer." };
     const limitReason = boundary ? null : ceilingReason ?? run.limit_reason ?? null;
     const finishedAt = this.#now();
 
@@ -9842,11 +9861,15 @@ export class BotDO extends DurableObject<Env> {
           runId,
         );
       } else if (status === "stopped") {
-        const stoppedReason = "Stopped before an answer.";
+        const stoppedRecord = stoppedOutcome ?? {
+          status: "stopped" as const,
+          text: "Stopped before an answer.",
+        };
+        const stoppedReason = stoppedRecord.text;
         workResultSummary = stoppedReason;
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);
-        this.#setRunOutcome(runId, { status: "stopped", text: stoppedReason });
+        this.#setRunOutcome(runId, stoppedRecord);
         if (!isWorkThread) {
           newEvents.push(
             this.#insertEventRow("run.finished", {
@@ -9854,6 +9877,7 @@ export class BotDO extends DurableObject<Env> {
               runId,
               status: "stopped",
               text: stoppedReason,
+              outcome: stoppedRecord,
             }),
           );
         }
@@ -10001,7 +10025,11 @@ export class BotDO extends DurableObject<Env> {
       return;
     }
     if (status === "stopped") {
-      await this.#reportRoutineOutcome(run, "failed", "Stopped before an answer.");
+      await this.#reportRoutineOutcome(
+        run,
+        "failed",
+        stoppedOutcome?.text ?? "Stopped before an answer.",
+      );
       return;
     }
     await this.#reportRoutineOutcome(run, "failed", reason);
@@ -10013,7 +10041,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     const run = this.#activeRunRowForSession(sessionId);
     if (!run || run.status === "stopping") return { stopped: false };
-    await this.#abortRun(run);
+    await this.#abortRun(run, "user");
     return { stopped: true, runId: run.id };
   }
 
@@ -11268,7 +11296,10 @@ export class BotDO extends DurableObject<Env> {
           : undefined;
         this.#restartingWorks.add(work.id);
         try {
-          await this.#stopAndWaitForSession(work.thread_session_id);
+          await this.#stopAndWaitForSession(
+            work.thread_session_id,
+            author === "owner" ? "user" : "unexpected",
+          );
         } finally {
           this.#restartingWorks.delete(work.id);
         }
@@ -11397,6 +11428,7 @@ export class BotDO extends DurableObject<Env> {
   async #controlWork(
     workId: string,
     action: WorkControlAction,
+    cause: RunStopCause = "unexpected",
   ): Promise<{ ok: boolean; work?: ApiWorkV2; error?: string }> {
     const row = this.#workRow(workId);
     if (!row) {
@@ -11501,7 +11533,7 @@ export class BotDO extends DurableObject<Env> {
       ? this.#runRow(row.current_run_id)
       : this.#activeRunRowForSession(row.thread_session_id);
     if (activeRun && isActiveRunStatus(activeRun.status)) {
-      await this.#abortRun(activeRun);
+      await this.#abortRun(activeRun, cause);
       return { ok: true, work: rowToApiWorkV2(this.botId, this.#workRow(workId)!) };
     }
     const finishedAt = this.#now();
@@ -12833,7 +12865,7 @@ export class BotDO extends DurableObject<Env> {
       return { ok: false, error: "Bot mismatch." };
     }
     await this.#ensureReady();
-    return this.#controlWork(workId, action);
+    return this.#controlWork(workId, action, "user");
   }
 
   /** The owner's own API only: a bot must not move its own Work past a lock. */

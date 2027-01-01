@@ -3238,7 +3238,8 @@ body {
 }
 .messageMeta.sending,
 .outcome.notice,
-.outcome.stopped {
+.outcome.stopped,
+.outcome.interrupted {
   color: var(--secondary);
 }
 .messageMeta.failed,

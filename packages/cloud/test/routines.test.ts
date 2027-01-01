@@ -1260,7 +1260,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
       ),
     );
     await waitForRoutineOutcome(s.hub, routine.id, "failed");
-    expect((await s.hub.getRoutine(routine.id))?.lastReason).toBe("Stopped before an answer.");
+    expect((await s.hub.getRoutine(routine.id))?.lastReason).toBe("Interrupted by you.");
   });
 
   it("does not fire paused or deleted routines, and removes routines of a deleted bot", async () => {
