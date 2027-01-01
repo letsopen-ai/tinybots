@@ -987,8 +987,10 @@ impl Bridge {
 
         let command_owned = command.to_string();
         let args_check = args.clone();
+        let envs_check = envs.clone();
         let bridge = Arc::clone(self);
-        let check = tokio::task::spawn_blocking(move || -> Result<PathBuf, (i64, String)> {
+        let check =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, Option<PathBuf>), (i64, String)> {
             let summary = format!("create {command_owned}");
             let Some(settings) = bridge.live_settings() else {
                 bridge.record_audit(
@@ -1054,13 +1056,46 @@ impl Bridge {
                 );
                 return Err((ERR_DENIED, reason));
             }
+            // Resolve the executable with the same effective PATH the terminal
+            // will receive, so bare names and symlink aliases cannot bypass a
+            // denied absolute path or canonical target.
+            let mut effective_path = envs_check
+                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+                .map(|(_, value)| std::ffi::OsString::from(value))
+                .or_else(|| bridge.cfg.path_env.clone())
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            let normalized_dirs: Vec<PathBuf> = std::env::split_paths(&effective_path)
+                .map(|dir| if dir.is_absolute() { dir } else { resolved_cwd.join(dir) })
+                .collect();
+            if let Ok(joined) = std::env::join_paths(normalized_dirs) {
+                effective_path = joined;
+            }
+            let resolver =
+                crate::executors::ProgramResolver::explicit(effective_path);
+            let resolved_program = if crate::permissions::folders::looks_like_path(&command_owned) {
+                crate::permissions::folders::resolve_user_path(&command_owned, home).ok()
+            } else if command_owned.contains('/') || command_owned.contains('\\') {
+                let candidate = resolved_cwd.join(&command_owned);
+                Some(std::fs::canonicalize(&candidate).unwrap_or(candidate))
+            } else {
+                resolver.resolve(&command_owned)
+            };
             if let Some(reason) = crate::permissions::commands::command_denied_reason(
                 &settings,
                 home,
                 &command_owned,
-                None,
+                resolved_program.as_deref(),
             ) {
-                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(reason.clone()));
+                bridge.record_audit(
+                    "acp_terminal",
+                    "deny",
+                    "denied",
+                    summary,
+                    Some(reason.clone()),
+                );
                 return Err((ERR_DENIED, reason));
             }
             for argument in &args_check {
@@ -1080,18 +1115,24 @@ impl Bridge {
                 home,
                 &resolved_cwd,
                 &command_owned,
-                None,
+                resolved_program.as_deref(),
                 &args_check,
             ) {
-                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(reason.clone()));
+                bridge.record_audit(
+                    "acp_terminal",
+                    "deny",
+                    "denied",
+                    summary,
+                    Some(reason.clone()),
+                );
                 return Err((ERR_DENIED, reason));
             }
-            Ok(resolved_cwd)
+            Ok((resolved_cwd, resolved_program))
         })
         .await;
 
-        let cwd = match check {
-            Ok(Ok(p)) => p,
+        let (cwd, resolved_program) = match check {
+            Ok(Ok(pair)) => pair,
             Ok(Err((code, msg))) => {
                 responder.send_error(id, code, msg);
                 return;
@@ -1106,7 +1147,10 @@ impl Bridge {
             responder.send_error(id, ERR_DENIED, "session is closing".to_string());
             return;
         }
-        let mut cmd = Command::new(command);
+        let mut cmd = match resolved_program {
+            Some(program) => Command::new(program),
+            None => Command::new(command),
+        };
         cmd.args(&args)
             .current_dir(&cwd)
             .stdout(Stdio::piped())
@@ -1883,6 +1927,86 @@ mod tests {
             )),
             "expected cancelled permission resolution"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_create_resolves_bare_commands_for_denial_checks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("create bin");
+        let denied = bin.join("tinybots-denied-helper");
+        std::fs::write(&denied, "#!/bin/sh\necho denied\n").expect("write denied helper");
+        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod denied helper");
+        let alias = bin.join("alias-helper");
+        std::os::unix::fs::symlink(&denied, &alias).expect("symlink alias");
+        let allowed = bin.join("allowed-helper");
+        std::fs::write(&allowed, "#!/bin/sh\necho allowed\n").expect("write allowed helper");
+        std::fs::set_permissions(&allowed, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod allowed helper");
+
+        let mut settings = Settings::default();
+        settings.agents.antigravity = true;
+        settings.commands.enabled = true;
+        settings.commands.deny = vec![denied.to_string_lossy().into_owned()];
+
+        let hub = crate::acp::hub::AcpHub::new();
+        let (handle, _controls) = hub.register_call("call-term-resolve");
+        let bridge = Bridge::new(
+            BridgeConfig {
+                agent_id: "antigravity".to_string(),
+                session_cwd: dir.path().to_path_buf(),
+                home_dir: None,
+                config_dir: None,
+                path_env: Some(
+                    std::env::join_paths([bin.as_os_str()]).expect("join test PATH"),
+                ),
+                settings,
+                settings_path: None,
+                audit: None,
+                bot: "bot-1".to_string(),
+                origin: Origin::Chat,
+                call_id: "call-term-resolve".to_string(),
+                tool_name: "agent_antigravity".to_string(),
+            },
+            handle,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let responder: Arc<dyn RpcResponder> = Arc::new(ChannelResponder(tx));
+
+        for command in ["tinybots-denied-helper", "alias-helper"] {
+            bridge
+                .handle_terminal_create(json!(1), json!({ "command": command }), Arc::clone(&responder))
+                .await;
+            let (code, message) = rx
+                .recv()
+                .await
+                .expect("reply")
+                .expect_err("denied executable must be refused");
+            assert_eq!(code, ERR_DENIED, "{command}: {message}");
+            assert!(bridge.terminals.lock().expect("terminals").is_empty());
+        }
+
+        // The allowed bare name must be spawned from the same resolved PATH
+        // the authorization checks used.
+        bridge
+            .handle_terminal_create(
+                json!(2),
+                json!({ "command": "allowed-helper" }),
+                Arc::clone(&responder),
+            )
+            .await;
+        let result = rx
+            .recv()
+            .await
+            .expect("reply")
+            .expect("allowed bare command must run");
+        assert!(result.get("terminalId").and_then(Value::as_str).is_some());
+        assert_eq!(bridge.terminals.lock().expect("terminals").len(), 1);
+        bridge.shutdown();
     }
 
     #[test]
