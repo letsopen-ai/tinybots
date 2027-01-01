@@ -39,6 +39,8 @@ import type {
   ApiWorkPage,
   ApiWorkV2,
   ApiAppEvent,
+  ApiAttachment,
+  ApiAttachmentUploadRequest,
   ApiApproval,
   ApiApprovalDecision,
   ApiApprovalDevice,
@@ -475,6 +477,7 @@ export class FakeLiveServer implements LiveTransport {
   private waitingPasskey: LivePasskey | null = null;
   invites: LiveInvite[] = [];
   calls: Array<{ method: string; args: unknown[] }> = [];
+  uploadedAttachments = new Map<string, { attachment: ApiAttachment; data: string }>();
   activeRuns = new Map<string, ApiRun>();
   pushSubscriptions: ApiPushSubscription[] = [];
   pushTestResult: ApiPushTestResult = { sent: 1, failed: 0 };
@@ -499,6 +502,8 @@ export class FakeLiveServer implements LiveTransport {
     replyChunks: ["Hello", " from the Hub."],
     nextBlocked: null as ApiBlocked | null,
     failSend: false,
+    /** Accept (or queue) the next send, then drop its response once. */
+    loseNextSendResponse: false,
     failUpdateBot: null as string | null,
     /** Delays the response (and the echo) so tests can inspect the pending state. */
     sendWait: null as Promise<void> | null,
@@ -548,6 +553,12 @@ export class FakeLiveServer implements LiveTransport {
   private id(prefix: string): string {
     this.counter += 1;
     return `${prefix}_${this.counter}`;
+  }
+
+  private maybeLoseSendResponse(): void {
+    if (!this.config.loseNextSendResponse) return;
+    this.config.loseNextSendResponse = false;
+    throw new LiveApiError(0, "network_error", "Network error. Check your connection.");
   }
 
   private record(method: string, ...args: unknown[]): void {
@@ -970,6 +981,49 @@ export class FakeLiveServer implements LiveTransport {
     this.activeRuns.set(run.sessionId, run);
   }
 
+  private attachmentsForIds(botId: string, ids: readonly string[] | undefined): ApiAttachment[] {
+    const out: ApiAttachment[] = [];
+    for (const id of ids ?? []) {
+      const found = this.uploadedAttachments.get(`${botId}:${id}`);
+      if (found) out.push(found.attachment);
+    }
+    return out;
+  }
+
+  private cloneAttachmentsForReuse(
+    botId: string,
+    sessionId: string,
+    messageId: string,
+  ): ApiAttachment[] {
+    if (
+      typeof messageId !== "string" ||
+      messageId.trim().length === 0 ||
+      messageId.length > 128
+    ) {
+      throw new LiveApiError(400, "invalid_request", "reuseAttachmentMessageId is invalid.");
+    }
+    const source = (this.messages.get(sessionId) ?? []).find(
+      (item) => item.id === messageId && item.role === "user",
+    );
+    if (!source) {
+      throw new LiveApiError(400, "invalid_request", "That message cannot be reused.");
+    }
+    const sourceAttachments = source.attachments ?? [];
+    if (sourceAttachments.length === 0) {
+      throw new LiveApiError(400, "invalid_request", "That message has no attachments to reuse.");
+    }
+    const createdAt = Date.now();
+    return sourceAttachments.map((item) => {
+      const id = this.id("att");
+      const clone: ApiAttachment = { ...item, id, createdAt };
+      const stored = this.uploadedAttachments.get(`${botId}:${item.id}`);
+      if (stored) {
+        this.uploadedAttachments.set(`${botId}:${id}`, { attachment: clone, data: stored.data });
+      }
+      return clone;
+    });
+  }
+
   completeReply(botId: string, sessionId: string, runId: string, text: string): void {
     const run = this.activeRuns.get(sessionId);
     if (!run) return;
@@ -997,15 +1051,29 @@ export class FakeLiveServer implements LiveTransport {
     if (next) {
       const rest = queue.slice(1);
       this.queuedMessages.set(sessionId, rest);
+      this.acceptedSends.delete(next.id);
       this.emit(botId, { type: "session.queue", sessionId, queuedMessages: rest.slice() });
-      void this.sendMessage(botId, sessionId, { text: next.text, clientId: next.id });
+      void this.sendMessage(botId, sessionId, {
+        text: next.text,
+        ...(next.attachments?.length
+          ? { attachmentIds: next.attachments.map((item) => item.id) }
+          : {}),
+        clientId: next.id,
+      });
     }
   }
 
   async sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+    body: {
+      text: string;
+      attachmentIds?: string[];
+      reuseAttachmentMessageId?: string;
+      clientId?: string;
+      timeZone?: string;
+      mode?: ApiSendMode;
+    },
   ): Promise<ApiSendMessageResult> {
     this.record("sendMessage", botId, sessionId, body);
     this.requireAuth();
@@ -1013,12 +1081,47 @@ export class FakeLiveServer implements LiveTransport {
     if (this.config.failSend) {
       throw new LiveApiError(0, "network_error", "Network error. Check your connection.");
     }
-    const previous = body.clientId && this.acceptedSends.get(body.clientId);
-    if (previous) return previous;
+    const previous = body.clientId ? this.acceptedSends.get(body.clientId) : undefined;
+    if (previous && body.clientId) {
+      const previousQueued = "queued" in previous && previous.queued === true;
+      if (!previousQueued) return previous;
+      const stillQueued = (this.queuedMessages.get(sessionId) ?? []).some(
+        (item) => item.id === body.clientId,
+      );
+      if (stillQueued) return previous;
+      this.acceptedSends.delete(body.clientId);
+    }
     const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
     if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
     if (session.archivedAt != null) {
       throw new LiveApiError(409, "session_archived", "This chat is archived. Restore it first.");
+    }
+    const explicitIds = body.attachmentIds ?? [];
+    if (explicitIds.length > 0 && new Set(explicitIds).size !== explicitIds.length) {
+      throw new LiveApiError(400, "invalid_request", "Duplicate attachment id.");
+    }
+    let attachments: ApiAttachment[];
+    if (body.reuseAttachmentMessageId !== undefined) {
+      if (explicitIds.length > 0) {
+        throw new LiveApiError(
+          400,
+          "invalid_request",
+          "reuseAttachmentMessageId cannot be combined with attachmentIds.",
+        );
+      }
+      attachments = this.cloneAttachmentsForReuse(
+        botId,
+        sessionId,
+        body.reuseAttachmentMessageId,
+      );
+    } else {
+      attachments = this.attachmentsForIds(botId, explicitIds);
+      if (attachments.length !== explicitIds.length) {
+        throw new LiveApiError(400, "invalid_request", "One of the attachments could not be found.");
+      }
+    }
+    if (!body.text.trim() && attachments.length === 0) {
+      throw new LiveApiError(400, "invalid_request", "A message needs text or an attachment.");
     }
     if (this.config.nextBlocked) {
       const blocked = this.config.nextBlocked;
@@ -1033,12 +1136,16 @@ export class FakeLiveServer implements LiveTransport {
         id: body.clientId ?? this.id("qmsg"),
         sessionId,
         text: body.text,
+        ...(attachments.length ? { attachments } : {}),
         createdAt: Date.now(),
       };
       const next = [...existingQueue, queuedMessage];
       this.queuedMessages.set(sessionId, next);
       this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
-      return { accepted: true, queued: true, queuedMessage };
+      const result = { accepted: true, queued: true, queuedMessage } as const;
+      if (body.clientId) this.acceptedSends.set(body.clientId, result);
+      this.maybeLoseSendResponse();
+      return result;
     }
     if (existing) {
       if (body.mode === "interrupt") {
@@ -1061,10 +1168,13 @@ export class FakeLiveServer implements LiveTransport {
       sessionId,
       role: "user",
       text: body.text,
+      ...(attachments.length ? { attachments } : {}),
       runId,
       createdAt: now,
     };
-    if (session.title === "New chat") session.title = body.text.slice(0, 60);
+    if (session.title === "New chat") {
+      session.title = (body.text || attachments[0]?.name || "Attachment").slice(0, 60);
+    }
     this.messages.set(sessionId, [...(this.messages.get(sessionId) ?? []), userMessage]);
     const run: ApiRun = {
       id: runId,
@@ -1117,7 +1227,41 @@ export class FakeLiveServer implements LiveTransport {
     }
     const result = { accepted: true, message: userMessage, run } as const;
     if (body.clientId) this.acceptedSends.set(body.clientId, result);
+    this.maybeLoseSendResponse();
     return result;
+  }
+
+  async uploadAttachment(
+    botId: string,
+    body: ApiAttachmentUploadRequest,
+  ): Promise<{ attachment: ApiAttachment }> {
+    this.record("uploadAttachment", botId, body);
+    this.requireAuth();
+    const id = this.id("att");
+    const size = Math.floor((body.data.replace(/^data:[^,]*,/, "").length * 3) / 4);
+    const attachment: ApiAttachment = {
+      id,
+      name: body.name || "attachment",
+      mimeType: body.mimeType,
+      size,
+      kind: body.kind,
+      ...(body.kind === "image" ? { width: 120, height: 80 } : {}),
+      createdAt: Date.now(),
+    };
+    this.uploadedAttachments.set(`${botId}:${id}`, { attachment, data: body.data });
+    return { attachment };
+  }
+
+  async downloadAttachment(botId: string, attachmentId: string): Promise<Blob> {
+    this.record("downloadAttachment", botId, attachmentId);
+    this.requireAuth();
+    const found = this.uploadedAttachments.get(`${botId}:${attachmentId}`);
+    if (!found) throw new LiveApiError(404, "attachment_not_found", "attachment not found");
+    const base64 = found.data.replace(/^data:[^,]*,/, "");
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return new Blob([bytes], { type: found.attachment.mimeType });
   }
 
   async clickReply(
@@ -1152,6 +1296,7 @@ export class FakeLiveServer implements LiveTransport {
     const removed = next.length !== list.length;
     this.queuedMessages.set(sessionId, next);
     if (removed) {
+      this.acceptedSends.delete(id);
       this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
     }
     return { removed, queuedMessages: next.slice() };
@@ -1166,6 +1311,7 @@ export class FakeLiveServer implements LiveTransport {
     const list = this.queuedMessages.get(sessionId) ?? [];
     this.queuedMessages.set(sessionId, []);
     if (list.length > 0) {
+      for (const item of list) this.acceptedSends.delete(item.id);
       this.emit(botId, { type: "session.queue", sessionId, queuedMessages: [] });
     }
     return { cleared: list.length, queuedMessages: [] };
@@ -1194,9 +1340,13 @@ export class FakeLiveServer implements LiveTransport {
     }
     const next = list.filter((item) => item.id !== id);
     this.queuedMessages.set(sessionId, next);
+    this.acceptedSends.delete(id);
     this.emit(botId, { type: "session.queue", sessionId, queuedMessages: next.slice() });
     const result = await this.sendMessage(botId, sessionId, {
       text: target.text,
+      ...(target.attachments?.length
+        ? { attachmentIds: target.attachments.map((item) => item.id) }
+        : {}),
       clientId: target.id,
       mode: "interrupt",
     });
@@ -1257,15 +1407,22 @@ export class FakeLiveServer implements LiveTransport {
     }
     const now = Date.now();
     const runId = this.id("run");
-    if (session.title === "New chat") session.title = list[0]!.text.replace(/\s+/g, " ").trim().slice(0, 60);
+    if (session.title === "New chat") {
+      session.title = (list[0]!.text || list[0]!.attachments?.[0]?.name || "Attachment")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 60);
+    }
     const messages: ApiMessage[] = list.map((item, index) => ({
       id: item.id,
       sessionId,
       role: "user",
       text: item.text,
+      ...(item.attachments?.length ? { attachments: item.attachments } : {}),
       runId,
       createdAt: now + index,
     }));
+    for (const item of list) this.acceptedSends.delete(item.id);
     this.queuedMessages.set(sessionId, []);
     this.emit(botId, { type: "session.queue", sessionId, queuedMessages: [] });
     this.messages.set(sessionId, [...(this.messages.get(sessionId) ?? []), ...messages]);

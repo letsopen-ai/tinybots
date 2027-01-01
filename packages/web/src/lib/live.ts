@@ -34,6 +34,8 @@ import type {
   ApiSecretList,
   ApiSecretRequest,
   SecretConsumerKind,
+  ApiAttachment,
+  ApiAttachmentUploadRequest,
   ApiBlocked,
   ApiBot,
   ApiChatGptDeviceLogin,
@@ -253,8 +255,20 @@ export interface LiveTransport {
   sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+    body: {
+      text: string;
+      attachmentIds?: string[];
+      reuseAttachmentMessageId?: string;
+      clientId?: string;
+      timeZone?: string;
+      mode?: ApiSendMode;
+    },
   ): Promise<ApiSendMessageResult>;
+  uploadAttachment(
+    botId: string,
+    body: ApiAttachmentUploadRequest,
+  ): Promise<{ attachment: ApiAttachment }>;
+  downloadAttachment(botId: string, attachmentId: string): Promise<Blob>;
   removeQueuedMessage(
     botId: string,
     sessionId: string,
@@ -743,13 +757,42 @@ export class LiveClient implements LiveTransport {
   sendMessage(
     botId: string,
     sessionId: string,
-    body: { text: string; clientId?: string; timeZone?: string; mode?: ApiSendMode },
+    body: {
+      text: string;
+      attachmentIds?: string[];
+      reuseAttachmentMessageId?: string;
+      clientId?: string;
+      timeZone?: string;
+      mode?: ApiSendMode;
+    },
   ): Promise<ApiSendMessageResult> {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
       { method: "POST", body: this.jsonBody(body) },
       [400, 409],
     );
+  }
+
+  uploadAttachment(
+    botId: string,
+    body: ApiAttachmentUploadRequest,
+  ): Promise<{ attachment: ApiAttachment }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/attachments`, {
+      method: "POST",
+      body: this.jsonBody(body),
+    });
+  }
+
+  async downloadAttachment(botId: string, attachmentId: string): Promise<Blob> {
+    const response = await this.send(
+      `/api/bots/${encodeURIComponent(botId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { method: "GET" },
+    );
+    try {
+      return await response.blob();
+    } catch {
+      throw new LiveApiError(0, "network_error", "The download stopped before it was complete.");
+    }
   }
 
   removeQueuedMessage(

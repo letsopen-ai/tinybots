@@ -158,6 +158,10 @@ export interface AppActions {
   setDraft(sessionId: string, draft: string): void;
   toggleSessions(botId: string): void;
   sendMessage(text: string, sessionId?: string, mode?: ApiSendMode): void;
+  /** Validate and upload picked files into this chat's composer attachments. */
+  attachFiles(sessionId: string, files: File[]): void;
+  removePendingAttachment(sessionId: string, localId: string): void;
+  retryPendingAttachment(sessionId: string, localId: string): void;
   removeQueuedMessage(sessionId: string, id: string): void;
   clearQueuedMessages(sessionId: string): void;
   dispatchQueuedMessage(sessionId: string, id: string): void;
@@ -1236,6 +1240,27 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const { botId, runId, delay } = started;
         scheduleRun(botId, runId, delay);
       }
+    },
+
+    attachFiles(sessionId, files) {
+      void sessionId;
+      if (files.length === 0) return;
+      actions.setToast("Attachments are available in live chats.");
+    },
+
+    removePendingAttachment(sessionId, localId) {
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        if (session?.pendingAttachments) {
+          session.pendingAttachments = session.pendingAttachments.filter(
+            (item) => item.localId !== localId,
+          );
+        }
+      });
+    },
+
+    retryPendingAttachment() {
+      // Demo store has no uploads.
     },
 
     removeQueuedMessage(sessionId, id) {

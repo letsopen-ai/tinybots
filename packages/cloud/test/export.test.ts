@@ -167,6 +167,15 @@ describe("owner data export", () => {
          VALUES ('msg_export_2', ?, 'assistant', 'Export assistant marker', NULL, NULL, 'run_x', 2000)`,
         session.id,
       );
+      state.storage.sql.exec(
+        `INSERT INTO bot_attachments
+           (id, session_id, message_id, queued_id, name, mime_type, kind, size,
+            width, height, data, created_at, expires_at)
+         VALUES ('att_export_1', ?, 'msg_export_1', NULL, 'marker.txt', 'text/plain',
+                 'file', 5, NULL, NULL, ?, 1000, NULL)`,
+        session.id,
+        new Uint8Array([104, 101, 108, 108, 111]),
+      );
       const page = { id: "artifact_1", kind: "html" as const, title: "../My/page", content: "<p>Export artifact marker</p>" };
       saveArtifacts(state.storage.sql, {
         sessionId: session.id,
@@ -222,14 +231,27 @@ describe("owner data export", () => {
     expect(files.get(chatMarkdown[0]!)).toContain("# ../../Trip: Tokyo / April");
     expect(files.get(chatMarkdown[0]!)).toContain("Export user marker");
     expect(files.get(chatMarkdown[0]!)).toContain("Export assistant marker");
+    expect(files.get(chatMarkdown[0]!)).toContain(
+      "[Attachment not included in this export: marker.txt (file, text/plain, 5 bytes, att_export_1)]",
+    );
     const chatBody = JSON.parse(files.get(chatJson[0]!)!) as {
       session: { title: string; botId: string };
-      messages: Array<{ role: string; text: string }>;
+      messages: Array<{ role: string; text: string; attachments?: unknown[] }>;
     };
     expect(chatBody.session).toMatchObject({ title: "../../Trip: Tokyo / April", botId });
     expect(chatBody.messages.map((message) => message.text)).toEqual([
       "Export user marker",
       "Export assistant marker",
+    ]);
+    expect(chatBody.messages[0]?.attachments).toEqual([
+      {
+        id: "att_export_1",
+        name: "marker.txt",
+        mimeType: "text/plain",
+        size: 5,
+        kind: "file",
+        createdAt: 1000,
+      },
     ]);
 
     const bots = JSON.parse(files.get("bots.json")!) as Array<Record<string, unknown>>;

@@ -38,9 +38,20 @@ export function QueuedMessages() {
         ) : null}
       </div>
       <ul className="queuedList">
-        {queued.map((item) => (
+        {queued.map((item) => {
+          const attachmentNames = (item.attachments ?? []).map((attachment) => attachment.name);
+          const label = item.text || attachmentNames.join(", ") || "Attachment";
+          return (
           <li key={item.id} className="queuedItem">
-            <span className="queuedText">{item.text}</span>
+            <span className="queuedText">
+              {item.text}
+              {attachmentNames.length > 0 ? (
+                <span className="queuedAttachments">
+                  {item.text ? " · " : ""}
+                  {attachmentNames.join(", ")}
+                </span>
+              ) : null}
+            </span>
             <div className="queuedItemActions">
               <button
                 type="button"
@@ -50,10 +61,10 @@ export function QueuedMessages() {
                   running
                     ? count > 1
                       ? `Interrupt and send all ${count} queued messages`
-                      : `Interrupt and send: ${item.text}`
+                      : `Interrupt and send: ${label}`
                     : count > 1
                       ? `Send all ${count} queued messages now`
-                      : `Send now: ${item.text}`
+                      : `Send now: ${label}`
                 }
                 title={
                   running
@@ -76,7 +87,7 @@ export function QueuedMessages() {
                 type="button"
                 className="queuedRemove"
                 disabled={offline}
-                aria-label={`Remove queued message: ${item.text}`}
+                aria-label={`Remove queued message: ${label}`}
                 title="Remove"
                 onClick={() => store.removeQueuedMessage(session.id, item.id)}
               >
@@ -84,7 +95,8 @@ export function QueuedMessages() {
               </button>
             </div>
           </li>
-        ))}
+          );
+        })}
       </ul>
     </section>
   );

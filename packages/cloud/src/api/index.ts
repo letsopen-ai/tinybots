@@ -6,6 +6,8 @@ import {
   WORK_LOCAL_AGENTS,
   isStepKind,
   modelWindowProblem,
+  type ApiAttachment,
+  type ApiAttachmentKind,
   type ApiBlocked,
   type ApiBotAvatar,
   type ApiConnectionKind,
@@ -97,6 +99,7 @@ import { handleUsageApi } from "../usage/api";
 import { handlePushApi } from "../push/api";
 import { createExportResponse } from "../export";
 import { artifactFrameResponse } from "../http/artifact-frame";
+import { attachmentContentDisposition } from "../bot/attachments";
 import type { StoredArtifact } from "../bot/stored-artifacts";
 import type { StoredSharedFile } from "../bot/stored-files";
 
@@ -127,8 +130,33 @@ interface ShownImageBytes {
   bytes: ArrayBuffer;
 }
 
+interface StoredAttachmentBytes {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: ApiAttachmentKind;
+  size: number;
+  width?: number;
+  height?: number;
+  bytes: ArrayBuffer;
+}
+
 interface BotRpc {
   dreamStatus(botId: string): Promise<ApiDreamStatus>;
+  uploadAttachment(
+    botId: string,
+    input: {
+      sessionId?: string;
+      name: string;
+      mimeType: string;
+      kind: string;
+      data: string;
+    },
+  ): Promise<
+    | { ok: true; attachment: ApiAttachment }
+    | { ok: false; error: string; status?: number }
+  >;
+  getAttachment(botId: string, attachmentId: string): Promise<StoredAttachmentBytes | null>;
   ownerQuotes(botId: string, cited: readonly ApiMemoryEvidence[]): Promise<(string | null)[]>;
   recordMemoryUndo(botId: string, batch: MemoryBatchRecord): Promise<void>;
   getActiveRun(botId: string): Promise<ApiRun | null>;
@@ -152,6 +180,8 @@ interface BotRpc {
     sessionId: string;
     sessionTitle: string;
     text: string;
+    attachmentIds?: string[];
+    reuseAttachmentMessageId?: string;
     clientId?: string;
     timeZone?: string;
     mode?: ApiSendMode;
@@ -1391,6 +1421,74 @@ export async function handleApi(
       }
     }
 
+    // /api/bots/:botId/attachments (owner uploads, authenticated and bot-scoped)
+    if (
+      parts[1] === "bots" &&
+      parts[3] === "attachments" &&
+      parts.length === 4
+    ) {
+      if (method !== "POST") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      const botId = parts[2]!;
+      await getBotOrThrow(hub, botId);
+      // Keep an oversized body out before JSON parsing. 6 MiB base64 is ~8 MiB + small JSON overhead.
+      const declaredLength = Number(request.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declaredLength) && declaredLength > 10 * 1024 * 1024) {
+        return json(errorBody("attachment_too_large", "attachment is too large"), 413);
+      }
+      const body = await readJson<Record<string, unknown>>(request);
+      const sessionId = stringField(body.sessionId);
+      if (sessionId) await getSessionOrThrow(hub, botId, sessionId);
+      const result = await botStub(env, botId).uploadAttachment(botId, {
+        ...(sessionId ? { sessionId } : {}),
+        name: typeof body.name === "string" ? body.name : "",
+        mimeType: typeof body.mimeType === "string" ? body.mimeType : "",
+        kind: typeof body.kind === "string" ? body.kind : "",
+        data: typeof body.data === "string" ? body.data : "",
+      });
+      if (!result.ok) {
+        const status = result.status ?? 400;
+        return json(
+          errorBody(
+            status === 413 ? "attachment_too_large" : "invalid_attachment",
+            result.error,
+          ),
+          status,
+        );
+      }
+      return json({ attachment: result.attachment }, 201);
+    }
+
+    // /api/bots/:botId/attachments/:attachmentId (authenticated, bot-scoped bytes)
+    if (
+      parts[1] === "bots" &&
+      parts[3] === "attachments" &&
+      parts.length === 5 &&
+      (method === "GET" || method === "HEAD")
+    ) {
+      const botId = parts[2]!;
+      const attachmentId = parts[4]!;
+      await getBotOrThrow(hub, botId);
+      const attachment = await botStub(env, botId).getAttachment(botId, attachmentId);
+      if (!attachment) {
+        return json(errorBody("attachment_not_found", "attachment not found"), 404);
+      }
+      const isImage = attachment.kind === "image";
+      return new Response(method === "HEAD" ? null : attachment.bytes, {
+        status: 200,
+        headers: {
+          "content-type": isImage ? attachment.mimeType : "application/octet-stream",
+          "content-length": String(attachment.bytes.byteLength),
+          "content-disposition": attachmentContentDisposition(attachment.name, isImage),
+          "cache-control": "private, no-store",
+          "cross-origin-resource-policy": "same-origin",
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+        },
+      });
+    }
+
     // /api/bots/:botId/images/:imageId (authenticated, same-origin only)
     if (
       parts[1] === "bots" &&
@@ -1641,6 +1739,10 @@ export async function handleApi(
             sessionId,
             sessionTitle: session.title,
             text: typeof body.text === "string" ? body.text : "",
+            ...(body.attachmentIds !== undefined ? { attachmentIds: body.attachmentIds } : {}),
+            ...(body.reuseAttachmentMessageId !== undefined
+              ? { reuseAttachmentMessageId: body.reuseAttachmentMessageId }
+              : {}),
             clientId: stringField(body.clientId),
             timeZone: stringField(body.timeZone),
             ...(rawMode !== undefined ? { mode: rawMode } : {}),

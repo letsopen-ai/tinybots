@@ -9,6 +9,7 @@ import {
   UsageDoc,
   type EntryRecord,
   type Extension,
+  type UserInput,
 } from "@earendil-works/pi-durable";
 import {
   createModels,
@@ -35,6 +36,7 @@ import type {
   ApiMemoryReceipt,
   ApiSoulReceipt,
   ApiImage,
+  ApiAttachment,
   ApiMessage,
   ApiMessageOutcome,
   ApiApproval,
@@ -75,7 +77,16 @@ import type {
   StepApprovalArguments,
   StepKind,
 } from "@tinybots/protocol";
-import { API_DREAM_REFUSALS, MAX_MEMORY_CHARS, MAX_MESSAGE_CHARS } from "@tinybots/protocol";
+import {
+  API_DREAM_REFUSALS,
+  MAX_ATTACHMENTS_PER_BOT_BYTES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  MAX_ATTACHMENTS_TOTAL_BYTES,
+  MAX_MEMORY_CHARS,
+  MAX_MESSAGE_CHARS,
+  attachmentIdsFromInput,
+  reuseAttachmentMessageIdFromInput,
+} from "@tinybots/protocol";
 import {
   extractStreamingSpec,
   memoryBatchText,
@@ -118,6 +129,13 @@ import {
 import { RunArtifactCache } from "./bot/artifacts";
 import type { RegisterRunArtifactInput } from "./bot/artifacts";
 import { historyHighWaterTokens, type HistoryHygieneOptions } from "./bot/history";
+import {
+  ATTACHMENT_TTL_MS,
+  buildAttachmentPrompt,
+  toApiAttachment,
+  validateAttachmentUpload,
+  type PromptAttachmentInput,
+} from "./bot/attachments";
 import {
   decodeImageBase64,
   MAX_IMAGES_PER_BOT_BYTES,
@@ -395,6 +413,7 @@ interface ScriptedUsage {
 type ScriptedTurn =
   | { readonly kind: "text"; readonly text: string; readonly usage?: ScriptedUsage }
   | { readonly kind: "echoLastToolResult"; readonly suffix?: string }
+  | { readonly kind: "echoLastUser"; readonly suffix?: string }
   | { readonly kind: "error"; readonly message: string; readonly text?: string }
   | {
       readonly kind: "toolCall";
@@ -479,8 +498,39 @@ interface QueuedMessageRow extends Record<string, SqlStorageValue> {
   session_id: string;
   text: string;
   timezone: string;
+  attachment_ids_json: string | null;
   created_at: number;
 }
+interface AttachmentMetaRow extends Record<string, SqlStorageValue> {
+  id: string;
+  session_id: string | null;
+  message_id: string | null;
+  queued_id: string | null;
+  name: string;
+  mime_type: string;
+  kind: string;
+  size: number;
+  width: number | null;
+  height: number | null;
+  created_at: number;
+  expires_at: number | null;
+}
+
+interface AttachmentRow extends AttachmentMetaRow {
+  data: ArrayBuffer | null;
+}
+
+interface StoredAttachmentBytes {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "file";
+  size: number;
+  width?: number;
+  height?: number;
+  bytes: ArrayBuffer;
+}
+
 
 interface SessionRow extends Record<string, SqlStorageValue> {
   hub_id: string;
@@ -824,6 +874,8 @@ function normalizedTimeZone(value: string | undefined): string {
 const BOT_DELETED_ERROR = "This bot was deleted.";
 /** How long deleting a bot waits for its runs to stop. */
 const ERASE_STOP_WAIT_MS = 5_000;
+
+class AttachmentClaimError extends Error {}
 
 export class BotDO extends DurableObject<Env> {
   readonly botId: string;
@@ -1570,6 +1622,27 @@ export class BotDO extends DurableObject<Env> {
         ON bot_images (message_id, created_at ASC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_images_call
         ON bot_images (run_id, call_id);
+      CREATE TABLE IF NOT EXISTS bot_attachments (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        message_id TEXT,
+        queued_id TEXT,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        data BLOB NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_attachments_session
+        ON bot_attachments (session_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_bot_attachments_message
+        ON bot_attachments (message_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_bot_attachments_queued
+        ON bot_attachments (queued_id);
       CREATE TABLE IF NOT EXISTS bot_session_prefix (
         session_id TEXT PRIMARY KEY,
         version INTEGER NOT NULL,
@@ -1680,6 +1753,7 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_messages ADD COLUMN interaction_json TEXT",
       "ALTER TABLE bot_messages ADD COLUMN own_words_json TEXT",
       "ALTER TABLE bot_messages ADD COLUMN source_kind TEXT",
+      "ALTER TABLE bot_queued_messages ADD COLUMN attachment_ids_json TEXT",
       "ALTER TABLE bot_runs ADD COLUMN source_kind TEXT",
       "ALTER TABLE bot_unknown_notes ADD COLUMN blocked_at INTEGER",
       "ALTER TABLE bot_runs ADD COLUMN connection_id TEXT NOT NULL DEFAULT ''",
@@ -2383,6 +2457,15 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     await this.#ensureReady();
     this.ctx.storage.sql.exec("DELETE FROM bot_images WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec(
+      `DELETE FROM bot_attachments
+       WHERE session_id = ?
+          OR message_id IN (SELECT id FROM bot_messages WHERE session_id = ?)
+          OR queued_id IN (SELECT id FROM bot_queued_messages WHERE session_id = ?)`,
+      sessionId,
+      sessionId,
+      sessionId,
+    );
     this.ctx.storage.sql.exec("DELETE FROM bot_artifacts WHERE session_id = ?", sessionId);
     deleteSharedFilesForChat(this.ctx.storage.sql, sessionId);
     this.ctx.storage.sql.exec(
@@ -2503,12 +2586,14 @@ export class BotDO extends DurableObject<Env> {
 
   #messageRow(row: MessageRow): ApiMessage {
     const images = this.#imagesForMessage(row.id);
+    const attachments = this.#attachmentsForMessage(row.id);
     return {
       id: row.id,
       sessionId: row.session_id,
       role: row.role as "user" | "assistant",
       text: row.text,
       ...(images.length > 0 ? { images } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       ...(row.blocks_json ? { blocks: JSON.parse(row.blocks_json) as ReplyBlock[] } : {}),
       ...(row.via === "button" || row.via === "form" ? { via: row.via } : {}),
       ...(row.interaction_json
@@ -5816,6 +5901,354 @@ export class BotDO extends DurableObject<Env> {
   }
 
   // -------------------------------------------------------------------------
+  // Owner attachments
+  // -------------------------------------------------------------------------
+
+  #pruneExpiredAttachments(): void {
+    const now = this.#now();
+    this.ctx.storage.sql.exec(
+      `DELETE FROM bot_attachments
+       WHERE message_id IS NULL AND queued_id IS NULL
+         AND expires_at IS NOT NULL AND expires_at <= ?`,
+      now,
+    );
+  }
+
+  #attachmentMeta(row: AttachmentMetaRow): ApiAttachment {
+    return toApiAttachment(row);
+  }
+
+  #attachmentMetaRow(id: string): AttachmentMetaRow | null {
+    return this.ctx.storage.sql
+      .exec<AttachmentMetaRow>(
+        `SELECT id, session_id, message_id, queued_id, name, mime_type, kind, size,
+                width, height, created_at, expires_at
+         FROM bot_attachments WHERE id = ? LIMIT 1`,
+        id,
+      )
+      .toArray()[0] ?? null;
+  }
+
+  #attachmentRow(id: string): AttachmentRow | null {
+    return this.ctx.storage.sql
+      .exec<AttachmentRow>("SELECT * FROM bot_attachments WHERE id = ? LIMIT 1", id)
+      .toArray()[0] ?? null;
+  }
+
+  #attachmentsForMessage(messageId: string): ApiAttachment[] {
+    return this.ctx.storage.sql
+      .exec<AttachmentMetaRow>(
+        `SELECT id, session_id, message_id, queued_id, name, mime_type, kind, size,
+                width, height, created_at, expires_at
+         FROM bot_attachments
+         WHERE message_id = ? ORDER BY created_at ASC, rowid ASC`,
+        messageId,
+      )
+      .toArray()
+      .map((row) => this.#attachmentMeta(row));
+  }
+
+  #attachmentsByIds(ids: readonly string[]): ApiAttachment[] {
+    const out: ApiAttachment[] = [];
+    for (const id of ids) {
+      const row = this.#attachmentMetaRow(id);
+      if (row) out.push(this.#attachmentMeta(row));
+    }
+    return out;
+  }
+
+  #attachmentIdsForQueuedRow(row: QueuedMessageRow): string[] {
+    if (!row.attachment_ids_json) return [];
+    try {
+      const parsed = JSON.parse(row.attachment_ids_json) as unknown;
+      const result = attachmentIdsFromInput(parsed);
+      return result.ok ? result.ids : [];
+    } catch {
+      return [];
+    }
+  }
+
+  #attachmentStorageUsedBytes(): number {
+    return (
+      this.ctx.storage.sql
+        .exec<{ total: number | null }>("SELECT SUM(size) AS total FROM bot_attachments")
+        .toArray()[0]?.total ?? 0
+    );
+  }
+
+  #attachmentsForReuse(
+    sourceMessageId: string,
+    sessionId: string,
+  ):
+    | { ok: true; rows: AttachmentMetaRow[] }
+    | { ok: false; message: string } {
+    const source = this.ctx.storage.sql
+      .exec<MessageRow>(
+        "SELECT * FROM bot_messages WHERE id = ? AND session_id = ? LIMIT 1",
+        sourceMessageId,
+        sessionId,
+      )
+      .toArray()[0];
+    if (!source || source.role !== "user") {
+      return { ok: false, message: "That message cannot be reused for attachments." };
+    }
+    const rows = this.ctx.storage.sql
+      .exec<AttachmentMetaRow>(
+        `SELECT id, session_id, message_id, queued_id, name, mime_type, kind, size,
+                width, height, created_at, expires_at
+         FROM bot_attachments
+         WHERE message_id = ?
+         ORDER BY created_at ASC, rowid ASC`,
+        sourceMessageId,
+      )
+      .toArray();
+    if (rows.length === 0) {
+      return { ok: false, message: "That message has no attachments to reuse." };
+    }
+    if (rows.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+      return {
+        ok: false,
+        message: `At most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message.`,
+      };
+    }
+    const totalBytes = rows.reduce((sum, row) => sum + row.size, 0);
+    if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+      return {
+        ok: false,
+        message: `Attachments for one message cannot exceed ${Math.round(MAX_ATTACHMENTS_TOTAL_BYTES / (1024 * 1024))} MiB in total.`,
+      };
+    }
+    return { ok: true, rows };
+  }
+
+  #cloneAttachmentsForReuse(
+    sourceRows: readonly AttachmentMetaRow[],
+    sessionId: string,
+    binding: { messageId?: string; queuedId?: string },
+  ): AttachmentMetaRow[] {
+    const addedBytes = sourceRows.reduce((sum, row) => sum + row.size, 0);
+    if (this.#attachmentStorageUsedBytes() + addedBytes > MAX_ATTACHMENTS_PER_BOT_BYTES) {
+      throw new AttachmentClaimError("This bot has reached its attachment storage limit.");
+    }
+    const createdAt = this.#now();
+    const cloned: AttachmentMetaRow[] = [];
+    for (const source of sourceRows) {
+      const id = `att_${crypto.randomUUID()}`;
+      this.ctx.storage.sql.exec(
+        `INSERT INTO bot_attachments
+           (id, session_id, message_id, queued_id, name, mime_type, kind, size,
+            width, height, data, created_at, expires_at)
+         SELECT ?, ?, ?, ?, name, mime_type, kind, size, width, height, data, ?, NULL
+         FROM bot_attachments
+         WHERE id = ? AND message_id = ?`,
+        id,
+        sessionId,
+        binding.messageId ?? null,
+        binding.queuedId ?? null,
+        createdAt,
+        source.id,
+        source.message_id,
+      );
+      const row = this.#attachmentMetaRow(id);
+      if (!row) {
+        throw new AttachmentClaimError("That message's attachments could not be reused.");
+      }
+      cloned.push(row);
+    }
+    return cloned;
+  }
+
+  #validateAttachmentRows(
+    ids: readonly string[],
+    sessionId: string,
+    options: { queuedId?: string } = {},
+  ):
+    | { ok: true; rows: AttachmentMetaRow[] }
+    | { ok: false; message: string } {
+    if (ids.length === 0) return { ok: true, rows: [] };
+    const rows: AttachmentMetaRow[] = [];
+    let totalBytes = 0;
+    for (const id of ids) {
+      const row = this.#attachmentMetaRow(id);
+      if (!row) {
+        return { ok: false, message: "One of the attachments could not be found." };
+      }
+      if (row.session_id !== null && row.session_id !== sessionId) {
+        return { ok: false, message: "That attachment belongs to another chat." };
+      }
+      if (options.queuedId) {
+        if (row.message_id !== null || row.queued_id !== options.queuedId) {
+          return { ok: false, message: "That attachment is no longer waiting in the queue." };
+        }
+      } else if (row.message_id !== null || row.queued_id !== null) {
+        return { ok: false, message: "That attachment is already attached to another message." };
+      }
+      totalBytes += row.size;
+      rows.push(row);
+    }
+    if (totalBytes > MAX_ATTACHMENTS_TOTAL_BYTES) {
+      return {
+        ok: false,
+        message: `Attachments for one message cannot exceed ${Math.round(MAX_ATTACHMENTS_TOTAL_BYTES / (1024 * 1024))} MiB in total.`,
+      };
+    }
+    return { ok: true, rows };
+  }
+
+  #claimAttachmentsForMessage(
+    rows: readonly AttachmentMetaRow[],
+    sessionId: string,
+    messageId: string,
+    queuedId?: string,
+  ): void {
+    for (const row of rows) {
+      const claimed = queuedId
+        ? this.ctx.storage.sql.exec(
+            `UPDATE bot_attachments
+                SET message_id = ?, queued_id = NULL, expires_at = NULL,
+                    session_id = COALESCE(session_id, ?)
+              WHERE id = ? AND message_id IS NULL AND queued_id = ?
+                AND (session_id IS NULL OR session_id = ?)`,
+            messageId,
+            sessionId,
+            row.id,
+            queuedId,
+            sessionId,
+          )
+        : this.ctx.storage.sql.exec(
+            `UPDATE bot_attachments
+                SET message_id = ?, queued_id = NULL, expires_at = NULL,
+                    session_id = COALESCE(session_id, ?)
+              WHERE id = ? AND message_id IS NULL AND queued_id IS NULL
+                AND (session_id IS NULL OR session_id = ?)`,
+            messageId,
+            sessionId,
+            row.id,
+            sessionId,
+          );
+      const changed =
+        this.ctx.storage.sql
+          .exec<{ n: number }>("SELECT changes() AS n")
+          .toArray()[0]?.n ?? 0;
+      void claimed;
+      if (changed !== 1) {
+        throw new AttachmentClaimError(
+          "That attachment is already attached to another message.",
+        );
+      }
+    }
+  }
+
+  #claimAttachmentsForQueue(
+    rows: readonly AttachmentMetaRow[],
+    sessionId: string,
+    queuedId: string,
+  ): void {
+    for (const row of rows) {
+      const claimed = this.ctx.storage.sql.exec(
+        `UPDATE bot_attachments
+            SET queued_id = ?, expires_at = NULL,
+                session_id = COALESCE(session_id, ?)
+          WHERE id = ? AND message_id IS NULL AND queued_id IS NULL
+            AND (session_id IS NULL OR session_id = ?)`,
+        queuedId,
+        sessionId,
+        row.id,
+        sessionId,
+      );
+      const changed =
+        this.ctx.storage.sql
+          .exec<{ n: number }>("SELECT changes() AS n")
+          .toArray()[0]?.n ?? 0;
+      void claimed;
+      if (changed !== 1) {
+        throw new AttachmentClaimError(
+          "That attachment is already attached to another message.",
+        );
+      }
+    }
+  }
+
+  async uploadAttachment(
+    botId: string,
+    input: {
+      sessionId?: string;
+      name: string;
+      mimeType: string;
+      kind: string;
+      data: string;
+    },
+  ): Promise<
+    | { ok: true; attachment: ApiAttachment }
+    | { ok: false; error: string; status?: number }
+  > {
+    void botId;
+    await this.#ensureReady();
+    this.#pruneExpiredAttachments();
+    if (input.sessionId) {
+      const session = await this.#hub().getSession(input.sessionId).catch(() => null);
+      if (!session || session.botId !== this.botId) {
+        return { ok: false, error: "session not found", status: 404 };
+      }
+    }
+    const validated = validateAttachmentUpload(input);
+    if (!validated.ok) return validated;
+    const used = this.#attachmentStorageUsedBytes();
+    if (used + validated.size > MAX_ATTACHMENTS_PER_BOT_BYTES) {
+      return {
+        ok: false,
+        error: "This bot has reached its attachment storage limit.",
+        status: 413,
+      };
+    }
+    const id = `att_${crypto.randomUUID()}`;
+    const createdAt = this.#now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO bot_attachments
+         (id, session_id, message_id, queued_id, name, mime_type, kind, size,
+          width, height, data, created_at, expires_at)
+       VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.sessionId ?? null,
+      validated.name,
+      validated.mimeType,
+      validated.kind,
+      validated.size,
+      validated.width ?? null,
+      validated.height ?? null,
+      validated.bytes,
+      createdAt,
+      createdAt + ATTACHMENT_TTL_MS,
+    );
+    const row = this.#attachmentMetaRow(id);
+    if (!row) return { ok: false, error: "The attachment could not be stored." };
+    return { ok: true, attachment: this.#attachmentMeta(row) };
+  }
+
+  async getAttachment(botId: string, attachmentId: string): Promise<StoredAttachmentBytes | null> {
+    void botId;
+    await this.#ensureReady();
+    this.#pruneExpiredAttachments();
+    const row = this.#attachmentRow(attachmentId);
+    if (!row) return null;
+    if (!row.data) return null;
+    const raw: unknown = row.data;
+    const view = raw instanceof Uint8Array ? raw : new Uint8Array(raw as ArrayBuffer);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return {
+      id: row.id,
+      name: row.name,
+      mimeType: row.mime_type,
+      kind: row.kind === "image" ? "image" : "file",
+      size: row.size,
+      ...(row.width !== null ? { width: row.width } : {}),
+      ...(row.height !== null ? { height: row.height } : {}),
+      bytes: copy.buffer as ArrayBuffer,
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // Shown images
   // -------------------------------------------------------------------------
 
@@ -7306,10 +7739,13 @@ export class BotDO extends DurableObject<Env> {
   }
 
   #queuedMessageRow(row: QueuedMessageRow): ApiQueuedMessage {
+    const attachmentIds = this.#attachmentIdsForQueuedRow(row);
+    const attachments = this.#attachmentsByIds(attachmentIds);
     return {
       id: row.id,
       sessionId: row.session_id,
       text: row.text,
+      ...(attachments.length > 0 ? { attachments } : {}),
       createdAt: row.created_at,
     };
   }
@@ -7436,6 +7872,7 @@ export class BotDO extends DurableObject<Env> {
           sessionId,
           sessionTitle,
           text: next.text,
+          attachmentIds: this.#attachmentIdsForQueuedRow(next),
           clientId: next.id,
           timeZone: next.timezone,
         },
@@ -7449,6 +7886,8 @@ export class BotDO extends DurableObject<Env> {
     sessionId: string;
     sessionTitle: string;
     text: string;
+    attachmentIds?: string[];
+    reuseAttachmentMessageId?: string;
     clientId?: string;
     timeZone?: string;
     mode?: ApiSendMode;
@@ -7466,12 +7905,21 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     return this.#withSessionLock(sessionId, async () => {
       await this.#ensureReady();
-      const deleted = this.ctx.storage.sql.exec(
-        "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
-        id,
-        sessionId,
-      );
-      const removed = deleted.rowsWritten > 0;
+      let removed = false;
+      this.ctx.storage.transactionSync(() => {
+        const deleted = this.ctx.storage.sql.exec(
+          "DELETE FROM bot_queued_messages WHERE id = ? AND session_id = ?",
+          id,
+          sessionId,
+        );
+        removed = deleted.rowsWritten > 0;
+        if (removed) {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM bot_attachments WHERE queued_id = ? AND message_id IS NULL",
+            id,
+          );
+        }
+      });
       if (removed) this.#emitQueue(sessionId);
       return { removed, queuedMessages: this.#listQueuedMessages(sessionId) };
     });
@@ -7484,12 +7932,22 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     return this.#withSessionLock(sessionId, async () => {
       await this.#ensureReady();
-      const deleted = this.ctx.storage.sql.exec(
-        "DELETE FROM bot_queued_messages WHERE session_id = ?",
-        sessionId,
-      );
-      if (deleted.rowsWritten > 0) this.#emitQueue(sessionId);
-      return { cleared: deleted.rowsWritten, queuedMessages: [] };
+      let cleared = 0;
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `DELETE FROM bot_attachments
+           WHERE message_id IS NULL
+             AND queued_id IN (SELECT id FROM bot_queued_messages WHERE session_id = ?)`,
+          sessionId,
+        );
+        const deleted = this.ctx.storage.sql.exec(
+          "DELETE FROM bot_queued_messages WHERE session_id = ?",
+          sessionId,
+        );
+        cleared = deleted.rowsWritten;
+      });
+      if (cleared > 0) this.#emitQueue(sessionId);
+      return { cleared, queuedMessages: [] };
     });
   }
 
@@ -7542,6 +8000,7 @@ export class BotDO extends DurableObject<Env> {
           sessionId,
           sessionTitle,
           text: row.text,
+          attachmentIds: this.#attachmentIdsForQueuedRow(row),
           clientId: row.id,
           timeZone: row.timezone,
           mode: "interrupt",
@@ -7600,6 +8059,7 @@ export class BotDO extends DurableObject<Env> {
               id: row.id,
               text: row.text,
               timezone: row.timezone,
+              attachmentIds: this.#attachmentIdsForQueuedRow(row),
             })),
           },
         );
@@ -7963,6 +8423,8 @@ export class BotDO extends DurableObject<Env> {
       sessionId: string;
       sessionTitle: string;
       text: string;
+      attachmentIds?: string[];
+      reuseAttachmentMessageId?: string;
       clientId?: string;
       timeZone?: string;
       mode?: ApiSendMode;
@@ -7990,7 +8452,7 @@ export class BotDO extends DurableObject<Env> {
       /** Set when dispatching a stored row from bot_queued_messages. */
       queuedId?: string;
       /** Every queued row dispatched together as one batch run (interrupt-all). */
-      queuedBatch?: readonly { id: string; text: string; timezone: string }[];
+      queuedBatch?: readonly { id: string; text: string; timezone: string; attachmentIds?: readonly string[] }[];
       /** Set when starting a run inside a first-class Work thread. */
       workId?: string;
       /** Exact owner message words attached to a Work brief (only these count as owner words). */
@@ -8005,8 +8467,53 @@ export class BotDO extends DurableObject<Env> {
   ): Promise<any> {
     await this.#ensureReady();
     const text = input.text.trim();
-    if (!text) {
-      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+    if (text.length > MAX_MESSAGE_CHARS) {
+      return {
+        accepted: false,
+        blocked: {
+          ...blockedResult("invalid_request"),
+          message: `A message can have up to ${MAX_MESSAGE_CHARS.toLocaleString("en-US")} characters.`,
+          recovery: "",
+        },
+        draft: input.text,
+      };
+    }
+    const parsedAttachmentIds = attachmentIdsFromInput(input.attachmentIds);
+    if (!parsedAttachmentIds.ok) {
+      return {
+        accepted: false,
+        blocked: {
+          ...blockedResult("invalid_request"),
+          message: parsedAttachmentIds.error,
+          recovery: "",
+        },
+        draft: input.text,
+      };
+    }
+    const attachmentIds = parsedAttachmentIds.ids;
+    const parsedReuse = reuseAttachmentMessageIdFromInput(input.reuseAttachmentMessageId);
+    if (!parsedReuse.ok) {
+      return {
+        accepted: false,
+        blocked: {
+          ...blockedResult("invalid_request"),
+          message: parsedReuse.error,
+          recovery: "",
+        },
+        draft: input.text,
+      };
+    }
+    const reuseMessageId = parsedReuse.id;
+    if (reuseMessageId && attachmentIds.length > 0) {
+      return {
+        accepted: false,
+        blocked: {
+          ...blockedResult("invalid_request"),
+          message: "reuseAttachmentMessageId cannot be combined with attachmentIds.",
+          recovery: "",
+        },
+        draft: input.text,
+      };
     }
 
     // Idempotent retry: the same client id returns the original accepted or queued result.
@@ -8040,6 +8547,51 @@ export class BotDO extends DurableObject<Env> {
           queuedMessage: this.#queuedMessageRow(existingQueued),
         };
       }
+    }
+
+    if (
+      !text &&
+      attachmentIds.length === 0 &&
+      !reuseMessageId &&
+      !(meta.queuedBatch && meta.queuedBatch.length > 0)
+    ) {
+      return { accepted: false, blocked: blockedResult("invalid_request"), draft: input.text };
+    }
+    this.#pruneExpiredAttachments();
+    let attachmentRows: AttachmentMetaRow[] = [];
+    let reuseSourceRows: AttachmentMetaRow[] = [];
+    const batchAttachmentRows = new Map<string, AttachmentMetaRow[]>();
+    const invalidAttachment = (message: string) => ({
+      accepted: false,
+      blocked: {
+        ...blockedResult("invalid_request"),
+        message,
+        recovery: "",
+      },
+      draft: input.text,
+    });
+    if (meta.queuedBatch && meta.queuedBatch.length > 0) {
+      for (const item of meta.queuedBatch) {
+        const attachmentCheck = this.#validateAttachmentRows(
+          item.attachmentIds ?? [],
+          input.sessionId,
+          { queuedId: item.id },
+        );
+        if (!attachmentCheck.ok) return invalidAttachment(attachmentCheck.message);
+        batchAttachmentRows.set(item.id, attachmentCheck.rows);
+        attachmentRows.push(...attachmentCheck.rows);
+      }
+    } else if (reuseMessageId) {
+      const reused = this.#attachmentsForReuse(reuseMessageId, input.sessionId);
+      if (!reused.ok) return invalidAttachment(reused.message);
+      reuseSourceRows = reused.rows;
+      attachmentRows = reused.rows;
+    } else {
+      const attachmentCheck = this.#validateAttachmentRows(attachmentIds, input.sessionId, {
+        ...(meta.queuedId ? { queuedId: meta.queuedId } : {}),
+      });
+      if (!attachmentCheck.ok) return invalidAttachment(attachmentCheck.message);
+      attachmentRows = attachmentCheck.rows;
     }
 
     const hub = this.#hub();
@@ -8084,20 +8636,59 @@ export class BotDO extends DurableObject<Env> {
       const id = input.clientId ?? `qmsg_${crypto.randomUUID()}`;
       const createdAt = this.#now();
       const timeZone = normalizedTimeZone(input.timeZone);
-      this.ctx.storage.sql.exec(
-        `INSERT INTO bot_queued_messages (id, session_id, text, timezone, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-        id,
-        input.sessionId,
-        text,
-        timeZone,
-        createdAt,
-      );
+      let queuedAttachmentRows: AttachmentMetaRow[] = attachmentRows;
+      try {
+        this.ctx.storage.transactionSync(() => {
+          let storedAttachmentIds = attachmentIds;
+          if (reuseSourceRows.length > 0) {
+            queuedAttachmentRows = this.#cloneAttachmentsForReuse(
+              reuseSourceRows,
+              input.sessionId,
+              { queuedId: id },
+            );
+            storedAttachmentIds = queuedAttachmentRows.map((row) => row.id);
+          }
+          this.ctx.storage.sql.exec(
+            `INSERT INTO bot_queued_messages (id, session_id, text, timezone, attachment_ids_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            id,
+            input.sessionId,
+            text,
+            timeZone,
+            storedAttachmentIds.length > 0 ? JSON.stringify(storedAttachmentIds) : null,
+            createdAt,
+          );
+          if (reuseSourceRows.length === 0) {
+            this.#claimAttachmentsForQueue(attachmentRows, input.sessionId, id);
+          }
+        });
+      } catch (error) {
+        if (error instanceof AttachmentClaimError) {
+          return {
+            accepted: false,
+            blocked: {
+              ...blockedResult("invalid_request"),
+              message: error.message,
+              recovery: "",
+            },
+            draft: input.text,
+          };
+        }
+        throw error;
+      }
       this.#emitQueue(input.sessionId);
       return {
         accepted: true,
         queued: true,
-        queuedMessage: { id, sessionId: input.sessionId, text, createdAt },
+        queuedMessage: {
+          id,
+          sessionId: input.sessionId,
+          text,
+          ...(queuedAttachmentRows.length > 0
+            ? { attachments: queuedAttachmentRows.map((row) => this.#attachmentMeta(row)) }
+            : {}),
+          createdAt,
+        },
       };
     }
 
@@ -8194,7 +8785,13 @@ export class BotDO extends DurableObject<Env> {
 
       let sessionTitle = session.title;
       if (sessionTitle === "New chat" && !meta.continuation && !meta.workId) {
-        const titleSource = meta.queuedBatch?.[0]?.text ?? text;
+        const batchFirst = meta.queuedBatch?.[0];
+        const batchFirstAttachments = batchFirst
+          ? (batchAttachmentRows.get(batchFirst.id) ?? [])
+          : [];
+        const titleSource = batchFirst
+          ? batchFirst.text || batchFirstAttachments[0]?.name || ""
+          : text || attachmentRows[0]?.name || "";
         const title = titleSource.replace(/\s+/g, " ").trim().slice(0, 60);
         if (title) {
           await hub.updateSessionTitle(input.sessionId, title);
@@ -8210,12 +8807,14 @@ export class BotDO extends DurableObject<Env> {
       const timeZone = normalizedTimeZone(input.timeZone);
       const piSession = await this.#ensureSession(input.sessionId, sessionTitle);
       const machines = await hub.listMachinesForBot(input.botId);
+      const memoryQueryText =
+        text || attachmentRows.map((row) => row.name).join(" ").trim();
       const configured = await this.#configureSession(
         piSession,
         bot,
         checked.modelRef,
         timeZone,
-        text,
+        memoryQueryText,
         runId,
         input.sessionId,
         meta.origin,
@@ -8300,8 +8899,8 @@ export class BotDO extends DurableObject<Env> {
           // owner message in FIFO order with strictly increasing timestamps, so
           // history ordering never depends on random ids sharing a millisecond.
           const base = this.#now();
-          queuedMessages = meta.queuedBatch.map((item, index) =>
-            this.#insertMessage({
+          queuedMessages = meta.queuedBatch.map((item, index) => {
+            const inserted = this.#insertMessage({
               id: item.id,
               sessionId: input.sessionId,
               role: "user",
@@ -8309,8 +8908,15 @@ export class BotDO extends DurableObject<Env> {
               source: meta.source,
               runId,
               createdAt: base + index,
-            }),
-          );
+            });
+            const rows = batchAttachmentRows.get(item.id) ?? [];
+            if (rows.length === 0) return inserted;
+            this.#claimAttachmentsForMessage(rows, input.sessionId, inserted.id, item.id);
+            return {
+              ...inserted,
+              attachments: rows.map((row) => this.#attachmentMeta(row)),
+            };
+          });
           userMessage = queuedMessages[0] ?? null;
           for (const item of meta.queuedBatch) {
             this.ctx.storage.sql.exec(
@@ -8321,7 +8927,7 @@ export class BotDO extends DurableObject<Env> {
           }
           queueChanged = true;
         } else {
-          userMessage = this.#insertMessage({
+          const inserted = this.#insertMessage({
             id: input.clientId,
             sessionId: input.sessionId,
             role: "user",
@@ -8337,6 +8943,30 @@ export class BotDO extends DurableObject<Env> {
             source: meta.source,
             runId,
           });
+          if (reuseSourceRows.length > 0) {
+            const clonedRows = this.#cloneAttachmentsForReuse(
+              reuseSourceRows,
+              input.sessionId,
+              { messageId: inserted.id },
+            );
+            userMessage = {
+              ...inserted,
+              attachments: clonedRows.map((row) => this.#attachmentMeta(row)),
+            };
+          } else if (attachmentRows.length > 0) {
+            this.#claimAttachmentsForMessage(
+              attachmentRows,
+              input.sessionId,
+              inserted.id,
+              meta.queuedId,
+            );
+            userMessage = {
+              ...inserted,
+              attachments: attachmentRows.map((row) => this.#attachmentMeta(row)),
+            };
+          } else {
+            userMessage = inserted;
+          }
         }
         if (meta.queuedId) {
           this.ctx.storage.sql.exec(
@@ -8399,8 +9029,23 @@ export class BotDO extends DurableObject<Env> {
           : this.#pendingWorkNotes(input.sessionId);
       try {
         const notes = this.#pendingSecretNotes(input.sessionId);
+        const promptAttachments: PromptAttachmentInput[] = attachmentRows.map((row) => {
+          const full = this.#attachmentRow(row.id);
+          const raw: unknown = full?.data;
+          const bytes =
+            raw instanceof Uint8Array
+              ? raw
+              : raw
+                ? new Uint8Array(raw as ArrayBuffer)
+                : new Uint8Array();
+          return { ...this.#attachmentMeta(row), bytes };
+        });
+        const attachmentPrompt = buildAttachmentPrompt(promptAttachments, {
+          supportsImages: this.#modelSupportsImages(checked.modelRef.provider, checked.modelRef.id),
+        });
         const submitText = [
-          meta.continuation && !meta.workNoteIds ? null : text,
+          meta.continuation && !meta.workNoteIds ? null : text || null,
+          attachmentPrompt.text || null,
           meta.lateMs ? routineLateNote(meta.lateMs) : null,
           meta.button ? formatButtonNote(meta.button.label) : null,
           meta.form ? formatFormNote(meta.form.title) : null,
@@ -8411,7 +9056,18 @@ export class BotDO extends DurableObject<Env> {
         ]
           .filter(Boolean)
           .join("\n\n");
-        await piSession.submit(submitText, { operationId: runId, whenBusy: "reject" });
+        const userInput: UserInput =
+          attachmentPrompt.images.length > 0
+            ? [
+                { type: "text", text: submitText },
+                ...attachmentPrompt.images.map((image) => ({
+                  type: "image" as const,
+                  data: image.data,
+                  mimeType: image.mimeType,
+                })),
+              ]
+            : submitText;
+        await piSession.submit(userInput, { operationId: runId, whenBusy: "reject" });
         this.#updateBudget(runId);
         const deliveredAt = this.#now();
         for (const note of notes) {
@@ -8517,6 +9173,15 @@ export class BotDO extends DurableObject<Env> {
           meta.routine.occurrenceKey,
           runId,
         );
+      }
+      if (error instanceof AttachmentClaimError) {
+        // The message transaction rolled back, including the run row, but the
+        // in-memory budget and its KV mirror were set outside SQL.
+        if (this.#mainChatBudgets.delete(runId)) {
+          this.#clearBudgetTimer(runId, true);
+          this.#deleteKv("chat_budget:" + runId);
+        }
+        return invalidAttachment(error.message);
       }
       throw error;
     } finally {
@@ -9710,6 +10375,22 @@ export class BotDO extends DurableObject<Env> {
                   block.type === "text" ? block.text : `[image ${block.mimeType}]`,
                 )
                 .join("\n");
+        return fauxAssistantMessage(`${text}${turn.suffix ?? ""}`);
+      }
+      if (turn.kind === "echoLastUser") {
+        const last = [...context.messages]
+          .reverse()
+          .find((message) => message.role === "user");
+        const text =
+          last === undefined
+            ? "(no user message)"
+            : typeof last.content === "string"
+              ? last.content
+              : last.content
+                  .map((block) =>
+                    block.type === "text" ? block.text : `[image ${block.mimeType}]`,
+                  )
+                  .join("\n");
         return fauxAssistantMessage(`${text}${turn.suffix ?? ""}`);
       }
       if (turn.kind === "toolCalls") {
