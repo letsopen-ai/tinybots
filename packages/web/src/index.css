@@ -7142,6 +7142,9 @@ html:where([data-scheme="dark"]),
   }
   .mScopeTab img {
     border-radius: 8px;
+    /* Selected tabs use ink as their pill; keep every portrait, including
+     * Obsidian, on the same neutral mobile avatar tile as the header. */
+    background: var(--mh-avatar-tile);
   }
   .mScopeFaces {
     display: inline-flex;
