@@ -47,6 +47,16 @@ function block(selector: string): string {
   return match[1]!;
 }
 
+/** Like `block`, but also finds a selector that is part of a comma-separated list. */
+function ruleFor(selector: string): string {
+  for (const [, selectors, body] of css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (selectors!.split(",").some((item) => item.trim() === selector)) return body!;
+  }
+  throw new Error(`Missing CSS rule ${selector}`);
+}
+
 describe("sidebar and rail row hover contrast (>= 4.5:1)", () => {
   it("uses scheme-safe tokens for every hover that previously hard-coded light grey", () => {
     expect(css).not.toContain("#eef2f5");
@@ -90,4 +100,21 @@ describe("sidebar and rail row hover contrast (>= 4.5:1)", () => {
       expect(ratio(frost, line), `${scheme} hover vs normal row`).toBeGreaterThan(1.05);
     }
   });
+
+  it.each(["hover", "focus-visible"])(
+    "keeps the selected card's archive icon readable on dark %s",
+    (state) => {
+      const surface = /background:\s*var\((--[\w-]+)\)/.exec(
+        ruleFor(`.archiveChat:${state}`),
+      )?.[1];
+      const icon = /(?:^|[;\s])color:\s*var\((--[\w-]+)\)/.exec(
+        ruleFor(`:where([data-scheme="dark"]) .selected .archiveChat:${state}`),
+      )?.[1];
+      expect(surface).toBeDefined();
+      expect(icon).toBeDefined();
+      expect(ratio(tokenValue(dark, icon!), tokenValue(dark, surface!))).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    },
+  );
 });
