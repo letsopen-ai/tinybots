@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { TableFullscreenPreview, TablePreviewButton } from "../TablePreview";
 import type { ReplyProps } from "./text";
 
 export function ReplyKeyValues({ items }: ReplyProps<"KeyValues">) {
@@ -74,6 +75,7 @@ function compareCells(a: string | number, b: string | number): number {
 export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"Table">) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ column: number; descending: boolean } | null>(null);
+  const [preview, setPreview] = useState<HTMLButtonElement | null>(null);
   const needle = query.trim().toLowerCase();
   let shown = needle
     ? rows.filter((row) => row.some((cell) => String(cell).toLowerCase().includes(needle)))
@@ -96,6 +98,42 @@ export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"T
           ? null
           : { column, descending: true },
     );
+  const title = caption?.trim() || "Table";
+  const table = (
+    <table aria-label={title}>
+      <thead>
+        <tr>
+          {columns.map((column, index) => (
+            <th
+              key={index}
+              className={numericColumn[index] ? "replyNumeric" : undefined}
+              aria-sort={
+                sort?.column === index ? (sort.descending ? "descending" : "ascending") : "none"
+              }
+            >
+              <button type="button" onClick={() => toggle(index)}>
+                {column}
+                <span aria-hidden="true">
+                  {sort?.column === index ? (sort.descending ? " ↓" : " ↑") : ""}
+                </span>
+              </button>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {shown.map((row, rowIndex) => (
+          <tr key={rowIndex}>
+            {columns.map((_, index) => (
+              <td key={index} className={numericColumn[index] ? "replyNumeric" : undefined}>
+                <div className="replyCell">{row[index] ?? ""}</div>
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
   return (
     <div className="replyTableBlock replyWide">
       {caption ? <div className="replyTableCaption">{caption}</div> : null}
@@ -109,42 +147,25 @@ export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"T
           onChange={(event) => setQuery(event.target.value)}
         />
       ) : null}
-      <div className="replyTableScroll" tabIndex={0}>
-        <table aria-label={caption ?? "Table"}>
-          <thead>
-            <tr>
-              {columns.map((column, index) => (
-                <th
-                  key={index}
-                  className={numericColumn[index] ? "replyNumeric" : undefined}
-                  aria-sort={
-                    sort?.column === index ? (sort.descending ? "descending" : "ascending") : "none"
-                  }
-                >
-                  <button type="button" onClick={() => toggle(index)}>
-                    {column}
-                    <span aria-hidden="true">
-                      {sort?.column === index ? (sort.descending ? " ↓" : " ↑") : ""}
-                    </span>
-                  </button>
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((row, rowIndex) => (
-              <tr key={rowIndex}>
-                {columns.map((_, index) => (
-                  <td key={index} className={numericColumn[index] ? "replyNumeric" : undefined}>
-                    <div className="replyCell">{row[index] ?? ""}</div>
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className="replyTableFrame">
+        <div className="replyTableScroll" tabIndex={0}>
+          {table}
+        </div>
+        <TablePreviewButton label={title} onPress={setPreview} />
       </div>
       {needle && shown.length === 0 ? <p className="replyEmpty">No matching rows.</p> : null}
+      {preview ? (
+        <TableFullscreenPreview
+          title={title}
+          returnFocus={preview}
+          onClose={() => setPreview(null)}
+        >
+          {table}
+          {needle && shown.length === 0 ? (
+            <p className="replyEmpty tablePreviewEmpty">No matching rows.</p>
+          ) : null}
+        </TableFullscreenPreview>
+      ) : null}
     </div>
   );
 }

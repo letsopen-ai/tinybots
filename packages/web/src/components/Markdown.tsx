@@ -1,4 +1,5 @@
-import { type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
+import { TableFullscreenPreview, TablePreviewButton } from "./TablePreview";
 
 /**
  * Small, safe Markdown renderer for assistant replies.
@@ -140,9 +141,12 @@ export function InlineMarkdown({ text }: { text: string }) {
 
 /** `links={false}` shows link syntax as written, for text inside a card. */
 export function Markdown({ text, links = true }: { text: string; links?: boolean }) {
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const returnFocusRef = useRef<HTMLButtonElement | null>(null);
   const inline = (value: string, key: string) => renderInline(value, key, links);
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
+  const tables: ReactNode[] = [];
   let index = 0;
   let blockKey = 0;
 
@@ -195,28 +199,40 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
         rows.push(splitTableRow(lines[index] ?? ""));
         index += 1;
       }
-      blocks.push(
-        <div key={`block-${blockKey++}`} className="mdTableWrap">
-          <table>
-            <thead>
-              <tr>
-                {header.map((cell, cellIndex) => (
-                  <th key={cellIndex}>{inline(cell, `th${blockKey}-${cellIndex}`)}</th>
+      const currentKey = blockKey++;
+      const tableIndex = tables.length;
+      const table = (
+        <table>
+          <thead>
+            <tr>
+              {header.map((cell, cellIndex) => (
+                <th key={cellIndex}>{inline(cell, `th${currentKey}-${cellIndex}`)}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIndex) => (
+              <tr key={rowIndex}>
+                {header.map((_, cellIndex) => (
+                  <td key={cellIndex}>
+                    {inline(row[cellIndex] ?? "", `td${currentKey}-${rowIndex}-${cellIndex}`)}
+                  </td>
                 ))}
               </tr>
-            </thead>
-            <tbody>
-              {rows.map((row, rowIndex) => (
-                <tr key={rowIndex}>
-                  {header.map((_, cellIndex) => (
-                    <td key={cellIndex}>
-                      {inline(row[cellIndex] ?? "", `td${blockKey}-${rowIndex}-${cellIndex}`)}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            ))}
+          </tbody>
+        </table>
+      );
+      tables.push(table);
+      blocks.push(
+        <div key={`block-${currentKey}`} className="mdTableFrame">
+          <div className="mdTableWrap">{table}</div>
+          <TablePreviewButton
+            onPress={(trigger) => {
+              returnFocusRef.current = trigger;
+              setPreviewIndex(tableIndex);
+            }}
+          />
         </div>,
       );
       continue;
@@ -301,5 +317,22 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
     );
   }
 
-  return <div className="markdown">{blocks}</div>;
+  const previewTable = previewIndex !== null ? tables[previewIndex] : null;
+  return (
+    <div className="markdown">
+      {blocks}
+      {previewTable ? (
+        <TableFullscreenPreview
+          title="Table"
+          returnFocus={returnFocusRef.current}
+          onClose={() => {
+            returnFocusRef.current = null;
+            setPreviewIndex(null);
+          }}
+        >
+          {previewTable}
+        </TableFullscreenPreview>
+      ) : null}
+    </div>
+  );
 }

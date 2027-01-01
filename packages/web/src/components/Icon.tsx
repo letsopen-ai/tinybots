@@ -45,6 +45,7 @@ const paths = {
   file: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h4",
   code: "M9 8l-4 4 4 4M15 8l4 4-4 4M13.5 6l-3 12",
   external: "M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4",
+  expand: "M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5",
 } as const;
 
 export type IconName = keyof typeof paths;

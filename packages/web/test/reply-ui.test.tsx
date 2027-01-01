@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { parseReplyText, parseStreamingReply, extractStreamingSpec } from "@tinybots/protocol";
 import { cardFixture, renderCardReply } from "../../protocol/test/fixtures/cards";
 import { ReplyBlocks } from "../src/components/ReplyContent";
+import { ReplyChart } from "../src/components/reply-ui/chart";
+import { ReplyTable } from "../src/components/reply-ui/data";
 import { AppStoreContext } from "../src/lib/AppContext";
 import { createAppStore } from "../src/lib/store";
 
@@ -42,18 +44,79 @@ describe("Table", () => {
     await user.type(screen.getByRole("searchbox"), "zzz");
     expect(screen.getByText("No matching rows.")).toBeTruthy();
   });
+
+  it("opens a fullscreen table preview that mirrors search/sort and closes cleanly", async () => {
+    const user = userEvent.setup();
+    renderFixture("table_root");
+    const trigger = screen.getByRole("button", { name: "Fullscreen table preview: Hosting plans" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    const dialogTable = within(dialog).getByRole("table", { name: "Hosting plans" });
+    expect(firstColumn(dialogTable)).toEqual(["Starter", "Team", "Business"]);
+
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    await user.click(trigger);
+    await screen.findByRole("dialog", { name: "Hosting plans" });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    // Mirror active sort and search filter in the fullscreen preview.
+    const inlineTable = screen.getByRole("table", { name: "Hosting plans" });
+    const price = within(inlineTable).getByRole("button", { name: "Price per month" });
+    await user.click(price);
+    await user.click(price);
+    await user.type(screen.getByRole("searchbox"), "email");
+
+    await user.click(trigger);
+    const filteredDialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    const filteredTable = within(filteredDialog).getByRole("table", { name: "Hosting plans" });
+    expect(firstColumn(filteredTable)).toEqual(["Business", "Team"]);
+
+    // A filter with no matches keeps its explanation inside the preview.
+    await user.click(within(filteredDialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const search = screen.getByRole("searchbox");
+    await user.clear(search);
+    await user.type(search, "zzz");
+    await user.click(trigger);
+    const emptyDialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    expect(within(emptyDialog).getByText("No matching rows.")).toBeTruthy();
+  });
 });
 
 describe("Chart", () => {
   it("draws all four kinds and switches each to a table", async () => {
     const user = userEvent.setup();
     const { container } = renderFixture("charts");
-    expect(container.querySelectorAll(".replyChart svg")).toHaveLength(4);
+    expect(container.querySelectorAll(".replyChartPlot svg, .replyDonut svg")).toHaveLength(4);
     const toggles = screen.getAllByRole("button", { name: "Table" });
     for (const toggle of toggles) await user.click(toggle);
-    expect(container.querySelectorAll(".replyChart svg")).toHaveLength(0);
+    expect(container.querySelectorAll(".replyChartPlot svg, .replyDonut svg")).toHaveLength(0);
     const temperature = screen.getByRole("table", { name: "Temperature" });
     expect(temperature.textContent).toContain("-2 °C");
+  });
+
+  it("opens a fullscreen preview for a chart switched to Table view", async () => {
+    const user = userEvent.setup();
+    renderFixture("charts");
+    const toggles = screen.getAllByRole("button", { name: "Table" });
+    for (const toggle of toggles) await user.click(toggle);
+    const temperature = screen.getByRole("table", { name: "Temperature" });
+    const frame = temperature.closest(".replyTableFrame") as HTMLElement;
+    const trigger = within(frame).getByRole("button", { name: "Fullscreen table preview: Temperature" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "Temperature" });
+    const dialogTable = within(dialog).getByRole("table", { name: "Temperature" });
+    expect(dialogTable.textContent).toContain("-2 °C");
+
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
   it("reads values with the keyboard", () => {
@@ -63,6 +126,49 @@ describe("Chart", () => {
     fireEvent.keyDown(plot, { key: "ArrowRight" });
     const tip = container.querySelector(".replyChartReadout");
     expect(tip?.textContent).toBe("TueWeb: 45Mobile: 22");
+  });
+});
+
+describe("preview focus return", () => {
+  it("returns focus to the expand button even when the click did not focus it", async () => {
+    renderFixture("table_root");
+    const trigger = screen.getByRole("button", { name: "Fullscreen table preview: Hosting plans" });
+    expect(document.activeElement).not.toBe(trigger);
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+});
+
+describe("blank table titles", () => {
+  it("falls back to a readable name for a whitespace caption and chart title", async () => {
+    const user = userEvent.setup();
+    const first = render(
+      <ReplyTable columns={["Name", "Value"]} rows={[["A", "1"]]} caption="   " />,
+    );
+    await user.click(screen.getByRole("button", { name: "Fullscreen table preview: Table" }));
+    let dialog = await screen.findByRole("dialog", { name: "Table" });
+    expect(within(dialog).getByText("Table")).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    first.unmount();
+
+    render(
+      <ReplyChart
+        kind="bar"
+        title="   "
+        labels={["Mon", "Tue"]}
+        series={[{ name: "Visits", values: [1, 2] }]}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Table" }));
+    await user.click(screen.getByRole("button", { name: "Fullscreen table preview: Chart data" }));
+    dialog = await screen.findByRole("dialog", { name: "Chart data" });
+    expect(within(dialog).getByText("Chart data")).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 });
 
