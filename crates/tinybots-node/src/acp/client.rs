@@ -34,6 +34,7 @@ const PROCESS_TERM_GRACE: Duration = Duration::from_secs(2);
 /// Error given to requests that can no longer be answered.
 const AGENT_STDOUT_CLOSED: &str = "agent process closed stdout";
 const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
+const STDIN_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 
@@ -132,8 +133,12 @@ impl JsonRpcWriter {
     }
 
     async fn close(&self) {
-        let mut guard = self.stdin.lock().await;
-        drop(guard.take());
+        // A detached response writer may be blocked in write_all() on a full
+        // pipe while holding this lock. Never let closing stdin delay killing
+        // the process and finishing the call.
+        if let Ok(mut guard) = tokio::time::timeout(STDIN_CLOSE_TIMEOUT, self.stdin.lock()).await {
+            drop(guard.take());
+        }
     }
 }
 
@@ -1660,6 +1665,18 @@ for line in sys.stdin:
             os.close(1)
         if mode == "stall_stdin":
             threading.Event().wait(60)
+        if mode == "stall_stdin_fs":
+            threading.Thread(
+                target=lambda: (
+                    threading.Event().wait(0.05),
+                    call_client("fs/read_text_file", {
+                        "sessionId": "sess-1",
+                        "path": os.path.join(work_dir, "big.txt"),
+                    }),
+                ),
+                daemon=True,
+            ).start()
+            threading.Event().wait(60)
     elif method == "session/prompt":
         sid = params.get("sessionId", "sess-1")
         t = threading.Thread(target=handle_prompt, args=(rid, sid), daemon=True)
@@ -2349,6 +2366,40 @@ for line in sys.stdin:
             .collect();
         assert!(states.contains(&CallActivityState::Cancelling));
         assert!(states.contains(&CallActivityState::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn stalled_response_writer_does_not_block_teardown() {
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("big.txt"), "a".repeat(1_500_000))
+            .expect("write big file");
+        let hub = Arc::new(AcpHub::new());
+        let launch = base_launch(
+            &script,
+            &["--mode", "stall_stdin_fs"],
+            dir.path().to_path_buf(),
+        );
+        let mut cfg = base_cfg(
+            "call-stall-fs",
+            dir.path().to_path_buf(),
+            AgentApprovalSetting::Auto,
+        );
+        cfg.timeout = Duration::from_millis(500);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(8),
+            run_acp_call(Arc::clone(&hub), launch, cfg, CancelToken::new()),
+        )
+        .await
+        .expect("teardown must not wait on a blocked response writer");
+        let _ = std::fs::remove_file(&script);
+
+        assert!(outcome.started);
+        assert_eq!(
+            outcome.error.as_ref().map(|(k, _)| *k),
+            Some(AcpErrorKind::Timeout)
+        );
     }
 
     #[tokio::test]
