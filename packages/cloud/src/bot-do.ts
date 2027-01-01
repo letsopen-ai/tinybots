@@ -23,6 +23,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
   ApiBlocked,
   ApiConnectionKind,
+  CallControlAction,
+  CallEventFrame,
   ApiDreamFailure,
   ApiDreamRefusals,
   ApiDreamStatus,
@@ -1582,6 +1584,19 @@ export class BotDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_events_run
         ON bot_events (run_id, event_type, seq);
+      CREATE TABLE IF NOT EXISTS bot_agent_activity (
+        call_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        event_json TEXT NOT NULL,
+        run_id TEXT,
+        session_id TEXT,
+        machine_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (call_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_agent_activity_recent
+        ON bot_agent_activity (created_at);
       CREATE TABLE IF NOT EXISTS bot_replies (
         message_id TEXT PRIMARY KEY,
         spec_json TEXT NOT NULL,
@@ -2486,6 +2501,11 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM bot_session_prefix WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_viewers WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_secret_notes WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec("DELETE FROM bot_agent_activity WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec(
+      "DELETE FROM bot_events WHERE event_type = 'agent.activity' AND json_extract(data_json, '$.sessionId') = ?",
+      sessionId,
+    );
     this.ctx.storage.sql.exec("DELETE FROM bot_unknown_notes WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE origin_session_id = ?", sessionId);
     // Deleting an origin chat clears origin_session_id on BotDO; Works survive.
@@ -2706,6 +2726,180 @@ export class BotDO extends DurableObject<Env> {
         const data = JSON.parse(row.data_json) as Record<string, unknown>;
         return { seq: row.seq, botId: this.botId, at: row.created_at, ...data } as unknown as ApiEvent;
       });
+  }
+
+  /**
+   * Persist one normalized ACP activity event for a local-agent call and publish
+   * it on the bot event stream. Idempotent by (callId, seq) so node replay after
+   * reconnect never duplicates rows or live events.
+   */
+  async recordAgentEvent(machineId: string, frame: CallEventFrame): Promise<{ ok: boolean }> {
+    await this.#ensureReady();
+    const callId = frame.id;
+    const toolCall = this.ctx.storage.sql
+      .exec<{ run_id: string | null }>(
+        "SELECT run_id FROM bot_tool_calls WHERE call_id = ? AND run_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+        callId,
+      )
+      .toArray()[0];
+    let runId = toolCall?.run_id ?? null;
+    if (!runId) {
+      const job = this.ctx.storage.sql
+        .exec<{ run_id: string }>("SELECT run_id FROM bot_async_jobs WHERE call_id = ?", callId)
+        .toArray()[0];
+      runId = job?.run_id ?? null;
+    }
+    if (!runId) return { ok: false };
+    // Runs outlive a deleted chat, so also require the chat itself: a late event
+    // from the computer must not bring back activity that deleteSession removed.
+    const run = this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        `SELECT r.session_id FROM bot_runs r
+         JOIN bot_sessions s ON s.hub_id = r.session_id
+         WHERE r.id = ?`,
+        runId,
+      )
+      .toArray()[0];
+    if (!run) return { ok: false };
+    const inserted = this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO bot_agent_activity
+         (call_id, seq, ts, event_json, run_id, session_id, machine_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      callId,
+      frame.seq,
+      frame.ts,
+      JSON.stringify(frame.event),
+      runId,
+      run.session_id,
+      machineId,
+      this.#now(),
+    );
+    if (inserted.rowsWritten === 0) return { ok: true };
+    this.#appendEvent(
+      "agent.activity",
+      {
+        sessionId: run.session_id,
+        runId,
+        callId,
+        machineId,
+        activitySeq: frame.seq,
+        ts: frame.ts,
+        event: frame.event,
+      },
+      callId,
+    );
+    return { ok: true };
+  }
+
+  /** Materialized replay for reload/reconnect: latest calls with ordered events. */
+  async listAgentActivity(botId: string): Promise<
+    Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: unknown[];
+    }>
+  > {
+    if (botId !== this.botId) return [];
+    await this.#ensureReady();
+    const calls = this.ctx.storage.sql
+      .exec<{ call_id: string }>(
+        "SELECT a.call_id FROM bot_agent_activity a JOIN bot_sessions s ON s.hub_id = a.session_id GROUP BY a.call_id ORDER BY MAX(a.created_at) DESC LIMIT 20",
+      )
+      .toArray();
+    const out: Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: unknown[];
+    }> = [];
+    for (const { call_id } of calls) {
+      const rows = this.ctx.storage.sql
+        .exec<{
+          seq: number;
+          ts: number;
+          event_json: string;
+          run_id: string | null;
+          session_id: string | null;
+          machine_id: string;
+          created_at: number;
+        }>(
+          "SELECT seq, ts, event_json, run_id, session_id, machine_id, created_at FROM bot_agent_activity WHERE call_id = ? ORDER BY seq ASC",
+          call_id,
+        )
+        .toArray();
+      const first = rows[0];
+      if (!first?.session_id) continue;
+      out.push({
+        callId: call_id,
+        sessionId: first.session_id,
+        runId: first.run_id,
+        machineId: first.machine_id,
+        updatedAt: rows[rows.length - 1]!.created_at,
+        events: rows.map((row) => ({
+          seq: row.seq,
+          ts: row.ts,
+          event: JSON.parse(row.event_json) as unknown,
+        })),
+      });
+    }
+    return out;
+  }
+
+  /** Sends a narrow ACP control action to the computer running this call. */
+  async agentControl(
+    botId: string,
+    callId: string,
+    action:
+      | { type: "cancel" }
+      | { type: "steer"; text: string }
+      | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" },
+  ): Promise<{ ok: boolean; error?: string; steerId?: string }> {
+    if (botId !== this.botId) return { ok: false, error: "bot_mismatch" };
+    await this.#ensureReady();
+    if (!action || typeof action !== "object") return { ok: false, error: "invalid_action" };
+    const latest = this.ctx.storage.sql
+      .exec<{ machine_id: string }>("SELECT machine_id FROM bot_agent_activity WHERE call_id = ? ORDER BY created_at DESC, seq DESC LIMIT 1", callId)
+      .toArray()[0];
+    if (!latest) return { ok: false, error: "call_not_found" };
+    let control: CallControlAction;
+    let steerId: string | undefined;
+    if (action.type === "cancel") {
+      control = { type: "cancel", reason: "owner stopped agent" };
+    } else if (action.type === "steer") {
+      const text = typeof action.text === "string" ? action.text.trim() : "";
+      if (!text) return { ok: false, error: "empty_steer" };
+      steerId = crypto.randomUUID();
+      control = { type: "steer", steer_id: steerId, text: text.slice(0, 8192) };
+    } else if (action.type === "permission_decision") {
+      if (
+        typeof action.approval_id !== "string" ||
+        !action.approval_id ||
+        (action.decision !== "allow" && action.decision !== "deny")
+      ) {
+        return { ok: false, error: "invalid_action" };
+      }
+      control = {
+        type: "permission_decision",
+        approval_id: action.approval_id.slice(0, 128),
+        decision: action.decision,
+      };
+    } else {
+      return { ok: false, error: "invalid_action" };
+    }
+    const hub = this.env.HUB.get(this.env.HUB.idFromName("hub")) as unknown as {
+      sendAgentControl(
+        machineId: string,
+        callId: string,
+        action: CallControlAction,
+      ): Promise<{ ok: boolean; error?: string }>;
+    };
+    const result = await hub.sendAgentControl(latest.machine_id, callId, control);
+    return steerId ? { ...result, steerId } : result;
   }
 
   async listEvents(botId: string, after = 0): Promise<any[]> {

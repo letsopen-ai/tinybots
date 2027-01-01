@@ -247,6 +247,8 @@ export interface Session {
   /** Trusted secret requests from the Hub. Cards are drawn only from these. */
   secretRequests?: ApiSecretRequest[];
   liveImages?: Array<ApiImage & { runId: string }>;
+  /** Live/recent ACP local-agent activity cards, keyed by call id. */
+  agentActivities?: Record<string, import("./agent-activity").AgentActivityState>;
   streamText?: string;
   /** Raw ```spec block of the reply still being written. */
   streamSpec?: { text: string; done: boolean };

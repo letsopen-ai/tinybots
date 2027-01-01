@@ -36,6 +36,7 @@ import {
   type SecretConsumerKind,
   type ApprovalWindowChoice,
   type WorkMessageMode,
+  type AgentControlActionRequest,
 } from "@tinybots/protocol";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
@@ -170,6 +171,12 @@ export interface AppActions {
   pauseRun(botId?: string): void;
   resumeRun(botId?: string): void;
   stopRun(botId?: string): void;
+  /** Narrow ACP control for one live local-agent call (cancel, steer, permission decision). */
+  agentControl(
+    botId: string,
+    callId: string,
+    action: AgentControlActionRequest,
+  ): Promise<{ ok: boolean; error?: string }>;
   togglePin(botId: string, machineId: string): void;
   /** Saves an explicit computer choice: auto (Let choose), none (No computer), or a machine. */
   chooseComputer(botId: string, choice: ComputerChoice): void;
@@ -1387,6 +1394,10 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const { botId: resumeBotId, runId, delay } = resume;
         scheduleRun(resumeBotId, runId, delay);
       }
+    },
+
+    agentControl() {
+      return Promise.resolve({ ok: false, error: "unsupported_in_mock" });
     },
 
     stopRun(target) {

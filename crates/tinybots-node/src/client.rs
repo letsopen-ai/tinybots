@@ -703,6 +703,36 @@ fn build_status_frame(
     }
 }
 
+fn send_one_acp_event(
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    machine_id: &str,
+    sent: &mut HashMap<String, u64>,
+    stored: crate::acp::hub::StoredEvent,
+) {
+    let last = sent.get(&stored.call_id).copied().unwrap_or(0);
+    if stored.seq <= last {
+        return;
+    }
+    sent.insert(stored.call_id.clone(), stored.seq);
+    let _ = out_tx.send(Frame::CallEvent {
+        m: machine_id.to_string(),
+        id: stored.call_id,
+        seq: stored.seq,
+        ts: stored.ts,
+        event: stored.event,
+    });
+}
+
+fn replay_acp_events(
+    out_tx: &mpsc::UnboundedSender<Frame>,
+    machine_id: &str,
+    sent: &mut HashMap<String, u64>,
+) {
+    for stored in crate::acp::hub::AcpHub::global().replay() {
+        send_one_acp_event(out_tx, machine_id, sent, stored);
+    }
+}
+
 async fn send_frame(ws: &mut NodeWsStream, frame: &Frame) -> Result<()> {
     let json = frame
         .to_json_string()
@@ -1168,6 +1198,11 @@ async fn run_single_session(
     let mut hub_takes_updates = false;
     let mut hub_takes_agent_usage = false;
     let mut hub_takes_file_relay = false;
+    // ACP live activity is only sent after the Hub advertises `agent_acp`.
+    let mut hub_takes_agent_acp = false;
+    let mut acp_sent: HashMap<String, u64> = HashMap::new();
+    let mut acp_events_rx = crate::acp::hub::AcpHub::global().subscribe();
+    crate::acp::hub::set_hub_accepts_events(false);
     let mut report_rx = ctx.config.update.as_ref().map(|link| link.subscribe());
     let mut sent_report = Report::default();
     let mut agent_usage_rx = ctx.config.agent_usage.as_ref().map(|link| link.subscribe());
@@ -1177,6 +1212,21 @@ async fn run_single_session(
 
     let exit = loop {
         tokio::select! {
+            ev = acp_events_rx.recv() => {
+                match ev {
+                    Ok(stored) => {
+                        if hub_takes_agent_acp {
+                            send_one_acp_event(&out_tx, &ctx.config.machine_id, &mut acp_sent, stored);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if hub_takes_agent_acp {
+                            replay_acp_events(&out_tx, &ctx.config.machine_id, &mut acp_sent);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                }
+            }
             Some(out_frame) = out_rx.recv() => {
                 if send_frame(&mut ws, &out_frame).await.is_err() {
                     break SessionExit::Disconnected { was_authenticated: true };
@@ -1243,6 +1293,7 @@ async fn run_single_session(
                                 agent_usage,
                                 open_calls,
                                 file_relay,
+                                agent_acp,
                             } => {
                                 hub_waits_for_calls = open_calls.is_some();
                                 reconcile_calls(ctx, cache, &out_tx, calls, open_calls.as_deref());
@@ -1264,6 +1315,23 @@ async fn run_single_session(
                                         &snapshot,
                                         hub_takes_file_relay && ctx.file_relay.is_some(),
                                     ));
+                                }
+                                let next_agent_acp = agent_acp.unwrap_or(false);
+                                if next_agent_acp != hub_takes_agent_acp {
+                                    hub_takes_agent_acp = next_agent_acp;
+                                    crate::acp::hub::set_hub_accepts_events(next_agent_acp);
+                                }
+                                if hub_takes_agent_acp {
+                                    replay_acp_events(
+                                        &out_tx,
+                                        &ctx.config.machine_id,
+                                        &mut acp_sent,
+                                    );
+                                }
+                            }
+                            Frame::CallControl { id, action, .. } => {
+                                if hub_takes_agent_acp {
+                                    let _ = crate::acp::hub::AcpHub::global().control(&id, action);
                                 }
                             }
                             Frame::FileFetch {

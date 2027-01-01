@@ -1190,6 +1190,97 @@ describe("live store: atomic send", () => {
     expect(chat().messages.map((message) => message.text)).toEqual(["A", "B", "C"]);
   });
 
+  describe("agent activity that ends while a history is loading", () => {
+    /**
+     * Serves agent activity from the persisted events. `finishDuringHistory`
+     * ends the call after getHistory is requested but before it is read, so
+     * history.lastSeq covers the final event and the stream never repeats it.
+     */
+    function agentServer(sessionId: string) {
+      const { server } = serverWithBot();
+      const emitState = (activitySeq: number, state: "running" | "completed") =>
+        server.emit(
+          "bot_1",
+          {
+            type: "agent.activity",
+            sessionId,
+            runId: "run_1",
+            callId: "call_1",
+            machineId: "mac_1",
+            activitySeq,
+            ts: activitySeq,
+            event: { kind: "status", state },
+          },
+          false,
+        );
+      emitState(1, "running");
+
+      const order: string[] = [];
+      const getHistory = server.getHistory.bind(server);
+      const control = {
+        finishDuringHistory: false,
+        finalEvent: null as ReturnType<typeof emitState> | null,
+      };
+      server.getHistory = async (botId, id) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (control.finishDuringHistory && !control.finalEvent) {
+          control.finalEvent = emitState(2, "completed");
+        }
+        const history = await getHistory(botId, id);
+        order.push("history");
+        return history;
+      };
+      Object.assign(server, {
+        getAgentActivity: async () => {
+          order.push("activity");
+          const events = (server.events.get("bot_1") ?? []).flatMap((event) =>
+            event.type === "agent.activity"
+              ? [{ seq: event.activitySeq, ts: event.ts, event: event.event }]
+              : [],
+          );
+          return { activity: [{ callId: "call_1", sessionId, machineId: "mac_1", events }] };
+        },
+      });
+      return { server, order, control };
+    }
+
+    const status = (store: AppStore, sessionId: string) =>
+      store.getState().sessions.find((item) => item.id === sessionId)?.agentActivities?.call_1
+        ?.status;
+
+    it("restores the final state on refresh", async () => {
+      const { server, order, control } = agentServer("sess_1");
+      control.finishDuringHistory = true;
+      const store = await liveStore(server);
+      expect(order).toEqual(["history", "activity"]);
+      expect(status(store, "sess_1")).toBe("completed");
+    });
+
+    it("restores the final state when an older chat is opened", async () => {
+      const { server, control } = agentServer("sess_2");
+      server.sessions.get("bot_1")!.push({
+        id: "sess_2",
+        botId: "bot_1",
+        title: "Older chat",
+        lastOpenedAt: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      server.messages.set("sess_2", []);
+      const store = await liveStore(server);
+      expect(status(store, "sess_2")).toBe("running");
+
+      control.finishDuringHistory = true;
+      store.selectSession("sess_2");
+      await waitFor(
+        () => store.getState().sessions.find((item) => item.id === "sess_2")?.loaded === true,
+      );
+      // The history already covers this event, so its late delivery is skipped.
+      server.deliverEvent("bot_1", control.finalEvent!);
+      await waitFor(() => status(store, "sess_2") === "completed");
+    });
+  });
+
   it("retains a send that fails after a refresh has requested history", async () => {
     const { server, session } = serverWithBot();
     const store = await liveStore(server);

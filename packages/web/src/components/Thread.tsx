@@ -34,6 +34,7 @@ import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
 import { MessageAttachments } from "./ChatAttachments";
 import { WorkResultCard } from "./WorkResultCard";
+import { AgentActivityCard } from "./AgentActivityCard";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const state = useAppState();
@@ -716,6 +717,15 @@ export function Thread() {
             </div>
           );
         }),
+        ...Object.values(session.agentActivities ?? {}).map((activity) => (
+          <div className="entry agentActivityEntry" key={`agent-${activity.callId}`}>
+            <AgentActivityCard
+              botId={bot.id}
+              activity={activity}
+              onControl={(action) => store.agentControl(bot.id, activity.callId, action)}
+            />
+          </div>
+        )),
         showStream ? (
           <MessageEntry
             key={replyKey(session.streamRunId)}

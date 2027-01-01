@@ -29,6 +29,11 @@ import {
   setDeckRead,
 } from "./deck";
 import { createLiveDeck } from "./live-deck";
+import {
+  applyAgentActivityEvent,
+  newAgentActivity,
+  reduceAgentActivitySnapshot,
+} from "./agent-activity";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
   answerApproval,
@@ -1441,6 +1446,35 @@ export function createLiveStore(
     return open;
   }
 
+  /** Raw live activity events received since load, used to merge over a raced snapshot. */
+  const agentActivityEvents = new Map<string, import("@tinybots/protocol").AgentActivityEvent[]>();
+
+  function applyAgentActivitySnapshots(
+    draft: AppState,
+    botId: string,
+    snapshots: readonly import("@tinybots/protocol").AgentActivitySnapshot[],
+  ): void {
+    for (const snapshot of snapshots) {
+      // Never resurrect an archived/deleted chat from an activity snapshot.
+      const target = draft.sessions.find(
+        (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
+      );
+      if (!target || target.archivedAt != null) continue;
+      // Start from the durable snapshot, then re-apply only live events that
+      // raced the request and are newer than the snapshot's last sequence.
+      let merged = reduceAgentActivitySnapshot(snapshot);
+      for (const entry of agentActivityEvents.get(snapshot.callId) ?? []) {
+        if (entry.seq > merged.seq) {
+          merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
+        }
+      }
+      target.agentActivities = {
+        ...(target.agentActivities ?? {}),
+        [snapshot.callId]: merged,
+      };
+    }
+  }
+
   function applyHistoryToDraft(
     draft: AppState,
     botId: string,
@@ -1873,6 +1907,25 @@ export function createLiveStore(
           if (!live.some((image) => image.id === event.image.id)) {
             session.liveImages = [...live, { ...event.image, runId: event.runId }];
           }
+          break;
+        }
+        case "agent.activity": {
+          const session = ensureSession(draft, botId, event.sessionId);
+          const previous =
+            session.agentActivities?.[event.callId] ??
+            newAgentActivity(event.callId, event.machineId);
+          const entry = { seq: event.activitySeq, ts: event.ts, event: event.event };
+          const log = agentActivityEvents.get(event.callId) ?? [];
+          if (!log.some((item) => item.seq === entry.seq)) {
+            log.push(entry);
+            if (log.length > 4096) log.shift();
+            agentActivityEvents.set(event.callId, log);
+          }
+          const next = applyAgentActivityEvent(previous, entry, event.machineId);
+          session.agentActivities = {
+            ...(session.agentActivities ?? {}),
+            [event.callId]: next,
+          };
           break;
         }
         case "run.tool": {
@@ -2778,11 +2831,21 @@ export function createLiveStore(
         }),
       );
 
-      // Read the pending list after the histories above. The histories carry
-      // the event sequence this refresh resumes from, so an approval answered
-      // between the two reads is either absent from this list (and clears the
-      // stale mark) or its resolved event is replayed by the new stream.
-      const pendingByBot = await fetchPendingApprovals(apiBots.map((bot) => bot.id));
+      // Read the pending list and the agent activity after the histories above.
+      // The histories carry the event sequence this refresh resumes from, so an
+      // approval answered between the two reads is either absent from this list
+      // (and clears the stale mark) or its resolved event is replayed by the new
+      // stream. Likewise the activity snapshot holds every activity event up to
+      // that sequence, and the new stream replays every later one.
+      const activityByBot = new Map<string, import("@tinybots/protocol").AgentActivitySnapshot[]>();
+      const activityBotIds = [...new Set(historyRequests.map((request) => request.botId))];
+      const [pendingByBot] = await Promise.all([
+        fetchPendingApprovals(apiBots.map((bot) => bot.id)),
+        ...activityBotIds.map(async (botId) => {
+          const result = await transport.getAgentActivity?.(botId).catch(() => null);
+          if (result) activityByBot.set(botId, result.activity);
+        }),
+      ]);
 
       let activeBotId = nextBots.some((bot) => bot.id === state.activeBotId)
         ? state.activeBotId
@@ -2827,6 +2890,7 @@ export function createLiveStore(
         // Build against a temporary state so the shared reducer stays consistent.
         const draft = structuredClone(nextState);
         applyHistoryToDraft(draft, botId, history, { initial: true });
+        applyAgentActivitySnapshots(draft, botId, activityByBot.get(botId) ?? []);
         nextState.bots = draft.bots;
         nextState.sessions = draft.sessions;
       }
@@ -2878,6 +2942,12 @@ export function createLiveStore(
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
       });
+      // Only after the history: live events it already covers are skipped, so an
+      // older activity snapshot could miss one of them for good.
+      const activityResult = await transport.getAgentActivity?.(botId).catch(() => null);
+      if (activityResult && !closedChats.has(sessionId)) {
+        setState((draft) => applyAgentActivitySnapshots(draft, botId, activityResult.activity));
+      }
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       const works = state.decks?.[botId];
       if (targetBot?.workEnabled && (!works?.loaded.works || works.failed.works)) {
@@ -4975,6 +5045,24 @@ export function createLiveStore(
         void transport.resume(botId, sessionId).catch((error) => {
           if (!handleAuthError(error)) updateToast("Could not resume the run.");
         });
+      }
+    },
+
+    async agentControl(botId, callId, action) {
+      if (!transport.agentControl) return { ok: false, error: "unsupported" };
+      try {
+        const result = await transport.agentControl(botId, callId, action);
+        if (!result.ok) {
+          updateToast(
+            result.error === "call_not_active"
+              ? "This agent call has already finished."
+              : "Could not reach the agent.",
+          );
+        }
+        return result;
+      } catch (error) {
+        if (!handleAuthError(error)) updateToast("Could not reach the agent.");
+        return { ok: false, error: error instanceof Error ? error.message : "failed" };
       }
     },
 
