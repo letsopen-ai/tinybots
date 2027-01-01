@@ -173,7 +173,7 @@ export function MobileChatHeader() {
             onClick={() => setExpanded((value) => !value)}
           >
             <OutlawAvatar outlaw={bot.outlawMode} size="sm">
-              <img src={avatarForTheme(bot.theme)} alt="" />
+              <img src={avatarForTheme(bot.theme, bot.outlawMode)} alt="" />
             </OutlawAvatar>
           </button>
           <button

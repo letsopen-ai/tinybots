@@ -20,7 +20,7 @@ export function Stamp({ bot }: { bot: Bot; size?: number }) {
     <OutlawAvatar outlaw={bot.outlawMode} size="sm">
       <span className="stamp" style={style}>
         <img
-          src={avatarForTheme(bot.theme)}
+          src={avatarForTheme(bot.theme, bot.outlawMode)}
           alt=""
           aria-hidden="true"
           loading="lazy"
@@ -61,8 +61,13 @@ export function MascotMoment({
           decoding="async"
         />
       ) : bot ? (
-        <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
-          <BotActor botId={getBotTheme(bot.theme).id} mode="idle" className="mascotMomentActor" />
+        <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+          <BotActor
+            botId={getBotTheme(bot.theme).id}
+            mode="idle"
+            className="mascotMomentActor"
+            outlaw={bot.outlawMode}
+          />
         </OutlawAvatar>
       ) : null}
       <b>{title}</b>
@@ -82,11 +87,12 @@ export function StateMascot({
   className?: string;
 }) {
   return (
-    <OutlawAvatar outlaw={bot.outlawMode} size="md" shape="rounded">
+    <OutlawAvatar outlaw={bot.outlawMode} size="md">
       <BotActor
         botId={getBotTheme(bot.theme).id}
         mode={state}
         className={cn("stateMascotActor", className)}
+        outlaw={bot.outlawMode}
       />
     </OutlawAvatar>
   );
@@ -106,7 +112,7 @@ export function UsageMarks({ machineId }: { machineId: string }) {
               <OutlawAvatar outlaw={bot.outlawMode} size="xs">
                 <img
                   className="usageAvatar"
-                  src={avatarForTheme(bot.theme)}
+                  src={avatarForTheme(bot.theme, bot.outlawMode)}
                   width={16}
                   height={16}
                   alt=""

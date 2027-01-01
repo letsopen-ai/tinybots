@@ -81,7 +81,7 @@ export function JumpToSheet({
             <section key={candidate.id} aria-label={candidate.name}>
               <h3>
                 <OutlawAvatar outlaw={candidate.outlawMode} size="xs">
-                  <img src={avatarForTheme(candidate.theme)} alt="" />
+                  <img src={avatarForTheme(candidate.theme, candidate.outlawMode)} alt="" />
                 </OutlawAvatar>
                 <span className="mh-title">{candidate.name}</span>
                 {candidate.outlawMode ? <OutlawLabel /> : null}

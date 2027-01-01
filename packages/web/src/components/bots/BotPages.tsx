@@ -159,11 +159,12 @@ function IdentityPage({ bot }: { bot: Bot }) {
   return (
     <div className="botPage">
       <div className="botPagePreview">
-        <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
+        <OutlawAvatar outlaw={bot.outlawMode} size="lg">
           <BotActor
             botId={getBotTheme(bot.theme).id}
             mode="idle"
             className="botPagePreviewActor"
+            outlaw={bot.outlawMode}
           />
         </OutlawAvatar>
         <div className="grow">
@@ -1074,7 +1075,7 @@ export function BotPage({
       {hideHead ? null : (
         <div className="botsPageHead">
           <OutlawAvatar outlaw={bot.outlawMode} size="md">
-            <img src={avatarForTheme(bot.theme)} alt="" />
+            <img src={avatarForTheme(bot.theme, bot.outlawMode)} alt="" />
           </OutlawAvatar>
           <div>
             <b>

@@ -1,52 +1,31 @@
-/* Outlaw mode: backward snapback cap + soft aura backing, plain text cue, settings card */
+/* Outlaw mode: generated Outlaw character art, subtle aura, plain text cue, settings card */
 
 .outlawAura {
-  --outlaw-pad: 3px;
-  --outlaw-ring: 2px;
-  --outlaw-radius: 999px;
-  /* Cap fit for the close-up portraits: hair starts ~9% down, eyelids ~38%. */
-  --outlaw-cap-x: 50%;
-  --outlaw-cap-y: -27%;
-  --outlaw-cap-width: 88%;
-  --outlaw-cap-rot: -10deg;
+  --outlaw-glow-blur: 5px;
+  --outlaw-glow-opacity: 0.5;
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  padding: var(--outlaw-pad);
-  border-radius: var(--outlaw-radius);
+  border-radius: 999px;
   isolation: isolate;
 }
-.outlawAura--rounded {
-  --outlaw-radius: 16px;
-  /* Full-body BotActors: the head is ~42% wide and the eyelids start ~27% down. */
-  --outlaw-cap-x: 51%;
-  --outlaw-cap-y: -17%;
-  --outlaw-cap-width: 58%;
-}
-/* Poses whose head sits off centre in the shared 512px frame. */
-.outlawAura--rounded:has(.botActor[data-mode="working"]) {
-  --outlaw-cap-x: 54%;
-}
-.outlawAura--rounded:has(.botActor[data-bot="apricot"][data-mode="done"]) {
-  --outlaw-cap-x: 42%;
-}
 .outlawAura--xs {
-  --outlaw-pad: 2px;
-  --outlaw-ring: 1.5px;
+  --outlaw-glow-blur: 2px;
+  --outlaw-glow-opacity: 0.38;
 }
 .outlawAura--sm {
-  --outlaw-pad: 2.5px;
-  --outlaw-ring: 2px;
+  --outlaw-glow-blur: 3px;
+  --outlaw-glow-opacity: 0.42;
 }
 .outlawAura--md {
-  --outlaw-pad: 3px;
-  --outlaw-ring: 2px;
+  --outlaw-glow-blur: 5px;
+  --outlaw-glow-opacity: 0.5;
 }
 .outlawAura--lg {
-  --outlaw-pad: 6px;
-  --outlaw-ring: 3px;
+  --outlaw-glow-blur: 8px;
+  --outlaw-glow-opacity: 0.56;
 }
 .outlawAuraContent {
   position: relative;
@@ -57,107 +36,44 @@
   border-radius: inherit;
 }
 
-/* Soft halo backing: stays quiet so the cap is the hero. */
+/*
+ * Soft halo behind the generated portrait. The art already carries its own
+ * theme-coloured rim light and the leather cap, so this stays a gentle haze.
+ */
 .outlawAuraGlow {
   position: absolute;
-  inset: -2px;
+  inset: -5%;
   z-index: 0;
   border-radius: inherit;
   background: radial-gradient(
-    circle at 30% 25%,
-    rgba(245, 190, 52, 0.36),
-    rgba(139, 92, 246, 0.28) 58%,
-    transparent 78%
+    circle at 50% 42%,
+    rgba(251, 191, 36, 0.32),
+    rgba(139, 92, 246, 0.22) 56%,
+    transparent 74%
   );
-  filter: blur(5px);
-  opacity: 0.62;
+  filter: blur(var(--outlaw-glow-blur));
+  opacity: var(--outlaw-glow-opacity);
   pointer-events: none;
-  animation: outlaw-aura-breathe 4.2s ease-in-out infinite;
-}
-.outlawAuraRing {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  border-radius: inherit;
-  padding: var(--outlaw-ring);
-  overflow: hidden;
-  opacity: 0.72;
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  pointer-events: none;
-}
-.outlawAuraRing::before {
-  content: "";
-  position: absolute;
-  inset: -60%;
-  background: conic-gradient(
-    from 0deg,
-    #f59e0b,
-    #fde047,
-    #a855f7,
-    #7c3aed,
-    #f59e0b
-  );
-  animation: outlaw-aura-spin 9s linear infinite;
-}
-/* Around a whole character a frame would outshine the cap: keep only a haze. */
-.outlawAura--rounded > .outlawAuraGlow {
-  background: radial-gradient(
-    closest-side,
-    rgba(245, 190, 52, 0.34),
-    rgba(139, 92, 246, 0.24) 58%,
-    transparent
-  );
-}
-.outlawAura--rounded > .outlawAuraRing {
-  display: none;
+  animation: outlaw-aura-breathe 4.4s ease-in-out infinite;
 }
 
 /*
- * The backward cap. The crown sits on the head, the strap crosses the forehead
- * above the eyes and the brim pokes out past the side. Sizes are relative to
- * the avatar so tiny stamps and the hero BotActor share one bitmap. The crown's
- * top button sits 40.03% across the 256x205 artwork, hence the offsets.
+ * Large surfaces (Deck, profile, chat mascots, Work): a generated still of the
+ * same plush wearing its Outlaw cap replaces the animated actor, with a quiet
+ * bob and sway instead of the sprite animation.
  */
-.outlawCap {
-  position: absolute;
-  top: var(--outlaw-cap-y);
-  left: var(--outlaw-cap-x);
-  z-index: 4;
+.outlawActorPortrait {
   display: block;
-  width: var(--outlaw-cap-width);
-  aspect-ratio: 256 / 205;
-  pointer-events: none;
-  transform: translateX(-40.03%) rotate(var(--outlaw-cap-rot));
-  transform-origin: 40.03% 66%;
-  animation: outlaw-cap-sway 3.4s ease-in-out infinite;
-}
-/*
- * The long selector and resets are deliberate: surfaces size and round their
- * portraits with rules like `.botsPageHead img` and `.dkScreen img`, which
- * would otherwise hit the cap too.
- */
-.outlawAura > .outlawCap > .outlawCapImg {
-  position: static;
-  display: block;
-  width: 100%;
   max-width: none;
-  height: 100%;
-  border-radius: 0;
   object-fit: contain;
   object-position: 50% 50%;
-  transform: none;
   pointer-events: none;
-  filter: drop-shadow(0 2px 2.5px rgba(14, 10, 26, 0.45));
+  user-select: none;
+  transform-origin: 50% 90%;
+  animation: outlaw-actor-sway 4.2s ease-in-out infinite;
 }
 
-/* These surfaces size the BotActor host as a direct child: pass the size through. */
+/* These surfaces size the actor host as a direct child: pass the size through. */
 .dkActor > .outlawAura,
 .activityMascot > .outlawAura {
   width: 100%;
@@ -170,11 +86,13 @@
 }
 /* Deck computer screens render a bot face inside a flexed direct-child span. */
 .dkScreen > .outlawAura {
-  --outlaw-pad: 0px;
-  --outlaw-radius: 0;
   flex: 1;
   min-width: 0;
   overflow: hidden;
+  border-radius: 0;
+}
+.dkScreen > .outlawAura > .outlawAuraGlow {
+  display: none;
 }
 .dkScreen > .outlawAura > .outlawAuraContent {
   display: block;
@@ -188,16 +106,17 @@
   height: 100%;
   overflow: hidden;
 }
-/* The screen crops its bot at the hair: lower the face to make room for the cap. */
+/* The generated portrait replaces the full-body face crop on these tiny screens. */
 .dkScreen > .outlawAura > .outlawAuraContent img {
-  top: 8%;
-}
-/* The face is sized by the screen's height, so the cap is too. */
-.dkScreen > .outlawAura > .outlawCap {
-  top: -14%;
-  left: 51%;
-  width: auto;
-  height: 80%;
+  position: absolute;
+  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform: none;
+  object-fit: cover;
+  object-position: 50% 30%;
 }
 
 /* Plain-text cue beside a bot's name. No gradient, border, pill or badge. */
@@ -227,35 +146,29 @@
   color: inherit;
 }
 
-@keyframes outlaw-aura-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 @keyframes outlaw-aura-breathe {
   0%,
   100% {
-    opacity: 0.48;
+    opacity: calc(var(--outlaw-glow-opacity) * 0.78);
     transform: scale(0.98);
   }
   50% {
-    opacity: 0.76;
-    transform: scale(1.05);
+    opacity: var(--outlaw-glow-opacity);
+    transform: scale(1.04);
   }
 }
-@keyframes outlaw-cap-sway {
+@keyframes outlaw-actor-sway {
   0%,
   100% {
-    transform: translateX(-40.03%) rotate(calc(var(--outlaw-cap-rot) - 1.6deg)) translateY(0);
+    transform: translateY(0) rotate(-1.1deg);
   }
   50% {
-    transform: translateX(-40.03%) rotate(calc(var(--outlaw-cap-rot) + 2.4deg)) translateY(-1.6px);
+    transform: translateY(-4px) rotate(1.3deg);
   }
 }
 @media (prefers-reduced-motion: reduce) {
   .outlawAuraGlow,
-  .outlawAuraRing::before,
-  .outlawCap {
+  .outlawActorPortrait {
     animation: none;
   }
 }

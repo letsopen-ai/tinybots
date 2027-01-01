@@ -9,6 +9,7 @@ import { finalLabel } from "../src/components/ApprovalCard";
 import { Stamp, StateMascot } from "../src/components/BotBits";
 import { OutlawAvatar, OutlawLabel } from "../src/components/OutlawAura";
 import { createAppStore, type AppStore } from "../src/lib/store";
+import { avatarForTheme, BOT_THEMES } from "../src/lib/theme";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
 const stores: AppStore[] = [];
@@ -26,11 +27,10 @@ describe("OutlawAura and OutlawLabel", () => {
       </OutlawAvatar>,
     );
     expect(container.querySelector(".outlawAura")).toBeNull();
-    expect(container.querySelector(".outlawCap")).toBeNull();
     expect(screen.getByAltText("Bot face")).toBeTruthy();
   });
 
-  it("renders animated halo backing, a backward baseball cap, and the accessible label when outlaw is true", () => {
+  it("renders only a soft aura and the accessible label when outlaw is true — never a pasted cap", () => {
     const { container } = render(
       <OutlawAvatar outlaw>
         <img alt="Bot face" src="/x.png" />
@@ -41,24 +41,27 @@ describe("OutlawAura and OutlawLabel", () => {
     expect(aura?.getAttribute("role")).toBe("img");
     expect(aura?.getAttribute("aria-label")).toBe(OUTLAW_MODE_LABEL);
     expect(aura?.getAttribute("title")).toBe(OUTLAW_MODE_LABEL);
-    expect(container.querySelector(".outlawAuraRing")).not.toBeNull();
     expect(container.querySelector(".outlawAuraGlow")).not.toBeNull();
-    // The hero signature is the backward snapback cap, not a pill or spark badge.
-    const cap = container.querySelector(".outlawCap");
-    expect(cap).not.toBeNull();
-    expect(cap?.getAttribute("aria-hidden")).toBe("true");
-    // It is the generated raster artwork, decorative, with a 2x variant.
-    const art = cap?.querySelector("img.outlawCapImg");
-    expect(art?.getAttribute("src")).toBe("/assets/outlaw/cap.webp");
-    expect(art?.getAttribute("srcset")).toContain("/assets/outlaw/cap@2x.webp 2x");
-    expect(art?.getAttribute("alt")).toBe("");
-    for (const file of ["cap.webp", "cap@2x.webp"]) {
-      expect(existsSync(resolve(import.meta.dirname, "../public/assets/outlaw", file))).toBe(true);
+    // The old generic overlay (art pasted over any avatar) is gone for good.
+    expect(container.querySelector(".outlawCap, .outlawCapImg, .outlawAuraRing")).toBeNull();
+    expect(container.querySelector("svg, .outlawPill")).toBeNull();
+  });
+
+  it("ships a generated Outlaw character variant for every plush theme and retires the generic cap", () => {
+    expect(BOT_THEMES).toHaveLength(6);
+    for (const theme of BOT_THEMES) {
+      const file = theme.avatar.replace("/assets/avatars/", "");
+      expect(theme.outlawAvatar).toBe(`/assets/outlaw/${file}`);
+      expect(existsSync(resolve(import.meta.dirname, "../public", theme.outlawAvatar.slice(1)))).toBe(
+        true,
+      );
+      expect(avatarForTheme(theme.id, true)).toBe(theme.outlawAvatar);
+      expect(avatarForTheme(theme.id)).toBe(theme.avatar);
     }
-    // No hand-drawn vector cap is left behind.
-    expect(container.querySelector("svg, .outlawCapSvg, .outlawCapBolt")).toBeNull();
-    expect(container.querySelector(".outlawAuraSpark")).toBeNull();
-    expect(container.querySelector(".outlawPill")).toBeNull();
+    expect(avatarForTheme("mint-deep", true)).toBe("/assets/outlaw/emerald-green.webp");
+    expect(avatarForTheme(undefined, true)).toBe("/assets/outlaw/obsidian-black.webp");
+    expect(existsSync(resolve(import.meta.dirname, "../public/assets/outlaw/cap.webp"))).toBe(false);
+    expect(existsSync(resolve(import.meta.dirname, "../public/assets/outlaw/cap@2x.webp"))).toBe(false);
   });
 
   it("renders OutlawLabel as plain text with the expected tooltip", () => {
@@ -69,10 +72,12 @@ describe("OutlawAura and OutlawLabel", () => {
     expect(label.getAttribute("title")).toBe(OUTLAW_MODE_LABEL);
   });
 
-  it("puts the cap on portraits and full-body mascots, and takes it off when the mode is off", () => {
+  it("swaps portraits to the generated Outlaw art and the animated mascot to its fitted still, then restores both", () => {
     const store = createAppStore({ timing: CURRENT_TIMING_LARGE });
     stores.push(store);
     const bot = store.getState().bots[0]!;
+    const original = avatarForTheme(bot.theme);
+    const outlawArt = avatarForTheme(bot.theme, true);
     const avatars = (outlawMode: boolean) => (
       <>
         <Stamp bot={{ ...bot, outlawMode }} />
@@ -80,15 +85,17 @@ describe("OutlawAura and OutlawLabel", () => {
       </>
     );
     const { container, rerender } = render(avatars(true));
-    for (const shape of ["circle", "rounded"]) {
-      expect(
-        container.querySelectorAll(`.outlawAura--${shape} > .outlawCap > img.outlawCapImg`),
-      ).toHaveLength(1);
-    }
+    expect(container.querySelector(".stamp img")?.getAttribute("src")).toBe(outlawArt);
+    expect(container.querySelectorAll(".outlawAura").length).toBeGreaterThan(0);
+    const portrait = container.querySelector("img.outlawActorPortrait.botActorHost");
+    expect(portrait?.getAttribute("src")).toBe(outlawArt);
+    expect(container.querySelector(".botActor")).toBeNull();
+    expect(container.querySelector(".outlawCap")).toBeNull();
 
     rerender(avatars(false));
-    expect(container.querySelector(".outlawCap")).toBeNull();
-    expect(container.querySelector(".stamp")).not.toBeNull();
+    expect(container.querySelector(".stamp img")?.getAttribute("src")).toBe(original);
+    expect(container.querySelector(".outlawAura")).toBeNull();
+    expect(container.querySelector(".outlawActorPortrait")).toBeNull();
     expect(container.querySelector(".botActor")).not.toBeNull();
   });
 
@@ -105,7 +112,7 @@ describe("OutlawAura and OutlawLabel", () => {
       .split("animation: none")[0]!
       .split(/[{},]/)
       .map((selector) => selector.trim());
-    expect(animated).toContain(".outlawCap");
+    expect(animated).toEqual(expect.arrayContaining([".outlawAuraGlow", ".outlawActorPortrait"]));
     expect(animated.filter((selector) => !still.includes(selector))).toEqual([]);
   });
 });
@@ -144,9 +151,10 @@ describe("Outlaw mode UI in settings, header, and bot card", () => {
     render(<App store={store} />);
     const bot = store.getState().bots[0]!;
 
-    // Initially off: no Outlaw cue, cap or aura anywhere
+    // Initially off: no Outlaw cue, aura or generated Outlaw portrait anywhere
     expect(screen.queryByText(OUTLAW_MODE_TEXT)).toBeNull();
-    expect(document.querySelectorAll(".outlawCap").length).toBe(0);
+    expect(document.querySelectorAll(".outlawAura").length).toBe(0);
+    expect(document.querySelectorAll(".outlawActorPortrait").length).toBe(0);
 
     // Open Bots -> bot -> Access settings page
     store.expandBotsBot(bot.id, "access");
@@ -175,14 +183,16 @@ describe("Outlaw mode UI in settings, header, and bot card", () => {
       );
     });
 
-    // Cap, aura and plain-text cue appear immediately
+    // Generated Outlaw portraits, our soft aura and the plain-text cue appear immediately
     expect(screen.getAllByText(OUTLAW_MODE_TEXT).length).toBeGreaterThan(0);
     expect(document.querySelectorAll(".outlawAura").length).toBeGreaterThan(0);
-    expect(document.querySelectorAll(".outlawCap").length).toBeGreaterThan(0);
-    expect(document.querySelectorAll(".outlawPill").length).toBe(0);
-    // A button's own aria-label hides the avatar's, so it has to say it too.
+    expect(document.querySelectorAll(".outlawActorPortrait").length).toBeGreaterThan(0);
+    expect(document.querySelectorAll(".outlawCap, .outlawPill").length).toBe(0);
+    // The bot card's stamp swaps to the generated variant and its own aria-label says Outlaw too.
     const botCard = document.querySelector(`.botCard .botInfo[aria-label^="${bot.name}"]`);
-    expect(botCard?.querySelector(".outlawCap")).not.toBeNull();
+    expect(botCard?.querySelector(".stamp img")?.getAttribute("src")).toBe(
+      avatarForTheme(bot.theme, true),
+    );
     expect(botCard?.getAttribute("aria-label")).toContain(OUTLAW_MODE_LABEL);
 
     // Turning OFF happens immediately with no confirmation modal
@@ -195,6 +205,7 @@ describe("Outlaw mode UI in settings, header, and bot card", () => {
     expect(screen.queryByRole("dialog", { name: /Turn on Outlaw mode/i })).toBeNull();
     expect(screen.queryByText(OUTLAW_MODE_TEXT)).toBeNull();
     expect(document.querySelectorAll(".outlawAura").length).toBe(0);
+    expect(document.querySelectorAll(".outlawActorPortrait").length).toBe(0);
     expect(document.querySelectorAll(".outlawCap").length).toBe(0);
   });
 });

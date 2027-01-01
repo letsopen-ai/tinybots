@@ -318,8 +318,13 @@ function welcomeLine(bot: Bot): string {
 function WelcomeThread({ bot }: { bot: Bot }) {
   return (
     <div className="emptyThread">
-      <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
-        <BotActor botId={bot.theme} mode="idle" className="emptyThreadActor" />
+      <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+        <BotActor
+          botId={bot.theme}
+          mode="idle"
+          className="emptyThreadActor"
+          outlaw={bot.outlawMode}
+        />
       </OutlawAvatar>
       <h2>Hi, I’m {bot.name}.</h2>
       <p>{welcomeLine(bot)}</p>
@@ -331,8 +336,13 @@ function WelcomeThread({ bot }: { bot: Bot }) {
 function LoadingThread({ bot }: { bot: Bot }) {
   return (
     <div className="emptyThread chatLoading">
-      <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
-        <BotActor botId={bot.theme} mode="working" className="chatLoadingActor" />
+      <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+        <BotActor
+          botId={bot.theme}
+          mode="working"
+          className="chatLoadingActor"
+          outlaw={bot.outlawMode}
+        />
       </OutlawAvatar>
       <p role="status">Loading chat…</p>
     </div>

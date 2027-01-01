@@ -12,7 +12,7 @@ import {
 import { useResolvedScheme } from "@/lib/appearance";
 import { type ComputerArt, botsUsingMachine, computerArt } from "@/lib/selectors";
 import { getBotComputers, getPinnedMachine } from "@/lib/store";
-import { deckAccent, getBotTheme } from "@/lib/theme";
+import { avatarForTheme, deckAccent, getBotTheme } from "@/lib/theme";
 import { OutlawAvatar } from "../OutlawAura";
 import { cn } from "@/lib/utils";
 import { ChromeIcon } from "../Art";
@@ -241,7 +241,16 @@ function Computer({
         return (
           <OutlawAvatar key={bot.id} outlaw={bot.outlawMode} size="xs">
             <span style={{ background: deckAccent(theme, scheme).fill }}>
-              <img src={`/assets/bots/${theme}/idle-static.webp`} alt="" loading="lazy" decoding="async" />
+              <img
+                src={
+                  bot.outlawMode
+                    ? avatarForTheme(bot.theme, true)
+                    : `/assets/bots/${theme}/idle-static.webp`
+                }
+                alt=""
+                loading="lazy"
+                decoding="async"
+              />
             </span>
           </OutlawAvatar>
         );

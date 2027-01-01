@@ -49,7 +49,7 @@ function AccordionRow({
         <OutlawAvatar outlaw={bot.outlawMode} size="sm">
           <img
             className="botAccordionAvatar"
-            src={avatarForTheme(bot.theme)}
+            src={avatarForTheme(bot.theme, bot.outlawMode)}
             width={30}
             height={30}
             alt=""
@@ -103,7 +103,11 @@ function BotsOverview() {
           onClick={() => store.expandBotsBot(bot.id)}
         >
           <OutlawAvatar outlaw={bot.outlawMode} size="md">
-            <img className="botsPickAvatar" src={avatarForTheme(bot.theme)} alt="" />
+            <img
+              className="botsPickAvatar"
+              src={avatarForTheme(bot.theme, bot.outlawMode)}
+              alt=""
+            />
           </OutlawAvatar>
           <span className="grow">
             <b>

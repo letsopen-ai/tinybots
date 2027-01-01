@@ -1,22 +1,31 @@
-# Outlaw mode cap
+# Outlaw mode character art
 
-The backward snapback that bots wear in the tinybots UI while Outlaw mode is on.
+Each bot theme has a matching complete Outlaw variant of its plush portrait:
+the same character wearing a badass distressed-leather snapback backwards, with
+antique brass hardware, studs, a chunky curb chain, a gold lightning-bolt patch,
+and a subtle scorch rim glow in the character's own accent colour.
 
-| File          | Size    | Format    |
-| ------------- | ------- | --------- |
-| `cap.webp`    | 256×205 | RGBA WebP |
-| `cap@2x.webp` | 512×410 | RGBA WebP |
+| File                   | Theme         | Dimensions | Format    |
+| ---------------------- | ------------- | ---------- | --------- |
+| `apricot-orange.webp`  | Apricot       | 512 × 512  | RGBA WebP |
+| `blossom-pink.webp`    | Blossom       | 512 × 512  | RGBA WebP |
+| `citron-lime.webp`     | Citron        | 512 × 512  | RGBA WebP |
+| `emerald-green.webp`   | Mint Deep     | 512 × 512  | RGBA WebP |
+| `honey-gold.webp`      | Honey         | 512 × 512  | RGBA WebP |
+| `obsidian-black.webp`  | Obsidian      | 512 × 512  | RGBA WebP |
 
 ## Provenance
 
-- Generated on 2027-01-01 with xAI Grok Build's `image_gen` (Grok Imagine), run
-  through `~/.grok/bin/grok`, then matted to transparent alpha locally.
-- Original project asset. No third-party source image was used.
-- Prompt theme: a backward charcoal snapback with gold piping, a gold snap
-  strap, a yellow lightning bolt patch and a violet brim.
-
-## Geometry
-
-The alpha bounds include 4px of padding. The crown's top button sits about 40.03%
-across the width; `src/styles/outlaw.css` uses that, and the 256 / 205 aspect
-ratio, to centre the cap on a bot's head. Update both if the artwork changes.
+- Generated on 2027-01-01 with xAI Grok Build's native `image_edit` tool (Grok
+  Imagine), run through `~/.grok/bin/grok`, using each original plush portrait
+  in `public/assets/avatars/` as the reference image.
+- Prompts kept the exact character, pose, accessories, lighting and style from
+  the reference while adding a naturally fitted backwards black leather snapback
+  with aged brass buckle and eyelets, rivets, a short curb chain, a bold gold
+  lightning-bolt patch and a theme-coloured rim glow. The Obsidian prompt asked
+  for stronger old-gold hardware and electric-violet rim light so the cap reads
+  against black fur.
+- The opaque black render background was removed locally with Apple's Vision
+  foreground-instance mask, edges were un-premultiplied from black and each
+  portrait was resampled to the original avatars' 512 × 512 RGBA WebP format.
+- Original project artwork. No third-party character or source image was used.

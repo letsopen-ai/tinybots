@@ -343,8 +343,8 @@ export function Deck({ bot }: { bot: Bot }) {
             <span>{status.text}</span>
           </div>
           <div className="dkActor">
-            <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
-              <BotActor botId={theme.id} mode={status.mode} />
+            <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+              <BotActor botId={theme.id} mode={status.mode} outlaw={bot.outlawMode} />
             </OutlawAvatar>
           </div>
         </div>
