@@ -8,13 +8,15 @@ name: Auto release
 # The pushed v* tag triggers .github/workflows/release.yml automatically via
 # `on: push: tags: ["v*"]`; this workflow never dispatches release.yml.
 #
-# Release commits use `chore(release): <version>` WITHOUT `[skip ci]` or any
-# other skip token: GitHub suppresses all `on: push` workflows for a commit
-# carrying a skip token, including tag pushes, which would stop the v* tag from
-# starting release.yml. Instead, the job-level `if` below skips Auto release
-# when the pushed head commit starts with `chore(release): `, and ci.yml and
-# commits.yml use the same guard so release commits do not rerun them while
-# pull_request runs still run.
+# Release commits are header-only `chore(release): <version>` (no body, and
+# generated release notes are never copied into the commit message; notes stay
+# in CHANGELOG.md and the GitHub Release) WITHOUT `[skip ci]` or any other skip
+# token: GitHub Actions scans the full commit message (header and body) for skip
+# tokens, and suppresses all `on: push` workflows for a commit carrying one,
+# including tag pushes, which would stop the v* tag from starting release.yml.
+# Instead, the job-level `if` below skips Auto release when the pushed head
+# commit starts with `chore(release): `, and ci.yml and commits.yml use the same
+# guard so release commits do not rerun them while pull_request runs still run.
 #
 # When no releasable desktop node commit exists, semantic-release writes no
 # outputs and nothing is tagged or started.

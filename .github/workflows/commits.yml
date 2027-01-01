@@ -7,9 +7,11 @@ name: Commits
 # `edited` is included so title fixes (or title regressions) are reflected
 # without needing a new push. On pushes to main only the landing commit is
 # checked, because older main history predates this rule. Automated release
-# commits (`chore(release): <version>`) conform to these rules. They do NOT
-# carry `[skip ci]` or any skip token: skip tokens suppress every `on: push`
-# workflow for that commit, including the v* tag push that starts release.yml.
+# commits (`chore(release): <version>`) conform to these rules. They are
+# header-only (no body; generated release notes are never copied into the
+# commit message) and do NOT carry `[skip ci]` or any skip token: skip tokens in
+# the full commit message (header or body) suppress every `on: push` workflow
+# for that commit, including the v* tag push that starts release.yml.
 # Instead, the job-level `if` below skips pushes whose head commit message
 # starts with `chore(release): `; pull_request runs still run. Rules live in
 # commitlint.config.mjs.

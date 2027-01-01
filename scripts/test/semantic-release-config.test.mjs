@@ -96,7 +96,7 @@ test("no release-please files or mentions remain in release configuration or doc
   }
 });
 
-test(".releaserc.json configures main branch, v-tag format, plugin order, assets and no skip token", () => {
+test(".releaserc.json configures main branch, v-tag format, plugin order, header-only release commit message and no skip token", () => {
   const config = readRepoJson(".releaserc.json");
 
   assert.deepEqual(config.branches, ["main"]);
@@ -138,9 +138,17 @@ test(".releaserc.json configures main branch, v-tag format, plugin order, assets
       "packages/web/public/THIRD_PARTY_NOTICES.md",
       "packages/cloud/THIRD_PARTY_NOTICES.md",
     ],
-    message: "chore(release): ${nextRelease.version}\n\n${nextRelease.notes}",
+    message: "chore(release): ${nextRelease.version}",
   });
-  assert.equal(/\[skip ci\]|\[ci skip\]|\[no ci\]|\[skip actions\]|\[actions skip\]/i.test(config.plugins[3][1].message), false);
+  const releaseCommitMessage = config.plugins[3][1].message;
+  assert.equal(releaseCommitMessage, "chore(release): ${nextRelease.version}");
+  assert.equal(releaseCommitMessage.includes("\n"), false, "release commit message must be a single header line with no body");
+  assert.equal(releaseCommitMessage.includes("${nextRelease.notes}"), false, "release commit message must not embed release notes");
+  assert.equal(
+    /\[skip ci\]|\[ci skip\]|\[no ci\]|\[skip actions\]|\[actions skip\]|skip-checks:\s*true/i.test(releaseCommitMessage),
+    false,
+    "release commit message must not contain skip-token text",
+  );
 });
 
 test("NODE_RELEASE_PATHS is frozen, matches auto-release.yml paths exactly, and excludes non-node packages", () => {

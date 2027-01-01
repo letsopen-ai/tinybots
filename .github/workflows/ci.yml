@@ -1,10 +1,12 @@
 name: CI
 
-# `chore(release): <version>` commits pushed by Auto release deliberately do
-# NOT carry `[skip ci]`: skip tokens suppress every `on: push` workflow for
-# that commit, including the v* tag push that must start release.yml. Instead,
-# every job below skips pushes whose head commit is a release commit while
-# pull_request runs still run.
+# `chore(release): <version>` commits pushed by Auto release are header-only
+# (no body; generated release notes are never copied into the commit message)
+# and deliberately do NOT carry `[skip ci]`: skip tokens in the full commit
+# message (header or body) suppress every `on: push` workflow for that commit,
+# including the v* tag push that must start release.yml. Instead, every job
+# below skips pushes whose head commit is a release commit while pull_request
+# runs still run.
 
 on:
   push:
