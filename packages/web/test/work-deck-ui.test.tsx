@@ -453,6 +453,59 @@ describe("Deck Redesign & Real Work UI", () => {
     expect(within(dialog).getByText("Studio Mac")).toBeTruthy();
   });
 
+  it("keeps the Work title on its own row and the agent/computer meta on a separate row with full tooltips", async () => {
+    const server = workServer(true);
+    const longMachine = "cnie-macmini-kun-with-a-very-long-name";
+    server.machines = [
+      {
+        id: "m_1",
+        name: longMachine,
+        state: "active",
+        platform: "macos",
+        bots: null,
+        toolsHash: null,
+        tools: [],
+        paused: false,
+        nodeVersion: "0.2.0",
+        online: true,
+        lastSeen: Date.now(),
+        createdAt: 1,
+        updatedAt: 1,
+      } as ApiMachine,
+    ];
+    const longTitle = "Fix desktop viewport scrolling (whole page scrolls)";
+    server.works = [
+      makeWork("w_layout", {
+        title: longTitle,
+        state: "running",
+        executor: "antigravity",
+        targetMachineId: "m_1",
+      }),
+    ];
+
+    const store = createAppStore({ transport: server, storage: null });
+    stores.push(store);
+    render(<App store={store} />);
+    const card = await screen.findByRole("article", { name: `Work: ${longTitle}` });
+    const state = within(card).getByText("Running");
+    const title = within(card).getByText(longTitle);
+    const executor = within(card).getByText("Antigravity");
+    const machine = within(card).getByText(longMachine);
+    const meta = card.querySelector(".wkCardMeta");
+
+    // Status and title are their own rows: neither shares width with the meta facts.
+    expect(state.parentElement?.className).toContain("wkCardHead");
+    expect(title.parentElement?.className).toContain("wkCardHead");
+    expect(meta).toBeTruthy();
+    expect(meta?.contains(title)).toBe(false);
+    expect(meta?.contains(state)).toBe(false);
+    expect(meta?.contains(executor)).toBe(true);
+    expect(meta?.contains(machine)).toBe(true);
+    // Truncated meta keeps the full values in tooltips.
+    expect(executor.getAttribute("title")).toBe("Agent: Antigravity");
+    expect(machine.getAttribute("title")).toBe(`Computer: ${longMachine}`);
+  });
+
   it("renders conditional Outputs strip, Scheduled One-time/Routine + New/Manage, Learned Manage & click-to-chat", async () => {
     const server = workServer(true);
     const now = Date.now();
