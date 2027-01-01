@@ -293,6 +293,12 @@ describe("chat attachments", () => {
       expect.stringMatching(/\/api\/bots\/bot_1\/attachments\/att_/),
       expect.objectContaining({ credentials: "same-origin" }),
     );
+
+    // If the browser cannot decode the downloaded video, fall back to a
+    // downloadable file card instead of leaving an unusable player.
+    fireEvent.error(videoEl);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Could not play this video/i);
+    expect(screen.getByRole("button", { name: "Download demo.mp4" })).toBeTruthy();
   });
 
   it("uploads a picked image, previews it, sends with text or alone, and renders it in the thread", async () => {

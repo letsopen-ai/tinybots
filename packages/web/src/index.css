@@ -8153,6 +8153,19 @@ header .botText {
   font-size: 11px;
   color: var(--secondary);
 }
+.attachmentVideoFallback {
+  display: grid;
+  gap: 6px;
+  max-width: min(320px, 72vw);
+}
+.attachmentVideoError {
+  margin: 0;
+  padding: 0 2px;
+  color: #b44438;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.4;
+}
 .attachmentFileList {
   display: flex;
   flex-direction: column;

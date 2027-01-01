@@ -205,6 +205,25 @@ function AttachmentVideoCard({
   attachment: ApiAttachment;
 }) {
   const { state, retry } = useAttachmentUrl(botId, attachment);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
+
+  useEffect(() => {
+    setPlaybackFailed(false);
+  }, [attachment.id]);
+
+  if (playbackFailed) {
+    // The bytes downloaded but this browser cannot decode the video (codec or
+    // container damage). Keep the attachment reachable as a download.
+    return (
+      <div className="attachmentVideoFallback">
+        <p className="attachmentVideoError" role="alert">
+          Could not play this video. Download it instead.
+        </p>
+        <AttachmentFileCard botId={botId} attachment={attachment} />
+      </div>
+    );
+  }
+
   return (
     <figure className="attachmentVideoFigure">
       <div className="attachmentVideoFrame">
@@ -230,6 +249,7 @@ function AttachmentVideoCard({
             playsInline
             preload="metadata"
             aria-label={attachment.name}
+            onError={() => setPlaybackFailed(true)}
           />
         ) : null}
       </div>
