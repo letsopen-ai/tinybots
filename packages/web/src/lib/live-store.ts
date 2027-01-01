@@ -1247,15 +1247,17 @@ export function createLiveStore(
   }
 
   /**
-   * Safety net for a finish event that never arrives even though the socket
-   * stayed open (for example a lost Bot outbox batch). Poll the open chats
-   * that still claim to be working until history shows them settled.
+   * Safety net for a finish or Work event that never arrives even though the
+   * socket stayed open (for example a lost Bot outbox batch). Poll the open
+   * chats that still claim to be working, along with their bots' Works, until
+   * history shows them settled.
    */
   function scheduleRunReconcile(): void {
     if (destroyed || runReconcileTimer !== null) return;
     runReconcileTimer = setTimeout(() => {
       runReconcileTimer = null;
       if (!destroyed && streamActive && state.auth === "ready") {
+        const workBots = new Set<string>();
         for (const session of state.sessions) {
           if (
             session.run !== null ||
@@ -1265,6 +1267,12 @@ export function createLiveStore(
             (session.liveImages?.length ?? 0) > 0
           ) {
             void loadHistory(session.botId, session.id);
+            workBots.add(session.botId);
+          }
+        }
+        for (const botId of workBots) {
+          if (state.bots.find((candidate) => candidate.id === botId)?.workEnabled) {
+            void deck.loadWorks(botId);
           }
         }
       }
@@ -1677,7 +1685,19 @@ export function createLiveStore(
     const cursor = cursorByBot.get(botId) ?? 0;
     // A chat's history can be newer than a Deck list, so this comes before the
     // check that skips events the open chat already contains.
-    if (event.seq > cursor) deck.onEvent(botId, event);
+    if (event.seq > cursor) {
+      deck.onEvent(botId, event);
+      // If start_work finished on an open stream without a matching work.changed,
+      // read Works immediately so the card appears while the reply is streaming.
+      if (
+        event.type === "run.tool" &&
+        event.toolName === "start_work" &&
+        event.status === "finished" &&
+        state.bots.find((candidate) => candidate.id === botId)?.workEnabled
+      ) {
+        void deck.loadWorks(botId);
+      }
+    }
     const eventSessionId = "sessionId" in event ? event.sessionId : undefined;
     if (eventSessionId && streamActive) {
       const included = includedSeqBySession.get(eventSessionId) ?? 0;
@@ -2103,6 +2123,7 @@ export function createLiveStore(
     if (streamCloser || destroyed) return;
     streamActive = true;
     let openedOnce = false;
+    let sawClosedBeforeOpen = false;
     const close = transport.connectStream(
       () => Object.fromEntries(cursorByBot),
       {
@@ -2110,10 +2131,24 @@ export function createLiveStore(
         onAppEvent: (event) => handleAppEvent(event),
         onStatus: (status) => {
           streamStatus = status;
+          if (status === "closed" && !openedOnce) {
+            sawClosedBeforeOpen = true;
+          }
           if (status === "open") {
             hadOpenStream = true;
-            if (openedOnce) reconcileAfterReconnect();
+            if (openedOnce || sawClosedBeforeOpen) {
+              reconcileAfterReconnect();
+            } else {
+              // Retry a boot Works read that already failed before the stream
+              // finished opening, without queueing a duplicate on a normal boot.
+              for (const bot of state.bots) {
+                if (bot.workEnabled && state.decks?.[bot.id]?.failed.works) {
+                  void deck.loadWorks(bot.id, true);
+                }
+              }
+            }
             openedOnce = true;
+            sawClosedBeforeOpen = false;
             if (pendingPushTarget) void resolvePushTarget(pendingPushTarget);
           }
           updateReconnecting();

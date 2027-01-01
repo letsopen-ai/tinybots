@@ -396,6 +396,11 @@ export function Thread() {
   const lastFocusApprovalRef = useRef<string | null>(null);
   const queuedCount = session.queuedMessages?.length ?? 0;
   const lastQueuedCountRef = useRef(0);
+  const originWorks = bot.workEnabled
+    ? selectWorksV2(state, bot.id).all.filter((work) => work.originSessionId === session.id)
+    : [];
+  const workCount = originWorks.length;
+  const lastWorkCountRef = useRef(0);
   const pendingApprovalId =
     session.approvals?.find((approval) => approval.status === "pending")?.id ?? null;
   const focusApprovalId = state.focusApprovalId ?? null;
@@ -423,6 +428,7 @@ export function Thread() {
       lastStreamSpecRef.current = session.streamSpec?.text;
       lastPendingApprovalRef.current = pendingApprovalId;
       lastQueuedCountRef.current = queuedCount;
+      lastWorkCountRef.current = workCount;
       // Opening a session that waits for the owner lands on the approval, so
       // the card is never left above the activity panel or off screen.
       if (!pendingApprovalId || !scrollApprovalToTop(element, pendingApprovalId)) {
@@ -438,17 +444,20 @@ export function Thread() {
       session.streamSpec?.text !== lastStreamSpecRef.current;
     const pendingChanged = pendingApprovalId !== lastPendingApprovalRef.current;
     const queuedChanged = queuedCount !== lastQueuedCountRef.current;
+    const workCountIncreased = workCount > lastWorkCountRef.current;
     lastMessageCountRef.current = session.messages.length;
     lastStreamTextRef.current = session.streamText;
     lastStreamSpecRef.current = session.streamSpec?.text;
     lastPendingApprovalRef.current = pendingApprovalId;
     lastQueuedCountRef.current = queuedCount;
+    lastWorkCountRef.current = workCount;
     if (sentByUser || (pendingChanged && pendingApprovalId)) followRef.current = true;
     if (
       followRef.current &&
       (countIncreased ||
         streamChanged ||
         queuedChanged ||
+        workCountIncreased ||
         session.loaded === true ||
         (pendingChanged && pendingApprovalId !== null))
     ) {
@@ -469,6 +478,7 @@ export function Thread() {
     session.loaded,
     pendingApprovalId,
     queuedCount,
+    workCount,
   ]);
 
   const handleThreadScroll = () => {
@@ -520,9 +530,6 @@ export function Thread() {
     tie: session.messages.length + approvalEntries.length + index,
     request,
   }));
-  const originWorks = bot.workEnabled
-    ? selectWorksV2(state, bot.id).all.filter((work) => work.originSessionId === session.id)
-    : [];
   const workEntries = originWorks.map((work, index) => {
     const originMsg = work.originMessageId
       ? messageEntries.find((entry) => entry.message.id === work.originMessageId)
