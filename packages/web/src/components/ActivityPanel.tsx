@@ -1,5 +1,4 @@
 import { useEffect, useState } from "react";
-import type { ApiToolUse } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot, Session, TaskRun } from "@/lib/api";
@@ -7,6 +6,9 @@ import { waitingApprovalForRun } from "@/lib/approvals";
 import { runElapsedMs, screenWaitHolder, serverNow, workActionText } from "@/lib/deck";
 import { Icon } from "./Icon";
 import { StateMascot, UsageMarks } from "./BotBits";
+import { formatToolUse, toolBudgetHint } from "@/lib/message-meta";
+
+export { formatToolUse } from "@/lib/message-meta";
 
 function modeSubtitle(run: TaskRun, machineNames: string): string {
   if (run.mode === "flight") {
@@ -27,13 +29,6 @@ export function formatElapsed(elapsedMs: number): string {
     return `${hours}:${String(minutes).padStart(2, "0")}:${ss}`;
   }
   return `${minutes}:${ss}`;
-}
-
-export function formatToolUse(toolUse: ApiToolUse): string {
-  if (toolUse.limit !== undefined && toolUse.limit !== null) {
-    return `Tool calls: ${toolUse.used}/${toolUse.limit}`;
-  }
-  return `Tool calls: ${toolUse.used}`;
 }
 
 export function ActivityPanel({
@@ -78,6 +73,8 @@ export function ActivityPanel({
   }, [shouldTick, run.id, run.startedAt]);
 
   const elapsed = formatElapsed(runElapsedMs(run, serverNow(state, now)));
+  // The /limit budget stays quiet unless it is nearly or fully spent.
+  const budgetHint = run.toolUse ? toolBudgetHint(run.toolUse) : null;
 
   if (run.live) {
     const statusLabel = stopping
@@ -153,10 +150,12 @@ export function ActivityPanel({
                   <span>{bot.name}</span>
                   <span className="activitySep"> · </span>
                   <span className="activityElapsed">{elapsed}</span>
-                  {run.toolUse ? (
+                  {run.toolUse && budgetHint ? (
                     <>
                       <span className="activitySep"> · </span>
-                      <span className="activityToolUse">{formatToolUse(run.toolUse)}</span>
+                      <span className="activityToolUse" title={formatToolUse(run.toolUse)}>
+                        {budgetHint}
+                      </span>
                     </>
                   ) : null}
                   {detail ? (

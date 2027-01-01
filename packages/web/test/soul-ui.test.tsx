@@ -294,7 +294,9 @@ describe("soul line in the chat", () => {
     await screen.findByText("I will.");
     act(() => void learn(server, "soul_1", "Uses fewer words", 4, { messageId: "m_1" }));
     expect(line().textContent).toBe("Soul updated Uses fewer wordsUndoView");
-    const order = [...document.querySelectorAll("#thread .entry")].map((entry) => entry.textContent);
+    const order = [...document.querySelectorAll("#thread .entry")].map(
+      (entry) => entry.querySelector(".bubble")?.textContent ?? entry.textContent,
+    );
     expect(order).toEqual(["Use fewer words.", line().textContent, "I will."]);
     const scrolled: string[] = [];
     Element.prototype.scrollIntoView = function (this: Element) {

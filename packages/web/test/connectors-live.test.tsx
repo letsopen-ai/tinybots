@@ -514,7 +514,8 @@ describe("live web approval card", () => {
     const order = entries.map((entry) => {
       if (entry.querySelector('[data-approval-id="apr_ordered"]')) return "answered";
       if (entry.querySelector('[data-approval-id="apr_waiting"]')) return "waiting";
-      return (entry.textContent ?? "").trim().slice(0, 20);
+      // Read the bubble only: message entries also carry an always-visible timestamp row.
+      return (entry.querySelector(".bubble")?.textContent ?? entry.textContent ?? "").trim().slice(0, 20);
     });
     expect(order).toEqual([
       "First message",
@@ -584,7 +585,8 @@ describe("live web approval card", () => {
     const order = entries.map((entry) => {
       if (entry.querySelector('[data-approval-id="apr_early"]')) return "early";
       if (entry.querySelector('[data-approval-id="apr_late"]')) return "late";
-      return (entry.textContent ?? "").trim().slice(0, 24);
+      // Read the bubble only: message entries also carry an always-visible timestamp row.
+      return (entry.querySelector(".bubble")?.textContent ?? entry.textContent ?? "").trim().slice(0, 24);
     });
     expect(order).toEqual([
       "early",

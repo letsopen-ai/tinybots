@@ -182,66 +182,99 @@ describe("live app: sign-in, onboarding and chat", () => {
     });
   });
 
-  it.each(["live", "history"])("shows %s tool-call usage in ActivityPanel and under replies", async (path) => {
-    const { server, session } = serverWithBot();
-    server.config.autoReply = false;
-    const finalToolUse = { used: 5, limit: 5 };
-    const outcome = {
-      status: "notice",
-      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
-      action: { label: "继续", message: "继续" },
-    } as const;
-    if (path === "history") {
-      server.messages.set(session.id, [
-        {
-          id: "u1", sessionId: session.id, role: "user", runId: "old-run",
-          text: "Do work", createdAt: 1, outcome,
-        },
-        {
-          id: "a1", sessionId: session.id, role: "assistant", runId: "old-run",
-          text: "Wrapped up after checking.", toolUse: finalToolUse, createdAt: 2,
-        },
-      ]);
-    }
-    const { store } = renderLive(server);
-    await waitReady();
-    if (path === "live") {
-      act(() => store.sendMessage("Do work", session.id));
-      await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
-      const run = server.activeRuns.get(session.id)!;
-      server.emit("bot_1", {
-        type: "run.tool",
-        sessionId: session.id,
-        runId: run.id,
-        toolName: "fs_read",
-        status: "started",
-        toolUse: { used: 2, limit: 5 },
-      });
-      await screen.findByText("Tool calls: 2/5");
-      server.emit("bot_1", {
-        type: "run.finished",
-        sessionId: session.id,
-        runId: run.id,
-        status: "done",
-        text: "Wrapped up after checking.",
-        toolUse: finalToolUse,
-        outcome,
-        message: {
-          id: "a_live",
+  it.each(["live", "history"])(
+    "keeps the /5 budget quiet, hints only near the limit, and folds final usage under the reply (%s)",
+    async (path) => {
+      const { server, session } = serverWithBot();
+      server.config.autoReply = false;
+      const finalToolUse = { used: 5, limit: 5 };
+      const outcome = {
+        status: "notice",
+        text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+        action: { label: "继续", message: "继续" },
+      } as const;
+      if (path === "history") {
+        server.messages.set(session.id, [
+          {
+            id: "u1", sessionId: session.id, role: "user", runId: "old-run",
+            text: "Do work", createdAt: 1, outcome,
+          },
+          {
+            id: "a1", sessionId: session.id, role: "assistant", runId: "old-run",
+            text: "Wrapped up after checking.", toolUse: finalToolUse, createdAt: 2,
+          },
+        ]);
+      }
+      const { store, user } = renderLive(server);
+      await waitReady();
+      if (path === "live") {
+        act(() => store.sendMessage("Do work", session.id));
+        await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+        const run = server.activeRuns.get(session.id)!;
+        // Plenty of budget left: the counter is not shown at all.
+        server.emit("bot_1", {
+          type: "run.tool",
           sessionId: session.id,
-          role: "assistant",
-          text: "Wrapped up after checking.",
           runId: run.id,
+          toolName: "fs_read",
+          status: "started",
+          toolUse: { used: 2, limit: 5 },
+        });
+        await waitFor(() => expect(store.getState().sessions.find((candidate) => candidate.id === session.id)?.run?.toolUse).toEqual({ used: 2, limit: 5 }));
+        expect(screen.queryByText(/Tool calls/)).toBeNull();
+        expect(screen.queryByText(/\/5/)).toBeNull();
+
+        // One call left: a restrained hint appears, with the full count in its tooltip.
+        server.emit("bot_1", {
+          type: "run.tool",
+          sessionId: session.id,
+          runId: run.id,
+          toolName: "fs_read",
+          status: "started",
+          toolUse: { used: 4, limit: 5 },
+        });
+        await screen.findByText("1 tool call left");
+        expect(screen.getByTitle("Tool calls: 4/5")).toBeTruthy();
+
+        server.emit("bot_1", {
+          type: "run.finished",
+          sessionId: session.id,
+          runId: run.id,
+          status: "done",
+          text: "Wrapped up after checking.",
           toolUse: finalToolUse,
-          createdAt: Date.now(),
-        },
+          outcome,
+          message: {
+            id: "a_live",
+            sessionId: session.id,
+            role: "assistant",
+            text: "Wrapped up after checking.",
+            runId: run.id,
+            toolUse: finalToolUse,
+            createdAt: Date.now(),
+          },
+        });
+        server.activeRuns.delete(session.id);
+      }
+      await screen.findByText("Wrapped up after checking.");
+      await screen.findByText(outcome.text);
+      // Final metadata is collapsed: only the count and the spent-budget hint show.
+      const toggle = await screen.findByRole("button", {
+        name: "5 tools · tool budget used up",
       });
-      server.activeRuns.delete(session.id);
-    }
-    await screen.findByText("Tool calls: 5/5");
-    await screen.findByText("Wrapped up after checking.");
-    await screen.findByText(outcome.text);
-  });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByText("Tool calls: 5/5")).toBeNull();
+      expect(toggle.textContent).not.toContain("/5");
+
+      await user.click(toggle);
+      await screen.findByText("Tool calls: 5/5");
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      await user.click(toggle);
+      expect(screen.queryByText("Tool calls: 5/5")).toBeNull();
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    },
+  );
 
   it("renders interactive replies with clicks, failed and stopped outcomes with Try again", async () => {
     const { server, session } = serverWithBot();

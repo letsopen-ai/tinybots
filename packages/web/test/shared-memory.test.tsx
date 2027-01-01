@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ApiDreamStatus } from "@tinybots/protocol";
 import App from "../src/App";
@@ -281,9 +281,16 @@ describe("Milestone 1 Shared memory", () => {
     ]);
     server.memoryUses.set("sess_1", [{ runId: "run_1", used: 80, total: 1_000 }]);
     const { store } = renderLive(server);
-    const note = await screen.findByText("Used 80 of 1000 memories");
-    expect(note.closest(".entry")!.textContent).toContain("Hi there");
-    // The next run says it live, on its own reply.
+    // Memory use is folded into the reply's metadata disclosure by default.
+    const entry = (await screen.findByText("Hi there")).closest(".entry") as HTMLElement;
+    expect(entry.textContent).toContain("Hi there");
+    expect(within(entry).queryByText("Used 80 of 1000 memories")).toBeNull();
+    const toggle = within(entry).getByRole("button", { name: "80/1000 memories" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(within(entry).getByText("Used 80 of 1000 memories")).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    // The next run says it on its own reply, also folded.
     act(() => {
       void server.emit("bot_1", { type: "run.memory", sessionId: "sess_1", runId: "run_2", used: 81, total: 1_000 });
       void server.emit("bot_1", {
@@ -291,7 +298,11 @@ describe("Milestone 1 Shared memory", () => {
         message: { id: "m_4", sessionId: "sess_1", role: "assistant", text: "Yes?", runId: "run_2", createdAt: 4 },
       });
     });
-    await screen.findByText("Used 81 of 1000 memories");
+    const nextEntry = (await screen.findByText("Yes?")).closest(".entry") as HTMLElement;
+    expect(within(nextEntry).queryByText("Used 81 of 1000 memories")).toBeNull();
+    const nextToggle = within(nextEntry).getByRole("button", { name: "81/1000 memories" });
+    fireEvent.click(nextToggle);
+    expect(within(nextEntry).getByText("Used 81 of 1000 memories")).toBeTruthy();
     act(() => store.openBots("shared"));
     await screen.findByText(/This list is full \(1000 memories\)/);
   }, 20_000);

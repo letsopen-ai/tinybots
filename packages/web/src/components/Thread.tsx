@@ -20,7 +20,7 @@ import {
 import { createDraftSuggester } from "@/lib/artifact-bridge";
 import { selectWorksV2 } from "@/lib/deck";
 import { getActiveBot, getActiveSession, getPinnedMachine, memoryById } from "@/lib/store";
-import { ActivityPanel, formatToolUse } from "./ActivityPanel";
+import { ActivityPanel } from "./ActivityPanel";
 import { Markdown } from "./Markdown";
 import { ReplyBlocks, ReplyContent } from "./ReplyContent";
 import { SpecPreview } from "./SpecPreview";
@@ -36,6 +36,9 @@ import { ImageGallery, ImageLightboxProvider } from "./BotImages";
 import { MessageAttachments } from "./ChatAttachments";
 import { WorkResultCard } from "./WorkResultCard";
 import { AgentActivityCard } from "./AgentActivityCard";
+import { MessageMetadata } from "./MessageMetadata";
+import { MessageTimestamp } from "./MessageTimestamp";
+import { hasMessageMetadata } from "@/lib/message-meta";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const state = useAppState();
@@ -296,16 +299,11 @@ function MessageEntry({
       {receipts.map((receipt) => (
         <MemoryReceiptStrip key={receipt.id} receipt={receipt} />
       ))}
-      {message.role === "assistant" &&
-      message.toolUse &&
-      ((message.toolUse.limit !== undefined && message.toolUse.limit !== null) ||
-        message.toolUse.used > 0) ? (
-        <small className="toolUse">{formatToolUse(message.toolUse)}</small>
-      ) : null}
-      {memoryUse ? (
-        <small className="memoryUse">
-          Used {memoryUse.used} of {memoryUse.total} memories
-        </small>
+      {message.createdAt > 0 || hasMessageMetadata(message.toolUse, memoryUse) ? (
+        <div className="messageInfo">
+          {message.createdAt > 0 ? <MessageTimestamp at={message.createdAt} /> : null}
+          <MessageMetadata toolUse={message.toolUse} memoryUse={memoryUse} />
+        </div>
       ) : null}
     </div>
   );
