@@ -362,24 +362,23 @@ pub async fn execute(
             }
             let succeeded =
                 outcome.error.is_none() && outcome.stop_reason.as_deref() == Some("end_turn");
-            let signal = classify_agent_run_signal(
+            let acp_detail = outcome
+                .error
+                .as_ref()
+                .map(|(_, msg)| msg.as_str())
+                .unwrap_or("");
+            let signal = classify_acp_run_signal(
                 kind.usage_id(),
                 succeeded,
                 outcome.used_tokens,
-                None,
-                &[],
-                "",
+                acp_detail,
                 now_ms,
             );
             if let Some(link) = agent_usage {
                 link.record(signal.observation.clone(), now_ms);
             }
             if !succeeded {
-                let detail = outcome
-                    .error
-                    .as_ref()
-                    .map(|(_, msg)| msg.clone())
-                    .unwrap_or_default();
+                let detail = acp_detail.to_string();
                 let code = detail_error_code(&detail);
                 log_provider_error(
                     log_path.as_deref(),
@@ -724,6 +723,27 @@ fn agent_meta_json(obs: &AgentRunObservation, limit_hit: bool) -> Value {
 ///
 /// NEVER inspects assistant answer text: only structured CLI events
 /// (`rate_limit_event`, structured error events) or stderr on a failed run.
+/// Classifies an ACP run from its failure detail (the JSON-RPC error plus any
+/// captured stderr tail). ACP has no structured CLI events, so the detail is
+/// evaluated like stderr text: usage-limit hits are detected with low confidence.
+fn classify_acp_run_signal(
+    agent_id: AgentUsageId,
+    succeeded: bool,
+    used_tokens: Option<u64>,
+    error_detail: &str,
+    now_ms: u64,
+) -> ClassifiedRunSignal {
+    classify_agent_run_signal(
+        agent_id,
+        succeeded,
+        used_tokens,
+        None,
+        &[],
+        error_detail,
+        now_ms,
+    )
+}
+
 fn classify_agent_run_signal(
     agent_id: AgentUsageId,
     succeeded: bool,
@@ -2524,6 +2544,35 @@ mod tests {
             low.observation.reset_at,
             Some(now + LOW_CONFIDENCE_EXHAUSTED_TTL_MS)
         );
+    }
+
+    #[test]
+    fn acp_failure_detail_detects_usage_limit_for_work_fallback() {
+        let now = 1_798_372_800_000u64;
+        let signal = classify_acp_run_signal(
+            AgentUsageId::Antigravity,
+            false,
+            Some(1234),
+            "agent error: monthly quota exceeded for this plan",
+            now,
+        );
+        assert!(signal.limit_hit);
+        assert_eq!(signal.observation.status, AgentUsageStatus::Exhausted);
+        assert_eq!(signal.observation.confidence, AgentUsageConfidence::Low);
+        assert_eq!(
+            signal.observation.reset_at,
+            Some(now + LOW_CONFIDENCE_EXHAUSTED_TTL_MS)
+        );
+
+        // A successful run is never classified from its answer text.
+        let ok = classify_acp_run_signal(
+            AgentUsageId::Antigravity,
+            true,
+            Some(10),
+            "quota exceeded",
+            now,
+        );
+        assert!(!ok.limit_hit);
     }
 
     #[test]
