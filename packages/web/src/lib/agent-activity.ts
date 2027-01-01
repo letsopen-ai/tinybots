@@ -62,7 +62,8 @@ export interface AgentActivityState {
   tools: AgentToolCall[];
   plan: AgentPlanEntry[];
   usage?: AgentUsage;
-  permission?: AgentPermissionRequest;
+  /** Pending permission requests keyed by approval id (parallel tools may ask together). */
+  permissions: Record<string, AgentPermissionRequest>;
   permissionOutcome?: string;
   lastSteer?: { steerId: string; ok: boolean; outcome: string; message?: string };
 }
@@ -79,6 +80,7 @@ export function newAgentActivity(callId: string, machineId = ""): AgentActivityS
     blocks: [],
     tools: [],
     plan: [],
+    permissions: {},
   };
 }
 
@@ -157,30 +159,38 @@ export function applyAgentActivityEvent(
         // keep existing permission details; otherwise the status alone is shown
       }
       if (event.state === "completed" || event.state === "failed" || event.state === "cancelled") {
-        delete next.permission;
+        next.permissions = {};
       }
       break;
     case "permission_request":
-      next.permission = {
-        approvalId: event.approval_id,
-        title: event.title,
-        ...(event.tool_kind ? { toolKind: event.tool_kind } : {}),
-        risk: event.risk,
-        options: event.options.map((option) => ({
-          optionId: option.option_id,
-          name: option.name,
-          kind: option.kind,
-        })),
-        expiresAt: event.expires_at,
+      next.permissions = {
+        ...next.permissions,
+        [event.approval_id]: {
+          approvalId: event.approval_id,
+          title: event.title,
+          ...(event.tool_kind ? { toolKind: event.tool_kind } : {}),
+          risk: event.risk,
+          options: event.options.map((option) => ({
+            optionId: option.option_id,
+            name: option.name,
+            kind: option.kind,
+          })),
+          expiresAt: event.expires_at,
+        },
       };
       delete next.permissionOutcome;
       next.status = "waiting_permission";
       break;
-    case "permission_resolved":
-      delete next.permission;
+    case "permission_resolved": {
+      const remaining = { ...next.permissions };
+      delete remaining[event.approval_id];
+      next.permissions = remaining;
       next.permissionOutcome = event.outcome;
-      if (next.status === "waiting_permission") next.status = "running";
+      if (next.status === "waiting_permission" && Object.keys(remaining).length === 0) {
+        next.status = "running";
+      }
       break;
+    }
     case "steer_resolved":
       next.lastSteer = {
         steerId: event.steer_id,

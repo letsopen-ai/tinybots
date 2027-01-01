@@ -58,6 +58,10 @@ pub trait RpcResponder: Send + Sync + 'static {
 pub struct BridgeConfig {
     pub agent_id: String,
     pub session_cwd: PathBuf,
+    /// Home directory used to expand `~` in the local files deny list.
+    pub home_dir: Option<PathBuf>,
+    /// tinybots config directory, always refused by the local path guard.
+    pub config_dir: Option<PathBuf>,
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
     pub audit: Option<Arc<AuditLog>>,
@@ -665,6 +669,21 @@ impl Bridge {
                         return Err((ERR_DENIED, msg));
                     }
                 };
+            let path_guard = crate::permissions::folders::PathGuard::new(
+                &settings,
+                bridge.cfg.home_dir.as_deref(),
+                bridge.cfg.config_dir.as_deref(),
+            );
+            if let Some(reason) = path_guard.reason_for(&resolved) {
+                bridge.record_audit(
+                    "acp_fs_read",
+                    "deny",
+                    "denied",
+                    path_owned.clone(),
+                    Some(reason.clone()),
+                );
+                return Err((ERR_DENIED, reason));
+            }
             let meta = match std::fs::metadata(&resolved) {
                 Ok(m) => m,
                 Err(err) => {
@@ -796,6 +815,21 @@ impl Bridge {
                         return Err((ERR_DENIED, msg));
                     }
                 };
+            let path_guard = crate::permissions::folders::PathGuard::new(
+                &settings,
+                bridge.cfg.home_dir.as_deref(),
+                bridge.cfg.config_dir.as_deref(),
+            );
+            if let Some(reason) = path_guard.reason_for(&resolved) {
+                bridge.record_audit(
+                    "acp_fs_write",
+                    "deny",
+                    "denied",
+                    path_owned.clone(),
+                    Some(reason.clone()),
+                );
+                return Err((ERR_DENIED, reason));
+            }
             if let Some(parent) = resolved.parent() {
                 if !parent.starts_with(&root) {
                     let msg = "path outside session root".to_string();

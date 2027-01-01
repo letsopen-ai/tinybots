@@ -665,6 +665,19 @@ fn format_error_with_stderr(message: String, stderr_tail: &str) -> String {
 }
 
 /// Runs a single ACP v1 stdio agent call to completion, failure, timeout, or cancellation.
+/// Kills any bridge terminals when the supervisor future is dropped or aborted.
+/// The reader task holds its own `Arc<Bridge>`, so cleanup must live in a guard
+/// owned by this future rather than only in the normal teardown path.
+struct TerminalKillGuard {
+    bridge: Arc<Bridge>,
+}
+
+impl Drop for TerminalKillGuard {
+    fn drop(&mut self) {
+        self.bridge.shutdown();
+    }
+}
+
 pub async fn run_acp_call(
     hub: Arc<AcpHub>,
     launch: AcpLaunch,
@@ -690,6 +703,13 @@ pub async fn run_acp_call(
         BridgeConfig {
             agent_id: cfg.agent_id.clone(),
             session_cwd: cfg.session_cwd.clone(),
+            home_dir: std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from),
+            config_dir: cfg
+                .settings_path
+                .as_ref()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
             settings: cfg.initial_settings.clone(),
             settings_path: cfg.settings_path.clone(),
             audit: cfg.audit.clone(),
@@ -700,6 +720,7 @@ pub async fn run_acp_call(
         },
         handle.clone(),
     );
+    let _terminal_guard = TerminalKillGuard { bridge: Arc::clone(&bridge) };
 
     let mut transport = match Transport::spawn(&launch, Arc::clone(&bridge)) {
         Ok(t) => t,

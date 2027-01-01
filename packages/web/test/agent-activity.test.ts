@@ -95,13 +95,35 @@ describe("agent activity reducer", () => {
       }),
     );
     expect(state.status).toBe("waiting_permission");
-    expect(state.permission?.approvalId).toBe("ap_1");
+    expect(state.permissions.ap_1?.approvalId).toBe("ap_1");
     state = applyAgentActivityEvent(
       state,
       ev(2, { kind: "permission_resolved", approval_id: "ap_1", outcome: "allowed", option_id: "allow" }),
     );
-    expect(state.permission).toBeUndefined();
+    expect(state.permissions).toEqual({});
     expect(state.permissionOutcome).toBe("allowed");
+    expect(state.status).toBe("running");
+  });
+
+  it("keeps parallel permission requests until each one resolves", () => {
+    let state = newAgentActivity("c");
+    const request = (seq: number, id: string): AgentActivityEvent =>
+      ev(seq, {
+        kind: "permission_request",
+        approval_id: id,
+        title: `Tool ${id}`,
+        risk: "agent requests permission",
+        options: [{ option_id: "allow", name: "Allow once", kind: "allow_once" }],
+        expires_at: 9999,
+      });
+    state = applyAgentActivityEvent(state, request(1, "a"));
+    state = applyAgentActivityEvent(state, request(2, "b"));
+    expect(Object.keys(state.permissions).sort()).toEqual(["a", "b"]);
+    state = applyAgentActivityEvent(state, ev(3, { kind: "permission_resolved", approval_id: "a", outcome: "expired" }));
+    expect(Object.keys(state.permissions)).toEqual(["b"]);
+    expect(state.status).toBe("waiting_permission");
+    state = applyAgentActivityEvent(state, ev(4, { kind: "permission_resolved", approval_id: "b", outcome: "allowed" }));
+    expect(state.permissions).toEqual({});
     expect(state.status).toBe("running");
   });
 
