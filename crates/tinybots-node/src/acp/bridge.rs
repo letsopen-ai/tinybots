@@ -925,7 +925,7 @@ impl Bridge {
         .await;
 
         match outcome {
-            Ok(Ok(())) => responder.send_result(id, Value::Null),
+            Ok(Ok(())) => responder.send_result(id, json!({})),
             Ok(Err((code, msg))) => responder.send_error(id, code, msg),
             Err(_) => responder.send_error(id, ERR_DENIED, "internal error".to_string()),
         }
@@ -1319,7 +1319,7 @@ impl Bridge {
         };
         if let Some(entry) = entry {
             entry.kill_graceful().await;
-            responder.send_result(id, Value::Null);
+            responder.send_result(id, json!({}));
         } else {
             responder.send_error(id, ERR_DENIED, "unknown terminal".to_string());
         }
@@ -1346,7 +1346,7 @@ impl Bridge {
         if let Some(entry) = entry {
             entry.kill_graceful().await;
         }
-        responder.send_result(id, Value::Null);
+        responder.send_result(id, json!({}));
     }
 }
 
