@@ -16,7 +16,7 @@ import {
 
 /**
  * Compact result card shown in the origin chat for a background Work.
- * Surfaces title, state, executor, elapsed/summary, `[View Work]`, and `[Follow up]`.
+ * Surfaces title, state, executor/machine meta, elapsed/summary, `[View Work]`, and `[Follow up]`.
  */
 export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
   const state = useAppState();
@@ -24,6 +24,8 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
   const now = serverNow(state, useNow(1000, work.state === "running"));
   const duration = workDurationLabel(work, now);
   const machine = workMachineLabel(work, state.machines);
+  const executor = executorLabel(work.executor);
+  const switchedFrom = work.switchedFrom ? executorLabel(work.switchedFrom) : null;
   const needsInbox = workNeedsInbox(work);
   const stall = work.stalled ? workStallText(work.stalled, now) : null;
   const look = stall ? "needs_you" : work.state;
@@ -53,23 +55,37 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
       aria-label={`Work: ${work.title}`}
     >
       <div className="wkCardHead">
-        <span className="wkCardTitle grow">
-          <span className={cn("wkStateBadge", `is-${look}`)}>
-            {look === "running" ? <i className="workingDot" aria-hidden="true" /> : null}
-            {stall?.label ?? workStateLabel(work.state, work.needs)}
-          </span>
-          <b>{work.title}</b>
+        <span className={cn("wkStateBadge", `is-${look}`)}>
+          {look === "running" ? <i className="workingDot" aria-hidden="true" /> : null}
+          {stall?.label ?? workStateLabel(work.state, work.needs)}
         </span>
-        <span className="wkCardMeta">
-          <span className="wkExecBadge">{executorLabel(work.executor)}</span>
+        <b className="wkCardTitle">{work.title}</b>
+      </div>
+      <div className="wkCardMeta">
+        <span className="wkMetaFacts">
+          <span className="wkMetaPair">
+            <span className="wkMetaItem wkMetaExec" title={`Agent: ${executor}`}>
+              {executor}
+            </span>
+            {machine || switchedFrom ? <span className="wkMetaSep" aria-hidden="true">·</span> : null}
+          </span>
           {machine ? (
-            <span className="wkMachineBadge" title="Computer">
-              {machine}
+            <span className="wkMetaPair">
+              <span className="wkMetaItem wkMetaMachine" title={`Computer: ${machine}`}>
+                {machine}
+              </span>
+              {switchedFrom ? <span className="wkMetaSep" aria-hidden="true">·</span> : null}
             </span>
           ) : null}
-          {work.switchedFrom ? <span className="wkSwitchNote">Switched</span> : null}
-          {duration && !stall ? <span className="dkNum">{duration}</span> : null}
+          {switchedFrom ? (
+            <span className="wkMetaPair">
+              <span className="wkMetaItem wkMetaNote" title={`Switched from ${switchedFrom}`}>
+                Switched
+              </span>
+            </span>
+          ) : null}
         </span>
+        {duration && !stall ? <span className="wkMetaTime dkNum">{duration}</span> : null}
       </div>
       <p className="wkCardSummary">{summary}</p>
       {stall ? (
