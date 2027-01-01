@@ -6,8 +6,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSAppearanceCustomization;
+#[cfg(target_os = "macos")]
+use tauri::Theme;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
@@ -20,7 +24,7 @@ use crate::desktop::{AboutInfo, ActivityItem, AppPaths, AppSnapshot, DesktopApp}
 use crate::permissions::settings::Settings;
 use crate::remote_update::{Capability, InstallFailure, Outcome, Timing, run_update};
 use crate::single_instance::SingleInstance;
-use crate::tray::{TrayModel, tray_icon_rgba};
+use crate::tray::{TrayAppearance, TrayModel, TrayState, tray_icon_frame};
 use crate::update::{
     AfterInstall, InstallOutcome, OnBeforeExit, RemoteBackend, UpdateController, UpdateView,
 };
@@ -490,8 +494,58 @@ fn menu_status_text(model: &TrayModel) -> String {
     }
 }
 
-fn tray_image(model: &TrayModel) -> Image<'static> {
-    let (rgba, width, height) = tray_icon_rgba(model.state);
+#[cfg(target_os = "macos")]
+fn status_item_is_dark<R: tauri::Runtime>(tray: &tauri::tray::TrayIcon<R>) -> Option<bool> {
+    tray.with_inner_tray_icon(|inner| {
+        let item = inner.ns_status_item()?;
+        let mtm = objc2::MainThreadMarker::new()?;
+        let button = item.button(mtm)?;
+        let appearance = button.effectiveAppearance();
+        // The status item lives in the menu bar itself, so its effective
+        // appearance includes the wallpaper tint and works even when the
+        // settings window has never been created (hidden autostart). Ask
+        // AppKit to best-match the supported appearances so accessibility
+        // variants such as high-contrast dark are classified correctly too.
+        let candidates = objc2_foundation::NSArray::from_slice(&[
+            unsafe { objc2_app_kit::NSAppearanceNameAqua },
+            unsafe { objc2_app_kit::NSAppearanceNameDarkAqua },
+        ]);
+        let matched = appearance.bestMatchFromAppearancesWithNames(&candidates)?;
+        Some(matched.isEqualToString(unsafe { objc2_app_kit::NSAppearanceNameDarkAqua }))
+    })
+    .ok()
+    .flatten()
+}
+
+fn current_tray_appearance<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    tray: Option<&tauri::tray::TrayIcon<R>>,
+) -> TrayAppearance {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dark) = tray.and_then(status_item_is_dark) {
+            return TrayAppearance::from_dark(dark);
+        }
+        // Fallback only if the native status item is not available yet.
+        let dark = app
+            .get_webview_window("main")
+            .and_then(|window| window.theme().ok())
+            == Some(Theme::Dark);
+        TrayAppearance::from_dark(dark)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, tray);
+        TrayAppearance::Light
+    }
+}
+
+fn tray_image_for(
+    state: TrayState,
+    appearance: TrayAppearance,
+    working_dim: bool,
+) -> Image<'static> {
+    let (rgba, width, height) = tray_icon_frame(state, appearance, working_dim);
     Image::new_owned(rgba, width, height)
 }
 
@@ -726,6 +780,7 @@ pub fn run() {
                 });
             }
             let model = setup_core.tray_model();
+            let fallback_appearance = current_tray_appearance(app.handle(), None);
             let status_text = menu_status_text(&model);
             let status_item = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
             let separator = PredefinedMenuItem::separator(app)?;
@@ -773,11 +828,10 @@ pub fn run() {
             let menu_instance = Arc::clone(&setup_instance);
             let menu_updates = Arc::clone(&setup_updates);
             let tray_result = TrayIconBuilder::with_id("tinybots")
-                // `icon_templated` is Tauri 2.13's non-deprecated spelling of
-                // `icon_as_template(true)`: macOS draws only the alpha channel,
-                // so the mascot follows light/dark menu bars and pressed states.
-                // Windows/Linux fall back to the solid obsidian artwork.
-                .icon_templated(tray_image(&model))
+                // macOS uses coloured artwork with a monochrome plush ink matched
+                // to the menu-bar appearance and a tiny coloured state badge;
+                // Windows/Linux use the solid obsidian artwork.
+                .icon(tray_image_for(model.state, fallback_appearance, false))
                 .tooltip(model.tooltip.clone())
                 .menu(&menu)
                 .show_menu_on_left_click(true)
@@ -843,6 +897,32 @@ pub fn run() {
                     None
                 }
             };
+            // Hidden autostart has no settings window, so prefer the native
+            // menu-bar button's effective appearance once the tray exists.
+            let initial_appearance = match &tray {
+                Some(tray_icon) => {
+                    let appearance = current_tray_appearance(app.handle(), Some(tray_icon));
+                    if appearance == fallback_appearance {
+                        fallback_appearance
+                    } else {
+                        match tray_icon.set_icon(Some(tray_image_for(
+                            model.state,
+                            appearance,
+                            false,
+                        ))) {
+                            Ok(()) => appearance,
+                            Err(err) => {
+                                // The builder installed the fallback icon. Keep that
+                                // as the cached key so the poll loop retries the
+                                // native-appearance icon on its next tick.
+                                eprintln!("could not apply the menu-bar tray appearance: {err}");
+                                fallback_appearance
+                            }
+                        }
+                    }
+                }
+                None => fallback_appearance,
+            };
             let tray_available = tray.is_some();
             setup_has_tray.store(tray_available, Ordering::SeqCst);
             if !show_window_on_start
@@ -853,21 +933,60 @@ pub fn run() {
 
             let poll_core = Arc::clone(&setup_core);
             let poll_quitting = Arc::clone(&setup_quitting);
+            let poll_app = app.handle().clone();
             setup_runtime.spawn(async move {
-                let mut last = Some(model);
+                let mut last = Some(model.clone());
+                let mut last_icon = Some((model.state, initial_appearance, false));
+                let mut working_dim = false;
+                let mut blink_since = Instant::now();
+                let mut icon_error_logged = false;
                 loop {
                     if poll_quitting.load(Ordering::SeqCst) {
                         break;
                     }
                     poll_core.reconcile_revocation().await;
                     let next = poll_core.tray_model();
+                    let appearance = current_tray_appearance(&poll_app, tray.as_ref());
+                    let was_working =
+                        last_icon.is_some_and(|(state, _, _)| state == TrayState::Working);
+                    if next.state == TrayState::Working {
+                        if !was_working {
+                            working_dim = false;
+                            blink_since = Instant::now();
+                        } else if blink_since.elapsed() >= Duration::from_millis(450) {
+                            // Polled every 250 ms, so the effective cadence is
+                            // one bright/dim swap per ~500 ms.
+                            working_dim = !working_dim;
+                            blink_since = Instant::now();
+                        }
+                    } else {
+                        working_dim = false;
+                    }
+                    let icon_key = (next.state, appearance, working_dim);
+                    if last_icon != Some(icon_key) {
+                        let mut updated = true;
+                        if let Some(tray) = &tray {
+                            if let Err(err) = tray.set_icon(Some(tray_image_for(
+                                next.state,
+                                appearance,
+                                working_dim,
+                            ))) {
+                                // Keep the previous key so the next poll retries;
+                                // log only the first failure of a retry streak.
+                                if !icon_error_logged {
+                                    eprintln!("could not update the tinybots tray icon: {err}");
+                                    icon_error_logged = true;
+                                }
+                                updated = false;
+                            }
+                        }
+                        if updated {
+                            icon_error_logged = false;
+                            last_icon = Some(icon_key);
+                        }
+                    }
                     if last.as_ref() != Some(&next) {
                         if let Some(tray) = &tray {
-                            if last.as_ref().map(|old| old.state) != Some(next.state) {
-                                // Keep the macOS template flag on every state swap;
-                                // `set_icon` would clear it and make the mask opaque.
-                                let _ = tray.set_icon_templated(Some(tray_image(&next)));
-                            }
                             let _ = tray.set_tooltip(Some(next.tooltip.clone()));
                         }
                         let _ = status_item.set_text(menu_status_text(&next));

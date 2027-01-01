@@ -61,5 +61,5 @@
     <circle cx="28.2" cy="26.1" r="1.9" fill="#18171C"/>
   </g>
 
-  <path d="M35 29.8 L36.4 33.6 L40.2 35 L36.4 36.4 L35 40.2 L33.6 36.4 L29.8 35 L33.6 33.6 Z" fill="#F6A35D" stroke="#18171C" stroke-width="1.0" stroke-linejoin="round"/>
+  <path d="M35 29.8 L36.4 33.6 L40.2 35 L36.4 36.4 L35 40.2 L33.6 36.4 L29.8 35 L33.6 33.6 Z" fill="#05CA47" stroke="#18171C" stroke-width="1.0" stroke-linejoin="round"/>
 </svg>

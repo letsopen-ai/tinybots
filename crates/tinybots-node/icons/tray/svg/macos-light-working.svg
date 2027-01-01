@@ -18,7 +18,7 @@
   </defs>
   <g mask="url(#badgeGap)">
     <g transform="translate(22 22) scale(0.95) translate(-21.5 -24.2)">
-      <g fill="#111" mask="url(#eyes)">
+      <g fill="#1D2228" mask="url(#eyes)">
 <!-- rounded shaggy head -->
       <path d="M22 10.5 C28 10.5 33 12.5 35.8 16.0 C38.5 19.5 39.5 24.5 38.8 29.5 C38.1 34.5 35.5 37.8 31.5 39.3 C27.8 40.7 23.8 41.2 20.5 40.8 C16.5 40.4 12.8 38.8 10.0 35.8 C7.2 32.8 5.8 28.5 5.8 24.0 C5.8 19.0 7.8 14.5 11.0 12.0 C13.5 10.1 17.5 10.5 22 10.5 Z"/>
       <!-- soft fur lobes around the cheeks and chin -->
@@ -46,5 +46,6 @@
       </g>
     </g>
   </g>
-  <circle fill="#111" cx="35" cy="35" r="4.2"/>
+  
+  <path d="M35 29.8 L36.4 33.6 L40.2 35 L36.4 36.4 L35 40.2 L33.6 36.4 L29.8 35 L33.6 33.6 Z" fill="#05CA47" stroke="#18171C" stroke-width="1.0" stroke-linejoin="round"/>
 </svg>
