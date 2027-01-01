@@ -233,13 +233,13 @@ impl Default for CommandsSettings {
 #[serde(rename_all = "lowercase")]
 pub enum AgentRuntimeSetting {
     /// One-shot headless CLI subprocess (the existing behaviour).
-    #[default]
     Cli,
+    /// ACP when a local entrypoint and the Hub support it, otherwise legacy.
+    #[default]
+    Auto,
     /// ACP stdio session; an unavailable entrypoint is an error, never a
     /// silent fallback.
     Acp,
-    /// ACP when a local entrypoint and the Hub support it, otherwise legacy.
-    Auto,
 }
 
 /// Machine-local approval policy for ACP permission requests.
@@ -259,7 +259,7 @@ pub enum AgentApprovalSetting {
 pub const DEFAULT_APPROVAL_TIMEOUT_MIN: u32 = 10;
 
 fn is_default_runtime(value: &AgentRuntimeSetting) -> bool {
-    *value == AgentRuntimeSetting::Cli
+    *value == AgentRuntimeSetting::Auto
 }
 
 fn is_default_approval(value: &AgentApprovalSetting) -> bool {
@@ -284,8 +284,8 @@ pub struct AgentsSettings {
     #[serde(skip_serializing_if = "is_true")]
     pub use_own_setup: bool,
     pub timeout_min: u32,
-    /// Legacy CLI, ACP, or Auto. Defaults are omitted from the file so older
-    /// apps can still read it.
+    /// Auto (ACP when available and the Hub supports it, else legacy), ACP, or
+    /// CLI. The default Auto is omitted from the file so older apps can read it.
     #[serde(skip_serializing_if = "is_default_runtime")]
     pub runtime: AgentRuntimeSetting,
     #[serde(skip_serializing_if = "is_default_approval")]
@@ -309,7 +309,7 @@ impl Default for AgentsSettings {
             grok: false,
             use_own_setup: true,
             timeout_min: DEFAULT_AGENT_TIMEOUT_MIN,
-            runtime: AgentRuntimeSetting::Cli,
+            runtime: AgentRuntimeSetting::Auto,
             approval: AgentApprovalSetting::Auto,
             approval_timeout_min: DEFAULT_APPROVAL_TIMEOUT_MIN,
         }
@@ -1490,5 +1490,37 @@ timeout_min = 30
             loaded.state.settings.limits.concurrency,
             DEFAULT_CONCURRENCY
         );
+    }
+
+    #[test]
+    fn acp_agent_settings_defaults_round_trip_and_omit_defaults() {
+        let defaults = AgentsSettings::default();
+        assert_eq!(defaults.runtime, AgentRuntimeSetting::Auto);
+        assert_eq!(defaults.approval, AgentApprovalSetting::Auto);
+        assert_eq!(defaults.approval_timeout_min, DEFAULT_APPROVAL_TIMEOUT_MIN);
+
+        let text = toml::to_string(&Settings::default()).expect("serialize defaults");
+        assert!(!text.contains("runtime"), "default runtime must be omitted: {text}");
+        assert!(!text.contains("approval"), "default approval must be omitted: {text}");
+
+        let mut configured = Settings::default();
+        configured.agents.runtime = AgentRuntimeSetting::Acp;
+        configured.agents.approval = AgentApprovalSetting::Ask;
+        configured.agents.approval_timeout_min = 3;
+        let text = toml::to_string(&configured).expect("serialize configured");
+        assert!(text.contains("runtime = \"acp\""), "{text}");
+        assert!(text.contains("approval = \"ask\""), "{text}");
+        assert!(text.contains("approval_timeout_min = 3"), "{text}");
+        let parsed: Settings = toml::from_str(&text).expect("parse configured");
+        assert_eq!(parsed.agents.runtime, AgentRuntimeSetting::Acp);
+        assert_eq!(parsed.agents.approval, AgentApprovalSetting::Ask);
+        assert_eq!(parsed.agents.approval_timeout_min, 3);
+
+        // Older settings files without the new keys stay valid and pick defaults.
+        let old: Settings = toml::from_str("[agents]\nantigravity = true\ntimeout_min = 30\n").expect("parse old");
+        assert!(old.agents.antigravity);
+        assert_eq!(old.agents.runtime, AgentRuntimeSetting::Auto);
+        assert_eq!(old.agents.approval, AgentApprovalSetting::Auto);
+        assert_eq!(old.agents.approval_timeout_min, DEFAULT_APPROVAL_TIMEOUT_MIN);
     }
 }
