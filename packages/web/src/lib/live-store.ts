@@ -29,6 +29,11 @@ import {
   setDeckRead,
 } from "./deck";
 import { createLiveDeck } from "./live-deck";
+import {
+  applyAgentActivityEvent,
+  newAgentActivity,
+  reduceAgentActivitySnapshot,
+} from "./agent-activity";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
   answerApproval,
@@ -1869,6 +1874,22 @@ export function createLiveStore(
           }
           break;
         }
+        case "agent.activity": {
+          const session = ensureSession(draft, botId, event.sessionId);
+          const previous =
+            session.agentActivities?.[event.callId] ??
+            newAgentActivity(event.callId, event.machineId);
+          const next = applyAgentActivityEvent(
+            previous,
+            { seq: event.seq, ts: event.ts, event: event.event },
+            event.machineId,
+          );
+          session.agentActivities = {
+            ...(session.agentActivities ?? {}),
+            [event.callId]: next,
+          };
+          break;
+        }
         case "run.tool": {
           const session = ensureSession(draft, botId, event.sessionId);
           if (session.run?.id === event.runId) {
@@ -2851,13 +2872,29 @@ export function createLiveStore(
   async function loadHistory(botId: string, sessionId: string): Promise<void> {
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
-      const history = await transport.getHistory(botId, sessionId);
+      const [history, activityResult] = await Promise.all([
+        transport.getHistory(botId, sessionId),
+        transport.getAgentActivity
+          ? transport.getAgentActivity(botId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (closedChats.has(sessionId)) return;
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState:
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
+        for (const snapshot of activityResult?.activity ?? []) {
+          const target = ensureSession(draft, botId, snapshot.sessionId);
+          const restored = reduceAgentActivitySnapshot(snapshot);
+          const current = target.agentActivities?.[snapshot.callId];
+          // Live events that raced the snapshot win when they are newer.
+          if (current && current.seq > restored.seq) continue;
+          target.agentActivities = {
+            ...(target.agentActivities ?? {}),
+            [snapshot.callId]: restored,
+          };
+        }
       });
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       if (targetBot?.workEnabled && !state.decks?.[botId]?.loaded.works) {
@@ -4935,6 +4972,24 @@ export function createLiveStore(
         void transport.resume(botId, sessionId).catch((error) => {
           if (!handleAuthError(error)) updateToast("Could not resume the run.");
         });
+      }
+    },
+
+    async agentControl(botId, callId, action) {
+      if (!transport.agentControl) return { ok: false, error: "unsupported" };
+      try {
+        const result = await transport.agentControl(botId, callId, action);
+        if (!result.ok) {
+          updateToast(
+            result.error === "call_not_active"
+              ? "This agent call has already finished."
+              : "Could not reach the agent.",
+          );
+        }
+        return result;
+      } catch (error) {
+        if (!handleAuthError(error)) updateToast("Could not reach the agent.");
+        return { ok: false, error: error instanceof Error ? error.message : "failed" };
       }
     },
 

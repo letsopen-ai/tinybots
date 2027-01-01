@@ -907,3 +907,26 @@ export interface ApiErrorBody {
     message: string;
   };
 }
+
+/** Narrow cloud→node control actions accepted for an active ACP agent call. */
+export type AgentControlActionRequest =
+  | { type: "cancel" }
+  | { type: "steer"; text: string }
+  | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" };
+
+/** One persisted normalized agent activity event (`agent.activity`). */
+export interface AgentActivityEvent {
+  seq: number;
+  ts: number;
+  event: CallEventPayload;
+}
+
+/** Materialized replay snapshot returned by `GET /api/bots/:botId/agent-activity`. */
+export interface AgentActivitySnapshot {
+  callId: string;
+  sessionId: string;
+  runId?: string | null;
+  machineId: string;
+  updatedAt?: number;
+  events: AgentActivityEvent[];
+}
