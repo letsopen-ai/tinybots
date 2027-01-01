@@ -1,15 +1,25 @@
 name: Auto release
 
 # Automatically analyze Conventional Commits on main that touch desktop node
-# release paths, bump versions, update CHANGELOG.md, push the release commit
-# and tag using GITHUB_TOKEN (no PAT), and dispatch release.yml to build, sign,
-# verify and publish the GitHub Release.
+# release paths, bump versions, update CHANGELOG.md, and push the release commit
+# and tag over SSH using the repository-scoped write deploy key in the
+# RELEASE_DEPLOY_KEY secret (no PAT, no GITHUB_TOKEN push).
 #
-# Tags pushed with GITHUB_TOKEN do not trigger `on: push` tag workflows in
-# GitHub Actions, so this workflow explicitly dispatches release.yml once
-# semantic-release succeeds and the remote tag is verified. When no releasable
-# desktop node commit exists, semantic-release writes no outputs and nothing is
-# tagged or dispatched.
+# The pushed v* tag triggers .github/workflows/release.yml automatically via
+# `on: push: tags: ["v*"]`; this workflow never dispatches release.yml.
+#
+# Release commits are header-only `chore(release): <version>` (no body, and
+# generated release notes are never copied into the commit message; notes stay
+# in CHANGELOG.md and the GitHub Release) WITHOUT `[skip ci]` or any other skip
+# token: GitHub Actions scans the full commit message (header and body) for skip
+# tokens, and suppresses all `on: push` workflows for a commit carrying one,
+# including tag pushes, which would stop the v* tag from starting release.yml.
+# Instead, the job-level `if` below skips Auto release when the pushed head
+# commit starts with `chore(release): `, and ci.yml and commits.yml use the same
+# guard so release commits do not rerun them while pull_request runs still run.
+#
+# When no releasable desktop node commit exists, semantic-release writes no
+# outputs and nothing is tagged or started.
 #
 # Keep `on.push.paths` identical to NODE_RELEASE_PATHS in
 # scripts/release-scope.mjs in the same order.
@@ -49,19 +59,36 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
 
 jobs:
   release:
     name: Analyze commits and tag release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    if: "${{ !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+          # Keep the deploy key and core.sshCommand checkout writes into local
+          # git config; persist-credentials: false removes them after checkout
+          # and semantic-release could not push over SSH.
+          persist-credentials: true
+
+      - name: Configure and verify SSH origin
+        run: |
+          set -euo pipefail
+          expected="git@github.com:${GITHUB_REPOSITORY}.git"
+          git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
+          actual="$(git remote get-url origin)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error title=Unexpected origin::Expected '$expected', got '$actual'."
+            exit 1
+          fi
+          echo "origin is $actual"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -94,17 +121,15 @@ jobs:
       - name: Run semantic-release
         id: release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]
           GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: pnpm exec semantic-release
 
-      - name: Dispatch Release workflow for the new tag
+      - name: Verify new tag and report automatic Release
         if: steps.release.outputs.tag != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
           VERSION: ${{ steps.release.outputs.version }}
         run: |
@@ -117,20 +142,17 @@ jobs:
             echo "::error title=Tag mismatch::Expected tag 'v${VERSION}', got '$TAG'."
             exit 1
           fi
-          remote_tag="$(git ls-remote --tags origin "refs/tags/$TAG")"
+          remote_tag="$(git ls-remote origin "refs/tags/$TAG")"
           if [ -z "$remote_tag" ]; then
             echo "::error title=Missing remote tag::Tag '$TAG' was not found on origin."
             exit 1
           fi
-          gh workflow run release.yml \
-            --repo "$GITHUB_REPOSITORY" \
-            --ref "$TAG" \
-            -f tag="$TAG" \
-            -f publish=true
           {
-            echo "## Auto release queued $TAG"
+            echo "## Auto release pushed $TAG"
             echo ""
-            echo "Created version \`$VERSION\` and pushed tag \`$TAG\`, then dispatched \`.github/workflows/release.yml\` with \`tag=$TAG\` and \`publish=true\`."
+            echo "Created version \`$VERSION\` and pushed tag \`$TAG\` over SSH with the repository deploy key."
+            echo ""
+            echo "The tag push triggers \`.github/workflows/release.yml\` automatically (\`on: push: tags: [\"v*\"]\`); no workflow dispatch is needed."
             echo ""
             echo "Release runs: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -141,5 +163,5 @@ jobs:
           {
             echo "## Auto release: no release needed"
             echo ""
-            echo "No releasable desktop node commits were found since the previous release tag. No version bump, tag, or Release workflow dispatch was performed."
+            echo "No releasable desktop node commits were found since the previous release tag. No version bump, tag, or Release workflow run was triggered."
           } >> "$GITHUB_STEP_SUMMARY"

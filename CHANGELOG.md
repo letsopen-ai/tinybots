@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.5.0](https://github.com/letsopen-ai/tinybots/compare/v0.4.3...v0.5.0) (2027-01-01)
+
+### Features
+
+* **agent:** add ACP local-agent runtime with live activity and controls ([f9a7a83](https://github.com/letsopen-ai/tinybots/commit/f9a7a8315f553aa6df761f18756e86191fced0db))
+
+## [0.4.3](https://github.com/letsopen-ai/tinybots/compare/v0.4.2...v0.4.3) (2027-01-01)
+
+### Bug Fixes
+
+* **ci:** use deploy key for automatic releases ([#303](https://github.com/letsopen-ai/tinybots/issues/303)) ([#312](https://github.com/letsopen-ai/tinybots/issues/312)) ([5b414ac](https://github.com/letsopen-ai/tinybots/commit/5b414ac81e778abaa90637bb977db8501c7e5bf8))
+
 ## [0.4.2](https://github.com/letsopen-ai/tinybots/compare/v0.4.1...v0.4.2) (2027-01-01)
 
 ### Bug Fixes

@@ -72,6 +72,7 @@ pub struct LocalExecutor {
     agent_usage: Option<Arc<AgentUsageLink>>,
     file_registry: Arc<FileRegistry>,
     background: Arc<BackgroundCommands>,
+    audit: Option<Arc<crate::audit::AuditLog>>,
 }
 
 fn default_file_registry_for_settings(settings_path: &std::path::Path) -> Arc<FileRegistry> {
@@ -97,6 +98,7 @@ impl LocalExecutor {
             agent_usage: None,
             file_registry,
             background: Arc::default(),
+            audit: None,
         }
     }
 
@@ -114,6 +116,7 @@ impl LocalExecutor {
             agent_usage: None,
             file_registry,
             background: Arc::default(),
+            audit: None,
         }
     }
 
@@ -130,6 +133,7 @@ impl LocalExecutor {
             agent_usage: None,
             file_registry,
             background: Arc::default(),
+            audit: None,
         }
     }
 
@@ -147,11 +151,18 @@ impl LocalExecutor {
             agent_usage: None,
             file_registry,
             background: Arc::default(),
+            audit: None,
         }
     }
 
     pub fn with_agent_usage(mut self, link: Arc<AgentUsageLink>) -> Self {
         self.agent_usage = Some(link);
+        self
+    }
+
+    /// Local audit sink for ACP filesystem and terminal bridges.
+    pub fn with_audit(mut self, audit: Arc<crate::audit::AuditLog>) -> Self {
+        self.audit = Some(audit);
         self
     }
 
@@ -213,6 +224,8 @@ impl ToolExecutor for LocalExecutor {
         let agent_usage = self.agent_usage.clone();
         let file_registry = Arc::clone(&self.file_registry);
         let background = Arc::clone(&self.background);
+        let audit = self.audit.clone();
+        let settings_path_for_agents = settings_path.clone();
         Box::pin(async move {
             let config_dir = settings_path
                 .parent()
@@ -284,6 +297,8 @@ impl ToolExecutor for LocalExecutor {
                         config_dir.as_deref(),
                         &resolver,
                         agent_usage.as_deref(),
+                        Some(settings_path_for_agents.as_path()),
+                        audit.as_ref(),
                     )
                     .await
                 }

@@ -360,22 +360,42 @@ export class ConnectorRuntime {
     supportsImages: boolean;
     now: Date;
     frozen?: FrozenConnectorPrefix | null;
+    /** Already-fetched connector tool definitions for this bot, avoiding a duplicate Hub RPC. */
+    connectors?: readonly ConnectorToolsForBot[] | null;
   }): Promise<{
     extension: ReturnType<typeof defineExtension>;
     modelToolNames: string[];
     promptText: string;
     frozen: FrozenConnectorPrefix;
+    loadFailed: boolean;
   }> {
     const { runId, sessionId, supportsImages, now } = input;
     let specs: AssembledConnectorTool[];
+    let loadFailed = false;
     if (input.frozen) {
       specs = input.frozen.specs;
     } else {
       let connectors: ConnectorToolsForBot[] = [];
-      try {
-        connectors = await this.hub.listConnectorToolsForBot(this.botId);
-      } catch {
-        connectors = [];
+      if (Array.isArray(input.connectors)) {
+        connectors = [...input.connectors];
+      } else {
+        try {
+          connectors = await this.hub.listConnectorToolsForBot(this.botId);
+        } catch (error) {
+          // Retry once for transient Hub DO errors before falling back.
+          try {
+            connectors = await this.hub.listConnectorToolsForBot(this.botId);
+          } catch (retryError) {
+            loadFailed = true;
+            connectors = [];
+            console.warn({
+              event: "connector_tools_load_failed",
+              botId: this.botId,
+              runId,
+              error: retryError instanceof Error ? retryError.message : String(error),
+            });
+          }
+        }
       }
       specs = assembleConnectorTools({
         connectors,
@@ -610,7 +630,7 @@ export class ConnectorRuntime {
               : []),
           ].join("\n");
     void now;
-    return { extension, modelToolNames: prepared.toolNames, promptText, frozen };
+    return { extension, modelToolNames: prepared.toolNames, promptText, frozen, loadFailed };
   }
 
   isExternalTool(runId: string, name: string): boolean {

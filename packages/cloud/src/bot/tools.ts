@@ -230,6 +230,7 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
   budgetResponse?(conversation: string, calls: readonly { id: string; name: string }[], text: string): void;
   budgetBeforeTool?(conversation: string, id: string, name: string): string | null;
   budgetAfterTool?(conversation: string, id: string): string | undefined;
+  budgetToolNote?(conversation: string, id: string): string | undefined;
   budgetAfterRound?(conversation: string): boolean;
   /** Counts external (`computer` / `connector`) work of one call. Resumes keep their original admission. */
   startExternalTool?(input: { runId: string; callId: string }): Promise<void>;
@@ -1175,7 +1176,9 @@ export function createToolRegistry(deps: ToolDeps): BotToolRegistry {
             // A Pi gate block carries only diagnostics. Include text for providers
             // that serialize just the tool output and error flag.
             const text = deps.budgetAfterTool?.(String(api.conversationId), call.id);
-            return text ? { ...result, isError: true, output: [{ type: "text", text }] } : undefined;
+            if (text) return { ...result, isError: true, output: [{ type: "text", text }] };
+            const note = deps.budgetToolNote?.(String(api.conversationId), call.id);
+            return note ? { ...result, output: [...(result.output ?? []), { type: "text", text: note }] } : undefined;
           },
         }),
       ],

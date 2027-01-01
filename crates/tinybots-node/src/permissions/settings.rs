@@ -227,6 +227,49 @@ impl Default for CommandsSettings {
     }
 }
 
+/// How a local agent call runs on this computer. Defaults to the legacy
+/// one-shot CLI so upgrading never changes behaviour silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRuntimeSetting {
+    /// One-shot headless CLI subprocess (the existing behaviour).
+    Cli,
+    /// ACP when a local entrypoint and the Hub support it, otherwise legacy.
+    #[default]
+    Auto,
+    /// ACP stdio session; an unavailable entrypoint is an error, never a
+    /// silent fallback.
+    Acp,
+}
+
+/// Machine-local approval policy for ACP permission requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentApprovalSetting {
+    /// Answer permission requests locally: allow once, never allow always.
+    #[default]
+    Auto,
+    /// Ask the owner through the Hub; deny when unavailable or timed out.
+    Ask,
+    /// Refuse agent runs outright.
+    Deny,
+}
+
+/// Default local approval timeout in minutes.
+pub const DEFAULT_APPROVAL_TIMEOUT_MIN: u32 = 10;
+
+fn is_default_runtime(value: &AgentRuntimeSetting) -> bool {
+    *value == AgentRuntimeSetting::Auto
+}
+
+fn is_default_approval(value: &AgentApprovalSetting) -> bool {
+    *value == AgentApprovalSetting::Auto
+}
+
+fn is_default_approval_timeout(value: &u32) -> bool {
+    *value == DEFAULT_APPROVAL_TIMEOUT_MIN
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentsSettings {
@@ -241,6 +284,14 @@ pub struct AgentsSettings {
     #[serde(skip_serializing_if = "is_true")]
     pub use_own_setup: bool,
     pub timeout_min: u32,
+    /// Auto (ACP when available and the Hub supports it, else legacy), ACP, or
+    /// CLI. The default Auto is omitted from the file so older apps can read it.
+    #[serde(skip_serializing_if = "is_default_runtime")]
+    pub runtime: AgentRuntimeSetting,
+    #[serde(skip_serializing_if = "is_default_approval")]
+    pub approval: AgentApprovalSetting,
+    #[serde(skip_serializing_if = "is_default_approval_timeout")]
+    pub approval_timeout_min: u32,
 }
 
 fn is_true(value: &bool) -> bool {
@@ -258,6 +309,9 @@ impl Default for AgentsSettings {
             grok: false,
             use_own_setup: true,
             timeout_min: DEFAULT_AGENT_TIMEOUT_MIN,
+            runtime: AgentRuntimeSetting::Auto,
+            approval: AgentApprovalSetting::Auto,
+            approval_timeout_min: DEFAULT_APPROVAL_TIMEOUT_MIN,
         }
     }
 }
@@ -1232,9 +1286,15 @@ mod tests {
         let loaded = load_settings_full(&path);
         assert!(loaded.state.valid, "{:?}", loaded.state.reason);
         assert_eq!(loaded.notice, None);
-        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(
+            loaded.state.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
         assert_eq!(SETTINGS_SCHEMA_VERSION, 4);
-        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(
+            loaded.state.settings.limits.concurrency,
+            DEFAULT_CONCURRENCY
+        );
         assert_eq!(DEFAULT_CONCURRENCY, 64);
         assert_eq!(MAX_CONCURRENCY, 64);
     }
@@ -1387,7 +1447,10 @@ timeout_min = 30
         let old_explicit = load_settings(&path);
         assert!(old_explicit.valid, "{:?}", old_explicit.reason);
         assert_eq!(old_explicit.settings.limits.concurrency, 16);
-        assert_eq!(old_explicit.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(
+            old_explicit.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -1419,7 +1482,45 @@ timeout_min = 30
         let loaded = load_settings_full(&path);
         assert!(loaded.state.valid, "{:?}", loaded.state.reason);
         assert!(loaded.notice.is_some());
-        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
-        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(
+            loaded.state.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
+        assert_eq!(
+            loaded.state.settings.limits.concurrency,
+            DEFAULT_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn acp_agent_settings_defaults_round_trip_and_omit_defaults() {
+        let defaults = AgentsSettings::default();
+        assert_eq!(defaults.runtime, AgentRuntimeSetting::Auto);
+        assert_eq!(defaults.approval, AgentApprovalSetting::Auto);
+        assert_eq!(defaults.approval_timeout_min, DEFAULT_APPROVAL_TIMEOUT_MIN);
+
+        let text = toml::to_string(&Settings::default()).expect("serialize defaults");
+        assert!(!text.contains("runtime"), "default runtime must be omitted: {text}");
+        assert!(!text.contains("approval"), "default approval must be omitted: {text}");
+
+        let mut configured = Settings::default();
+        configured.agents.runtime = AgentRuntimeSetting::Acp;
+        configured.agents.approval = AgentApprovalSetting::Ask;
+        configured.agents.approval_timeout_min = 3;
+        let text = toml::to_string(&configured).expect("serialize configured");
+        assert!(text.contains("runtime = \"acp\""), "{text}");
+        assert!(text.contains("approval = \"ask\""), "{text}");
+        assert!(text.contains("approval_timeout_min = 3"), "{text}");
+        let parsed: Settings = toml::from_str(&text).expect("parse configured");
+        assert_eq!(parsed.agents.runtime, AgentRuntimeSetting::Acp);
+        assert_eq!(parsed.agents.approval, AgentApprovalSetting::Ask);
+        assert_eq!(parsed.agents.approval_timeout_min, 3);
+
+        // Older settings files without the new keys stay valid and pick defaults.
+        let old: Settings = toml::from_str("[agents]\nantigravity = true\ntimeout_min = 30\n").expect("parse old");
+        assert!(old.agents.antigravity);
+        assert_eq!(old.agents.runtime, AgentRuntimeSetting::Auto);
+        assert_eq!(old.agents.approval, AgentApprovalSetting::Auto);
+        assert_eq!(old.agents.approval_timeout_min, DEFAULT_APPROVAL_TIMEOUT_MIN);
     }
 }

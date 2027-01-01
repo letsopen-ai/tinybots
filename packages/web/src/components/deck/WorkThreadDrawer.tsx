@@ -11,6 +11,7 @@ import { agoLabel } from "@/lib/when";
 import { cn } from "@/lib/utils";
 import { Icon } from "../Icon";
 import { Markdown } from "../Markdown";
+import { AgentActivityCard } from "../AgentActivityCard";
 import { isOffline, useNow } from "./parts";
 import { SwitchAgent } from "./SwitchAgent";
 import {
@@ -291,6 +292,15 @@ export function WorkThreadDrawer({
                 <div className="wkBubbleText">
                   {msg.role === "assistant" ? <Markdown text={msg.text} /> : msg.text}
                 </div>
+              </div>
+            ))}
+            {Object.values(threadSession?.agentActivities ?? {}).map((activity) => (
+              <div key={`agent-${activity.callId}`} className="wkAgentActivity">
+                <AgentActivityCard
+                  botId={botId}
+                  activity={activity}
+                  onControl={(action) => store.agentControl(botId, activity.callId, action)}
+                />
               </div>
             ))}
             {workMessages.length > 0 ? (

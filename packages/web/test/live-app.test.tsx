@@ -182,6 +182,67 @@ describe("live app: sign-in, onboarding and chat", () => {
     });
   });
 
+  it.each(["live", "history"])("shows %s tool-call usage in ActivityPanel and under replies", async (path) => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const finalToolUse = { used: 5, limit: 5 };
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    if (path === "history") {
+      server.messages.set(session.id, [
+        {
+          id: "u1", sessionId: session.id, role: "user", runId: "old-run",
+          text: "Do work", createdAt: 1, outcome,
+        },
+        {
+          id: "a1", sessionId: session.id, role: "assistant", runId: "old-run",
+          text: "Wrapped up after checking.", toolUse: finalToolUse, createdAt: 2,
+        },
+      ]);
+    }
+    const { store } = renderLive(server);
+    await waitReady();
+    if (path === "live") {
+      act(() => store.sendMessage("Do work", session.id));
+      await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+      const run = server.activeRuns.get(session.id)!;
+      server.emit("bot_1", {
+        type: "run.tool",
+        sessionId: session.id,
+        runId: run.id,
+        toolName: "fs_read",
+        status: "started",
+        toolUse: { used: 2, limit: 5 },
+      });
+      await screen.findByText("Tool calls: 2/5");
+      server.emit("bot_1", {
+        type: "run.finished",
+        sessionId: session.id,
+        runId: run.id,
+        status: "done",
+        text: "Wrapped up after checking.",
+        toolUse: finalToolUse,
+        outcome,
+        message: {
+          id: "a_live",
+          sessionId: session.id,
+          role: "assistant",
+          text: "Wrapped up after checking.",
+          runId: run.id,
+          toolUse: finalToolUse,
+          createdAt: Date.now(),
+        },
+      });
+      server.activeRuns.delete(session.id);
+    }
+    await screen.findByText("Tool calls: 5/5");
+    await screen.findByText("Wrapped up after checking.");
+    await screen.findByText(outcome.text);
+  });
+
   it("renders interactive replies with clicks, failed and stopped outcomes with Try again", async () => {
     const { server, session } = serverWithBot();
     const spec = {

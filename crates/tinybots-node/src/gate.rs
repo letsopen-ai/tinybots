@@ -74,7 +74,8 @@ pub fn validate_authenticated_inbound(
         | Frame::HubFeatures { .. }
         | Frame::Update { .. }
         | Frame::FileFetch { .. }
-        | Frame::FileCancel { .. } => Ok(()),
+        | Frame::FileCancel { .. }
+        | Frame::CallControl { .. } => Ok(()),
         other => Err(GateRejection::UnexpectedFrame {
             frame_type: other.frame_type(),
         }),
@@ -194,5 +195,18 @@ mod tests {
             }
         ));
         assert!(kept_json.len() < 10_000);
+    }
+
+    #[test]
+    fn call_control_is_admitted_only_for_the_bound_machine() {
+        let frame = Frame::CallControl {
+            m: "m_1".to_string(),
+            id: "call_1".to_string(),
+            action: tinybots_protocol::CallControlAction::Cancel {
+                reason: Some("owner stopped agent".to_string()),
+            },
+        };
+        assert!(validate_authenticated_inbound(&frame, "m_1").is_ok());
+        assert!(validate_authenticated_inbound(&frame, "m_2").is_err());
     }
 }

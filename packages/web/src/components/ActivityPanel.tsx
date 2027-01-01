@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { ApiToolUse } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot, Session, TaskRun } from "@/lib/api";
@@ -26,6 +27,13 @@ export function formatElapsed(elapsedMs: number): string {
     return `${hours}:${String(minutes).padStart(2, "0")}:${ss}`;
   }
   return `${minutes}:${ss}`;
+}
+
+export function formatToolUse(toolUse: ApiToolUse): string {
+  if (toolUse.limit !== undefined && toolUse.limit !== null) {
+    return `Tool calls: ${toolUse.used}/${toolUse.limit}`;
+  }
+  return `Tool calls: ${toolUse.used}`;
 }
 
 export function ActivityPanel({
@@ -145,6 +153,12 @@ export function ActivityPanel({
                   <span>{bot.name}</span>
                   <span className="activitySep"> · </span>
                   <span className="activityElapsed">{elapsed}</span>
+                  {run.toolUse ? (
+                    <>
+                      <span className="activitySep"> · </span>
+                      <span className="activityToolUse">{formatToolUse(run.toolUse)}</span>
+                    </>
+                  ) : null}
                   {detail ? (
                     <>
                       <span className="activitySep"> · </span>

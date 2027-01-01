@@ -1,5 +1,13 @@
 name: CI
 
+# `chore(release): <version>` commits pushed by Auto release are header-only
+# (no body; generated release notes are never copied into the commit message)
+# and deliberately do NOT carry `[skip ci]`: skip tokens in the full commit
+# message (header or body) suppress every `on: push` workflow for that commit,
+# including the v* tag push that must start release.yml. Instead, every job
+# below skips pushes whose head commit is a release commit while pull_request
+# runs still run.
+
 on:
   push:
     branches:
@@ -14,6 +22,7 @@ jobs:
   typescript:
     name: TypeScript (typecheck, test, build)
     runs-on: ubuntu-latest
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -66,6 +75,7 @@ jobs:
   rust:
     name: Rust (check, test, protocol parity) on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +115,7 @@ jobs:
     name: Local rehearsal (cf dev + web + Rust node + headless Chrome)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    if: "${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ') }}"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

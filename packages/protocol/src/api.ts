@@ -15,6 +15,7 @@ import type { ApiModelConnectionsCapabilities } from "./model-catalog";
 import type { ApiRoutine, ApiRoutineAction } from "./routines";
 import type { ApiMachine, ApiScreenLeaseHolder } from "./machines";
 import type { ApiWorkV2, SessionKind } from "./work";
+import type { CallEventPayload } from "./frames";
 
 export const API_THEME_COLORS = ["mint-deep", "apricot", "citron", "honey", "blossom"] as const;
 export type ApiThemeColor = (typeof API_THEME_COLORS)[number];
@@ -151,6 +152,13 @@ export interface ApiSession {
 export interface ApiInteractive {
   id: string;
   spec: unknown;
+}
+
+/** Tool-call usage for one run. Shown live in ActivityPanel and under replies. */
+export interface ApiToolUse {
+  used: number;
+  /** Main-chat tool-call budget when capped; omitted/null when uncapped. */
+  limit?: number | null;
 }
 
 /** A short, trusted record of how a run ended. */
@@ -314,6 +322,8 @@ export interface ApiMessage {
   attachments?: ApiAttachment[];
   /** Set on the user message when its run failed or was stopped. */
   outcome?: ApiMessageOutcome;
+  /** Trusted tool-call count for an assistant reply. */
+  toolUse?: ApiToolUse;
   runId?: string;
   createdAt: number;
 }
@@ -351,6 +361,8 @@ export interface ApiRun {
   action?: string | null;
   /** What this run is currently waiting on, when known. Absent on an older Worker. */
   waitingOn?: ApiWorkWaiting | null;
+  /** Running tool-call count for this turn (and budget limit when capped). */
+  toolUse?: ApiToolUse;
 }
 
 export interface ApiQueuedMessage {
@@ -653,6 +665,7 @@ export const API_EVENT_TYPES = [
   "work.removed",
   "soul.changed",
   "memory.tidied",
+  "agent.activity",
 ] as const;
 export type ApiEventType = (typeof API_EVENT_TYPES)[number];
 
@@ -721,6 +734,8 @@ export type ApiEvent =
        * name for a remote connector tool.
        */
       machineName?: string;
+      /** Running tool-call count for this turn (and budget limit when capped). */
+      toolUse?: ApiToolUse;
     })
   | (ApiEventBase & {
       type: "run.image";
@@ -757,6 +772,8 @@ export type ApiEvent =
        * an unexpected stop keeps the older `stopped` outcome.
        */
       outcome?: ApiMessageOutcome;
+      /** Final tool-call count for this turn (and budget limit when capped). */
+      toolUse?: ApiToolUse;
       sessionId: string;
       runId: string;
       status: "done" | "stopped" | "failed";
@@ -854,6 +871,18 @@ export type ApiEvent =
       sessionIds: string[];
       /** From `memoryBatchText`. */
       text: string;
+    })
+  | (ApiEventBase & {
+      /** Normalized live activity from an ACP-backed local agent call. */
+      type: "agent.activity";
+      sessionId: string;
+      runId?: string;
+      callId: string;
+      machineId: string;
+      /** Per-call monotonic ACP activity sequence (idempotent by callId+activitySeq). */
+      activitySeq: number;
+      ts: number;
+      event: CallEventPayload;
     });
 
 /** Longest message the owner can send to a chat or a Work. */
@@ -910,4 +939,27 @@ export interface ApiErrorBody {
     code: string;
     message: string;
   };
+}
+
+/** Narrow cloud→node control actions accepted for an active ACP agent call. */
+export type AgentControlActionRequest =
+  | { type: "cancel" }
+  | { type: "steer"; text: string }
+  | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" };
+
+/** One persisted normalized agent activity event (`agent.activity`). */
+export interface AgentActivityEvent {
+  seq: number;
+  ts: number;
+  event: CallEventPayload;
+}
+
+/** Materialized replay snapshot returned by `GET /api/bots/:botId/agent-activity`. */
+export interface AgentActivitySnapshot {
+  callId: string;
+  sessionId: string;
+  runId?: string | null;
+  machineId: string;
+  updatedAt?: number;
+  events: AgentActivityEvent[];
 }

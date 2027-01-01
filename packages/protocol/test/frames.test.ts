@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   API_THEME_COLORS,
   FRAME_TYPES,
+  MAX_CALL_CONTROL_TEXT_CHARS,
+  MAX_CALL_EVENT_TEXT_CHARS,
   ORIGINS,
   RESULT_STATUSES,
   TOOL_KINDS,
@@ -60,8 +62,10 @@ describe("@tinybots/protocol thin-envelope v7 §6.4", () => {
       "file_fetch",
       "file_cancel",
       "file_error",
+      "call_event",
+      "call_control",
     ]);
-    expect(FRAME_TYPES).toHaveLength(19);
+    expect(FRAME_TYPES).toHaveLength(21);
   });
 
   it("declares the exact tool kinds, origins, and result statuses", () => {
@@ -142,6 +146,52 @@ describe("@tinybots/protocol thin-envelope v7 §6.4", () => {
         expect(result.success).toBe(false);
       });
     }
+  });
+});
+
+describe("activity string limits count Unicode code points", () => {
+  it("accepts astral characters at the same boundary as the Rust node", () => {
+    const emoji = "😀";
+    const title = "a".repeat(511) + emoji;
+    expect(title.length).toBe(513); // UTF-16 units would exceed 512.
+    const toolCall = {
+      t: "call_event",
+      m: "m_1",
+      id: "run_1:tc_1",
+      seq: 1,
+      ts: 1,
+      event: { kind: "tool_call", tool_call_id: "t1", title, status: "pending" },
+    };
+    expect(() => parseFrame(toolCall)).not.toThrow();
+    expect(
+      safeParseFrame({ ...toolCall, event: { ...toolCall.event, title: title + "a" } }).success,
+    ).toBe(false);
+
+    const text = emoji.repeat(MAX_CALL_EVENT_TEXT_CHARS);
+    const delta = {
+      t: "call_event",
+      m: "m_1",
+      id: "run_1:tc_1",
+      seq: 2,
+      ts: 2,
+      event: { kind: "message_delta", block_id: "b1", text },
+    };
+    expect(() => parseFrame(delta)).not.toThrow();
+    expect(safeParseFrame({ ...delta, event: { ...delta.event, text: text + "x" } }).success).toBe(
+      false,
+    );
+
+    const steerText = emoji.repeat(MAX_CALL_CONTROL_TEXT_CHARS);
+    const control = {
+      t: "call_control",
+      m: "m_1",
+      id: "run_1:tc_1",
+      action: { type: "steer", steer_id: "st_1", text: steerText },
+    };
+    expect(() => parseFrame(control)).not.toThrow();
+    expect(
+      safeParseFrame({ ...control, action: { ...control.action, text: steerText + "x" } }).success,
+    ).toBe(false);
   });
 });
 

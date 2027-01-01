@@ -11,6 +11,8 @@ import {
   API_EVENT_STREAM_PING,
   API_EVENT_STREAM_PONG,
   type AgentUsageId,
+  type AgentActivitySnapshot,
+  type AgentControlActionRequest,
   type ApiArchiveRetentionSettings,
   type ApiStepRule,
   type ApiAppEvent,
@@ -305,6 +307,12 @@ export interface LiveTransport {
     body: ApiFormSubmitRequest,
   ): Promise<ApiSendResult>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
+  getAgentActivity?(botId: string): Promise<{ activity: AgentActivitySnapshot[] }>;
+  agentControl?(
+    botId: string,
+    callId: string,
+    action: AgentControlActionRequest,
+  ): Promise<{ ok: boolean; error?: string; steerId?: string }>;
   pause(botId: string, sessionId: string): Promise<{ paused: boolean; runId?: string }>;
   resume(botId: string, sessionId: string): Promise<{ resumed: boolean; runId?: string }>;
   getConnections(): Promise<ApiModelConnectionsResponse>;
@@ -904,6 +912,22 @@ export class LiveClient implements LiveTransport {
     return this.request(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/stop`,
       { method: "POST" },
+    );
+  }
+
+  getAgentActivity(botId: string): Promise<{ activity: AgentActivitySnapshot[] }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/agent-activity`);
+  }
+
+  agentControl(
+    botId: string,
+    callId: string,
+    action: AgentControlActionRequest,
+  ): Promise<{ ok: boolean; error?: string; steerId?: string }> {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/agent-calls/${encodeURIComponent(callId)}/control`,
+      { method: "POST", body: this.jsonBody({ action }) },
+      [400, 404, 409],
     );
   }
 

@@ -2,13 +2,34 @@ import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 export const DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS = 20_000;
 export const MAIN_CHAT_MAX_ACTIVE_MS = 60_000;
+export const DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS = 5;
 export const FINISH_GRACE_MS = 15_000;
 
-export const MAIN_CHAT_EXTERNAL_HINT =
-  "This chat turn has reached its time budget. Finish now or use start_work for the remaining steps. Do not request new computer, connector or owner actions.";
-
 export type BudgetPhase = "model" | "tools" | "between" | "answer" | "closed";
-export type BudgetReason = "external20s" | "active60s";
+export type BudgetReason = "external20s" | "active60s" | "toolCalls";
+
+export function formatBudgetExhaustedHint(
+  reason?: BudgetReason | null,
+  usage?: { used: number; limit: number },
+): string {
+  const detail =
+    reason === "toolCalls" && usage && Number.isFinite(usage.limit)
+      ? `${usage.used}/${usage.limit} tool calls used`
+      : reason === "external20s"
+        ? "20 seconds of computer and connector time used"
+        : reason === "active60s"
+          ? "60 seconds of active time used"
+          : "limit reached";
+  return [
+    `Main-chat budget exhausted (${detail}).`,
+    "You MUST choose EXACTLY ONE of these two exits — no other option is allowed:",
+    "1. Reply to the user with ONE final wrap-up message (no more tool calls).",
+    "2. Call start_work to hand off the unfinished work to a background Worker.",
+    "Do NOT call any other computer, connector, or owner-approval tools, and do NOT end silently without a reply.",
+  ].join("\n");
+}
+
+export const MAIN_CHAT_EXTERNAL_HINT = formatBudgetExhaustedHint(null);
 
 /** JSON persisted with the run. Each clock measures the union of its moving calls. */
 export interface MainChatBudgetState {
@@ -21,6 +42,14 @@ export interface MainChatBudgetState {
   round: number;
   externalRounds: number;
   lastExternalRound: number | null;
+  /** Number of budgeted tool calls admitted in this turn. */
+  toolCallsUsed: number;
+  /** Tool-call budget for this turn (`null` when uncapped). */
+  maxToolCalls: number | null;
+  /** Call IDs already counted in toolCallsUsed (idempotent across replays). */
+  countedToolCalls: string[];
+  /** Call IDs that already received a running-count note. */
+  notedToolCalls: string[];
   /** Durable IDs: a checkpoint resume keeps the decision of the original response. */
   admitted: string[];
   refused: string[];
@@ -40,7 +69,14 @@ export interface MainChatBudgetState {
   outcome: "handoff" | "wrapped" | null;
 }
 
-export function createMainChatBudgetState(now = 0): MainChatBudgetState {
+export function createMainChatBudgetState(
+  now = 0,
+  maxToolCalls: number | null = DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS,
+): MainChatBudgetState {
+  const normalizedLimit =
+    maxToolCalls === null || !Number.isFinite(maxToolCalls) || maxToolCalls <= 0
+      ? null
+      : Math.floor(maxToolCalls);
   return {
     activeMs: 0,
     externalMs: 0,
@@ -50,6 +86,10 @@ export function createMainChatBudgetState(now = 0): MainChatBudgetState {
     round: 0,
     externalRounds: 0,
     lastExternalRound: null,
+    toolCallsUsed: 0,
+    maxToolCalls: normalizedLimit,
+    countedToolCalls: [],
+    notedToolCalls: [],
     admitted: [],
     refused: [],
     running: [],
@@ -65,6 +105,40 @@ export function createMainChatBudgetState(now = 0): MainChatBudgetState {
     workIds: [],
     outcome: null,
   };
+}
+
+/** Backfills tool-call budget fields on states persisted before #314. */
+export function normalizeBudgetState(
+  state: MainChatBudgetState,
+  defaultMaxToolCalls: number | null = DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS,
+): MainChatBudgetState {
+  if (typeof state.toolCallsUsed !== "number" || !Number.isFinite(state.toolCallsUsed)) {
+    state.toolCallsUsed = 0;
+  }
+  if (state.maxToolCalls === undefined || (typeof state.maxToolCalls === "number" && Number.isNaN(state.maxToolCalls))) {
+    state.maxToolCalls = defaultMaxToolCalls;
+  } else if (typeof state.maxToolCalls === "number" && (!Number.isFinite(state.maxToolCalls) || state.maxToolCalls <= 0)) {
+    state.maxToolCalls = null;
+  }
+  if (!Array.isArray(state.countedToolCalls)) state.countedToolCalls = [];
+  if (!Array.isArray(state.notedToolCalls)) state.notedToolCalls = [];
+  return state;
+}
+
+export function formatToolCallBudgetNote(
+  state: Pick<MainChatBudgetState, "toolCallsUsed" | "maxToolCalls" | "exhaustedAt" | "reason">,
+): string | null {
+  const limit = state.maxToolCalls;
+  if (limit === null || !Number.isFinite(limit) || limit <= 0) return null;
+  if (state.exhaustedAt !== null) {
+    return formatBudgetExhaustedHint(state.reason, { used: state.toolCallsUsed, limit });
+  }
+  const remaining = Math.max(0, limit - state.toolCallsUsed);
+  const urgency =
+    remaining <= 1
+      ? " Only 1 tool call remains — wrap up or call start_work if more steps are needed."
+      : "";
+  return `[Tool calls used this turn: ${state.toolCallsUsed}/${limit} (${remaining} remaining).${urgency}]`;
 }
 
 export function nextBudgetWake(
@@ -199,7 +273,9 @@ export function admitRound(
   state: MainChatBudgetState,
   calls: readonly { id: string; name: string }[],
   gated: (name: string) => boolean,
+  now = 0,
 ): void {
+  normalizeBudgetState(state);
   const ids = calls.map((call) => call.id);
   if (
     state.phase === "tools" &&
@@ -214,10 +290,28 @@ export function admitRound(
   const current = new Set(ids);
   state.admitted = state.admitted.filter((id) => !current.has(id));
   state.refused = state.refused.filter((id) => !current.has(id));
+  state.countedToolCalls = state.countedToolCalls.filter((id) => !current.has(id));
+  state.notedToolCalls = state.notedToolCalls.filter((id) => !current.has(id));
   for (const call of calls) {
     if (state.admitted.includes(call.id) || state.refused.includes(call.id)) continue;
-    if (state.exhaustedAt !== null && gated(call.name)) state.refused.push(call.id);
-    else state.admitted.push(call.id);
+    const isGated = gated(call.name);
+    if (state.exhaustedAt !== null && isGated) {
+      state.refused.push(call.id);
+    } else {
+      state.admitted.push(call.id);
+      if (isGated && !state.countedToolCalls.includes(call.id)) {
+        state.countedToolCalls.push(call.id);
+        state.toolCallsUsed++;
+      }
+    }
+  }
+  if (
+    state.exhaustedAt === null &&
+    state.maxToolCalls !== null &&
+    state.toolCallsUsed >= state.maxToolCalls
+  ) {
+    state.reason = "toolCalls";
+    state.exhaustedAt = now;
   }
 }
 

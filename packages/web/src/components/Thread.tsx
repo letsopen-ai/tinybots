@@ -20,7 +20,7 @@ import {
 import { createDraftSuggester } from "@/lib/artifact-bridge";
 import { selectWorksV2 } from "@/lib/deck";
 import { getActiveBot, getActiveSession, getPinnedMachine, memoryById } from "@/lib/store";
-import { ActivityPanel } from "./ActivityPanel";
+import { ActivityPanel, formatToolUse } from "./ActivityPanel";
 import { Markdown } from "./Markdown";
 import { ReplyBlocks, ReplyContent } from "./ReplyContent";
 import { SpecPreview } from "./SpecPreview";
@@ -35,6 +35,7 @@ import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
 import { MessageAttachments } from "./ChatAttachments";
 import { WorkResultCard } from "./WorkResultCard";
+import { AgentActivityCard } from "./AgentActivityCard";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const state = useAppState();
@@ -295,6 +296,12 @@ function MessageEntry({
       {receipts.map((receipt) => (
         <MemoryReceiptStrip key={receipt.id} receipt={receipt} />
       ))}
+      {message.role === "assistant" &&
+      message.toolUse &&
+      ((message.toolUse.limit !== undefined && message.toolUse.limit !== null) ||
+        message.toolUse.used > 0) ? (
+        <small className="toolUse">{formatToolUse(message.toolUse)}</small>
+      ) : null}
       {memoryUse ? (
         <small className="memoryUse">
           Used {memoryUse.used} of {memoryUse.total} memories
@@ -731,6 +738,15 @@ export function Thread() {
             </div>
           );
         }),
+        ...Object.values(session.agentActivities ?? {}).map((activity) => (
+          <div className="entry agentActivityEntry" key={`agent-${activity.callId}`}>
+            <AgentActivityCard
+              botId={bot.id}
+              activity={activity}
+              onControl={(action) => store.agentControl(bot.id, activity.callId, action)}
+            />
+          </div>
+        )),
         showStream ? (
           <MessageEntry
             key={replyKey(session.streamRunId)}

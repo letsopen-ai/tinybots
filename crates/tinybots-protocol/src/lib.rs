@@ -19,8 +19,10 @@ use serde_json::{Map, Value};
 /// narrower than telemetry: operational agent availability state for the
 /// owner's own Hub, derived locally and visible in the app. `file_fetch`,
 /// `file_cancel` and `file_error` are control frames only — file bytes never
-/// traverse the WebSocket.
-pub const FRAME_TYPES: [&str; 19] = [
+/// traverse the WebSocket. `call_event` and `call_control` carry bounded live
+/// progress and narrow control actions (steer, one-shot permission decision,
+/// cancel) for ACP-backed local agent calls.
+pub const FRAME_TYPES: [&str; 21] = [
     "hello",
     "challenge",
     "auth",
@@ -40,6 +42,8 @@ pub const FRAME_TYPES: [&str; 19] = [
     "file_fetch",
     "file_cancel",
     "file_error",
+    "call_event",
+    "call_control",
 ];
 
 #[derive(Debug)]
@@ -300,13 +304,177 @@ pub enum FileErrorCode {
     InvalidUrl,
 }
 
+pub const MAX_CALL_EVENT_FRAME_BYTES: usize = 65_536;
+pub const MAX_CALL_EVENT_TEXT_CHARS: usize = 16_384;
+pub const MAX_CALL_CONTROL_TEXT_CHARS: usize = 8_192;
+pub const MAX_PLAN_ENTRIES: usize = 64;
+pub const MAX_TOOL_LOCATIONS: usize = 32;
+pub const MAX_PERMISSION_OPTIONS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRuntime {
+    Acp,
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallActivityState {
+    Starting,
+    Running,
+    WaitingPermission,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOutcome {
+    Allowed,
+    Denied,
+    Cancelled,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerOutcome {
+    Injected,
+    Unsupported,
+    Ended,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionDecision {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallEventPayload {
+    Started {
+        runtime: AgentRuntime,
+        agent: AgentUsageId,
+        can_steer: bool,
+        can_permission: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_version: Option<String>,
+    },
+    MessageDelta {
+        block_id: String,
+        text: String,
+    },
+    ThoughtDelta {
+        block_id: String,
+        text: String,
+    },
+    ToolCall {
+        tool_call_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_kind: Option<String>,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locations: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+    },
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    Usage {
+        used: u64,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_amount: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_currency: Option<String>,
+    },
+    Status {
+        state: CallActivityState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    PermissionRequest {
+        approval_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_kind: Option<String>,
+        risk: String,
+        options: Vec<PermissionOption>,
+        expires_at: u64,
+    },
+    PermissionResolved {
+        approval_id: String,
+        outcome: PermissionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+    },
+    SteerResolved {
+        steer_id: String,
+        ok: bool,
+        outcome: SteerOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallControlAction {
+    Steer {
+        steer_id: String,
+        text: String,
+    },
+    PermissionDecision {
+        approval_id: String,
+        decision: PermissionDecision,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+    },
+    Cancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
 /// Request header on the node's WebSocket upgrade listing the extras it accepts.
 pub const NODE_CAPS_HEADER: &str = "x-tinybots-node-caps";
 pub const NODE_CAP_BOT_AVATAR: &str = "bot-avatar";
 pub const NODE_CAP_AGENT_USAGE: &str = "agent-usage";
 pub const NODE_CAP_KEEP_CALLS: &str = "keep-calls";
 pub const NODE_CAP_FILE_RELAY: &str = "file-relay";
-pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls,file-relay";
+pub const NODE_CAP_AGENT_ACP: &str = "agent-acp";
+pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls,file-relay,agent-acp";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
@@ -380,6 +548,9 @@ pub enum Frame {
         /// Only sent to nodes that advertise `file-relay`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_relay: Option<bool>,
+        /// Only sent to nodes that advertise `agent-acp`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_acp: Option<bool>,
     },
     /// The `open_calls` this computer is not running and has no result for.
     LostCalls {
@@ -432,12 +603,35 @@ pub enum Frame {
         m: String,
         agents: Vec<AgentUsageEntry>,
     },
+    /// Node → Hub live activity event for an active ACP-backed agent call.
+    CallEvent {
+        m: String,
+        id: String,
+        seq: u64,
+        ts: u64,
+        event: CallEventPayload,
+    },
+    /// Hub → Node narrow control action for an active ACP-backed agent call.
+    CallControl {
+        m: String,
+        id: String,
+        action: CallControlAction,
+    },
 }
 
 fn require_non_empty(field: &str, value: &str) -> Result<(), ProtocolError> {
     if value.is_empty() {
         return Err(ProtocolError::Validation(format!(
             "field '{field}' must be non-empty"
+        )));
+    }
+    Ok(())
+}
+
+fn require_max_chars(field: &str, value: &str, max: usize) -> Result<(), ProtocolError> {
+    if value.chars().count() > max {
+        return Err(ProtocolError::Validation(format!(
+            "field '{field}' must be at most {max} characters"
         )));
     }
     Ok(())
@@ -651,6 +845,199 @@ impl Frame {
             Self::FileCancel { req_id } | Self::FileError { req_id, .. } => {
                 require_non_empty("req_id", req_id)?;
             }
+            Self::CallEvent { m, id, seq, event, .. } => {
+                require_non_empty("m", m)?;
+                require_non_empty("id", id)?;
+                if *seq == 0 {
+                    return Err(ProtocolError::Validation(
+                        "field 'seq' must be positive".to_string(),
+                    ));
+                }
+                match event {
+                    CallEventPayload::Started {
+                        protocol_version,
+                        agent_name,
+                        agent_version,
+                        ..
+                    } => {
+                        if let Some(0) = protocol_version {
+                            return Err(ProtocolError::Validation(
+                                "field 'event.protocol_version' must be positive".to_string(),
+                            ));
+                        }
+                        if let Some(name) = agent_name {
+                            require_non_empty("event.agent_name", name)?;
+                            require_max_chars("event.agent_name", name, 128)?;
+                        }
+                        if let Some(version) = agent_version {
+                            require_non_empty("event.agent_version", version)?;
+                            require_max_chars("event.agent_version", version, 64)?;
+                        }
+                    }
+                    CallEventPayload::MessageDelta { block_id, text }
+                    | CallEventPayload::ThoughtDelta { block_id, text } => {
+                        require_non_empty("event.block_id", block_id)?;
+                        require_max_chars("event.block_id", block_id, 128)?;
+                        require_max_chars("event.text", text, MAX_CALL_EVENT_TEXT_CHARS)?;
+                    }
+                    CallEventPayload::ToolCall {
+                        tool_call_id,
+                        title,
+                        tool_kind,
+                        status,
+                        locations,
+                        content,
+                    } => {
+                        require_non_empty("event.tool_call_id", tool_call_id)?;
+                        require_max_chars("event.tool_call_id", tool_call_id, 128)?;
+                        require_max_chars("event.title", title, 512)?;
+                        if let Some(kind) = tool_kind {
+                            require_non_empty("event.tool_kind", kind)?;
+                            require_max_chars("event.tool_kind", kind, 64)?;
+                        }
+                        require_non_empty("event.status", status)?;
+                        require_max_chars("event.status", status, 64)?;
+                        if let Some(locs) = locations {
+                            if locs.len() > MAX_TOOL_LOCATIONS {
+                                return Err(ProtocolError::Validation(format!(
+                                    "field 'event.locations' must have at most {MAX_TOOL_LOCATIONS} entries"
+                                )));
+                            }
+                            for loc in locs {
+                                require_non_empty("event.locations", loc)?;
+                                require_max_chars("event.locations", loc, 512)?;
+                            }
+                        }
+                        if let Some(text) = content {
+                            require_max_chars("event.content", text, MAX_CALL_EVENT_TEXT_CHARS)?;
+                        }
+                    }
+                    CallEventPayload::Plan { entries } => {
+                        if entries.len() > MAX_PLAN_ENTRIES {
+                            return Err(ProtocolError::Validation(format!(
+                                "field 'event.entries' must have at most {MAX_PLAN_ENTRIES} entries"
+                            )));
+                        }
+                        for entry in entries {
+                            require_max_chars("event.entries.content", &entry.content, 1_024)?;
+                            require_non_empty("event.entries.status", &entry.status)?;
+                            require_max_chars("event.entries.status", &entry.status, 64)?;
+                            if let Some(prio) = &entry.priority {
+                                require_non_empty("event.entries.priority", prio)?;
+                                require_max_chars("event.entries.priority", prio, 32)?;
+                            }
+                        }
+                    }
+                    CallEventPayload::Usage {
+                        cost_amount,
+                        cost_currency,
+                        ..
+                    } => {
+                        if let Some(amt) = cost_amount {
+                            require_non_empty("event.cost_amount", amt)?;
+                            require_max_chars("event.cost_amount", amt, 64)?;
+                        }
+                        if let Some(cur) = cost_currency {
+                            require_non_empty("event.cost_currency", cur)?;
+                            require_max_chars("event.cost_currency", cur, 16)?;
+                        }
+                    }
+                    CallEventPayload::Status {
+                        stop_reason,
+                        message,
+                        ..
+                    } => {
+                        if let Some(reason) = stop_reason {
+                            require_non_empty("event.stop_reason", reason)?;
+                            require_max_chars("event.stop_reason", reason, 64)?;
+                        }
+                        if let Some(msg) = message {
+                            require_max_chars("event.message", msg, 1_024)?;
+                        }
+                    }
+                    CallEventPayload::PermissionRequest {
+                        approval_id,
+                        title,
+                        tool_kind,
+                        risk,
+                        options,
+                        ..
+                    } => {
+                        require_non_empty("event.approval_id", approval_id)?;
+                        require_max_chars("event.approval_id", approval_id, 128)?;
+                        require_max_chars("event.title", title, 512)?;
+                        if let Some(kind) = tool_kind {
+                            require_non_empty("event.tool_kind", kind)?;
+                            require_max_chars("event.tool_kind", kind, 64)?;
+                        }
+                        require_non_empty("event.risk", risk)?;
+                        require_max_chars("event.risk", risk, 128)?;
+                        if options.is_empty() || options.len() > MAX_PERMISSION_OPTIONS {
+                            return Err(ProtocolError::Validation(format!(
+                                "field 'event.options' must have 1..={MAX_PERMISSION_OPTIONS} entries"
+                            )));
+                        }
+                        for opt in options {
+                            require_non_empty("event.options.option_id", &opt.option_id)?;
+                            require_max_chars("event.options.option_id", &opt.option_id, 128)?;
+                            require_non_empty("event.options.name", &opt.name)?;
+                            require_max_chars("event.options.name", &opt.name, 256)?;
+                            require_non_empty("event.options.kind", &opt.kind)?;
+                            require_max_chars("event.options.kind", &opt.kind, 64)?;
+                        }
+                    }
+                    CallEventPayload::PermissionResolved {
+                        approval_id,
+                        option_id,
+                        ..
+                    } => {
+                        require_non_empty("event.approval_id", approval_id)?;
+                        require_max_chars("event.approval_id", approval_id, 128)?;
+                        if let Some(opt_id) = option_id {
+                            require_non_empty("event.option_id", opt_id)?;
+                            require_max_chars("event.option_id", opt_id, 128)?;
+                        }
+                    }
+                    CallEventPayload::SteerResolved {
+                        steer_id, message, ..
+                    } => {
+                        require_non_empty("event.steer_id", steer_id)?;
+                        require_max_chars("event.steer_id", steer_id, 128)?;
+                        if let Some(msg) = message {
+                            require_max_chars("event.message", msg, 512)?;
+                        }
+                    }
+                }
+            }
+            Self::CallControl { m, id, action } => {
+                require_non_empty("m", m)?;
+                require_non_empty("id", id)?;
+                match action {
+                    CallControlAction::Steer { steer_id, text } => {
+                        require_non_empty("action.steer_id", steer_id)?;
+                        require_max_chars("action.steer_id", steer_id, 128)?;
+                        require_non_empty("action.text", text)?;
+                        require_max_chars("action.text", text, MAX_CALL_CONTROL_TEXT_CHARS)?;
+                    }
+                    CallControlAction::PermissionDecision {
+                        approval_id,
+                        option_id,
+                        ..
+                    } => {
+                        require_non_empty("action.approval_id", approval_id)?;
+                        require_max_chars("action.approval_id", approval_id, 128)?;
+                        if let Some(opt_id) = option_id {
+                            require_non_empty("action.option_id", opt_id)?;
+                            require_max_chars("action.option_id", opt_id, 128)?;
+                        }
+                    }
+                    CallControlAction::Cancel { reason } => {
+                        if let Some(text) = reason {
+                            require_max_chars("action.reason", text, 256)?;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -676,6 +1063,8 @@ impl Frame {
             Self::FileFetch { .. } => "file_fetch",
             Self::FileCancel { .. } => "file_cancel",
             Self::FileError { .. } => "file_error",
+            Self::CallEvent { .. } => "call_event",
+            Self::CallControl { .. } => "call_control",
         }
     }
 
@@ -691,7 +1080,9 @@ impl Frame {
             | Self::UpdateInfo { m, .. }
             | Self::UpdateStatus { m, .. }
             | Self::AgentUsage { m, .. }
-            | Self::LostCalls { m, .. } => Some(m),
+            | Self::LostCalls { m, .. }
+            | Self::CallEvent { m, .. }
+            | Self::CallControl { m, .. } => Some(m),
             Self::Challenge { .. }
             | Self::Auth { .. }
             | Self::Ping { .. }
@@ -705,7 +1096,11 @@ impl Frame {
 
     pub fn call_id(&self) -> Option<&str> {
         match self {
-            Self::Call { id, .. } | Self::Result { id, .. } | Self::Cancel { id, .. } => Some(id),
+            Self::Call { id, .. }
+            | Self::Result { id, .. }
+            | Self::Cancel { id, .. }
+            | Self::CallEvent { id, .. }
+            | Self::CallControl { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -724,6 +1119,7 @@ impl Frame {
                 | Self::AgentUsage { .. }
                 | Self::LostCalls { .. }
                 | Self::FileError { .. }
+                | Self::CallEvent { .. }
         )
     }
 
@@ -740,6 +1136,7 @@ impl Frame {
                 | Self::Update { .. }
                 | Self::FileFetch { .. }
                 | Self::FileCancel { .. }
+                | Self::CallControl { .. }
         )
     }
 }

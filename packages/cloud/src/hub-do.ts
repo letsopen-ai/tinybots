@@ -9,6 +9,9 @@ import {
   type AgentUsageEntry,
   type ApiMachineAgentUsage,
   type CallFrame,
+  type CallEventFrame,
+  type CallControlAction,
+  type CallControlFrame,
   type CancelFrame,
   type ChallengeFrame,
   type ApiMachineUpdate,
@@ -20,6 +23,7 @@ import {
   type UpdateFrame,
   type MachineCallInput,
   NODE_CAP_AGENT_USAGE,
+  NODE_CAP_AGENT_ACP,
   NODE_CAP_FILE_RELAY,
   NODE_CAP_KEEP_CALLS,
   NODE_CAP_BOT_AVATAR,
@@ -267,6 +271,8 @@ interface NodeWsAttachment {
   agentUsage?: boolean;
   /** The node advertises `file-relay` and accepts `hub_features.file_relay`. */
   fileRelay?: boolean;
+  /** The node advertises `agent-acp` and accepts `hub_features.agent_acp` + `call_control`. */
+  agentAcp?: boolean;
   /** True once this socket sent its first `status` frame (survives hibernation). */
   seenFileRelayStatus?: boolean;
 }
@@ -1042,6 +1048,7 @@ export class HubDO extends DurableObject<Env> {
         ...(caps.includes(NODE_CAP_BOT_AVATAR) ? { botAvatar: true } : {}),
         ...(caps.includes(NODE_CAP_AGENT_USAGE) ? { agentUsage: true } : {}),
         ...(caps.includes(NODE_CAP_FILE_RELAY) ? { fileRelay: true } : {}),
+        ...(caps.includes(NODE_CAP_AGENT_ACP) ? { agentAcp: true } : {}),
         connectionId: `${caps.includes(NODE_CAP_KEEP_CALLS) ? KEEPS_CALLS_PREFIX : ""}${crypto.randomUUID()}`,
         connectedAt: now,
         lastHeartbeatAt: now,
@@ -5156,6 +5163,40 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Sends one narrow ACP control action to the computer that runs an active call.
+   * The node re-checks its local settings; the cloud can never widen them.
+   */
+  async sendAgentControl(
+    machineId: string,
+    callId: string,
+    action: CallControlAction,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const row = this.ctx.storage.sql
+      .exec<{ status: string; connection_id: string; machine_id: string }>(
+        "SELECT status, connection_id, machine_id FROM machine_calls WHERE call_id = ?",
+        callId,
+      )
+      .toArray()[0];
+    if (!row || row.machine_id !== machineId || row.status !== "dispatching") {
+      return { ok: false, error: "call_not_active" };
+    }
+    if (waitingUntil(row.connection_id) !== null) {
+      return { ok: false, error: "machine_offline" };
+    }
+    const socket = this.findOnlineSocket(machineId);
+    if (!socket || socket.att.agentAcp !== true) {
+      return { ok: false, error: "machine_offline" };
+    }
+    const control: CallControlFrame = { t: "call_control", m: machineId, id: callId, action };
+    try {
+      socket.ws.send(serializeFrame(control));
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "machine_offline" };
+    }
+  }
+
   // ---- Single app event stream ----
 
   private botEventStub(botId: string): {
@@ -5737,6 +5778,7 @@ export class HubDO extends DurableObject<Env> {
         ...(att.botAvatar ? { botAvatar: true } : {}),
         ...(att.agentUsage ? { agentUsage: true } : {}),
         ...(att.fileRelay ? { fileRelay: true } : {}),
+        ...(att.agentAcp ? { agentAcp: true } : {}),
       });
       const nodeVersion = att.nodeVersion ?? current.nodeVersion;
       this.store.updateMachineRuntime(machine.id, {
@@ -5761,6 +5803,7 @@ export class HubDO extends DurableObject<Env> {
         ...(att.agentUsage ? { agent_usage: true } : {}),
         ...(att.connectionId.startsWith(KEEPS_CALLS_PREFIX) ? { open_calls: openCalls } : {}),
         ...(att.fileRelay ? { file_relay: true } : {}),
+        ...(att.agentAcp ? { agent_acp: true } : {}),
       };
       ws.send(serializeFrame(features));
       if (!wasOnline) {
@@ -5842,6 +5885,22 @@ export class HubDO extends DurableObject<Env> {
       }
       case "pong":
         return;
+      case "call_event": {
+        if (updatedAtt.agentAcp !== true) return;
+        const row = this.ctx.storage.sql
+          .exec<{ bot_id: string; machine_id: string }>(
+            "SELECT bot_id, machine_id FROM machine_calls WHERE call_id = ?",
+            frame.id,
+          )
+          .toArray()[0];
+        if (!row || row.machine_id !== boundMachineId) return;
+        const bot = this.env.BOT.get(this.env.BOT.idFromName(row.bot_id)) as unknown as {
+          recordAgentEvent(machineId: string, frame: CallEventFrame): Promise<unknown>;
+        };
+        // Live activity is best-effort at the Hub; the Bot DO owns durable state.
+        this.ctx.waitUntil(bot.recordAgentEvent(boundMachineId, frame).catch(() => undefined));
+        return;
+      }
       case "result": {
         const row = this.ctx.storage.sql
           .exec<{

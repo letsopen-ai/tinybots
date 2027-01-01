@@ -23,6 +23,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
   ApiBlocked,
   ApiConnectionKind,
+  CallControlAction,
+  CallEventFrame,
   ApiDreamFailure,
   ApiDreamRefusals,
   ApiDreamStatus,
@@ -49,6 +51,7 @@ import type {
   ApiQueuedMessage,
   ApiRun,
   ApiSecretRequest,
+  ApiToolUse,
   ApiSendMode,
   ApiSendToWorkResult,
   ApiUsageDailyLimit,
@@ -205,9 +208,12 @@ import {
 } from "./work/watch";
 import { ASK_OWNER_FIRST_TOOL } from "./ask-first/tool";
 import {
-  createMainChatBudgetState, DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS, MAIN_CHAT_MAX_ACTIVE_MS,
-  FINISH_GRACE_MS, MAIN_CHAT_EXTERNAL_HINT, advanceBudget, nextBudgetWake, syncBudgetClock,
-  admitRound, beginBudgetRequest, finishBudgetAnswer, endBudgetRound, expireGeneration, rememberHandoff, restoreExternalHistory, type MainChatBudgetState,
+  createMainChatBudgetState, DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS, DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS,
+  MAIN_CHAT_MAX_ACTIVE_MS, FINISH_GRACE_MS,
+  advanceBudget, nextBudgetWake, syncBudgetClock, admitRound, beginBudgetRequest,
+  finishBudgetAnswer, endBudgetRound, expireGeneration, rememberHandoff, restoreExternalHistory,
+  formatBudgetExhaustedHint, formatToolCallBudgetNote, normalizeBudgetState,
+  type MainChatBudgetState,
 } from "./work/budget";
 import {
   buildLocalAgentCandidatesFromMachines,
@@ -487,6 +493,7 @@ interface MessageRow extends Record<string, SqlStorageValue> {
   rich_json: string | null;
   rich_fallback_json: string | null;
   outcome_json: string | null;
+  tool_use_json: string | null;
   blocks_json: string | null;
   via: string | null;
   interaction_json: string | null;
@@ -1082,6 +1089,7 @@ export class BotDO extends DurableObject<Env> {
       budgetBeforeTool: (conversation: string, id: string, name: string) =>
         this.#budgetBeforeTool(conversation, id, name),
       budgetAfterTool: (conversation: string, id: string) => this.#budgetAfterTool(conversation, id),
+      budgetToolNote: (conversation: string, id: string) => this.#budgetToolNote(conversation, id),
       budgetAfterRound: (conversation: string) => this.#budgetAfterRound(conversation),
       startExternalTool: async (input: { runId: string; callId: string }) =>
         this.#startExternalTool(input),
@@ -1598,6 +1606,19 @@ export class BotDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_events_run
         ON bot_events (run_id, event_type, seq);
+      CREATE TABLE IF NOT EXISTS bot_agent_activity (
+        call_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        event_json TEXT NOT NULL,
+        run_id TEXT,
+        session_id TEXT,
+        machine_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (call_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_agent_activity_recent
+        ON bot_agent_activity (created_at);
       CREATE TABLE IF NOT EXISTS bot_replies (
         message_id TEXT PRIMARY KEY,
         spec_json TEXT NOT NULL,
@@ -1799,6 +1820,7 @@ export class BotDO extends DurableObject<Env> {
       "ALTER TABLE bot_runs ADD COLUMN soul_version INTEGER",
       "ALTER TABLE bot_runs ADD COLUMN stop_cause TEXT",
       "ALTER TABLE bot_async_jobs ADD COLUMN folder_key TEXT",
+      "ALTER TABLE bot_messages ADD COLUMN tool_use_json TEXT",
     ]) {
       try {
         this.ctx.storage.sql.exec(statement);
@@ -2502,6 +2524,11 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM bot_session_prefix WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_viewers WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_secret_notes WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec("DELETE FROM bot_agent_activity WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec(
+      "DELETE FROM bot_events WHERE event_type = 'agent.activity' AND json_extract(data_json, '$.sessionId') = ?",
+      sessionId,
+    );
     this.ctx.storage.sql.exec("DELETE FROM bot_unknown_notes WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE origin_session_id = ?", sessionId);
     // Deleting an origin chat clears origin_session_id on BotDO; Works survive.
@@ -2565,6 +2592,7 @@ export class BotDO extends DurableObject<Env> {
     ownWords?: readonly string[];
     /** Where the message came from; omitted for assistant messages. */
     source?: SourceKind;
+    toolUse?: ApiToolUse;
     runId?: string;
   }): ApiMessage {
     const id = input.id ?? `msg_${crypto.randomUUID()}`;
@@ -2581,7 +2609,7 @@ export class BotDO extends DurableObject<Env> {
     const requested = input.createdAt ?? this.#now();
     const createdAt = latest !== null && requested <= latest ? latest + 1 : requested;
     this.ctx.storage.sql.exec(
-      "INSERT INTO bot_messages (id, session_id, role, text, blocks_json, via, interaction_json, own_words_json, source_kind, outcome_json, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+      "INSERT INTO bot_messages (id, session_id, role, text, blocks_json, via, interaction_json, own_words_json, source_kind, outcome_json, tool_use_json, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
       id,
       input.sessionId,
       input.role,
@@ -2591,6 +2619,7 @@ export class BotDO extends DurableObject<Env> {
       input.formRef ? JSON.stringify(input.formRef) : null,
       input.ownWords ? JSON.stringify(input.ownWords) : null,
       input.source ?? null,
+      input.toolUse ? JSON.stringify(input.toolUse) : null,
       input.runId ?? null,
       createdAt,
     );
@@ -2603,6 +2632,7 @@ export class BotDO extends DurableObject<Env> {
       ...(input.blocks === undefined ? {} : { blocks: input.blocks }),
       ...(input.via ? { via: input.via } : {}),
       ...(input.formRef ? { formRef: input.formRef } : {}),
+      ...(input.toolUse ? { toolUse: input.toolUse } : {}),
       ...(input.runId ? { runId: input.runId } : {}),
       createdAt,
     };
@@ -2628,6 +2658,7 @@ export class BotDO extends DurableObject<Env> {
         ? { richFallback: JSON.parse(row.rich_fallback_json) as { raw: string; reason?: string } }
         : {}),
       ...(row.outcome_json ? { outcome: JSON.parse(row.outcome_json) as ApiMessageOutcome } : {}),
+      ...(row.tool_use_json ? { toolUse: JSON.parse(row.tool_use_json) as ApiToolUse } : {}),
       ...(row.run_id ? { runId: row.run_id } : {}),
       createdAt: row.created_at,
     };
@@ -2722,6 +2753,180 @@ export class BotDO extends DurableObject<Env> {
         const data = JSON.parse(row.data_json) as Record<string, unknown>;
         return { seq: row.seq, botId: this.botId, at: row.created_at, ...data } as unknown as ApiEvent;
       });
+  }
+
+  /**
+   * Persist one normalized ACP activity event for a local-agent call and publish
+   * it on the bot event stream. Idempotent by (callId, seq) so node replay after
+   * reconnect never duplicates rows or live events.
+   */
+  async recordAgentEvent(machineId: string, frame: CallEventFrame): Promise<{ ok: boolean }> {
+    await this.#ensureReady();
+    const callId = frame.id;
+    const toolCall = this.ctx.storage.sql
+      .exec<{ run_id: string | null }>(
+        "SELECT run_id FROM bot_tool_calls WHERE call_id = ? AND run_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+        callId,
+      )
+      .toArray()[0];
+    let runId = toolCall?.run_id ?? null;
+    if (!runId) {
+      const job = this.ctx.storage.sql
+        .exec<{ run_id: string }>("SELECT run_id FROM bot_async_jobs WHERE call_id = ?", callId)
+        .toArray()[0];
+      runId = job?.run_id ?? null;
+    }
+    if (!runId) return { ok: false };
+    // Runs outlive a deleted chat, so also require the chat itself: a late event
+    // from the computer must not bring back activity that deleteSession removed.
+    const run = this.ctx.storage.sql
+      .exec<{ session_id: string }>(
+        `SELECT r.session_id FROM bot_runs r
+         JOIN bot_sessions s ON s.hub_id = r.session_id
+         WHERE r.id = ?`,
+        runId,
+      )
+      .toArray()[0];
+    if (!run) return { ok: false };
+    const inserted = this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO bot_agent_activity
+         (call_id, seq, ts, event_json, run_id, session_id, machine_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      callId,
+      frame.seq,
+      frame.ts,
+      JSON.stringify(frame.event),
+      runId,
+      run.session_id,
+      machineId,
+      this.#now(),
+    );
+    if (inserted.rowsWritten === 0) return { ok: true };
+    this.#appendEvent(
+      "agent.activity",
+      {
+        sessionId: run.session_id,
+        runId,
+        callId,
+        machineId,
+        activitySeq: frame.seq,
+        ts: frame.ts,
+        event: frame.event,
+      },
+      callId,
+    );
+    return { ok: true };
+  }
+
+  /** Materialized replay for reload/reconnect: latest calls with ordered events. */
+  async listAgentActivity(botId: string): Promise<
+    Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: unknown[];
+    }>
+  > {
+    if (botId !== this.botId) return [];
+    await this.#ensureReady();
+    const calls = this.ctx.storage.sql
+      .exec<{ call_id: string }>(
+        "SELECT a.call_id FROM bot_agent_activity a JOIN bot_sessions s ON s.hub_id = a.session_id GROUP BY a.call_id ORDER BY MAX(a.created_at) DESC LIMIT 20",
+      )
+      .toArray();
+    const out: Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: unknown[];
+    }> = [];
+    for (const { call_id } of calls) {
+      const rows = this.ctx.storage.sql
+        .exec<{
+          seq: number;
+          ts: number;
+          event_json: string;
+          run_id: string | null;
+          session_id: string | null;
+          machine_id: string;
+          created_at: number;
+        }>(
+          "SELECT seq, ts, event_json, run_id, session_id, machine_id, created_at FROM bot_agent_activity WHERE call_id = ? ORDER BY seq ASC",
+          call_id,
+        )
+        .toArray();
+      const first = rows[0];
+      if (!first?.session_id) continue;
+      out.push({
+        callId: call_id,
+        sessionId: first.session_id,
+        runId: first.run_id,
+        machineId: first.machine_id,
+        updatedAt: rows[rows.length - 1]!.created_at,
+        events: rows.map((row) => ({
+          seq: row.seq,
+          ts: row.ts,
+          event: JSON.parse(row.event_json) as unknown,
+        })),
+      });
+    }
+    return out;
+  }
+
+  /** Sends a narrow ACP control action to the computer running this call. */
+  async agentControl(
+    botId: string,
+    callId: string,
+    action:
+      | { type: "cancel" }
+      | { type: "steer"; text: string }
+      | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" },
+  ): Promise<{ ok: boolean; error?: string; steerId?: string }> {
+    if (botId !== this.botId) return { ok: false, error: "bot_mismatch" };
+    await this.#ensureReady();
+    if (!action || typeof action !== "object") return { ok: false, error: "invalid_action" };
+    const latest = this.ctx.storage.sql
+      .exec<{ machine_id: string }>("SELECT machine_id FROM bot_agent_activity WHERE call_id = ? ORDER BY created_at DESC, seq DESC LIMIT 1", callId)
+      .toArray()[0];
+    if (!latest) return { ok: false, error: "call_not_found" };
+    let control: CallControlAction;
+    let steerId: string | undefined;
+    if (action.type === "cancel") {
+      control = { type: "cancel", reason: "owner stopped agent" };
+    } else if (action.type === "steer") {
+      const text = typeof action.text === "string" ? action.text.trim() : "";
+      if (!text) return { ok: false, error: "empty_steer" };
+      steerId = crypto.randomUUID();
+      control = { type: "steer", steer_id: steerId, text: text.slice(0, 8192) };
+    } else if (action.type === "permission_decision") {
+      if (
+        typeof action.approval_id !== "string" ||
+        !action.approval_id ||
+        (action.decision !== "allow" && action.decision !== "deny")
+      ) {
+        return { ok: false, error: "invalid_action" };
+      }
+      control = {
+        type: "permission_decision",
+        approval_id: action.approval_id.slice(0, 128),
+        decision: action.decision,
+      };
+    } else {
+      return { ok: false, error: "invalid_action" };
+    }
+    const hub = this.env.HUB.get(this.env.HUB.idFromName("hub")) as unknown as {
+      sendAgentControl(
+        machineId: string,
+        callId: string,
+        action: CallControlAction,
+      ): Promise<{ ok: boolean; error?: string }>;
+    };
+    const result = await hub.sendAgentControl(latest.machine_id, callId, control);
+    return steerId ? { ...result, steerId } : result;
   }
 
   async listEvents(botId: string, after = 0): Promise<any[]> {
@@ -3045,12 +3250,40 @@ export class BotDO extends DurableObject<Env> {
       : DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS;
   }
 
+  #mainChatMaxToolCalls(): number | null {
+    const raw = this.#getKv("test_main_chat_max_tool_calls");
+    if (raw === "none") return null;
+    const value = raw ? Number(raw) : NaN;
+    return Number.isFinite(value) && value >= 1
+      ? Math.floor(value)
+      : DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS;
+  }
+
+  #runToolUse(runId: string): ApiToolUse | undefined {
+    const budget = this.#mainChatBudgets.get(runId);
+    if (budget) {
+      return {
+        used: budget.toolCallsUsed,
+        ...(budget.maxToolCalls !== null ? { limit: budget.maxToolCalls } : {}),
+      };
+    }
+    const count =
+      this.ctx.storage.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(DISTINCT call_id) AS count FROM bot_tool_calls WHERE run_id = ? AND status IN ('started', 'finished', 'error', 'refused')",
+          runId,
+        )
+        .toArray()[0]?.count ?? 0;
+    return count > 0 ? { used: count } : undefined;
+  }
+
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
     mainChatMaxActiveMs?: number | null;
     finishGraceMs?: number | null;
     mainChatMaxExternalMs?: number | null;
+    mainChatMaxToolCalls?: number | null;
   }): void {
     if (input.maxActiveWorks !== undefined) {
       if (input.maxActiveWorks === null) this.#deleteKv("test_max_active_works");
@@ -3079,6 +3312,16 @@ export class BotDO extends DurableObject<Env> {
         this.#setKv(
           "test_main_chat_max_external_ms",
           String(Math.max(1, Math.floor(input.mainChatMaxExternalMs))),
+        );
+      }
+    }
+    if (input.mainChatMaxToolCalls !== undefined) {
+      if (input.mainChatMaxToolCalls === null) {
+        this.#setKv("test_main_chat_max_tool_calls", "none");
+      } else {
+        this.#setKv(
+          "test_main_chat_max_tool_calls",
+          String(Math.max(1, Math.floor(input.mainChatMaxToolCalls))),
         );
       }
     }
@@ -3119,6 +3362,10 @@ export class BotDO extends DurableObject<Env> {
 
   #runRecord(row: RunRow): ApiRun {
     const work = this.#workItem(row);
+    const toolUse =
+      row.status !== "done" && row.status !== "stopped" && row.status !== "failed"
+        ? this.#runToolUse(row.id)
+        : undefined;
     return {
       id: row.id,
       botId: row.bot_id,
@@ -3140,6 +3387,7 @@ export class BotDO extends DurableObject<Env> {
             ...(row.active_machine_name ? { activeMachineName: row.active_machine_name } : {}),
           }
         : {}),
+      ...(toolUse ? { toolUse } : {}),
       ...(work && work.finishedAt === null && work.activeMs !== null
         ? {
             activeMs: work.activeMs,
@@ -3734,7 +3982,10 @@ export class BotDO extends DurableObject<Env> {
   #restoreBudget(run: RunRow): void {
     const saved = this.#getKv("chat_budget:" + run.id);
     if (saved) {
-      const state = JSON.parse(saved) as MainChatBudgetState;
+      const state = normalizeBudgetState(
+        JSON.parse(saved) as MainChatBudgetState,
+        this.#mainChatMaxToolCalls(),
+      );
       const workIds = this.#budgetWorks(run.id).map(work => work.id);
       if (workIds.some(id => !state.workIds.includes(id))) {
         rememberHandoff(state, workIds, this.#now());
@@ -3746,7 +3997,7 @@ export class BotDO extends DurableObject<Env> {
         (run.source_kind && !run.source_kind.startsWith("owner_")) ||
         !this.#readPrefix(run.session_id)?.broker.mainChatBoundary) return;
     const now = this.#now();
-    const state = createMainChatBudgetState(now);
+    const state = createMainChatBudgetState(now, this.#mainChatMaxToolCalls());
     state.activeMs = (run.active_ms ?? 0) +
       (run.clock_started_at === null ? 0 : Math.max(0, now - run.clock_started_at));
     const rows = this.ctx.storage.sql.exec<ToolCallRow>(
@@ -3918,16 +4169,25 @@ export class BotDO extends DurableObject<Env> {
     return name === ASK_OWNER_FIRST_TOOL || name === "request_secret" || this.#isBudgetExternal(runId, name);
   }
 
+  #budgetExhaustedHint(state: MainChatBudgetState): string {
+    return state.maxToolCalls !== null
+      ? formatBudgetExhaustedHint(state.reason, {
+          used: state.toolCallsUsed,
+          limit: state.maxToolCalls,
+        })
+      : formatBudgetExhaustedHint(state.reason);
+  }
+
   #budgetResponse(conversation: string, calls: readonly { id: string; name: string }[], text: string) {
     const runId = this.#budgetRun(conversation);
     if (!runId) return;
-    this.#updateBudget(runId, state => {
+    this.#updateBudget(runId, (state, now) => {
       if (state.outcome) return;
       if (!calls.length) {
         finishBudgetAnswer(state);
         return;
       }
-      admitRound(state, calls, name => this.#budgetGated(runId, name));
+      admitRound(state, calls, name => this.#budgetGated(runId, name), now);
     });
     const current = this.#mainChatBudgets.get(runId);
     if (current && current.exhaustedAt !== null && current.phase !== "answer" && text) {
@@ -3964,19 +4224,36 @@ export class BotDO extends DurableObject<Env> {
     const state = this.#mainChatBudgets.get(runId)!;
     // An old checkpoint may resume directly in a tool without replaying afterResponse.
     if (!state.admitted.includes(id) && !state.refused.includes(id)) {
-      this.#updateBudget(runId, budget => {
-        if (budget.exhaustedAt !== null && this.#budgetGated(runId, name)) budget.refused.push(id);
-        else budget.admitted.push(id);
+      this.#updateBudget(runId, (budget, now) => {
+        const isGated = this.#budgetGated(runId, name);
+        if (budget.exhaustedAt !== null && isGated) {
+          budget.refused.push(id);
+        } else {
+          budget.admitted.push(id);
+          if (isGated && !budget.countedToolCalls.includes(id)) {
+            budget.countedToolCalls.push(id);
+            budget.toolCallsUsed++;
+            if (
+              budget.exhaustedAt === null &&
+              budget.maxToolCalls !== null &&
+              budget.toolCallsUsed >= budget.maxToolCalls
+            ) {
+              budget.reason = "toolCalls";
+              budget.exhaustedAt = now;
+            }
+          }
+        }
         if (!budget.running.includes(id)) budget.running.push(id);
         budget.phase = "tools";
       });
     }
     if (state.refused.includes(id) || state.outcome) {
+      const hint = this.#budgetExhaustedHint(state);
       this.#recordToolCall({
-        runId, callId: id, toolName: name, status: "refused", output: MAIN_CHAT_EXTERNAL_HINT,
+        runId, callId: id, toolName: name, status: "refused", output: hint,
       });
       console.log({ event: "main_chat_external_refused", runId, reason: state.reason, round: state.round });
-      return MAIN_CHAT_EXTERNAL_HINT;
+      return hint;
     }
     if (this.#isBudgetExternal(runId, name)) {
       this.#startExternalTool({ runId, callId: id });
@@ -4019,15 +4296,33 @@ export class BotDO extends DurableObject<Env> {
       state.running = state.running.filter(call => call !== id);
       state.external = state.external.filter(call => call !== id);
     });
-    return this.#mainChatBudgets.get(runId)?.refused.includes(id) ? MAIN_CHAT_EXTERNAL_HINT : undefined;
+    const state = this.#mainChatBudgets.get(runId);
+    return state?.refused.includes(id) ? this.#budgetExhaustedHint(state) : undefined;
+  }
+
+  #budgetToolNote(conversation: string, id: string): string | undefined {
+    const runId = this.#budgetRun(conversation);
+    if (!runId) return undefined;
+    return this.#budgetHint(runId, id) ?? undefined;
   }
 
   #budgetHint(runId: string, id: string) {
     const state = this.#mainChatBudgets.get(runId);
-    if (!state?.reason || state.hinted || state.refused.includes(id) || state.waiting.includes(id)) return null;
-    state.hinted = true;
+    if (!state || state.refused.includes(id) || state.waiting.includes(id)) return null;
+    if (state.notedToolCalls.includes(id)) return null;
+    if (state.exhaustedAt !== null) {
+      if (state.hinted) return null;
+      state.hinted = true;
+      state.notedToolCalls.push(id);
+      this.#saveBudget(runId);
+      return this.#budgetExhaustedHint(state);
+    }
+    if (!state.countedToolCalls.includes(id)) return null;
+    const note = formatToolCallBudgetNote(state);
+    if (!note) return null;
+    state.notedToolCalls.push(id);
     this.#saveBudget(runId);
-    return MAIN_CHAT_EXTERNAL_HINT;
+    return note;
   }
 
   #budgetAfterRound(conversation: string) {
@@ -4221,6 +4516,7 @@ export class BotDO extends DurableObject<Env> {
     }
     const run = input.runId ? this.#runRow(input.runId) : null;
     if (run) {
+      const toolUse = this.#runToolUse(run.id);
       this.#appendEvent("run.tool", {
         sessionId: run.session_id,
         runId: run.id,
@@ -4228,6 +4524,7 @@ export class BotDO extends DurableObject<Env> {
         status: input.status === "started" ? "started" : input.status,
         ...(input.machineId ? { machineId: input.machineId } : {}),
         ...(input.machineName ? { machineName: input.machineName } : {}),
+        ...(toolUse ? { toolUse } : {}),
       });
       this.#syncRunClock(run.id);
       this.#emitWork(run.id);
@@ -6913,6 +7210,7 @@ export class BotDO extends DurableObject<Env> {
   async #computeLiveBoundaryFingerprint(bot: BotRecord): Promise<{
     fingerprint: string | null;
     machineIds: string[] | null;
+    connectorTools: ConnectorToolsForBot[] | null;
   }> {
     const hub = this.#hub();
     const [machinesResult, connectorsResult] = await Promise.allSettled([
@@ -6923,7 +7221,7 @@ export class BotDO extends DurableObject<Env> {
     const connectorTools =
       connectorsResult.status === "fulfilled" ? connectorsResult.value : null;
     const machineIds = machines ? machines.map((machine) => machine.id).sort() : null;
-    if (!machines || !connectorTools) return { fingerprint: null, machineIds };
+    if (!machines || !connectorTools) return { fingerprint: null, machineIds, connectorTools };
     try {
       return {
         fingerprint: computeBoundaryFingerprint({
@@ -6957,9 +7255,10 @@ export class BotDO extends DurableObject<Env> {
           })),
         }),
         machineIds,
+        connectorTools,
       };
     } catch {
-      return { fingerprint: null, machineIds };
+      return { fingerprint: null, machineIds, connectorTools };
     }
   }
 
@@ -7183,6 +7482,7 @@ export class BotDO extends DurableObject<Env> {
         reservedToolNames: [...reservedToolNames, ...setup.modelToolNames],
         supportsImages,
         now,
+        connectors: liveBoundary.connectorTools,
       });
       this.#registry.install(connectorSetup.extension);
 
@@ -7217,6 +7517,10 @@ export class BotDO extends DurableObject<Env> {
         workEnabled: bot.workEnabled,
         outlawMode: bot.outlawMode,
         isWorkThread,
+        // On a transient load failure, omit the server list rather than claiming none are enabled.
+        workerConnectorNames: connectorSetup.loadFailed
+          ? undefined
+          : connectorSetup.frozen.connectorNames,
       });
       const allowedBotNames = new Set<string>(
         this.#allowedBotToolNames(bot, isWorkThread, isRoutineWork),
@@ -7255,22 +7559,25 @@ export class BotDO extends DurableObject<Env> {
         toolOrder,
         soulHash: soulHash(bot.soul),
         memoryEnabled: bot.autoMemory,
-        boundaryFingerprint:
-          boundaryFingerprint ??
-          computeBoundaryFingerprint({
-            bot: {
-              name: bot.name,
-              personality: bot.personality,
-              soul: bot.soul,
-              autoMemory: bot.autoMemory,
-              computerMode: bot.computerMode,
-              pinnedMachineId: bot.pinnedMachineId,
-              workEnabled: bot.workEnabled,
-              outlawMode: bot.outlawMode,
-            },
-            machines: [],
-            connectors: [],
-          }),
+        // Never lock in a transient connector load failure as an empty snapshot:
+        // an empty sentinel forces the next turn to rebuild from live Hub state.
+        boundaryFingerprint: connectorSetup.loadFailed
+          ? ""
+          : (boundaryFingerprint ??
+            computeBoundaryFingerprint({
+              bot: {
+                name: bot.name,
+                personality: bot.personality,
+                soul: bot.soul,
+                autoMemory: bot.autoMemory,
+                computerMode: bot.computerMode,
+                pinnedMachineId: bot.pinnedMachineId,
+                workEnabled: bot.workEnabled,
+                outlawMode: bot.outlawMode,
+              },
+              machines: [],
+              connectors: [],
+            })),
         initialMemoryKeys,
         injectedMemoryKeys: [...initialMemoryKeys],
         memoryEpoch,
@@ -8888,7 +9195,7 @@ export class BotDO extends DurableObject<Env> {
         );
         if (bot.workEnabled && !meta.workId && meta.origin === "chat" &&
             meta.source?.startsWith("owner_") && !this.#isWorkSession(input.sessionId)) {
-          const state = createMainChatBudgetState(startedAt);
+          const state = createMainChatBudgetState(startedAt, this.#mainChatMaxToolCalls());
           this.#mainChatBudgets.set(runId, state);
           this.#setKv("chat_budget:" + runId, JSON.stringify(state));
         }
@@ -9699,9 +10006,12 @@ export class BotDO extends DurableObject<Env> {
       budget.outcome = budget.workIds.length ? "handoff" : "wrapped";
     }
     const boundary = !stoppedEarly && budget?.outcome;
+    const finalToolUse = this.#runToolUse(runId);
     const outcome: ApiMessageOutcome | undefined = boundary === "wrapped" ? {
       status: "notice",
-      text: "这次对话已达到时间上限，任务可能尚未完成。",
+      text: budget?.reason === "toolCalls" && budget.maxToolCalls !== null
+        ? `这次对话已达到工具调用上限（${budget.toolCallsUsed}/${budget.maxToolCalls}），任务可能尚未完成。`
+        : "这次对话已达到时间上限，任务可能尚未完成。",
       action: { label: "继续", message: "继续" },
     } : undefined;
     if (boundary) {
@@ -9831,7 +10141,11 @@ export class BotDO extends DurableObject<Env> {
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);
         newEvents.push(this.#insertEventRow("run.finished", {
-          sessionId: run.session_id, runId, status: "done", ...(outcome ? { outcome } : {}),
+          sessionId: run.session_id,
+          runId,
+          status: "done",
+          ...(outcome ? { outcome } : {}),
+          ...(finalToolUse ? { toolUse: finalToolUse } : {}),
         }));
       } else if (status === "done" && doneReply) {
         const verified = doneReply;
@@ -9853,6 +10167,7 @@ export class BotDO extends DurableObject<Env> {
           role: "assistant",
           text: verified.validated.text,
           blocks: verified.validated.blocks,
+          ...(finalToolUse ? { toolUse: finalToolUse } : {}),
           runId,
         });
         insertedMessageId = inserted.id;
@@ -9880,6 +10195,7 @@ export class BotDO extends DurableObject<Env> {
               status: "done",
               text: inserted.text,
               ...(outcome ? { outcome } : {}),
+              ...(finalToolUse ? { toolUse: finalToolUse } : {}),
               message: inserted,
             }),
           );

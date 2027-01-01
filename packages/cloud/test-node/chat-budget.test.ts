@@ -6,6 +6,7 @@ import { createToolRegistry, type ToolDeps } from "../src/bot/tools";
 import {
   admitRound, beginBudgetRequest, finishBudgetAnswer, expireGeneration, rememberHandoff, advanceBudget, createMainChatBudgetState, endBudgetRound, nextBudgetWake,
   restoreExternalHistory, syncBudgetClock, FINISH_GRACE_MS,
+  DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS, formatBudgetExhaustedHint, formatToolCallBudgetNote, normalizeBudgetState,
 } from "../src/work/budget";
 
 it("admits one assistant round atomically and terminates after the last sibling in Pi", async () => {
@@ -241,4 +242,88 @@ it("distinguishes a normal answer finishing in grace from the one wrap request",
   beginBudgetRequest(exhausted);
   finishBudgetAnswer(exhausted);
   expect(exhausted.outcome).toBe("wrapped");
+});
+
+it("enforces the small main-chat tool-call budget with running awareness and strict two-option exit", () => {
+  const state = createMainChatBudgetState(0, DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS);
+  expect(state.maxToolCalls).toBe(5);
+  for (let i = 1; i <= 4; i++) {
+    beginBudgetRequest(state);
+    admitRound(state, [{ id: `c_${i}`, name: "fs_read" }], (name) => name === "fs_read", i * 10);
+    expect(state.toolCallsUsed).toBe(i);
+    expect(state.exhaustedAt).toBeNull();
+    const note = formatToolCallBudgetNote(state)!;
+    expect(note).toContain(`${i}/5`);
+    if (i === 4) expect(note).toContain("Only 1 tool call remains");
+    endBudgetRound(state, i * 10 + 5);
+  }
+  // 5th gated call is admitted and exhausts the tool-call budget.
+  beginBudgetRequest(state);
+  admitRound(state, [{ id: "c_5", name: "fs_read" }], (name) => name === "fs_read", 50);
+  expect(state.toolCallsUsed).toBe(5);
+  expect(state.reason).toBe("toolCalls");
+  expect(state.exhaustedAt).toBe(50);
+  expect(state.refused).toEqual([]);
+  const exhaustedNote = formatToolCallBudgetNote(state)!;
+  expect(exhaustedNote).toContain("5/5 tool calls used");
+  expect(exhaustedNote).toContain("EXACTLY ONE");
+  expect(exhaustedNote).toContain("ONE final wrap-up message");
+  expect(exhaustedNote).toContain("start_work");
+  expect(exhaustedNote).not.toMatch(/finish briefly or/i);
+  endBudgetRound(state, 55);
+
+  // Next request is the single wrap request: gated calls refused, start_work still admitted.
+  beginBudgetRequest(state);
+  expect(state.wrapRequested).toBe(true);
+  admitRound(
+    state,
+    [{ id: "c_6", name: "fs_read" }, { id: "sw", name: "start_work" }],
+    (name) => name === "fs_read",
+    60,
+  );
+  expect(state.refused).toEqual(["c_6"]);
+  expect(state.admitted).toContain("sw");
+  expect(state.admitted).not.toContain("c_6");
+  expect(state.toolCallsUsed).toBe(5);
+  rememberHandoff(state, ["work_1"], 65);
+  endBudgetRound(state, 70);
+  expect(state.outcome).toBe("handoff");
+
+  // Replaying an identical round is idempotent.
+  const replay = createMainChatBudgetState(0, 5);
+  admitRound(replay, [{ id: "dup", name: "fs_read" }], () => true, 10);
+  admitRound(replay, [{ id: "dup", name: "fs_read" }], () => true, 11);
+  expect(replay.toolCallsUsed).toBe(1);
+});
+
+it("keeps tool-call budget wording strict across all exhaustion reasons and backfills legacy state", () => {
+  for (const reason of ["toolCalls", "external20s", "active60s", null] as const) {
+    const text = formatBudgetExhaustedHint(reason, { used: 5, limit: 5 });
+    expect(text).toContain("EXACTLY ONE");
+    expect(text).toContain("1. Reply to the user with ONE final wrap-up message (no more tool calls).");
+    expect(text).toContain("2. Call start_work to hand off the unfinished work to a background Worker.");
+    expect(text).toContain("do NOT end silently without a reply.");
+  }
+  const legacy = {
+    ...createMainChatBudgetState(0),
+  } as Record<string, unknown>;
+  delete legacy.toolCallsUsed;
+  delete legacy.maxToolCalls;
+  delete legacy.countedToolCalls;
+  delete legacy.notedToolCalls;
+  const normalized = normalizeBudgetState(legacy as unknown as ReturnType<typeof createMainChatBudgetState>);
+  expect(normalized.toolCallsUsed).toBe(0);
+  expect(normalized.maxToolCalls).toBe(DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS);
+  expect(normalized.countedToolCalls).toEqual([]);
+  expect(normalized.notedToolCalls).toEqual([]);
+  // JSON round-trip preserves uncapped mode (null, never Infinity).
+  const uncapped = createMainChatBudgetState(0, null);
+  const restored = JSON.parse(JSON.stringify(uncapped)) as ReturnType<typeof createMainChatBudgetState>;
+  expect(restored.maxToolCalls).toBeNull();
+  for (let i = 0; i < 10; i++) {
+    admitRound(restored, [{ id: `u_${i}`, name: "fs_read" }], () => true, i * 10);
+    endBudgetRound(restored, i * 10 + 1);
+  }
+  expect(restored.exhaustedAt).toBeNull();
+  expect(restored.toolCallsUsed).toBe(10);
 });
