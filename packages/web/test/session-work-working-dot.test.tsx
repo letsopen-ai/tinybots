@@ -461,4 +461,182 @@ describe("Work card in the open origin chat", () => {
     expect(reads).toBe(1);
     expect(store.getState().decks?.bot_1?.failed.works).toBe(false);
   });
+
+  for (const mobile of [false, true]) {
+    it(`shows the Work card while streaming when start_work finishes even if work.changed was missed (${mobile ? "mobile" : "desktop"})`, async () => {
+      setViewport(mobile);
+      const server = liveServer();
+      server.config.autoReply = false;
+      const store = await openChat(server);
+
+      act(() => {
+        server.emit("bot_1", {
+          type: "run.started",
+          sessionId: "s_new",
+          run: {
+            id: "run_live",
+            botId: "bot_1",
+            sourceSessionId: "s_new",
+            sessionTitle: "Daily brief",
+            status: "running",
+            paused: false,
+            startedAt: Date.now(),
+          },
+        });
+        server.emit("bot_1", {
+          type: "run.delta",
+          sessionId: "s_new",
+          runId: "run_live",
+          text: "Starting a background Work for you…",
+        });
+      });
+
+      // Server commits the Work and emits run.tool finished, while work.changed is missed on the open stream.
+      server.works.push(cardWork({ originRunId: "run_live" }));
+      act(() => {
+        server.emit("bot_1", {
+          type: "run.tool",
+          sessionId: "s_new",
+          runId: "run_live",
+          toolName: "start_work",
+          status: "finished",
+        });
+      });
+
+      await waitFor(() => expect(card()).not.toBeNull());
+      expect(store.getState().sessions.find((s) => s.id === "s_new")?.run?.id).toBe("run_live");
+    });
+  }
+
+  it("re-reads Works when the active-run safety net reconciles an open chat whose live events stopped", async () => {
+    const server = liveServer();
+    server.config.autoReply = false;
+    const store = await openChat(server);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        store.sendMessage("Audit checkout flow", "s_new");
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(store.getState().sessions.find((s) => s.id === "s_new")?.run).not.toBeNull();
+      const runId = store.getState().sessions.find((s) => s.id === "s_new")!.run!.id;
+
+      // Live events stop arriving while the socket stays open: server finishes the reply and creates the Work.
+      server.activeRuns.delete("s_new");
+      server.messages.set("s_new", [
+        ...(server.messages.get("s_new") ?? []),
+        {
+          id: "msg_reply_1",
+          sessionId: "s_new",
+          role: "assistant",
+          text: "I started a Work to audit the checkout flow.",
+          runId,
+          createdAt: Date.now(),
+        },
+      ]);
+      server.works.push(cardWork({ originRunId: runId }));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_500);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText("I started a Work to audit the checkout flow.")).toBeTruthy();
+      expect(card()).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries a failed boot Works read once the stream finishes opening without switching chats", async () => {
+    const server = liveServer();
+    server.works.push(cardWork());
+    let failOnce = true;
+    const origListWorks = server.listWorks.bind(server);
+    vi.spyOn(server, "listWorks").mockImplementation(async (botId) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient boot failure");
+      }
+      return origListWorks(botId);
+    });
+
+    // Hold the initial stream's "open" until after boot's listWorks has failed.
+    let openStream!: () => void;
+    const origConnect = server.connectStream.bind(server);
+    vi.spyOn(server, "connectStream").mockImplementation((getCursors, handlers) => {
+      let openCalled = false;
+      openStream = () => {
+        if (!openCalled) {
+          openCalled = true;
+          handlers.onStatus("open");
+        }
+      };
+      return origConnect(getCursors, {
+        ...handlers,
+        onStatus: (status) => {
+          if (status !== "open") handlers.onStatus(status);
+        },
+      });
+    });
+
+    const { store } = renderLive(server);
+    await screen.findByRole("log", { name: "Daily brief with Sunny" });
+    await waitFor(() => expect(store.getState().decks?.bot_1?.failed.works).toBe(true));
+    expect(card()).toBeNull();
+
+    act(() => openStream());
+    await waitFor(() => expect(card()).not.toBeNull());
+    expect(store.getState().decks?.bot_1?.failed.works).toBe(false);
+  });
+
+  it("reconciles Works when the initial stream attempt closes before opening and succeeds on retry", async () => {
+    const server = liveServer();
+    let emitStatus!: (status: "connecting" | "open" | "closed") => void;
+    const origConnect = server.connectStream.bind(server);
+    vi.spyOn(server, "connectStream").mockImplementation((getCursors, handlers) => {
+      emitStatus = (status) => handlers.onStatus(status);
+      return origConnect(getCursors, {
+        ...handlers,
+        onStatus: (status) => {
+          if (status !== "open") handlers.onStatus(status);
+        },
+      });
+    });
+
+    const { store } = renderLive(server);
+    await screen.findByRole("log", { name: "Daily brief with Sunny" });
+    await waitFor(() => expect(store.getState().decks?.bot_1?.loaded.works).toBe(true));
+
+    // Initial connect drops before ever reaching "open"; Work starts while stream is down (no event).
+    act(() => emitStatus("closed"));
+    server.works.push(cardWork());
+    expect(card()).toBeNull();
+
+    // Retry reaches "open" for the first time.
+    act(() => emitStatus("open"));
+    await waitFor(() => expect(card()).not.toBeNull());
+  });
+
+  it("scrolls a followed chat to the bottom when a live Work card arrives", async () => {
+    const server = liveServer();
+    await openChat(server);
+    const log = screen.getByRole("log", { name: "Daily brief with Sunny" });
+    let scrollHeight = 400;
+    Object.defineProperty(log, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(log, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    log.scrollTop = 0;
+
+    // A live Work card arrives and grows the thread below the fold.
+    scrollHeight = 620;
+    act(() => publishWork(server, cardWork()));
+    await waitFor(() => expect(card()).not.toBeNull());
+    await waitFor(() => expect(log.scrollTop).toBe(620));
+  });
 });
