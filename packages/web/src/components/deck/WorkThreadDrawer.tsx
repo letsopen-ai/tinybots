@@ -17,6 +17,7 @@ import { SwitchAgent } from "./SwitchAgent";
 import {
   executorLabel,
   workDurationLabel,
+  workMachineLabel,
   workNeedsInbox,
   workRoundsText,
   workStallText,
@@ -97,6 +98,7 @@ export function WorkThreadDrawer({
   }
 
   const terminal = isTerminalWorkState(work.state);
+  const machine = workMachineLabel(work, state.machines);
   const needsInbox = workNeedsInbox(work);
   const stall = work.stalled ? workStallText(work.stalled, now) : null;
   const canResume = work.state === "paused" || work.stalled?.reason === "no_run";
@@ -183,6 +185,11 @@ export function WorkThreadDrawer({
             {stall?.label ?? workStateLabel(work.state, work.needs)}
           </span>
           <span className="wkExecBadge">{executorLabel(work.executor)}</span>
+          {machine ? (
+            <span className="wkMachineBadge" title="Computer">
+              {machine}
+            </span>
+          ) : null}
           {switchedFrom ? (
             <span className="wkSwitchNote">Switched from {executorLabel(switchedFrom)}</span>
           ) : null}

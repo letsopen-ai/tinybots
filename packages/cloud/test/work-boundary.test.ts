@@ -1811,6 +1811,86 @@ describe("Live Work list in main-chat context note and flat selectWorkExecutor r
     expect(lockedWork.executorLocked).toBe(true);
     expect(lockedWork.targetMachineId).toBe(paired.machineId);
   });
+
+  it("pins a start_work target computer: runs its tools only there and refuses another computer", async () => {
+    const s = await setupBot("target-machine", { workEnabled: true });
+    // Pair the target after the other computer so auto-selection would not pick it by accident.
+    const other = await pairAndConnectNode("mac-other.local", FULL_MACHINE_TOOLS);
+    const target = await pairAndConnectNode("mac-target.local", FULL_MACHINE_TOOLS);
+
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: {
+          title: "Pinned file task",
+          brief: "Read the file on the target computer only.",
+          when_done: "card",
+          machine: target.name,
+        },
+        id: "rt_pinned_target",
+      },
+      { kind: "text", text: "Started pinned." },
+      // Work run: tool call without a machine must go to the pinned computer.
+      {
+        kind: "toolCall",
+        name: "fs_read",
+        args: { path: "/tmp/target.txt" },
+        id: "w_fs_default",
+      },
+      // Work run: naming another computer must fail instead of running there.
+      {
+        kind: "toolCall",
+        name: "fs_read",
+        args: { path: "/tmp/other.txt", machine: other.name },
+        id: "w_fs_other",
+      },
+      { kind: "text", text: "Pinned work finished." },
+    ]);
+
+    const sent = await sendChat(s, "Read the file on the target computer");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
+
+    const works = await s.stub.listWorks(s.botId);
+    expect(works[0]!.targetMachineId).toBe(target.machineId);
+    expect(works[0]!.targetMachineId).not.toBe(other.machineId);
+
+    const calls = await s.stub.getToolCalls(s.botId);
+    const startCall = calls.find(
+      (call) => call.call_id === "rt_pinned_target" && call.status === "finished",
+    );
+    expect(startCall).toBeTruthy();
+    const startOut = JSON.parse(startCall!.output!) as {
+      machine_id: string;
+      machine_name: string;
+    };
+    expect(startOut.machine_id).toBe(target.machineId);
+    expect(startOut.machine_name).toBe(target.name);
+
+    const defaultCall = calls.find(
+      (call) => call.call_id === "w_fs_default" && call.status === "finished",
+    );
+    expect(defaultCall).toBeTruthy();
+    const otherCall = calls.find(
+      (call) => call.call_id === "w_fs_other" && call.status === "error",
+    );
+    expect(otherCall).toBeTruthy();
+    expect(otherCall!.output).toContain("pinned");
+    expect(otherCall!.output).toContain(other.name);
+
+    // Only the pinned computer received a machine call; the other one received none.
+    expect(target.node.calls().length).toBeGreaterThanOrEqual(1);
+    expect(target.node.calls().every((frame) => frame.mcp.params.name === "fs_read")).toBe(
+      true,
+    );
+    expect(other.node.calls()).toHaveLength(0);
+  });
 });
 
 // ---------------------------------------------------------------------------

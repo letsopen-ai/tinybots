@@ -605,6 +605,17 @@
 .isPlain .wkExecBadge {
   background: var(--frost);
 }
+.wkMachineBadge {
+  display: inline-block;
+  padding: 1px 8px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.28));
+  border-radius: 8px;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.5;
+  white-space: nowrap;
+}
 .wkSwitchNote {
   font-size: 12px;
   font-weight: 650;

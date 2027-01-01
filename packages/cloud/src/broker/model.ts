@@ -65,6 +65,8 @@ export interface FrozenBrokerPrefix {
   /** Every machine tool in the catalog, eager or deferred. */
   specs: AssembledMachineTool[];
   pinnedMachineId: string | null;
+  /** Set when a Work is pinned to one computer: only this machine is usable in the run. */
+  lockedMachineId?: string | null;
   /** True when the bot's saved setting is "No computer". */
   noComputer: boolean;
   /** Model-facing eager tool names, frozen for the whole conversation. */

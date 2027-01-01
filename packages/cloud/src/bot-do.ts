@@ -218,6 +218,7 @@ import {
 import {
   buildLocalAgentCandidatesFromMachines,
   extractAgentMetaFromMcpResult,
+  resolveRequestedMachine,
   resolveWorkExecutor,
   selectLimitFallback,
   type RoutingMachineCapabilities,
@@ -2372,7 +2373,13 @@ export class BotDO extends DurableObject<Env> {
             !isConnectorExtensionName(entry.extension.name),
         )
         .map((entry) => entry.tool.name);
-      const prefix = this.#readPrefix(run.session_id);
+      let prefix = this.#readPrefix(run.session_id);
+      const workRow = run.work_id ? this.#workRow(run.work_id) : null;
+      const lockedMachineId =
+        workRow && workRow.target_machine_pinned === 1 ? workRow.target_machine_id : null;
+      if (prefix && (prefix.broker.lockedMachineId ?? null) !== lockedMachineId) {
+        prefix = null;
+      }
       const supportsImages = this.#modelSupportsImagesForId(run.model_id);
       let brokerToolNames = this.#broker.toolNamesForRun(run.id);
       if (brokerToolNames.length === 0) {
@@ -2380,6 +2387,7 @@ export class BotDO extends DurableObject<Env> {
           runId: run.id,
           sessionId: run.session_id,
           pinnedMachineId: prefix ? prefix.broker.pinnedMachineId : (bot?.pinnedMachineId ?? null),
+          lockedMachineId,
           noComputer: bot?.computerMode === "none",
           reservedToolNames: baseReserved,
           supportsImages,
@@ -7286,6 +7294,13 @@ export class BotDO extends DurableObject<Env> {
   ): Promise<{ modelToolNames: string[]; contextNote: string | null }> {
     const isWorkThread = Boolean(workId) || this.#isWorkSession(sessionId);
     const mainChatBoundary = bot.workEnabled && !isWorkThread && origin !== "routine";
+    const workThreadRow = isWorkThread
+      ? ((workId ? this.#workRow(workId) : null) ?? this.#workRowByThread(sessionId))
+      : null;
+    const lockedMachineId =
+      workThreadRow && workThreadRow.target_machine_pinned === 1
+        ? workThreadRow.target_machine_id
+        : null;
     const hub = this.#hub();
     const now = new Date();
     const supportsImages = this.#modelSupportsImages(modelRef.provider, modelRef.id);
@@ -7321,6 +7336,9 @@ export class BotDO extends DurableObject<Env> {
       prefix = null;
     }
     if (prefix && Boolean(prefix.broker.mainChatBoundary) !== mainChatBoundary) {
+      prefix = null;
+    }
+    if (prefix && (prefix.broker.lockedMachineId ?? null) !== lockedMachineId) {
       prefix = null;
     }
     const isRoutineWork = isWorkThread && origin === "routine";
@@ -7403,6 +7421,7 @@ export class BotDO extends DurableObject<Env> {
         runId,
         sessionId,
         pinnedMachineId: prefix.broker.pinnedMachineId,
+        lockedMachineId,
         noComputer: bot.computerMode === "none",
         mainChatBoundary,
         reservedToolNames,
@@ -7469,6 +7488,7 @@ export class BotDO extends DurableObject<Env> {
         runId,
         sessionId,
         pinnedMachineId: bot.pinnedMachineId,
+        lockedMachineId,
         noComputer: bot.computerMode === "none",
         mainChatBoundary,
         reservedToolNames,
@@ -7592,6 +7612,7 @@ export class BotDO extends DurableObject<Env> {
         runId,
         sessionId,
         pinnedMachineId: prefix.broker.pinnedMachineId,
+        lockedMachineId,
         noComputer: bot.computerMode === "none",
         mainChatBoundary,
         reservedToolNames,
@@ -10978,9 +10999,20 @@ export class BotDO extends DurableObject<Env> {
     bot: BotRecord,
     requestedExecutor: WorkExecutor,
     source: "chat" | "schedule" | "owner",
+    options: { targetMachine?: { id: string; name: string } | null } = {},
   ) {
+    const targetMachine = options.targetMachine ?? null;
     const routingMachines = await this.#routingMachines(bot);
     const machineNamesById = new Map(routingMachines.map(({ id, name }) => [id, name] as const));
+    if (targetMachine && !routingMachines.some((machine) => machine.id === targetMachine.id)) {
+      return {
+        executor: "needs_you" as const,
+        machineId: targetMachine.id,
+        machineName: targetMachine.name,
+        locked: true,
+        why: `Computer '${targetMachine.name}' is not available for this bot now. The Work was not started and nothing was routed to another computer.`,
+      };
+    }
     const lastUsedRows = this.ctx.storage.sql
       .exec<{ machine_id: string; agent_id: string; last_started_at: number }>(
         `SELECT machine_id, agent_id, MAX(started_at) AS last_started_at
@@ -10992,16 +11024,22 @@ export class BotDO extends DurableObject<Env> {
     for (const entry of lastUsedRows) {
       lastUsedByMachineAgent.set(`${entry.machine_id}:${entry.agent_id}`, entry.last_started_at);
     }
-    const candidates = buildLocalAgentCandidatesFromMachines(routingMachines, {
-      pinnedMachineId: bot.pinnedMachineId,
-      lastUsedByMachineAgent,
-      now: this.#now(),
-    });
+    const candidates = buildLocalAgentCandidatesFromMachines(
+      targetMachine
+        ? routingMachines.filter((machine) => machine.id === targetMachine.id)
+        : routingMachines,
+      {
+        pinnedMachineId: bot.pinnedMachineId,
+        lastUsedByMachineAgent,
+        now: this.#now(),
+      },
+    );
     return resolveWorkExecutor({
       requestedExecutor,
       candidates,
       source,
       machineNamesById,
+      ...(targetMachine ? { targetMachine } : {}),
     });
   }
 
@@ -11014,6 +11052,7 @@ export class BotDO extends DurableObject<Env> {
     brief: string;
     executor?: WorkExecutor;
     whenDone?: WorkWhenDone;
+    machine?: string;
   }): Promise<MemoryToolOutcome> {
     const hub = this.#hub();
     const bot = await hub.getBot(this.botId);
@@ -11054,6 +11093,25 @@ export class BotDO extends DurableObject<Env> {
       };
     }
 
+    const machineSelector = input.machine?.trim();
+    let targetMachine: { id: string; name: string } | null = null;
+    if (machineSelector) {
+      const [routingMachines, knownMachines] = await Promise.all([
+        this.#routingMachines(bot),
+        hub.listMachineInfo().catch(() => []),
+      ]);
+      const resolvedMachine = resolveRequestedMachine({
+        selector: machineSelector,
+        allowed: routingMachines,
+        known: knownMachines,
+        computerMode: bot.computerMode,
+      });
+      if (!resolvedMachine.ok) {
+        return { ok: false, text: resolvedMachine.error };
+      }
+      targetMachine = resolvedMachine.machine;
+    }
+
     const queuedCount =
       this.ctx.storage.sql
         .exec<{ count: number }>("SELECT COUNT(*) AS count FROM bot_work WHERE state = 'queued'")
@@ -11072,6 +11130,7 @@ export class BotDO extends DurableObject<Env> {
       bot,
       requestedExecutor,
       originRun.origin === "routine" ? "schedule" : "chat",
+      targetMachine ? { targetMachine } : {},
     );
     if (resolvedExecutor.executor === "needs_you") {
       return {
@@ -11123,8 +11182,8 @@ export class BotDO extends DurableObject<Env> {
         `INSERT INTO bot_work (
            id, title, brief, source, origin_session_id, origin_run_id, origin_call_id,
            origin_message_id, thread_session_id, state, needs, when_done, executor,
-           executor_locked, target_machine_id, tool_rounds, chain_depth, created_at
-         ) VALUES (?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, 0, ?, ?)`,
+           executor_locked, target_machine_id, target_machine_pinned, tool_rounds, chain_depth, created_at
+         ) VALUES (?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?, 0, ?, ?)`,
         workId,
         title,
         brief,
@@ -11137,6 +11196,7 @@ export class BotDO extends DurableObject<Env> {
         executor,
         executorLocked,
         targetMachineId,
+        targetMachine ? 1 : 0,
         originRun.chain_depth ?? 0,
         createdAt,
       );
@@ -11173,6 +11233,7 @@ export class BotDO extends DurableObject<Env> {
         executor: row.executor,
         executor_locked: row.executor_locked === 1,
         ...(row.target_machine_id ? { machine_id: row.target_machine_id } : {}),
+        ...(row.target_machine_pinned === 1 ? { machine_pinned: true } : {}),
         ...(resolvedExecutor.machineName ? { machine_name: resolvedExecutor.machineName } : {}),
         why: resolvedExecutor.why,
         when_done: row.when_done,
@@ -11197,6 +11258,10 @@ export class BotDO extends DurableObject<Env> {
         return { ok: false, text: `Work '${workId}' was not found for this bot.` };
       }
       const work = rowToApiWorkV2(this.botId, row);
+      const machineName = work.targetMachineId
+        ? ((await this.#hub().getMachineInfo(work.targetMachineId).catch(() => null))?.name ??
+          null)
+        : null;
       return {
         ok: true,
         text: JSON.stringify({
@@ -11207,6 +11272,9 @@ export class BotDO extends DurableObject<Env> {
           executor: work.executor,
           executor_locked: work.executorLocked,
           when_done: work.whenDone,
+          ...(work.targetMachineId ? { machine_id: work.targetMachineId } : {}),
+          ...(machineName ? { machine_name: machineName } : {}),
+          ...(row.target_machine_pinned === 1 ? { machine_pinned: true } : {}),
           origin_session_id: work.originSessionId,
           result_summary: work.resultSummary,
           tool_rounds: work.toolRounds,
@@ -11226,11 +11294,20 @@ export class BotDO extends DurableObject<Env> {
           LIMIT 20`,
       )
       .toArray();
+    const machineNamesById = new Map(
+      (await this.#hub().listMachineInfo().catch(() => [])).map((machine) => [
+        machine.id,
+        machine.name,
+      ] as const),
+    );
     return {
       ok: true,
       text: JSON.stringify({
         works: rows.map((row) => {
           const work = rowToApiWorkV2(this.botId, row);
+          const machineName = work.targetMachineId
+            ? (machineNamesById.get(work.targetMachineId) ?? null)
+            : null;
           return {
             work_id: work.id,
             title: work.title,
@@ -11238,6 +11315,9 @@ export class BotDO extends DurableObject<Env> {
             needs: work.needs,
             executor: work.executor,
             when_done: work.whenDone,
+            ...(work.targetMachineId ? { machine_id: work.targetMachineId } : {}),
+            ...(machineName ? { machine_name: machineName } : {}),
+            ...(row.target_machine_pinned === 1 ? { machine_pinned: true } : {}),
             origin_session_id: work.originSessionId,
             result_summary: work.resultSummary,
             created_at: work.createdAt,

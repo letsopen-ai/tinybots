@@ -227,6 +227,9 @@ interface PreparedRun {
   toolNames: string[];
   supportsImages: boolean;
   pinnedMachineId: string | null;
+  /** Work pinned to one computer: all machine tools target only this machine. */
+  lockedMachineId: string | null;
+  lockedMachineName: string | null;
   noComputer: boolean;
   mainChatBoundary: boolean;
 }
@@ -855,13 +858,24 @@ function resolveScreenDispatchTarget(
   }
 
   let pool = candidates;
-  if (machineName) {
+  let targetMachineName = machineName;
+  if (prepared.lockedMachineId) {
+    const lockedName = prepared.lockedMachineName ?? prepared.lockedMachineId;
+    if (machineName && machineName !== lockedName) {
+      return {
+        ok: false,
+        error: `This Work is pinned to computer '${lockedName}'; screen action '${action}' was not run on '${machineName}'. Nothing ran.`,
+      };
+    }
+    targetMachineName = lockedName;
+  }
+  if (targetMachineName) {
     const knownMachine = prepared.machines.some(
-      (machine) => machine.name === machineName,
+      (machine) => machine.name === targetMachineName,
     );
     if (knownMachine) {
       const available = pool.filter((spec) =>
-        screenSpecAvailableOn(spec, prepared, machineName),
+        screenSpecAvailableOn(spec, prepared, targetMachineName),
       );
       if (available.length === 0) {
         const names = [
@@ -869,7 +883,7 @@ function resolveScreenDispatchTarget(
         ].sort();
         return {
           ok: false,
-          error: `Tool '${candidates[0]!.name}' is not available on computer '${machineName}'; it exists on: ${names.join(", ") || "none"}. Nothing ran.`,
+          error: `Tool '${candidates[0]!.name}' is not available on computer '${targetMachineName}'; it exists on: ${names.join(", ") || "none"}. Nothing ran.`,
         };
       }
       pool = available;
@@ -973,6 +987,7 @@ export class MachineBroker {
     runId: string;
     sessionId: string;
     pinnedMachineId?: string | null;
+    lockedMachineId?: string | null;
     noComputer?: boolean;
     mainChatBoundary?: boolean;
     reservedToolNames: readonly string[];
@@ -997,6 +1012,7 @@ export class MachineBroker {
     runId: string;
     sessionId: string;
     pinnedMachineId?: string | null;
+    lockedMachineId?: string | null;
     noComputer?: boolean;
     mainChatBoundary?: boolean;
     reservedToolNames: readonly string[];
@@ -1022,19 +1038,34 @@ export class MachineBroker {
       : frozen
         ? frozen.pinnedMachineId
         : (input.pinnedMachineId ?? null);
+    const lockedMachineId = noComputer ? null : (input.lockedMachineId ?? null);
 
     const [allowedRecords, allInfo] = await Promise.all([
       this.#hub.listMachinesForBot(botId),
       this.#hub.listMachineInfo(),
     ]);
     const allowed = noComputer ? [] : allowedRecords;
+    // A Work pinned to a computer may only see and use that computer.
+    const allowedForRun = lockedMachineId
+      ? allowed.filter((record) => record.id === lockedMachineId)
+      : allowed;
+    const lockedMachineName = lockedMachineId
+      ? (allInfo.find((info) => info.id === lockedMachineId)?.name ??
+        allowedRecords.find((record) => record.id === lockedMachineId)?.name ??
+        lockedMachineId)
+      : null;
+    const scopedFrozenMachines = frozen
+      ? lockedMachineId
+        ? frozen.machines.filter((machine) => machine.id === lockedMachineId)
+        : frozen.machines
+      : null;
     const infoById = new Map(allInfo.map((info) => [info.id, info]));
-    const allowedById = new Map(allowed.map((record) => [record.id, record]));
+    const allowedById = new Map(allowedForRun.map((record) => [record.id, record]));
     const frozenMachineIds = new Set(
-      (frozen?.machines ?? []).map((machine) => machine.id),
+      (scopedFrozenMachines ?? []).map((machine) => machine.id),
     );
     const staleMachineIds = frozen
-      ? allowed
+      ? allowedForRun
           .map((machine) => machine.id)
           .filter((id) => !frozenMachineIds.has(id))
           .sort()
@@ -1062,8 +1093,8 @@ export class MachineBroker {
         deferred: [],
       };
     } else if (frozen) {
-      for (const record of allowed) machineRecords.push(record);
-      for (const machine of frozen.machines) {
+      for (const record of allowedForRun) machineRecords.push(record);
+      for (const machine of scopedFrozenMachines ?? []) {
         const record = allowedById.get(machine.id);
         if (!record) continue;
         const info = infoById.get(record.id);
@@ -1084,7 +1115,7 @@ export class MachineBroker {
           ? spec
           : {
               ...spec,
-              availableOnIds: frozen.machines
+              availableOnIds: (scopedFrozenMachines ?? [])
                 .filter((machine) => spec.availableOn.includes(machine.name))
                 .map((machine) => machine.id),
             },
@@ -1111,16 +1142,19 @@ export class MachineBroker {
           ? frozen.deferred.filter((name) => allowedSpecNames.has(name))
           : [...frozen.deferred]
         : derived.deferredNames;
+      const { lockedMachineId: _previousLock, ...frozenBase } = frozen;
       frozenOut = {
-        ...frozen,
+        ...frozenBase,
+        machines: scopedFrozenMachines ?? frozen.machines,
         specs,
         exposed,
         deferred,
         noComputer: false,
+        ...(lockedMachineId ? { lockedMachineId } : {}),
         ...(mainChatBoundary ? { mainChatBoundary: true } : {}),
       };
     } else {
-      for (const record of allowed) {
+      for (const record of allowedForRun) {
         machineRecords.push(record);
         const info = infoById.get(record.id);
         let rawTools: unknown[] = [];
@@ -1176,6 +1210,7 @@ export class MachineBroker {
         })),
         specs,
         pinnedMachineId,
+        ...(lockedMachineId ? { lockedMachineId } : {}),
         noComputer,
         exposed,
         deferred,
@@ -1195,6 +1230,8 @@ export class MachineBroker {
       toolNames: noComputer ? [] : [...exposed, ...BROKER_OWN_TOOLS],
       supportsImages,
       pinnedMachineId,
+      lockedMachineId,
+      lockedMachineName,
       noComputer,
       mainChatBoundary,
     };
@@ -1473,7 +1510,7 @@ export class MachineBroker {
       promptText,
       volatilePrompt,
       frozen: frozenOut,
-      machineIds: allowed.map((machine) => machine.id),
+      machineIds: allowedForRun.map((machine) => machine.id),
       staleMachineIds,
       machines: machineRecords,
     };
@@ -3232,6 +3269,28 @@ export class MachineBroker {
     if (prepared.noComputer) {
       return { error: NO_COMPUTER_ERROR };
     }
+    if (prepared.lockedMachineId) {
+      const lockedName = prepared.lockedMachineName ?? prepared.lockedMachineId;
+      const locked = prepared.machines.find((machine) => machine.id === prepared.lockedMachineId);
+      if (explicitMachine && explicitMachine !== (locked?.name ?? lockedName)) {
+        return {
+          error: `This Work is pinned to computer '${locked?.name ?? lockedName}'; tool '${spec.name}' was not run on '${explicitMachine}'. Nothing ran.`,
+          machineName: explicitMachine,
+        };
+      }
+      if (!locked) {
+        return {
+          error: `This Work is pinned to computer '${lockedName}', which is not available for this bot now. Nothing ran.`,
+        };
+      }
+      if (!this.#specAvailableOn(spec, locked)) {
+        return {
+          error: `Tool '${spec.name}' is not available on computer '${locked.name}'; this Work is pinned to that computer. Nothing ran.`,
+          machineName: locked.name,
+        };
+      }
+      return { machine: locked, wireName: spec.wireName };
+    }
     const candidates = prepared.machines.map((machine) => machine.name).sort();
     const allowed = new Map(prepared.machines.map((machine) => [machine.name, machine]));
     const availableNames = this.#specAvailableNames(spec, prepared);
@@ -3758,7 +3817,10 @@ export class MachineBroker {
       ]);
       const infoById = new Map(allInfo.map((info) => [info.id, info]));
       const botNames = new Map(bots.map((bot) => [bot.id, bot.name]));
-      const computers = allowed.map((record) => {
+      const visible = prepared.lockedMachineId
+        ? allowed.filter((record) => record.id === prepared.lockedMachineId)
+        : allowed;
+      const computers = visible.map((record) => {
         const info = infoById.get(record.id);
         const online = info?.online ?? false;
         const lastSeen = info?.lastSeen ?? record.lastSeen;
@@ -3866,6 +3928,15 @@ export class MachineBroker {
     }
     const target = prepared.machines.find((machine) => machine.name === machineName);
     if (!target) {
+      if (prepared.lockedMachineId) {
+        const lockedName = prepared.lockedMachineName ?? prepared.lockedMachineId;
+        return fail(
+          machineName === lockedName
+            ? `Computer '${lockedName}' is not available for this bot now.`
+            : `This Work is pinned to computer '${lockedName}'; no note was added to '${machineName}'.`,
+          machineName,
+        );
+      }
       const blocked = prepared.allMachines.find((info) => info.name === machineName);
       return fail(
         blocked

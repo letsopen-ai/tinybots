@@ -138,6 +138,102 @@ export interface RoutingMachineCapabilities {
   agentUsage?: readonly ApiMachineAgentUsage[];
 }
 
+export interface RequestedMachineCandidate {
+  id: string;
+  name: string;
+  online?: boolean;
+  paused?: boolean;
+}
+
+export type RequestedMachineResolution =
+  | { ok: true; machine: { id: string; name: string } }
+  | { ok: false; error: string };
+
+/**
+ * Resolves the optional `machine` selector passed to `start_work`.
+ * Accepts a computer name or id from list_computers. Never falls back to
+ * another computer: an unknown, disallowed, offline or paused machine is an
+ * error that names it.
+ */
+export function resolveRequestedMachine(input: {
+  selector: string;
+  /** Computers this bot may use (online or not). */
+  allowed: readonly RequestedMachineCandidate[];
+  /** Every known computer, to tell unknown from not-allowed. */
+  known?: readonly { id: string; name: string }[];
+  computerMode?: string | null;
+}): RequestedMachineResolution {
+  const selector = input.selector.trim();
+  if (selector.length === 0) {
+    return { ok: false, error: "machine must be a computer name or id from list_computers." };
+  }
+  const exact = input.allowed.filter(
+    (machine) => machine.id === selector || machine.name === selector,
+  );
+  let matches = exact;
+  if (matches.length === 0) {
+    const lower = selector.toLowerCase();
+    matches = input.allowed.filter(
+      (machine) =>
+        machine.id.toLowerCase() === lower || machine.name.toLowerCase() === lower,
+    );
+  }
+  const distinct = [
+    ...new Map(matches.map((machine) => [machine.id, machine] as const)).values(),
+  ];
+  if (distinct.length > 1) {
+    return {
+      ok: false,
+      error: `Computer selector '${selector}' matches more than one computer (${distinct
+        .map((machine) => `${machine.name} (${machine.id})`)
+        .join(", ")}). Use the computer id. The Work was not started.`,
+    };
+  }
+  if (distinct.length === 1) {
+    const machine = distinct[0]!;
+    if (machine.paused) {
+      return {
+        ok: false,
+        error: `Computer '${machine.name}' is paused and cannot take this Work. The Work was not started; nothing was routed to another computer.`,
+      };
+    }
+    if (!machine.online) {
+      return {
+        ok: false,
+        error: `Computer '${machine.name}' is offline and cannot take this Work. The Work was not started; nothing was routed to another computer.`,
+      };
+    }
+    return { ok: true, machine: { id: machine.id, name: machine.name } };
+  }
+
+  const known = input.known ?? [];
+  const lower = selector.toLowerCase();
+  const blocked =
+    known.find((machine) => machine.id === selector || machine.name === selector) ??
+    known.find(
+      (machine) =>
+        machine.id.toLowerCase() === lower || machine.name.toLowerCase() === lower,
+    );
+  if (blocked) {
+    const reason =
+      input.computerMode === "none"
+        ? `This bot has no computer access, so it is not allowed to use computer '${blocked.name}'.`
+        : `This bot is not allowed to use computer '${blocked.name}' now.`;
+    return {
+      ok: false,
+      error: `${reason} The Work was not started; nothing was routed to another computer.`,
+    };
+  }
+  const available = input.allowed
+    .map((machine) => machine.name)
+    .sort()
+    .join(", ");
+  return {
+    ok: false,
+    error: `Unknown computer '${selector}'. Available computers: ${available || "none"}. The Work was not started; nothing was routed to another computer.`,
+  };
+}
+
 export interface ResolvedWorkExecutor {
   executor: WorkLocalAgent | "cloud_pi" | "needs_you";
   machineId: string | null;
@@ -487,8 +583,11 @@ export function resolveWorkExecutor(input: {
   sameMachineId?: string | null;
   source?: WorkSource;
   machineNamesById?: ReadonlyMap<string, string>;
+  /** Explicit computer requested by start_work; must be used or the Work refused. */
+  targetMachine?: { id: string; name: string } | null;
 }): ResolvedWorkExecutor {
   const locked = input.requestedExecutor !== "auto";
+  const target = input.targetMachine ?? null;
   const selection = selectWorkExecutor({
     requestedExecutor: input.requestedExecutor,
     executorLocked: locked,
@@ -506,16 +605,28 @@ export function resolveWorkExecutor(input: {
   if (selection.executor === "needs_you") {
     return {
       executor: "needs_you",
-      machineId: selection.machineId,
-      machineName,
+      machineId: target ? target.id : selection.machineId,
+      machineName: target ? target.name : machineName,
       locked: true,
-      why:
-        selection.note ??
-        `Requested agent '${input.requestedExecutor}' is unavailable and executor is locked.`,
+      why: target
+        ? `Requested agent '${input.requestedExecutor}' is unavailable on computer '${target.name}'. The Work was not started and nothing was routed to another computer.`
+        : (selection.note ??
+          `Requested agent '${input.requestedExecutor}' is unavailable and executor is locked.`),
     };
   }
 
   if (selection.executor === "cloud_pi") {
+    if (target) {
+      return {
+        executor: "cloud_pi",
+        machineId: target.id,
+        machineName: target.name,
+        locked,
+        why: locked
+          ? `cloud_pi was explicitly requested on ${target.name}.`
+          : `No usable local agent is available on ${target.name}; using cloud_pi on ${target.name}.`,
+      };
+    }
     return {
       executor: "cloud_pi",
       machineId: null,

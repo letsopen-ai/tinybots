@@ -18,6 +18,7 @@ import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } f
 import {
   executorLabel,
   workDurationLabel,
+  workMachineLabel,
   workNeedsInbox,
   workRoundsText,
   workStallText,
@@ -125,6 +126,7 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
     const paused = item.state === "paused";
     const needsInbox = workNeedsInbox(item);
     const duration = workDurationLabel(item, now);
+    const machine = workMachineLabel(item, state.machines);
     return (
       <div
         className={cn("dkRow dkWorkRow", paused && "isPaused", item.state === "needs_you" && "isNeedsYou")}
@@ -152,6 +154,11 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
           </span>
           <small className="wkRowMeta">
             <span className="wkExecBadge">{executorLabel(item.executor)}</span>
+            {machine ? (
+              <span className="wkMachineBadge" title="Computer">
+                {machine}
+              </span>
+            ) : null}
             {item.switchedFrom ? (
               <span className="wkSwitchNote">Switched from {executorLabel(item.switchedFrom)}</span>
             ) : null}
@@ -223,6 +230,7 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
           <div className="dkRows isPlain">
             {shown.map((item) => {
               const duration = workDurationLabel(item, now);
+              const machine = workMachineLabel(item, state.machines);
               return (
                 <button
                   type="button"
@@ -241,6 +249,11 @@ function DeckWorkV2({ bot, announce }: { bot: Bot; announce: (text: string) => v
                     <span className="wkRowTop">
                       <b>{item.title}</b>
                       <span className="wkExecBadge">{executorLabel(item.executor)}</span>
+                      {machine ? (
+                        <span className="wkMachineBadge" title="Computer">
+                          {machine}
+                        </span>
+                      ) : null}
                       {item.switchedFrom ? (
                         <span className="wkSwitchNote">
                           Switched from {executorLabel(item.switchedFrom)}

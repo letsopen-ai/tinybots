@@ -57,6 +57,15 @@ export function workNeedsInbox(work: Pick<ApiWorkV2, "state" | "needs">): boolea
   return work.state === "needs_you" && (work.needs === "approval" || work.needs === "secret");
 }
 
+/** The computer a Work is pinned to, using its current name when known. */
+export function workMachineLabel(
+  work: Pick<ApiWorkV2, "targetMachineId">,
+  machines: readonly { id: string; name: string }[],
+): string | null {
+  if (!work.targetMachineId) return null;
+  return machines.find((machine) => machine.id === work.targetMachineId)?.name ?? work.targetMachineId;
+}
+
 export function executorLabel(executor: WorkExecutor | string): string {
   switch (executor) {
     case "auto":
