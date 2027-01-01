@@ -495,10 +495,10 @@ export function addBusyDemo(state: AppState, now: number): void {
 }
 
 /**
- * Dev-only Work Phase 1 demo state for `?demo=1&work=1`:
- * - Sunny: workEnabled=true, expanded Inbox (approval + pending secret request),
+ * Dev-only Work demo state for `?demo=1&work=1` (Work is always on):
+ * - Sunny: expanded Inbox (approval + pending secret request),
  *   running + needs_you (Switched) + done Works, Outputs strip, origin-chat result cards.
- * - Pip: workEnabled=true, empty collapsed Inbox bar + full-width Work list with
+ * - Pip: empty collapsed Inbox bar + full-width Work list with
  *   two stuck Works.
  */
 export function addWorkDemo(state: AppState, now: number): void {
@@ -508,7 +508,6 @@ export function addWorkDemo(state: AppState, now: number): void {
   const pipDeck = state.decks?.pip;
 
   if (sunny && sunnyDeck) {
-    sunny.workEnabled = true;
     const batch = demoBatch(now - 20_000, false);
     const text = memoryBatchText(batch.changes);
     const tokyo = state.sessions.find((session) => session.id === "tokyo");
@@ -779,7 +778,6 @@ export function addWorkDemo(state: AppState, now: number): void {
   }
 
   if (pip && pipDeck) {
-    pip.workEnabled = true;
     pipDeck.inbox = [];
     state.inboxCounts = { ...state.inboxCounts, pip: 0 };
     pipDeck.works = [

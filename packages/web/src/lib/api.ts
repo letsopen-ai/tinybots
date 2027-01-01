@@ -122,8 +122,6 @@ export interface Bot {
   computerMode: ApiComputerMode;
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
-  /** First-class background Work runtime switch for this bot. */
-  workEnabled?: boolean;
   /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals without asking. */
   outlawMode?: boolean;
   delegateToCodex: boolean;

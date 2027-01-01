@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { env, runInDurableObject } from "cloudflare:test";
-import { createExecutionContext } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, createExecutionContext } from "cloudflare:test";
 import type {
+  ApiBot,
   ApiConnector,
   ApiEvent,
   ApiHistory,
@@ -17,9 +17,11 @@ import { parseFrameJson, serializeFrame } from "@tinybots/protocol";
 import type { BotDO } from "../src/bot-do";
 import type { HubDO } from "../src/hub-do";
 import { handleApi } from "../src/api/index";
+import { routineContextLine } from "../src/bot/system-prompt";
 import { APPROVAL_TTL_MS } from "../src/connectors/approval";
 import { setConnectorFetchForTests } from "../src/connectors/client";
 import { handleMachinePublic } from "../src/machines";
+import { setModelFetchForTests } from "../src/models/connections";
 import type { RoutineStartInput, RoutineStartResult } from "../src/routines/scheduler";
 import {
   decideWithPasskey,
@@ -35,9 +37,14 @@ interface BotRpc {
   scriptTurns(turns: readonly unknown[]): Promise<void>;
   setHoldTool(runId: string | null, hold: boolean): Promise<void>;
   releaseHeldTool(runId: string): Promise<void>;
+  failNextRoutineStarts(count: number): Promise<void>;
   setWorkLimitsForTests(input: {
     maxActiveWorks?: number | null;
     roundsNoteEvery?: number | null;
+    mainChatMaxActiveMs?: number | null;
+    finishGraceMs?: number | null;
+    mainChatMaxExternalMs?: number | null;
+    mainChatMaxToolCalls?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -47,6 +54,7 @@ interface BotRpc {
     clientId?: string;
     timeZone?: string;
   }): Promise<ApiSendMessageResult>;
+  stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
   startRoutineRun(input: RoutineStartInput): Promise<RoutineStartResult>;
   listEvents(botId: string, after?: number): Promise<ApiEvent[]>;
   getHistory(botId: string, session: unknown): Promise<ApiHistory>;
@@ -87,6 +95,7 @@ interface Setup {
 }
 
 const T0 = Date.parse("2026-12-20T07:00:00Z");
+const SSE_ENCODER = new TextEncoder();
 
 let idCounter = 0;
 function nextId(prefix: string): string {
@@ -107,6 +116,88 @@ async function fireAlarm(hub: ReturnType<typeof hubStub>): Promise<void> {
   await runInDurableObject(hub as never, async (instance) => {
     await (instance as HubDO).alarm();
   });
+}
+
+function sseChunk(delta: Record<string, unknown>, finishReason: string | null = null): string {
+  return `data: ${JSON.stringify({
+    id: "chatcmpl-sched",
+    object: "chat.completion.chunk",
+    created: 1_700_000_000,
+    model: "conn-model",
+    choices: [{ index: 0, delta, finish_reason: finishReason }],
+  })}\n\n`;
+}
+
+function sseText(text: string): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: text })));
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "stop")));
+        controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function sseToolCalls(calls: Array<{ id: string; name: string; args: string }>): Response {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+        for (let index = 0; index < calls.length; index += 1) {
+          const call = calls[index]!;
+          controller.enqueue(
+            SSE_ENCODER.encode(
+              sseChunk({
+                tool_calls: [
+                  {
+                    index,
+                    id: call.id,
+                    type: "function",
+                    function: { name: call.name, arguments: call.args },
+                  },
+                ],
+              }),
+            ),
+          );
+        }
+        controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+        controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }),
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+interface CapturedRequest {
+  systemText: string;
+  toolNames: string[];
+  messagesText: string;
+}
+
+function parseCapturedRequest(body: {
+  messages?: Array<{ role: string; content: unknown }>;
+  tools?: Array<{ function?: { name?: string } }>;
+}): CapturedRequest {
+  const messages = body.messages ?? [];
+  const systemText = messages
+    .filter((m) => m.role === "system")
+    .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)))
+    .join("\n");
+  const toolNames = (body.tools ?? [])
+    .map((t) => t.function?.name)
+    .filter((name): name is string => typeof name === "string")
+    .sort();
+  return {
+    systemText,
+    toolNames,
+    messagesText: JSON.stringify(messages),
+  };
 }
 
 class FakeMcpServer {
@@ -270,7 +361,7 @@ async function createAndEnableConnector(
 async function setupBot(
   name: string,
   options: {
-    workEnabled?: boolean;
+    customOpenAi?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
@@ -279,19 +370,32 @@ async function setupBot(
   const hub = hubStub("hub");
   const botId = nextId(`bot_ws_${name}`);
   const sessionId = nextId(`sess_ws_${name}`);
-  await hub.upsertModelConnection({
-    id: "ai_gateway",
-    kind: "ai_gateway",
-    label: "Cloudflare AI Gateway",
-    configJson: JSON.stringify({ gatewayId: "test-gateway", modelId: "fake-model" }),
-    status: "ready",
-  });
+  const useCustom = options.customOpenAi === true;
+  if (useCustom) {
+    await hub.upsertModelConnection({
+      id: "custom_openai",
+      kind: "custom_openai",
+      label: "Custom OpenAI",
+      configJson: JSON.stringify({
+        baseUrl: "https://llm.example.test/v1",
+        modelId: "conn-model",
+      }),
+      status: "key_stored",
+    });
+  } else {
+    await hub.upsertModelConnection({
+      id: "ai_gateway",
+      kind: "ai_gateway",
+      label: "Cloudflare AI Gateway",
+      configJson: JSON.stringify({ gatewayId: "test-gateway", modelId: "fake-model" }),
+      status: "ready",
+    });
+  }
   await hub.createBot({
     id: botId,
     name: `Bot ${name}`,
-    modelConnectionId: "ai_gateway",
-    modelId: "fake-model",
-    workEnabled: options.workEnabled ?? true,
+    modelConnectionId: useCustom ? "custom_openai" : "ai_gateway",
+    modelId: useCustom ? "conn-model" : "fake-model",
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -302,7 +406,7 @@ async function setupBot(
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));
   const stub = rawStub as unknown as BotRpc;
   await runInDurableObject(rawStub as never, async (bot: BotDO) => {
-    await bot.configureTestModel({ turns: [] });
+    if (!useCustom) await bot.configureTestModel({ turns: [] });
     await bot.ensureSession(botId, sessionId, "Main chat");
   });
   return { hub, botId, sessionId, stub, rawStub };
@@ -338,6 +442,7 @@ async function signChallenge(
 class OnlineTestNode {
   readonly #waiters: Array<(frame: Frame) => void> = [];
   readonly #queue: Frame[] = [];
+  readonly calls: CallFrame[] = [];
 
   constructor(readonly ws: WebSocket) {
     ws.accept();
@@ -349,6 +454,7 @@ class OnlineTestNode {
       const frame = parseFrameJson(text);
       if (frame.t === "call") {
         const call = frame as CallFrame;
+        this.calls.push(call);
         this.send({
           t: "result",
           m: call.m,
@@ -358,7 +464,7 @@ class OnlineTestNode {
           mcp: {
             jsonrpc: "2.0",
             id: call.id,
-            result: { content: [{ type: "text", text: "ok" }] },
+            result: { content: [{ type: "text", text: `node ok ${call.mcp.params.name}` }] },
           },
         });
         return;
@@ -422,35 +528,62 @@ async function connectTestNode(
     t: "status",
     m: machineId,
     paused: false,
-    tools_hash: "sha256:sched-claude-test",
+    tools_hash: `sha256:sched-${machineId}`,
     tools,
   };
   node.send(status);
   return node;
 }
 
-describe("PR 5: Schedules → Work, approval wait, and default cap removal", () => {
+describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtime", () => {
   let owner: Owner;
 
   beforeAll(async () => {
     owner = await seedOwner("tinybot.test", "dev_test");
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     setConnectorFetchForTests(undefined);
+    setModelFetchForTests(undefined);
+    const hub = hubStub("hub");
+    await runInDurableObject(hub as never, (_instance, state) => {
+      for (const table of [
+        "routine_occurrences",
+        "routine_tool_calls",
+        "routines",
+        "approvals",
+        "machine_calls",
+        "machines",
+      ]) {
+        try {
+          state.storage.sql.exec(`DELETE FROM ${table}`);
+        } catch {
+          // Optional table.
+        }
+      }
+    });
   });
 
   afterEach(async () => {
     setConnectorFetchForTests(undefined);
+    setModelFetchForTests(undefined);
     await hubStub("hub").setTestNow(null);
   });
 
-  it("creates a scheduled Work reusing routine session, enforces occurrence_key idempotency, and keeps session on deleteWork", async () => {
-    const s = await setupBot("create-work", { workEnabled: true });
+  it("runs a scheduled routine as a normal main-chat turn (no source='schedule' Work) and updates routine wording", async () => {
+    const line = routineContextLine("routine", "Morning digest", "rt_1");
+    expect(line).toContain("Nobody is watching");
+    expect(line).toContain("do not ask questions");
+    expect(line).toContain("start_work");
+    expect(line).toContain('routine_update (id "rt_1", enabled false)');
+    expect(line).toContain("routine_delete");
+    expect(line).not.toContain("finish the task on your own");
+
+    const s = await setupBot("routine-main-chat");
     await s.hub.setTestNow(T0);
 
     const routine = await s.hub.createRoutine({
-      id: nextId("rt_work"),
+      id: nextId("rt_main"),
       botId: s.botId,
       name: "Morning digest",
       prompt: "Check overnight status and summarize.",
@@ -463,178 +596,872 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
     await fireAlarm(s.hub);
 
     await waitUntil(async () => {
-      const works = await s.stub.listWorks(s.botId);
       const updated = await s.hub.getRoutine(routine.id);
-      return works.length === 1 && works[0]!.state === "done" && updated?.lastOutcome === "finished";
+      return updated?.lastOutcome === "finished";
     });
 
-    const works = await s.stub.listWorks(s.botId);
-    expect(works).toHaveLength(1);
-    const work = works[0]!;
+    // No scheduled bot_work rows created.
+    expect(await s.stub.listWorks(s.botId)).toEqual([]);
+
     const updatedRoutine = (await s.hub.getRoutine(routine.id))!;
-    expect(work.source).toBe("schedule");
-    expect(work.routineId).toBe(routine.id);
-    expect(work.occurrenceKey).toBe(`${routine.id}:${Date.parse("2026-12-20T08:00:00Z")}`);
-    expect(work.threadSessionId).toBe(updatedRoutine.sessionId);
-    expect(work.originSessionId).toBeNull();
-    expect(work.whenDone).toBe("card");
-    expect(work.resultSummary).toContain("All overnight checks are green.");
+    expect(updatedRoutine.sessionId).toBeTruthy();
+    expect(updatedRoutine.lastRunAt).toBe(Date.parse("2026-12-20T08:00:00Z"));
     expect(updatedRoutine.lastStatus).toBe("finished");
     expect(updatedRoutine.lastOutcome).toBe("finished");
 
-    // Replaying the exact same occurrenceKey must be idempotent (never creates a 2nd Work).
-    const replay = await s.stub.startRoutineRun({
+    // Session is a normal chat session, and bot_runs row is a main-chat routine run with work_id = null.
+    const routineSession = await s.hub.getSession(updatedRoutine.sessionId!);
+    expect(routineSession?.kind).toBe("chat");
+
+    const runRows = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+      state.storage.sql
+        .exec<{
+          id: string;
+          session_id: string;
+          origin: string;
+          source_kind: string | null;
+          work_id: string | null;
+          routine_id: string | null;
+          routine_occurrence_key: string | null;
+        }>("SELECT id, session_id, origin, source_kind, work_id, routine_id, routine_occurrence_key FROM bot_runs")
+        .toArray(),
+    );
+    expect(runRows).toHaveLength(1);
+    expect(runRows[0]).toMatchObject({
+      session_id: updatedRoutine.sessionId,
+      origin: "routine",
+      source_kind: "routine",
+      work_id: null,
+      routine_id: routine.id,
+      routine_occurrence_key: `${routine.id}:${Date.parse("2026-12-20T08:00:00Z")}`,
+    });
+  });
+
+  it("gives routine turns MAIN_CHAT_WORK_GUIDE, routine guidance on fresh & cached prefix, live Works context, and main-chat tool boundary", async () => {
+    const s = await setupBot("routine-prompt-tools", { customOpenAi: true });
+    await s.hub.setTestNow(T0);
+
+    const identity = await generateIdentity();
+    const machineId = nextId("mac_boundary");
+    await addActiveMachine(s.hub, {
+      id: machineId,
+      name: "mac-boundary",
+      pubkey: identity.pubkey,
+    });
+    const tools: ToolDescriptor[] = [
+      {
+        kind: "agent",
+        readonly: false,
+        def: { name: "agent_codex", description: "Codex CLI", inputSchema: { type: "object" } },
+      },
+      {
+        kind: "agent",
+        readonly: false,
+        def: { name: "agent_claude", description: "Claude CLI", inputSchema: { type: "object" } },
+      },
+      {
+        kind: "screen",
+        readonly: true,
+        def: { name: "screenshot", description: "Take screenshot", inputSchema: { type: "object" } },
+      },
+      {
+        kind: "screen",
+        readonly: false,
+        def: { name: "click", description: "Click screen", inputSchema: { type: "object" } },
+      },
+      {
+        kind: "fs",
+        readonly: true,
+        def: {
+          name: "fs_read",
+          description: "Read file",
+          inputSchema: { type: "object", properties: { path: { type: "string" } } },
+        },
+      },
+    ];
+    const node = await connectTestNode(identity, machineId, tools);
+    try {
+      await waitUntil(async () => (await s.hub.getMachineInfo(machineId))?.online === true);
+
+      // Seed a live Work row so the routine turn sees live Works context.
+      const existingWorkThread = await s.hub.createSession({
+        botId: s.botId,
+        title: "Work: Nightly Index",
+        kind: "work",
+      });
+      await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) => {
+        state.storage.sql.exec(
+          `INSERT INTO bot_work (
+             id, title, brief, source, origin_session_id, thread_session_id,
+             state, needs, when_done, executor, executor_locked, tool_rounds,
+             chain_depth, created_at, started_at
+           ) VALUES ('work_live_1', 'Nightly Index', 'Rebuild index', 'chat', ?, ?, 'done', NULL, 'card', 'cloud_pi', 0, 1, 0, ?, ?)`,
+          s.sessionId,
+          existingWorkThread.id,
+          T0 - 10_000,
+          T0 - 9_000,
+        );
+      });
+
+      const routine = await s.hub.createRoutine({
+        id: nextId("rt_prompt"),
+        botId: s.botId,
+        name: "Health Check",
+        prompt: "Inspect status.",
+        schedule: { kind: "daily", time: "08:00" },
+        timezone: "UTC",
+      });
+
+      const captured: CapturedRequest[] = [];
+      setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input.clone() : new Request(input, init);
+        if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+        captured.push(parseCapturedRequest(JSON.parse(await req.text())));
+        return sseText("Status looks good.");
+      }) as typeof fetch);
+
+      // Fire day 1 (fresh prefix).
+      await s.hub.setTestNow(Date.parse("2026-12-20T08:00:00Z"));
+      await fireAlarm(s.hub);
+      await waitUntil(async () => captured.length >= 1 && (await s.hub.getRoutine(routine.id))?.lastOutcome === "finished");
+
+      const req1 = captured[0]!;
+      expect(req1.systemText).toContain("Simple vs. multi-step tasks:");
+      expect(req1.systemText).toContain("start_work");
+      expect(req1.messagesText).toContain("Nobody is watching");
+      expect(req1.messagesText).toContain("do not ask questions");
+      expect(req1.messagesText).toContain(`routine_update (id \\"${routine.id}\\", enabled false)`);
+      expect(req1.messagesText).toContain("Works for this bot");
+      expect(req1.messagesText).toContain("Nightly Index");
+      // Work tools included; heavy agent_* / mutating screen / ask_owner excluded.
+      expect(req1.toolNames).toContain("start_work");
+      expect(req1.toolNames).toContain("read_work");
+      expect(req1.toolNames).toContain("send_to_work");
+      expect(req1.toolNames).toContain("control_work");
+      expect(req1.toolNames).toContain("fs_read");
+      expect(req1.toolNames).toContain("cua_screenshot");
+      expect(req1.toolNames).not.toContain("agent_codex");
+      expect(req1.toolNames).not.toContain("agent_claude");
+      expect(req1.toolNames).not.toContain("cua_click");
+      expect(req1.toolNames).not.toContain("cua_act");
+      expect(req1.toolNames).not.toContain("ask_owner");
+
+      // Fire day 2 (reuses cached prefix in `if (prefix)` branch) — routineId stop guidance must still be present!
+      await s.hub.setTestNow(Date.parse("2026-12-21T08:00:00Z"));
+      await fireAlarm(s.hub);
+      await waitUntil(async () => captured.length >= 2 && (await s.stub.getActiveRuns(s.botId)).length === 0);
+
+      const req2 = captured[1]!;
+      expect(req2.messagesText).toContain(`routine_update (id \\"${routine.id}\\", enabled false)`);
+    } finally {
+      node.close();
+    }
+  });
+
+  it("enforces main-chat budget on routine turns, persists budget state, refuses extra external calls, and finishes via start_work handoff", async () => {
+    const s = await setupBot("routine-budget", { customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
+    await s.hub.setTestNow(T0);
+
+    const identity = await generateIdentity();
+    const machineId = nextId("mac_budget");
+    await addActiveMachine(s.hub, {
+      id: machineId,
+      name: "mac-budget",
+      pubkey: identity.pubkey,
+    });
+    const node = await connectTestNode(identity, machineId, [
+      {
+        kind: "fs",
+        readonly: true,
+        def: {
+          name: "fs_read",
+          description: "Read file",
+          inputSchema: { type: "object", properties: { path: { type: "string" } } },
+        },
+      },
+    ]);
+    try {
+      await waitUntil(async () => (await s.hub.getMachineInfo(machineId))?.online === true);
+
+      const routine = await s.hub.createRoutine({
+        id: nextId("rt_budget"),
+        botId: s.botId,
+        name: "Deep scan",
+        prompt: "Read files and hand off if needed.",
+        schedule: { kind: "daily", time: "08:00" },
+        timezone: "UTC",
+      });
+
+      // Part 1: after 2/2 tool calls, a 3rd external fs_read is refused with budget hint
+      // offering wrap-up or start_work, and budget KV is persisted while the routine run is active.
+      const refuseReqs: CapturedRequest[] = [];
+      let refuseStep = 0;
+      await s.stub.setHoldTool(null, true);
+      setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input.clone() : new Request(input, init);
+        if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+        const parsed = parseCapturedRequest(JSON.parse(await req.text()));
+        refuseReqs.push(parsed);
+        refuseStep += 1;
+        if (refuseStep === 1) {
+          return sseToolCalls([
+            { id: "rb_hold", name: "current_time", args: "{}" },
+          ]);
+        }
+        if (refuseStep === 2) {
+          return sseToolCalls([
+            { id: "rb_1", name: "fs_read", args: JSON.stringify({ path: "/a" }) },
+          ]);
+        }
+        if (refuseStep === 3) {
+          return sseToolCalls([
+            { id: "rb_2", name: "fs_read", args: JSON.stringify({ path: "/b" }) },
+          ]);
+        }
+        // 3rd external call exceeds the 2-call budget -> refused with budget hint!
+        return sseToolCalls([
+          { id: "rb_3", name: "fs_read", args: JSON.stringify({ path: "/c" }) },
+        ]);
+      }) as typeof fetch);
+
+      await s.hub.setTestNow(Date.parse("2026-12-20T08:00:00Z"));
+      await fireAlarm(s.hub);
+
+      await waitUntil(async () =>
+        (await s.stub.getDebugState(s.botId)).parkedTools.some((t) => t.callId === "rb_hold"),
+      );
+      const held = (await s.stub.getDebugState(s.botId)).parkedTools.find(
+        (t) => t.callId === "rb_hold",
+      )!;
+      const budgetKv = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+        state.storage.sql
+          .exec<{ k: string; v: string }>(
+            "SELECT k, v FROM bot_kv WHERE k = ?",
+            `chat_budget:${held.runId}`,
+          )
+          .toArray(),
+      );
+      expect(budgetKv).toHaveLength(1);
+      expect(JSON.parse(budgetKv[0]!.v)).toMatchObject({ maxToolCalls: 2 });
+
+      await s.stub.setHoldTool(null, false);
+      await s.stub.releaseHeldTool(held.runId);
+
+      await waitUntil(async () => {
+        const updated = await s.hub.getRoutine(routine.id);
+        return updated?.lastOutcome === "finished" && (await s.stub.getActiveRuns(s.botId)).length === 0;
+      });
+
+      expect(node.calls).toHaveLength(2);
+      expect(refuseReqs[3]!.messagesText).toContain("Main-chat budget exhausted (2/2 tool calls used).");
+      expect(refuseReqs[3]!.messagesText).toContain("start_work");
+      const refused = (await s.stub.getToolCalls(s.botId)).find((c) => c.call_id === "rb_3");
+      expect(refused?.status).toBe("refused");
+      expect(refused?.output).toContain("start_work");
+
+      // Part 2: at exhaustion (2/2), start_work handoff succeeds, ends the routine turn as done
+      // with handoff notice, and records routine lastStatus/lastOutcome = 'finished'.
+      let handoffStep = 0;
+      setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input.clone() : new Request(input, init);
+        if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+        const parsed = parseCapturedRequest(JSON.parse(await req.text()));
+        if (parsed.messagesText.includes("[Work: Deep scan worker]")) {
+          return sseText("Worker finished the deep scan.");
+        }
+        handoffStep += 1;
+        if (handoffStep === 1) {
+          return sseToolCalls([
+            { id: "rb_h1", name: "fs_read", args: JSON.stringify({ path: "/d" }) },
+          ]);
+        }
+        if (handoffStep === 2) {
+          return sseToolCalls([
+            { id: "rb_h2", name: "fs_read", args: JSON.stringify({ path: "/e" }) },
+          ]);
+        }
+        return sseToolCalls([
+          {
+            id: "rb_handoff",
+            name: "start_work",
+            args: JSON.stringify({
+              title: "Deep scan worker",
+              brief: "Finish reading remaining files.",
+              when_done: "card",
+            }),
+          },
+        ]);
+      }) as typeof fetch);
+
+      await s.hub.setTestNow(Date.parse("2026-12-21T08:00:00Z"));
+      await fireAlarm(s.hub);
+
+      await waitUntil(async () => {
+        const updated = await s.hub.getRoutine(routine.id);
+        const works = await s.stub.listWorks(s.botId);
+        return (
+          updated?.lastRunAt === Date.parse("2026-12-21T08:00:00Z") &&
+          updated?.lastOutcome === "finished" &&
+          works.length === 1 &&
+          works[0]!.state === "done"
+        );
+      });
+
+      const updatedRoutine = (await s.hub.getRoutine(routine.id))!;
+      expect(updatedRoutine.lastStatus).toBe("finished");
+      expect(updatedRoutine.lastOutcome).toBe("finished");
+
+      const history = await s.stub.getHistory(
+        s.botId,
+        await s.hub.getSession(updatedRoutine.sessionId!),
+      );
+      const assistantTexts = history.messages
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.text);
+      expect(assistantTexts.some((t) => t.includes("已转到后台 Work") && t.includes("Deep scan worker"))).toBe(true);
+    } finally {
+      node.close();
+    }
+  });
+
+  it("dispatches a chat-source Worker with routine provenance, WORK_THREAD_GUIDE, Claude routing, wakes routine session, and supports read_work & send_to_work", async () => {
+    const s = await setupBot("routine-dispatch", { customOpenAi: true });
+    await s.hub.setTestNow(T0);
+
+    const identity = await generateIdentity();
+    const machineId = nextId("mac_claude_dispatch");
+    await addActiveMachine(s.hub, {
+      id: machineId,
+      name: "mac-studio",
+      pubkey: identity.pubkey,
+    });
+    const node = await connectTestNode(identity, machineId, [
+      {
+        kind: "agent",
+        readonly: false,
+        def: {
+          name: "agent_claude",
+          description: "Run Claude Code",
+          inputSchema: { type: "object", properties: { task: { type: "string" } } },
+        },
+      },
+    ]);
+    try {
+      await waitUntil(async () => (await s.hub.getMachineInfo(machineId))?.online === true);
+
+      const routine = await s.hub.createRoutine({
+        id: nextId("rt_dispatch"),
+        botId: s.botId,
+        name: "Nightly refactor",
+        prompt: "Delegate refactoring to a background Worker.",
+        schedule: { kind: "daily", time: "08:00" },
+        timezone: "America/Los_Angeles",
+      });
+
+      const workerReqs: CapturedRequest[] = [];
+      let routineStep = 0;
+      let workerStep = 0;
+      let dispatchedWorkId = "";
+      let followUpStep = 0;
+
+      setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+        const req = input instanceof Request ? input.clone() : new Request(input, init);
+        if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+        const parsed = parseCapturedRequest(JSON.parse(await req.text()));
+
+        if (parsed.systemText.includes("background Work thread")) {
+          workerReqs.push(parsed);
+          workerStep += 1;
+          return sseText(workerStep === 1 ? "Worker completed initial refactor." : "Worker applied steer.");
+        }
+        if (parsed.messagesText.includes("Check and steer work")) {
+          followUpStep += 1;
+          if (followUpStep === 1) {
+            return sseToolCalls([{ id: "call_rw_1", name: "read_work", args: "{}" }]);
+          }
+          if (followUpStep === 2) {
+            return sseToolCalls([
+              {
+                id: "call_stw_1",
+                name: "send_to_work",
+                args: JSON.stringify({
+                  work_id: dispatchedWorkId,
+                  message: "Also check edge cases.",
+                  when: "next_step",
+                }),
+              },
+            ]);
+          }
+          return sseText("Checked and steered the Worker.");
+        }
+        if (parsed.messagesText.includes("Worker completed initial refactor.")) {
+          return sseText("Routine session woke up with the Worker result!");
+        }
+        routineStep += 1;
+        if (routineStep === 1) {
+          return sseToolCalls([
+            {
+              id: "call_sw_routine_1",
+              name: "start_work",
+              args: JSON.stringify({
+                title: "Refactor auth",
+                brief: "Refactor auth helpers and run tests.",
+                when_done: "continue",
+              }),
+            },
+          ]);
+        }
+        return sseText("Dispatched Refactor auth to background Worker.");
+      }) as typeof fetch);
+
+      await s.hub.setTestNow(Date.parse("2026-12-20T16:00:00Z"));
+      await fireAlarm(s.hub);
+
+      // Wait until Worker finishes AND wakes the routine session with a follow-up message.
+      await waitUntil(async () => {
+        const works = await s.stub.listWorks(s.botId);
+        const updated = await s.hub.getRoutine(routine.id);
+        if (!updated?.sessionId || works.length !== 1 || works[0]!.state !== "done") return false;
+        const history = await s.stub.getHistory(s.botId, await s.hub.getSession(updated.sessionId));
+        return history.messages.some(
+          (m) => m.role === "assistant" && m.text.includes("Routine session woke up"),
+        );
+      });
+
+      const updatedRoutine = (await s.hub.getRoutine(routine.id))!;
+      const works = await s.stub.listWorks(s.botId);
+      expect(works).toHaveLength(1);
+      const work = works[0]!;
+      dispatchedWorkId = work.id;
+
+      // Verify derived Work provenance + source='chat' + Claude auto-routing.
+      expect(work.source).toBe("chat");
+      expect(work.originSessionId).toBe(updatedRoutine.sessionId);
+      expect(work.originRunId).toBeTruthy();
+      expect(work.originCallId).toBe("call_sw_routine_1");
+      expect(work.routineId).toBe(routine.id);
+      expect(work.occurrenceKey).toBe(
+        `${routine.id}:${Date.parse("2026-12-20T16:00:00Z")}:call_sw_routine_1`,
+      );
+      expect(work.executor).toBe("claude");
+      expect(work.targetMachineId).toBe(machineId);
+
+      // Verify routine_scheduled_for and routine_timezone stamped in bot_work SQL row.
+      const workSqlRow = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+        state.storage.sql
+          .exec<{ routine_scheduled_for: number | null; routine_timezone: string | null }>(
+            "SELECT routine_scheduled_for, routine_timezone FROM bot_work WHERE id = ?",
+            work.id,
+          )
+          .toArray()[0],
+      );
+      expect(workSqlRow).toEqual({
+        routine_scheduled_for: Date.parse("2026-12-20T16:00:00Z"),
+        routine_timezone: "America/Los_Angeles",
+      });
+
+      // Worker received WORK_THREAD_GUIDE and heavy tools like agent_claude.
+      expect(workerReqs.length).toBeGreaterThanOrEqual(1);
+      expect(workerReqs[0]!.systemText).toContain("background Work thread");
+      expect(
+        workerReqs[0]!.toolNames.some(
+          (name) => name === "agent_claude" || name.startsWith("agent_claude__"),
+        ),
+      ).toBe(true);
+      expect(workerReqs[0]!.toolNames).toContain("ask_owner");
+
+      // Subsequent routine turn can call read_work (sees it) and send_to_work (reopens & runs it).
+      await s.hub.updateRoutine(routine.id, { prompt: "Check and steer work" });
+      await s.hub.setTestNow(Date.parse("2026-12-21T16:00:00Z"));
+      await fireAlarm(s.hub);
+
+      await waitUntil(async () => workerStep >= 2 && (await s.stub.getWork(s.botId, work.id))?.state === "done");
+      const toolCalls = await s.stub.getToolCalls(s.botId);
+      const readCall = toolCalls.find((c) => c.call_id === "call_rw_1" && c.status === "finished");
+      expect(readCall).toBeTruthy();
+      expect(readCall?.output).toContain(work.id);
+      const steerCall = toolCalls.find((c) => c.call_id === "call_stw_1" && c.status === "finished");
+      expect(steerCall).toBeTruthy();
+      expect(steerCall?.output).toContain("reopened");
+    } finally {
+      node.close();
+    }
+  });
+
+  it("enforces occurrence idempotency across restart, multi-Work dispatch per occurrence, replay idempotency, Work slot queueing, and owner-offline execution", async () => {
+    const s = await setupBot("routine-idem");
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
+    await s.hub.setTestNow(T0);
+
+    const routine = await s.hub.createRoutine({
+      id: nextId("rt_idem"),
+      botId: s.botId,
+      name: "Batch dispatch",
+      prompt: "Dispatch two Workers with no owner present.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+    });
+
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCalls",
+        calls: [
+          {
+            id: "call_multi_1",
+            name: "start_work",
+            args: { title: "Worker One", brief: "Task 1", when_done: "card" },
+          },
+          {
+            id: "call_multi_2",
+            name: "start_work",
+            args: { title: "Worker Two", brief: "Task 2", when_done: "card" },
+          },
+        ],
+      },
+      { kind: "text", text: "Started both Workers." },
+      // Worker One holds on current_time while Worker Two stays queued due to maxActiveWorks=1.
+      { kind: "toolCall", id: "w1_hold", name: "current_time", args: {} },
+      { kind: "text", text: "Worker One done." },
+      { kind: "text", text: "Worker Two done." },
+    ]);
+
+    const scheduledFor = Date.parse("2026-12-20T08:00:00Z");
+    const occurrenceKey = `${routine.id}:${scheduledFor}`;
+    await s.hub.setTestNow(scheduledFor);
+    await fireAlarm(s.hub);
+
+    // Wait until Worker One is running (held) and Worker Two is queued.
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      const parked = (await s.stub.getDebugState(s.botId)).parkedTools;
+      return (
+        works.length === 2 &&
+        works.some((w) => w.state === "running") &&
+        works.some((w) => w.state === "queued") &&
+        parked.some((t) => t.callId === "w1_hold")
+      );
+    });
+
+    const works = await s.stub.listWorks(s.botId);
+    expect(works).toHaveLength(2);
+    expect(works.every((w) => w.routineId === routine.id && w.source === "chat")).toBe(true);
+    expect(new Set(works.map((w) => w.occurrenceKey))).toEqual(
+      new Set([`${occurrenceKey}:call_multi_1`, `${occurrenceKey}:call_multi_2`]),
+    );
+
+    // Release Worker One so Worker Two drains from the queue and finishes.
+    const heldTool = (await s.stub.getDebugState(s.botId)).parkedTools.find(
+      (t) => t.callId === "w1_hold",
+    )!;
+    await s.stub.setHoldTool(null, false);
+    await s.stub.releaseHeldTool(heldTool.runId);
+    await waitUntil(async () => {
+      const list = await s.stub.listWorks(s.botId);
+      return list.length === 2 && list.every((w) => w.state === "done");
+    });
+
+    const updatedRoutine = (await s.hub.getRoutine(routine.id))!;
+    expect(updatedRoutine.lastOutcome).toBe("finished");
+
+    // Replaying the same occurrenceKey BEFORE and AFTER BotDO eviction creates no new run.
+    const beforeRuns = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+      state.storage.sql
+        .exec<{ id: string }>("SELECT id FROM bot_runs WHERE origin = 'routine'")
+        .toArray(),
+    );
+    expect(beforeRuns).toHaveLength(1);
+    const originalRunId = beforeRuns[0]!.id;
+
+    const replay1 = await s.stub.startRoutineRun({
       botId: s.botId,
       routineId: routine.id,
       routineName: routine.name,
-      occurrenceKey: work.occurrenceKey!,
-      scheduledFor: Date.parse("2026-12-20T08:00:00Z"),
+      occurrenceKey,
+      scheduledFor,
       prompt: routine.prompt,
       timeZone: "UTC",
       sessionId: updatedRoutine.sessionId!,
       sessionTitle: routine.name,
     });
-    expect(replay.status).toBe("started");
-    if (replay.status === "started") {
-      expect(replay.workId).toBe(work.id);
-    }
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(1);
+    expect(replay1).toMatchObject({ status: "started", runId: originalRunId });
 
-    // work.changed emitted and keyed by work_id.
-    const events = await s.stub.listEvents(s.botId);
-    const workEvents = events.filter((e) => e.type === "work.changed" && e.workId === work.id);
-    expect(workEvents).toHaveLength(1);
+    await evictDurableObject(s.rawStub as never);
 
-    // Deleting the scheduled Work removes the row without deleting the routine's shared session.
-    expect(await s.stub.deleteWork(s.botId, work.id)).toBe(true);
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
-    expect(await s.hub.getSession(updatedRoutine.sessionId!)).not.toBeNull();
+    const replay2 = await s.stub.startRoutineRun({
+      botId: s.botId,
+      routineId: routine.id,
+      routineName: routine.name,
+      occurrenceKey,
+      scheduledFor,
+      prompt: routine.prompt,
+      timeZone: "UTC",
+      sessionId: updatedRoutine.sessionId!,
+      sessionTitle: routine.name,
+    });
+    expect(replay2).toMatchObject({ status: "started", runId: originalRunId });
+
+    const afterRuns = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+      state.storage.sql
+        .exec<{ id: string }>("SELECT id FROM bot_runs WHERE origin = 'routine'")
+        .toArray(),
+    );
+    expect(afterRuns).toHaveLength(1);
+
+    // Replaying start_work with the same (origin_run_id, origin_call_id) is idempotent.
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        id: "call_replay_same",
+        name: "start_work",
+        args: { title: "Replay check", brief: "First call", when_done: "card" },
+      },
+      {
+        kind: "toolCall",
+        id: "call_replay_same",
+        name: "start_work",
+        args: { title: "Replay check", brief: "Duplicate call id", when_done: "card" },
+      },
+      { kind: "text", text: "Done replay." },
+      { kind: "text", text: "Replay worker done." },
+    ]);
+    await s.hub.setTestNow(Date.parse("2026-12-21T08:00:00Z"));
+    await fireAlarm(s.hub);
+    await waitUntil(async () => {
+      const list = await s.stub.listWorks(s.botId);
+      return list.length === 3 && list.every((w) => w.state === "done");
+    });
+    const replayCalls = (await s.stub.getToolCalls(s.botId)).filter(
+      (c) => c.call_id === "call_replay_same" && c.status === "finished",
+    );
+    expect(replayCalls).toHaveLength(2);
+    const id1 = (JSON.parse(replayCalls[0]!.output ?? "{}") as { work_id?: string }).work_id;
+    const id2 = (JSON.parse(replayCalls[1]!.output ?? "{}") as { work_id?: string }).work_id;
+    expect(id1).toBeTruthy();
+    expect(id2).toBe(id1);
   });
 
-  it("admits scheduled Works while chat is active and queues cleanly when Work slots are full", async () => {
-    const s = await setupBot("admission", { workEnabled: true });
-    // Cap active Works at 1 so we can test both: running alongside active chat, AND queueing when Work slot is full.
-    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
-    await s.stub.setHoldTool(null, true);
+  it("records failed outcome on stopped/failed routine runs and retries temporary start failures", async () => {
+    const s = await setupBot("routine-outcomes");
+    await s.hub.setTestNow(T0);
 
-    // 1. Start a long-running main-chat turn (held on current_time).
+    const routine = await s.hub.createRoutine({
+      id: nextId("rt_outcomes"),
+      botId: s.botId,
+      name: "Retry and fail check",
+      prompt: "Run check.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+    });
+
+    // 1. Temporary start failure retries and succeeds on next alarm.
+    await s.stub.failNextRoutineStarts(1);
+    await s.stub.scriptTurns([{ kind: "text", text: "Recovered after temporary failure." }]);
+    await s.hub.setTestNow(Date.parse("2026-12-20T08:00:00Z"));
+    await fireAlarm(s.hub);
+    const afterTemp = (await s.hub.getRoutine(routine.id))!;
+    expect(afterTemp.lastOutcome).not.toBe("finished");
+
+    await s.hub.setTestNow(Date.parse("2026-12-20T08:02:00Z"));
+    await fireAlarm(s.hub);
+    await waitUntil(async () => (await s.hub.getRoutine(routine.id))?.lastOutcome === "finished");
+    expect((await s.hub.getRoutine(routine.id))!.lastStatus).toBe("finished");
+
+    // 2. Stopping an active routine run records lastStatus/lastOutcome = 'failed'.
+    await s.stub.setHoldTool(null, true);
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_chat_hold" },
-      { kind: "text", text: "Chat finished." },
+      { kind: "toolCall", id: "call_stop_me", name: "current_time", args: {} },
+      { kind: "text", text: "Should never finish." },
+    ]);
+    const started = await s.hub.runRoutineNow(routine.id);
+    expect(started.started).toBe(true);
+    await waitUntil(async () =>
+      (await s.stub.getDebugState(s.botId)).parkedTools.some((t) => t.callId === "call_stop_me"),
+    );
+    const sessionId = (await s.hub.getRoutine(routine.id))!.sessionId!;
+    const stopped = await s.stub.stop(s.botId, sessionId);
+    expect(stopped.stopped).toBe(true);
+    await waitUntil(async () => (await s.hub.getRoutine(routine.id))?.lastOutcome === "failed");
+    expect((await s.hub.getRoutine(routine.id))!.lastStatus).toBe("failed");
+  });
+
+  it("dedupes against pre-existing legacy source='schedule' bot_work rows and ignores legacy workEnabled=false PATCH", async () => {
+    const s = await setupBot("legacy-compat");
+    await s.hub.setTestNow(T0);
+
+    // Legacy PATCH { workEnabled: false } is ignored and does not return workEnabled.
+    const patchRes = await api(`/api/bots/${s.botId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ workEnabled: false }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as { bot: ApiBot };
+    expect("workEnabled" in patched.bot).toBe(false);
+
+    const routine = await s.hub.createRoutine({
+      id: nextId("rt_legacy_row"),
+      botId: s.botId,
+      name: "Legacy scheduled work",
+      prompt: "Already ran before upgrade.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+    });
+    const session = await s.hub.createSession({
+      botId: s.botId,
+      title: routine.name,
+      kind: "chat",
+    });
+    const scheduledFor = Date.parse("2026-12-20T08:00:00Z");
+    const occurrenceKey = `${routine.id}:${scheduledFor}`;
+
+    // Seed a pre-existing legacy scheduled Work row with this occurrence_key.
+    await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO bot_work (
+           id, title, brief, source, routine_id, occurrence_key, thread_session_id,
+           state, when_done, executor, executor_locked, tool_rounds, chain_depth, created_at
+         ) VALUES ('work_legacy_sched_1', 'Legacy scheduled work', 'Old brief', 'schedule', ?, ?, ?, 'done', 'card', 'cloud_pi', 0, 1, 0, ?)`,
+        routine.id,
+        occurrenceKey,
+        session.id,
+        scheduledFor,
+      );
+      // UNIQUE index on bot_work.occurrence_key rejects duplicate inserts.
+      expect(() =>
+        state.storage.sql.exec(
+          `INSERT INTO bot_work (
+             id, title, brief, source, routine_id, occurrence_key, thread_session_id,
+             state, when_done, executor, executor_locked, tool_rounds, chain_depth, created_at
+           ) VALUES ('work_legacy_sched_dup', 'Dup', 'Dup', 'schedule', ?, ?, ?, 'done', 'card', 'cloud_pi', 0, 0, 0, ?)`,
+          routine.id,
+          occurrenceKey,
+          session.id,
+          scheduledFor,
+        ),
+      ).toThrow();
+    });
+
+    // Calling startRoutineRun with that exact occurrenceKey dedupes and does not create a duplicate run or Work.
+    const result = await s.stub.startRoutineRun({
+      botId: s.botId,
+      routineId: routine.id,
+      routineName: routine.name,
+      occurrenceKey,
+      scheduledFor,
+      prompt: routine.prompt,
+      timeZone: "UTC",
+      sessionId: session.id,
+      sessionTitle: routine.name,
+    });
+    expect(result).toMatchObject({
+      status: "started",
+      workId: "work_legacy_sched_1",
+    });
+    expect(await s.stub.listWorks(s.botId)).toHaveLength(1);
+    const runCount = await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+      state.storage.sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM bot_runs").toArray()[0]!.count,
+    );
+    expect(runCount).toBe(0);
+  });
+
+  it("lets a routine main-chat turn run beside another chat and refuses connector ask tools without creating an approval", async () => {
+    const server = new FakeMcpServer();
+    server.tools = [{ name: "send_mail", description: "Send mail" }];
+    setConnectorFetchForTests(server.fetch);
+
+    const s = await setupBot("routine-beside-chat");
+    await createAndEnableConnector(server, s.botId);
+
+    // Hold main chat open; routine in its own session still runs concurrently.
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "call_hold_chat" },
+      { kind: "text", text: "Chat done." },
     ]);
     const chatSent = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Main chat",
-      text: "Hold main chat open",
+      text: "Hold chat",
     });
     expect(chatSent.accepted).toBe(true);
     if (!chatSent.accepted || chatSent.queued) return;
-    const chatRunId = chatSent.run.id;
-
     await waitUntil(async () =>
-      (await s.stub.getDebugState(s.botId)).parkedTools.some((t) => t.runId === chatRunId),
+      (await s.stub.getDebugState(s.botId)).parkedTools.some((t) => t.runId === chatSent.run.id),
     );
 
-    // 2. While chat is STILL running, fire Routine A -> must NOT return busy; creates Work A and starts immediately!
-    const routineA = await s.hub.createRoutine({
-      id: nextId("rt_admit_a"),
+    const routine = await s.hub.createRoutine({
+      id: nextId("rt_beside"),
       botId: s.botId,
-      name: "Scheduled A",
-      prompt: "Run job A while chat is active.",
-      schedule: { kind: "daily", time: "09:00" },
+      name: "Concurrent routine",
+      prompt: "Run beside chat.",
+      schedule: { kind: "daily", time: "10:00" },
       timezone: "UTC",
     });
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_work_a_hold" },
-      { kind: "text", text: "Work A done." },
-    ]);
-    const runA = await s.hub.runRoutineNow(routineA.id);
-    expect(runA.started).toBe(true);
-    expect(runA.workId).toBeTruthy();
-    expect(runA.queued).toBeUndefined();
+    await s.stub.scriptTurns([{ kind: "text", text: "Routine ran beside chat." }]);
+    const besideAttempt = await s.hub.runRoutineNow(routine.id);
+    expect(besideAttempt.started).toBe(true);
+    expect(besideAttempt.workId).toBeUndefined();
+    await waitUntil(async () => (await s.hub.getRoutine(routine.id))?.lastOutcome === "finished");
+    expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
 
-    await waitUntil(async () => {
-      const workA = await s.stub.getWork(s.botId, runA.workId!);
-      const parked = (await s.stub.getDebugState(s.botId)).parkedTools;
-      return (
-        workA?.state === "running" &&
-        workA.currentRunId !== null &&
-        parked.some((t) => t.runId === workA.currentRunId)
-      );
-    });
-    const workARunning = (await s.stub.getWork(s.botId, runA.workId!))!;
-
-    // 3. Now Work slot (1/1) is FULL. Fire Routine B -> must queue in bot_work (never miss the 30-min window!).
-    const routineB = await s.hub.createRoutine({
-      id: nextId("rt_admit_b"),
-      botId: s.botId,
-      name: "Scheduled B",
-      prompt: "Queue behind Work A and run once free.",
-      schedule: { kind: "once", at: Date.now() + 300_000 },
-      timezone: "UTC",
-    });
-    const runB = await s.hub.runRoutineNow(routineB.id);
-    expect(runB.started).toBe(true);
-    expect(runB.workId).toBeTruthy();
-    expect(runB.queued).toBe(true);
-    const workBQueued = (await s.stub.getWork(s.botId, runB.workId!))!;
-    expect(workBQueued.state).toBe("queued");
-    expect(workBQueued.source).toBe("schedule");
-    expect(workBQueued.routineId).toBe(routineB.id);
-
-    // 4. Release Work A (with hold off so Work B runs straight through to done).
     await s.stub.setHoldTool(null, false);
-    await s.stub.scriptTurns([
-      { kind: "text", text: "Work A done." },
-      { kind: "text", text: "Work B ran after Work A freed the slot." },
-      { kind: "text", text: "Chat finished." },
-    ]);
-    await s.stub.releaseHeldTool(workARunning.currentRunId!);
-
-    await waitUntil(async () => {
-      const a = await s.stub.getWork(s.botId, runA.workId!);
-      const b = await s.stub.getWork(s.botId, runB.workId!);
-      const updatedB = await s.hub.getRoutine(routineB.id);
-      return a?.state === "done" && b?.state === "done" && updatedB?.lastOutcome === "finished";
-    });
-
-    // Release main chat cleanly.
-    await s.stub.releaseHeldTool(chatRunId);
+    await s.stub.releaseHeldTool(chatSent.run.id);
     await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
+
+    // Routine main-chat turn fails closed on connector ask tool (no owner watching).
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "send_mail", args: { to: "team" }, id: "call_rt_mail" },
+      { kind: "text", text: "Routine could not send." },
+    ]);
+    const run2 = await s.hub.runRoutineNow(routine.id);
+    expect(run2.started).toBe(true);
+    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
+    expect(await s.hub.listApprovals({ botId: s.botId })).toHaveLength(0);
+    const toolCalls = await s.stub.getToolCalls(s.botId, run2.runId);
+    expect(
+      toolCalls.some(
+        (c) => c.status === "error" && /routine run with no owner watching/i.test(c.output ?? ""),
+      ),
+    ).toBe(true);
   });
 
-  it("pops a 7-day connector approval card for scheduled Works, runs again meanwhile, skips after three waiting runs, and resumes when approved", async () => {
+  it("releases Work slot while a Worker waits on 7-day connector approval, resumes on Passkey approval, and enforces only explicit manual limits on Workers", async () => {
     const server = new FakeMcpServer();
-    server.tools = [{ name: "deploy_report", description: "Publish daily report" }];
+    server.tools = [{ name: "deploy_report", description: "Publish report" }];
     setConnectorFetchForTests(server.fetch);
 
-    const s = await setupBot("sched-approval", { workEnabled: true });
-    await s.hub.setTestNow(T0);
+    const s = await setupBot("worker-approval-and-caps", { routineCaps: true });
+    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1, roundsNoteEvery: 3 });
+    await s.hub.saveUsageSettings({
+      prices: { ai_gateway: { inputPerMillion: 20, outputPerMillion: 20 } },
+    });
     const connector = await createAndEnableConnector(server, s.botId);
 
-    const routine = await s.hub.createRoutine({
-      id: nextId("rt_approval"),
-      botId: s.botId,
-      name: "Daily publish",
-      prompt: "Publish the daily report through the connector.",
-      schedule: { kind: "daily", time: "08:00" },
-      timezone: "UTC",
-    });
-
+    // Start Worker 1 via chat start_work -> hits connector approval -> parks as needs_you and releases slot!
     await s.stub.scriptTurns([
       {
         kind: "toolCall",
+        id: "call_sw_app_1",
+        name: "start_work",
+        args: { title: "Publish report", brief: "Publish via connector.", when_done: "card" },
+      },
+      { kind: "text", text: "Started Publish report." },
+      {
+        kind: "toolCall",
+        id: "call_deploy_1",
         name: "deploy_report",
         args: { channel: "daily" },
-        id: "call_sched_approval_1",
       },
       { kind: "text", text: "Report published after approval." },
     ]);
-
-    // Fire Day 1 at 08:00 -> hits connector "ask" policy -> must NOT fail; must create approval & park as needs_you!
-    await s.hub.setTestNow(Date.parse("2026-12-20T08:00:00Z"));
-    await fireAlarm(s.hub);
+    await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Main chat",
+      text: "Publish report in background",
+    });
 
     await waitUntil(async () => {
       const works = await s.stub.listWorks(s.botId);
@@ -647,457 +1474,88 @@ describe("PR 5: Schedules → Work, approval wait, and default cap removal", () 
       );
     });
 
-    const worksAfterDay1 = await s.stub.listWorks(s.botId);
-    const work1 = worksAfterDay1[0]!;
-    expect(work1.state).toBe("needs_you");
-    expect(work1.needs).toBe("approval");
-    expect(server.toolCalls).toHaveLength(0);
-
-    const pendingApprovals = await s.hub.listApprovals({ botId: s.botId, status: "pending" });
-    expect(pendingApprovals).toHaveLength(1);
-    const approval = pendingApprovals[0]!;
+    const work1 = (await s.stub.listWorks(s.botId))[0]!;
+    const approval = (await s.hub.listApprovals({ botId: s.botId, status: "pending" }))[0]!;
     expect(approval.connectorId).toBe(connector.id);
-    expect(approval.toolName).toBe("deploy_report");
     expect(approval.expiresAt! - approval.createdAt).toBe(APPROVAL_TTL_MS);
 
-    const eventsBeforeDay2 = await s.stub.listEvents(s.botId);
-    expect(
-      eventsBeforeDay2.some(
-        (e) => e.type === "approval.requested" && e.approval.id === approval.id,
-      ),
-    ).toBe(true);
-    expect(
-      eventsBeforeDay2.some(
-        (e) =>
-          e.type === "work.changed" &&
-          e.workId === work1.id &&
-          e.work?.state === "needs_you" &&
-          e.work?.needs === "approval",
-      ),
-    ).toBe(true);
-
-    // Days 2 and 3 run although the earlier ones still wait, each in a thread of its own.
-    const routineSession = (await s.hub.getRoutine(routine.id))!.sessionId!;
-    expect(work1.threadSessionId).toBe(routineSession);
-    for (const day of [2, 3]) {
-      await s.stub.scriptTurns([
-        {
-          kind: "toolCall",
-          name: "deploy_report",
-          args: { channel: "daily" },
-          id: `call_sched_approval_${day}`,
-        },
-        { kind: "text", text: `Report ${day} published.` },
-      ]);
-      await s.hub.setTestNow(Date.parse(`2026-12-${19 + day}T08:00:00Z`));
-      await fireAlarm(s.hub);
-      await waitUntil(async () => {
-        const works = await s.stub.listWorks(s.botId);
-        return works.length === day && works.every((w) => w.state === "needs_you");
-      });
-    }
-    const threads = (await s.stub.listWorks(s.botId)).map((w) => w.threadSessionId);
-    expect(new Set(threads).size).toBe(3);
-    expect((await s.hub.getRoutine(routine.id))!.sessionId).toBe(routineSession);
-
-    // With three waiting, day 4 is skipped with the reason, and the waiting ones stay as they are.
-    const before = await s.stub.getWork(s.botId, work1.id);
-    await s.hub.setTestNow(Date.parse("2026-12-23T08:00:00Z"));
-    await fireAlarm(s.hub);
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(3);
-    const routineAfterSkip = (await s.hub.getRoutine(routine.id))!;
-    expect(routineAfterSkip.lastStatus).toBe("skipped");
-    expect(routineAfterSkip.lastOutcome).toBe("skipped");
-    expect(routineAfterSkip.lastReason).toBe("3 earlier runs are waiting for you");
-    expect(routineAfterSkip.nextRunAt).toBe(Date.parse("2026-12-24T08:00:00Z"));
-    expect(await s.stub.getWork(s.botId, work1.id)).toEqual(before);
-
-    // Deleting a Work with its own thread removes that thread, and nothing of the routine.
-    const extra = (await s.stub.listWorks(s.botId)).filter((w) => w.id !== work1.id);
-    for (const work of extra) {
-      expect(await s.stub.deleteWork(s.botId, work.id)).toBe(true);
-      expect(await s.hub.getSession(work.threadSessionId)).toBeNull();
-    }
-    expect(await s.hub.getSession(routineSession)).not.toBeNull();
-
-    await s.stub.scriptTurns([{ kind: "text", text: "Report published after approval." }]);
-    // Owner approves the pending approval via Passkey -> Work resumes, calls connector, and finishes!
-    const decision = await decideWithPasskey(api, owner, s.botId, approval.id, "allow_once");
-    expect(decision.status).toBe(200);
-
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, work1.id);
-      const r = await s.hub.getRoutine(routine.id);
-      return w?.state === "done" && r?.lastOutcome === "finished";
-    });
-
-    expect(server.toolCalls).toHaveLength(1);
-    expect(server.toolCalls[0]).toEqual({ name: "deploy_report", args: { channel: "daily" } });
-    const doneWork = (await s.stub.getWork(s.botId, work1.id))!;
-    expect(doneWork.state).toBe("done");
-    expect(doneWork.needs).toBeNull();
-    expect(doneWork.resultSummary).toContain("Report published after approval.");
-  });
-
-  it("removes old $2 / 250k / 20-turn caps on scheduled Works while only noting long runs and enforcing explicit manual bot limits", async () => {
-    // 1. Scheduled Work runs past old $2 / 250k / 20-turn defaults cleanly.
-    const s = await setupBot("sched-caps", { workEnabled: true, routineCaps: true });
-    await s.hub.saveUsageSettings({
-      prices: {
-        ai_gateway: { inputPerMillion: 20, outputPerMillion: 20 },
-      },
-    });
-    const bigRoutine = await s.hub.createRoutine({
-      id: nextId("rt_big_work"),
-      botId: s.botId,
-      name: "Deep nightly audit",
-      prompt: "Audit everything thoroughly.",
-      schedule: { kind: "daily", time: "02:00" },
-      timezone: "UTC",
-    });
+    // Start Worker 2 while Worker 1 waits on approval -> runs immediately (slot released!) and runs past old 250k/$2/20-turn caps.
     await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        id: "call_sw_big_2",
+        name: "start_work",
+        args: { title: "Deep audit", brief: "Audit everything.", when_done: "card" },
+      },
+      { kind: "text", text: "Started Deep audit." },
       {
         kind: "toolCall",
         name: "current_time",
         args: {},
-        id: "call_sched_work_big_0",
-        // 300k tokens ($6 at $20/M) — well above old 250k / $2 defaults.
+        id: "call_big_0",
         usage: { input: 200_000, output: 100_000 },
       },
-      ...Array.from({ length: 21 }, (_, i) => ({
+      ...Array.from({ length: 5 }, (_, i) => ({
         kind: "toolCall",
         name: "current_time",
         args: {},
-        id: `call_sched_work_turn_${i}`,
+        id: `call_big_${i + 1}`,
       })),
-      { kind: "text", text: "Deep nightly audit completed cleanly." },
+      { kind: "text", text: "Deep audit finished." },
     ]);
-    const startedBig = await s.hub.runRoutineNow(bigRoutine.id);
-    expect(startedBig.started).toBe(true);
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, startedBig.workId!);
-      return w?.state === "done";
-    }, 12_000);
-    const bigWork = (await s.stub.getWork(s.botId, startedBig.workId!))!;
-    expect(bigWork.state).toBe("done");
-    expect(bigWork.toolRounds).toBe(22);
-
-    // 2. A long scheduled Work is only noted, never stopped.
-    await s.stub.setWorkLimitsForTests({ roundsNoteEvery: 3 });
-    const longRoutine = await s.hub.createRoutine({
-      id: nextId("rt_round_note"),
+    await s.stub.sendMessage({
       botId: s.botId,
-      name: "Long check",
-      prompt: "Take many steps.",
-      schedule: { kind: "daily", time: "03:00" },
-      timezone: "UTC",
+      sessionId: s.sessionId,
+      sessionTitle: "Main chat",
+      text: "Run deep audit",
     });
-    await s.stub.scriptTurns([
-      ...Array.from({ length: 6 }, (_, i) => ({
-        kind: "toolCall",
-        name: "current_time",
-        args: {},
-        id: `call_note_${i}`,
-      })),
-      { kind: "text", text: "All steps done." },
-    ]);
-    const startedLong = await s.hub.runRoutineNow(longRoutine.id);
-    expect(startedLong.started).toBe(true);
-    await waitUntil(
-      async () => (await s.stub.getWork(s.botId, startedLong.workId!))?.state === "done",
-    );
-    expect(await s.stub.getWork(s.botId, startedLong.workId!)).toMatchObject({
+
+    await waitUntil(async () => {
+      const w2 = (await s.stub.listWorks(s.botId)).find((w) => w.title === "Deep audit");
+      return w2?.state === "done";
+    }, 12_000);
+    const work2 = (await s.stub.listWorks(s.botId)).find((w) => w.title === "Deep audit")!;
+    expect(work2).toMatchObject({
+      state: "done",
       toolRounds: 6,
       roundsWithoutOwner: 6,
-      resultSummary: "All steps done.",
+      resultSummary: "Deep audit finished.",
     });
 
-    // 3. Explicit manual bot limit (runTokenLimit) STILL applies to scheduled Works!
-    const manualBot = await setupBot("sched-manual-limit", {
-      workEnabled: true,
-      runTokenLimit: 1000,
-    });
-    const manualRoutine = await manualBot.hub.createRoutine({
-      id: nextId("rt_manual_work"),
-      botId: manualBot.botId,
-      name: "Manual cap check",
-      prompt: "Check manual limit.",
-      schedule: { kind: "daily", time: "04:00" },
-      timezone: "UTC",
-    });
+    // Approve Worker 1 -> resumes, executes connector, and finishes!
+    await s.stub.scriptTurns([{ kind: "text", text: "Report published after approval." }]);
+    const decision = await decideWithPasskey(api, owner, s.botId, approval.id, "allow_once");
+    expect(decision.status).toBe(200);
+    await waitUntil(async () => (await s.stub.getWork(s.botId, work1.id))?.state === "done");
+    expect(server.toolCalls).toEqual([{ name: "deploy_report", args: { channel: "daily" } }]);
+
+    // Explicit manual bot token limit STILL applies to Workers!
+    const manualBot = await setupBot("worker-manual-limit", { runTokenLimit: 1000 });
     await manualBot.stub.scriptTurns([
       {
         kind: "toolCall",
+        id: "call_sw_manual",
+        name: "start_work",
+        args: { title: "Manual cap", brief: "Exceed 1000 tokens.", when_done: "card" },
+      },
+      { kind: "text", text: "Started." },
+      {
+        kind: "toolCall",
         name: "current_time",
         args: {},
-        id: "call_manual_work_big",
+        id: "call_manual_big",
         usage: { input: 900, output: 300 },
       },
       { kind: "text", text: "Should not appear." },
     ]);
-    const startedManual = await manualBot.hub.runRoutineNow(manualRoutine.id);
-    expect(startedManual.started).toBe(true);
-    await waitUntil(async () => {
-      const w = await manualBot.stub.getWork(manualBot.botId, startedManual.workId!);
-      return w?.state === "failed";
-    });
-    const manualWork = (await manualBot.stub.getWork(manualBot.botId, startedManual.workId!))!;
-    expect(manualWork.resultSummary).toContain("per-run token limit (1,000 tokens)");
-  });
-
-  it("allows Claude in scheduled Work auto-routing via flat resolveWorkExecutor()", async () => {
-    const s = await setupBot("sched-claude", { workEnabled: true });
-    const identity = await generateIdentity();
-    const machineId = nextId("mac_claude");
-    await addActiveMachine(s.hub, {
-      id: machineId,
-      name: "mac-studio",
-      pubkey: identity.pubkey,
-    });
-    const tools: ToolDescriptor[] = [
-      {
-        kind: "agent",
-        readonly: false,
-        def: {
-          name: "agent_claude",
-          description: "Run Claude Code",
-          inputSchema: { type: "object", properties: { task: { type: "string" } } },
-        },
-      },
-    ];
-    const node = await connectTestNode(identity, machineId, tools);
-    try {
-      await waitUntil(async () => {
-        const info = await s.hub.getMachineInfo(machineId);
-        return info?.online === true;
-      });
-
-      const routine = await s.hub.createRoutine({
-        id: nextId("rt_claude"),
-        botId: s.botId,
-        name: "Nightly refactor check",
-        prompt: "Review repository health.",
-        schedule: { kind: "daily", time: "05:00" },
-        timezone: "UTC",
-      });
-      await s.stub.scriptTurns([{ kind: "text", text: "Done via Claude routing." }]);
-      const started = await s.hub.runRoutineNow(routine.id);
-      expect(started.started).toBe(true);
-      await waitUntil(async () => {
-        const w = await s.stub.getWork(s.botId, started.workId!);
-        return w?.state === "done";
-      });
-      const work = (await s.stub.getWork(s.botId, started.workId!))!;
-      expect(work.source).toBe("schedule");
-      expect(work.executor).toBe("claude");
-      expect(work.executorLocked).toBe(false);
-      expect(work.targetMachineId).toBe(machineId);
-    } finally {
-      node.close();
-    }
-  });
-
-  it("lets a legacy non-Work routine run beside another chat and keeps approval failure when workEnabled is false", async () => {
-    const server = new FakeMcpServer();
-    server.tools = [{ name: "send_mail", description: "Send mail" }];
-    setConnectorFetchForTests(server.fetch);
-
-    const s = await setupBot("legacy-off", { workEnabled: false });
-    await createAndEnableConnector(server, s.botId);
-
-    // 1. Legacy busy admission: with no free place, a routine start waits and creates no Work.
-    await s.stub.setHoldTool(null, true);
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_legacy_chat" },
-      { kind: "text", text: "Legacy chat done." },
-    ]);
-    const chatSent = await s.stub.sendMessage({
-      botId: s.botId,
-      sessionId: s.sessionId,
+    await manualBot.stub.sendMessage({
+      botId: manualBot.botId,
+      sessionId: manualBot.sessionId,
       sessionTitle: "Main chat",
-      text: "Hold legacy chat",
+      text: "Start manual cap worker",
     });
-    expect(chatSent.accepted).toBe(true);
-    if (!chatSent.accepted || chatSent.queued) return;
-    await waitUntil(async () =>
-      (await s.stub.getDebugState(s.botId)).parkedTools.some((t) => t.runId === chatSent.run.id),
-    );
-
-    const routine = await s.hub.createRoutine({
-      id: nextId("rt_legacy"),
-      botId: s.botId,
-      name: "Legacy routine",
-      prompt: "Try connector call.",
-      schedule: { kind: "daily", time: "10:00" },
-      timezone: "UTC",
-    });
-    // Another chat no longer blocks a legacy routine: it starts beside the held chat.
-    await s.stub.scriptTurns([{ kind: "text", text: "Legacy routine ran beside chat." }]);
-    const besideAttempt = await s.hub.runRoutineNow(routine.id);
-    expect(besideAttempt.started).toBe(true);
-    expect(besideAttempt.waiting).toBeUndefined();
-    expect(besideAttempt.workId).toBeUndefined();
-    await waitUntil(async () => {
-      const updated = await s.hub.getRoutine(routine.id);
-      return updated?.lastOutcome === "finished";
-    });
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
-
-    // Finish the held chat run.
-    await s.stub.setHoldTool(null, false);
-    await s.stub.releaseHeldTool(chatSent.run.id);
-    await waitUntil(async () => (await s.stub.getActiveRuns(s.botId)).length === 0);
-
-    // 2. Legacy approval refusal: non-Work routine still refuses "ask" connector tool without creating an approval.
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "send_mail", args: { to: "team" }, id: "call_legacy_mail" },
-      { kind: "text", text: "Legacy routine could not send." },
-    ]);
-    const legacyRun = await s.hub.runRoutineNow(routine.id);
-    expect(legacyRun.started).toBe(true);
-    expect(legacyRun.workId).toBeUndefined();
-    await waitUntil(async () => {
-      const updated = await s.hub.getRoutine(routine.id);
-      return updated?.lastOutcome === "finished";
-    });
-    expect(await s.stub.listWorks(s.botId)).toHaveLength(0);
-    expect(await s.hub.listApprovals({ botId: s.botId })).toHaveLength(0);
-    const toolCalls = await s.stub.getToolCalls(s.botId, legacyRun.runId);
-    expect(
-      toolCalls.some(
-        (c) => c.status === "error" && /routine run with no owner watching/i.test(c.output ?? ""),
-      ),
-    ).toBe(true);
-  });
-
-  it("releases the Work slot while a scheduled Work waits on approval, and runs again beside a waiting question", async () => {
-    const server = new FakeMcpServer();
-    server.tools = [{ name: "notify_team", description: "Notify team" }];
-    setConnectorFetchForTests(server.fetch);
-
-    const s = await setupBot("slot-release-and-question", { workEnabled: true });
-    await s.stub.setWorkLimitsForTests({ maxActiveWorks: 1 });
-    await s.hub.setTestNow(T0);
-    await createAndEnableConnector(server, s.botId);
-
-    // Routine 1 parks on connector approval -> releases the 1 active Work slot!
-    const r1 = await s.hub.createRoutine({
-      id: nextId("rt_slot_1"),
-      botId: s.botId,
-      name: "Needs approval",
-      prompt: "Notify the team.",
-      schedule: { kind: "daily", time: "08:00" },
-      timezone: "UTC",
-    });
-    const r2 = await s.hub.createRoutine({
-      id: nextId("rt_slot_2"),
-      botId: s.botId,
-      name: "Other schedule",
-      prompt: "Run while r1 waits for approval.",
-      schedule: { kind: "daily", time: "08:05" },
-      timezone: "UTC",
-    });
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "notify_team", args: { msg: "hi" }, id: "call_notify_1" },
-      { kind: "text", text: "Denied, skipped notification." },
-    ]);
-    const started1 = await s.hub.runRoutineNow(r1.id);
-    expect(started1.started).toBe(true);
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, started1.workId!);
-      return w?.state === "needs_you" && w.needs === "approval";
-    });
-
-    // Routine 2 must run immediately even though maxActiveWorks = 1, because needs_you released the slot!
-    await s.stub.scriptTurns([{ kind: "text", text: "Other schedule finished while r1 waited." }]);
-    const started2 = await s.hub.runRoutineNow(r2.id);
-    expect(started2.started).toBe(true);
-    expect(started2.queued).toBeUndefined();
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, started2.workId!);
-      return w?.state === "done";
-    });
-
-    // Deny Routine 1's approval -> resumes without calling connector and finishes cleanly.
-    await s.stub.scriptTurns([{ kind: "text", text: "Denied, skipped notification." }]);
-    const [pendingApproval] = await s.hub.listApprovals({ botId: s.botId, status: "pending" });
-    expect(pendingApproval).toBeTruthy();
-    const denied = await decideWithPasskey(api, owner, s.botId, pendingApproval!.id, "deny");
-    expect(denied.status).toBe(200);
-    await waitUntil(async () => {
-      const w = await s.stub.getWork(s.botId, started1.workId!);
-      return w?.state === "done";
-    });
-    expect(server.toolCalls).toHaveLength(0);
-
-    // Overlapping skip when a scheduled Work is waiting in needs_you (question) preserves the question text.
-    await s.hub.updateRoutine(r1.id, { enabled: false });
-    await s.hub.updateRoutine(r2.id, { enabled: false });
-    const r3 = await s.hub.createRoutine({
-      id: nextId("rt_question"),
-      botId: s.botId,
-      name: "Question schedule",
-      prompt: "Ask which target to deploy.",
-      schedule: { kind: "daily", time: "09:00" },
-      timezone: "UTC",
-    });
-    await s.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        name: "ask_owner",
-        args: { question: "Deploy to staging or production?" },
-        id: "call_q_1",
-      },
-      { kind: "text", text: "Deploy to staging or production?" },
-    ]);
-    await s.hub.setTestNow(Date.parse("2026-12-20T09:00:00Z"));
-    await fireAlarm(s.hub);
-    await waitUntil(async () => {
-      const works = await s.stub.listWorks(s.botId);
-      const qWork = works.find((w) => w.routineId === r3.id);
-      return qWork?.state === "needs_you" && qWork.needs === "question";
-    });
-
-    const qWorkBefore = (await s.stub.listWorks(s.botId)).find((w) => w.routineId === r3.id)!;
-    expect(qWorkBefore.resultSummary).toBe("Deploy to staging or production?");
-
-    // Next day's firing runs in its own thread, and the question stays open.
-    await s.stub.scriptTurns([{ kind: "text", text: "Nothing to deploy today." }]);
-    await s.hub.setTestNow(Date.parse("2026-12-21T09:00:00Z"));
-    await fireAlarm(s.hub);
-    await waitUntil(async () => (await s.hub.getRoutine(r3.id))!.lastOutcome === "finished");
-    const works = (await s.stub.listWorks(s.botId)).filter((w) => w.routineId === r3.id);
-    expect(works).toHaveLength(2);
-    expect(works.find((w) => w.id === qWorkBefore.id)).toMatchObject({
-      state: "needs_you",
-      needs: "question",
-      resultSummary: "Deploy to staging or production?",
-    });
-    expect(works.find((w) => w.id !== qWorkBefore.id)).toMatchObject({
-      state: "done",
-      resultSummary: "Nothing to deploy today.",
-    });
-  });
-
-  it("says in the Work when a routine's prompt was cut or started late", async () => {
-    const s = await setupBot("sched-cut", { workEnabled: true });
-    await s.hub.setTestNow(T0);
-    const routine = await s.hub.createRoutine({
-      id: nextId("rt_cut"),
-      botId: s.botId,
-      name: "Long prompt",
-      prompt: `Start ${"x".repeat(20_000)}`,
-      schedule: { kind: "daily", time: "08:00" },
-      timezone: "UTC",
-    });
-    await s.stub.scriptTurns([{ kind: "text", text: "Done." }]);
-    await s.hub.setTestNow(Date.parse("2026-12-20T10:00:00Z"));
-    await fireAlarm(s.hub);
-    await waitUntil(async () => (await s.hub.getRoutine(routine.id))!.lastOutcome === "finished");
-    const { brief } = (await s.stub.listWorks(s.botId))[0]!;
-    expect(brief.length).toBeLessThanOrEqual(16_000);
-    expect(brief).toContain("the routine's prompt was cut here. A run can use at most 16,000 characters.");
-    expect(brief).toMatch(/starts 2 hours later than planned\.\]$/);
-    expect((await s.hub.getRoutine(routine.id))!.lastReason).toBe("started 2 hours late");
+    await waitUntil(async () => (await manualBot.stub.listWorks(manualBot.botId))[0]?.state === "failed");
+    const failedWork = (await manualBot.stub.listWorks(manualBot.botId))[0]!;
+    expect(failedWork.resultSummary).toContain("per-run token limit (1,000 tokens)");
   });
 });

@@ -67,7 +67,6 @@ async function open(overrides: Partial<ApiWorkV2> = {}, prepare?: (server: FakeL
     autoMemory: true,
     computerMode: "auto",
     pinnedMachineId: null,
-    workEnabled: true,
     createdAt: 1,
     updatedAt: 1,
   });

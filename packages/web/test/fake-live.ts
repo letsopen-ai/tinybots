@@ -655,7 +655,6 @@ export class FakeLiveServer implements LiveTransport {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
-      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }> {
     this.record("updateBot", botId, patch);
@@ -681,7 +680,6 @@ export class FakeLiveServer implements LiveTransport {
     if (patch.modelId !== undefined) bot.modelId = patch.modelId;
     if (patch.autoMemory !== undefined) bot.autoMemory = patch.autoMemory;
     if (patch.computerMode !== undefined) bot.computerMode = patch.computerMode;
-    if (patch.workEnabled !== undefined) bot.workEnabled = patch.workEnabled;
     if (patch.pinnedMachineId !== undefined) {
       bot.pinnedMachineId = patch.pinnedMachineId;
       if (patch.pinnedMachineId !== null && patch.computerMode === undefined) {

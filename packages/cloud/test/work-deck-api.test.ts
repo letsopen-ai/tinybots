@@ -13,8 +13,6 @@ import { api, get, inBot, setupBot } from "./deck-helpers";
 describe("Work HTTP routes, Outputs endpoint, and Inbox secret requests", () => {
   it("lists, reads, controls, sends guidance to, and deletes Works over HTTP", async () => {
     const s = await setupBot("work-http", ["origin"]);
-    const patchRes = await api(`/api/bots/${s.botId}`, { workEnabled: true }, "PATCH");
-    expect(patchRes.status).toBe(200);
 
     const threadSession = await s.hub.createSession({
       botId: s.botId,

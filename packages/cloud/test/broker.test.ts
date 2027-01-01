@@ -293,6 +293,7 @@ const CLICK = tool("click", "screen", false, "Click at coordinates.");
 const TYPE_TEXT = tool("type_text", "screen", false, "Type text.");
 const SCREENSHOT = tool("screenshot", "screen", true, "Take a screenshot.");
 const FS_READ = tool("fs_read", "fs", true, "Read a file.");
+const FS_WRITE = tool("fs_write", "fs", false, "Write a file.");
 const RUN_EXEC = tool("run_exec", "run", false, "Run a command.");
 const AGENT_CODEX = tool("agent_codex", "agent", false, "Delegate to Codex.");
 const AGENT_GROK = tool("agent_grok", "agent", false, "Delegate to Grok Build.");
@@ -408,6 +409,12 @@ interface BotRpc {
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean }>;
   pause(botId: string, sessionId: string): Promise<{ paused: boolean }>;
   resume(botId: string, sessionId: string): Promise<{ resumed: boolean }>;
+  listWorks(botId: string): Promise<Array<{ id: string; state: string; threadSessionId: string; currentRunId: string | null }>>;
+  controlWork(
+    botId: string,
+    workId: string,
+    action: "pause" | "resume" | "stop",
+  ): Promise<{ ok: boolean; error?: string }>;
   getDebugState(botId: string): Promise<{ parkedTools: unknown[]; asyncJobs?: unknown[] }>;
   setAsyncJobTimingForTests(deadlineMs: number | null, graceMs?: number | null): Promise<void>;
   setAfterAsyncDispatchDelayForTests(ms: number | null): Promise<void>;
@@ -438,8 +445,6 @@ async function setupBot(name: string): Promise<Setup> {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    // These tests are about tools in the chat itself, so Work is off.
-    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));
@@ -583,33 +588,33 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const node = await connectNode(
       identity,
       pair.machine_id,
-      { tools: [CLICK] },
+      { tools: [FS_WRITE] },
       async (frame) => {
         received = frame;
         await gate;
-        node.ok(frame.id, "clicked");
+        node.ok(frame.id, "written");
       },
     );
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 12 }, id: "call_one_1" },
-      { kind: "text", text: "Done clicking." },
+      { kind: "toolCall", name: "fs_write", args: { x: 12 }, id: "call_one_1" },
+      { kind: "text", text: "Done writing." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click it",
+      text: "Write it",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
     await waitUntil(async () => received !== null);
     expect(received!.t).toBe("call");
     if (received!.t === "call") {
-      expect(received!.mcp.params.name).toBe("click");
+      expect(received!.mcp.params.name).toBe("fs_write");
       expect(received!.mcp.params.arguments).toEqual({ x: 12 });
       expect(received!.id).toBe(`${result.run.id}:call_one_1`);
       expect(received!.origin).toBe("chat");
-      expect(received!.deadline_ms).toBe(60_000);
+      expect(received!.deadline_ms).toBe(30_000);
     }
     // Usage mark is set while working on the computer.
     const marks = await s.hub.listUsageMarks(pair.machine_id);
@@ -643,7 +648,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       toolEvents.every(
         (event) =>
           event.type === "run.tool" &&
-          event.toolName === "cua_click" &&
+          event.toolName === "fs_write" &&
           event.machineName === pair.name,
       ),
     ).toBe(true);
@@ -656,7 +661,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const calls = await s.stub.getToolCalls(s.botId);
     expect(calls.map((call) => call.machine_name)).toEqual([pair.name, pair.name]);
     const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    expect(history.messages.at(-1)?.text).toBe("Done clicking.");
+    expect(history.messages.at(-1)?.text).toBe("Done writing.");
     expect(node.calls()).toHaveLength(1);
   });
 
@@ -666,8 +671,8 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const winId = await generateIdentity();
     const mac = await pairMachine(macId, "mbp.local", "macos");
     const win = await pairMachine(winId, "winbox.local", "windows");
-    const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK, FS_READ] }, (frame) => {
-      macNode.ok(frame.id, "mac clicked");
+    const macNode = await connectNode(macId, mac.machine_id, { tools: [FS_WRITE, FS_READ] }, (frame) => {
+      macNode.ok(frame.id, "mac wrote");
     });
     const winNode = await connectNode(
       winId,
@@ -678,14 +683,14 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       },
     );
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { machine: mac.name, x: 1 }, id: "call_two_1" },
+      { kind: "toolCall", name: "fs_write", args: { machine: mac.name, x: 1 }, id: "call_two_1" },
       { kind: "toolCall", name: "run_exec", args: { machine: win.name, x: 2 }, id: "call_two_2" },
       { kind: "text", text: "Both done." },
     ]);
     await sendAndWait(s, "Use both");
     expect(macNode.calls()).toHaveLength(1);
     expect(winNode.calls()).toHaveLength(1);
-    expect(macNode.calls()[0]!.mcp.params.name).toBe("click");
+    expect(macNode.calls()[0]!.mcp.params.name).toBe("fs_write");
     expect(winNode.calls()[0]!.mcp.params.name).toBe("run_exec");
     expect(winNode.calls()[0]!.mcp.params.arguments).toEqual({ x: 2 });
   });
@@ -699,21 +704,21 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const win = await pairMachine(winId, "winbox.local", "windows");
     const removed = await pairMachine(removedId, "secret.local", "linux");
     await s.hub.revokeMachine(removed.machine_id);
-    const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK] }, (frame) => {
+    const macNode = await connectNode(macId, mac.machine_id, { tools: [FS_WRITE] }, (frame) => {
       macNode.ok(frame.id, "never");
     });
     const winNode = await connectNode(
       winId,
       win.machine_id,
-      { tools: [CLICK], platform: "windows" },
+      { tools: [FS_WRITE], platform: "windows" },
       (frame) => {
         winNode.ok(frame.id, "never");
       },
     );
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_names_1" },
-      { kind: "toolCall", name: "cua_click", args: { machine: "nope", x: 1 }, id: "call_names_2" },
-      { kind: "toolCall", name: "cua_click", args: { machine: removed.name, x: 1 }, id: "call_names_3" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_names_1" },
+      { kind: "toolCall", name: "fs_write", args: { machine: "nope", x: 1 }, id: "call_names_2" },
+      { kind: "toolCall", name: "fs_write", args: { machine: removed.name, x: 1 }, id: "call_names_3" },
       { kind: "text", text: "Names checked." },
     ]);
     await sendAndWait(s, "Check names");
@@ -735,17 +740,17 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const mac = await pairMachine(macId, "mbp.local", "macos");
     const win = await pairMachine(winId, "winbox.local", "windows");
     await s.hub.pinMachine(s.botId, mac.machine_id);
-    const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK] }, (frame) => {
-      macNode.ok(frame.id, "pinned click");
+    const macNode = await connectNode(macId, mac.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      macNode.ok(frame.id, "pinned write");
     });
-    const winNode = await connectNode(winId, win.machine_id, { tools: [CLICK] }, (frame) => {
-      winNode.ok(frame.id, "other click");
+    const winNode = await connectNode(winId, win.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      winNode.ok(frame.id, "other write");
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 3 }, id: "call_pin_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 3 }, id: "call_pin_1" },
       { kind: "text", text: "Pinned." },
     ]);
-    await sendAndWait(s, "Click pinned");
+    await sendAndWait(s, "Write pinned");
     expect(macNode.calls()).toHaveLength(1);
     expect(winNode.calls()).toHaveLength(0);
   });
@@ -756,14 +761,14 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const pausedId = await generateIdentity();
     const offline = await pairMachine(offlineId, "mbp.local");
     const paused = await pairMachine(pausedId, "winbox.local", "windows");
-    const offlineNode = await connectNode(offlineId, offline.machine_id, { tools: [CLICK] });
+    const offlineNode = await connectNode(offlineId, offline.machine_id, { tools: [FS_WRITE] });
     await connectNode(pausedId, paused.machine_id, { tools: [FS_READ], paused: true }, (frame) => {
       throw new Error(`paused machine must not be called: ${frame.id}`);
     });
     offlineNode.close();
     await waitUntil(async () => (await s.hub.getMachineInfo(offline.machine_id))?.online === false);
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { machine: offline.name, x: 1 }, id: "call_off_1" },
+      { kind: "toolCall", name: "fs_write", args: { machine: offline.name, x: 1 }, id: "call_off_1" },
       { kind: "toolCall", name: "fs_read", args: { machine: paused.name }, id: "call_off_2" },
       { kind: "text", text: "Both refused." },
     ]);
@@ -866,7 +871,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const pair = await pairMachine(identity, "mbp.local");
     let attempts = 0;
     const seenIds: string[] = [];
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       attempts += 1;
       seenIds.push(frame.id);
       if (attempts === 1) {
@@ -876,10 +881,10 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       }
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_busy_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_busy_1" },
       { kind: "text", text: "Busy retried." },
     ]);
-    await sendAndWait(s, "Click while busy");
+    await sendAndWait(s, "Write while busy");
     expect(attempts).toBe(2);
     expect(seenIds[0]).not.toBe(seenIds[1]);
     expect(seenIds[1]).toBe(`${seenIds[0]}:2`);
@@ -893,19 +898,19 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let firstCall: CallFrame | null = null;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       firstCall = frame;
       node.close();
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_unknown_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_unknown_1" },
       { kind: "text", text: "Unknown outcome." },
     ]);
-    await sendAndWait(s, "Click then disconnect");
+    await sendAndWait(s, "Write then disconnect");
     expect(firstCall).not.toBeNull();
     expect(node.calls()).toHaveLength(1);
     // Reconnect and make sure the disconnected call is not replayed.
-    await connectNode(identity, pair.machine_id, { tools: [CLICK] });
+    await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] });
     await new Promise((resolve) => setTimeout(resolve, 150));
     const calls = await s.stub.getToolCalls(s.botId);
     const error = calls.find((call) => call.status === "error");
@@ -919,9 +924,9 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         {
           type: "unknown",
           sessionId: s.sessionId,
-          toolName: "click",
+          toolName: "fs_write",
           target: { kind: "computer", id: pair.machine_id, name: "mbp" },
-          summary: "Clicking on mbp",
+          summary: "Writing a file on mbp",
           reason: "disconnected",
           status: "pending",
         },
@@ -935,7 +940,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let firstAt = 0;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       firstAt ||= Date.now();
       if (Date.now() - firstAt < 6_000) {
         node.result({ id: frame.id, status: "busy", error: "Local concurrency limit reached" });
@@ -944,10 +949,10 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       }
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_busy_long" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_busy_long" },
       { kind: "text", text: "Waited." },
     ]);
-    await sendAndWait(s, "Click while busy for a while");
+    await sendAndWait(s, "Write while busy for a while");
     const calls = await s.stub.getToolCalls(s.botId);
     expect(calls.map((call) => call.status)).toEqual(["started", "finished"]);
     expect(calls.at(-1)?.output).toContain("accepted after a long wait");
@@ -974,7 +979,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let busy = true;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       if (busy) {
         node.result({ id: frame.id, status: "busy", error: "Local concurrency limit reached" });
       }
@@ -983,17 +988,17 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await s.stub.scriptTurns([
       {
         kind: "toolCall",
-        name: "cua_click",
+        name: "fs_write",
         args: { x: 1, note: "SECRET-ARGUMENT" },
         id: "call_deck_busy",
       },
-      { kind: "text", text: "Clicked." },
+      { kind: "text", text: "Written." },
     ]);
     const sent = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click",
+      text: "Write",
     });
     if (!sent.accepted) throw new Error("not accepted");
     const work = () =>
@@ -1006,15 +1011,15 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await waitUntil(async () => (await work()).active[0]?.state === "running", 8000);
     expect((await work()).active[0]).toMatchObject({
       waitingOn: null,
-      action: "Clicking",
+      action: "Writing a file",
       computer: { id: pair.machine_id, name: "mbp" },
     });
     const events = await s.stub.listEvents(s.botId, 0);
     expect(JSON.stringify(events.filter((event) => event.type === "work.changed"))).not.toContain(
       "SECRET-ARGUMENT",
     );
-    node.ok(node.calls().at(-1)!.id, "clicked");
-    await waitUntil(async () => (await work()).finished[0]?.result === "Clicked.");
+    node.ok(node.calls().at(-1)!.id, "written");
+    await waitUntil(async () => (await work()).finished[0]?.result === "Written.");
   });
 
   it("does not let a bot vouch for copied text through its own routine or form", async () => {
@@ -1438,18 +1443,18 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let callId: string | null = null;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       callId = frame.id;
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_stop_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_stop_1" },
       { kind: "text", text: "Must not appear." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click forever",
+      text: "Write forever",
     });
     expect(result.accepted).toBe(true);
     await waitUntil(async () => callId !== null);
@@ -1476,7 +1481,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const winId = await generateIdentity();
     const mac = await pairMachine(macId, "mbp.local", "macos");
     const win = await pairMachine(winId, "winbox.local", "windows");
-    const macNode = await connectNode(macId, mac.machine_id, { tools: [CLICK] });
+    const macNode = await connectNode(macId, mac.machine_id, { tools: [FS_WRITE] });
     const winNode = await connectNode(winId, win.machine_id, {
       tools: [FS_READ],
       platform: "windows",
@@ -1485,7 +1490,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       {
         kind: "toolCalls",
         calls: [
-          { name: "cua_click", args: { machine: mac.name, x: 1 }, id: "call_par_1" },
+          { name: "fs_write", args: { machine: mac.name, x: 1 }, id: "call_par_1" },
           { name: "fs_read", args: { machine: win.name, path: "a:/x" }, id: "call_par_2" },
         ],
       },
@@ -1840,6 +1845,13 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     );
     await s.stub.scriptTurns([
       {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Ordered screen", brief: "Click then type", when_done: "card" },
+        id: "call_sw_order",
+      },
+      { kind: "text", text: "Started." },
+      {
         kind: "toolCalls",
         calls: [
           { name: "cua_click", args: { x: 1 }, id: "call_order_1" },
@@ -1849,6 +1861,10 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       { kind: "text", text: "Ordered." },
     ]);
     await sendAndWait(s, "Click then type");
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    }, 8000);
     expect(log).toEqual([
       "busy:click",
       "start:click",
@@ -1878,6 +1894,13 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     );
     await s.stub.scriptTurns([
       {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Measure deadlines", brief: "Run all tool kinds", when_done: "card" },
+        id: "call_sw_dl",
+      },
+      { kind: "text", text: "Started." },
+      {
         kind: "toolCalls",
         calls: [
           { name: "fs_read", args: { path: "a:/x" }, id: "call_dl_1" },
@@ -1890,6 +1913,10 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       { kind: "text", text: "Measured." },
     ]);
     await sendAndWait(s, "Deadlines");
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    }, 8000);
     const byTool = new Map(node.calls().map((call) => [call.mcp.params.name, call.deadline_ms]));
     expect(byTool.size).toBe(5);
     expect(byTool.get("fs_read")).toBe(30_000);
@@ -1900,11 +1927,12 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect([...byTool.values()].every((value) => typeof value === "number" && value > 0)).toBe(true);
   });
 
-  it("rejects a second same-folder agent call in one chat batch while the first agent job is parked", async () => {
+  it("holds a second same-folder agent call in one Work batch until the first agent job finishes", async () => {
     const s = await setupBot("agent-folder-busy");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
     let codexFrame: CallFrame | null = null;
+    let grokFrame: CallFrame | null = null;
     const node = await connectNode(
       identity,
       pair.machine_id,
@@ -1913,11 +1941,19 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         if (frame.mcp.params.name === "agent_codex") {
           codexFrame = frame;
         } else {
-          node.ok(frame.id, "ok");
+          grokFrame = frame;
+          node.ok(frame.id, "grok ok");
         }
       },
     );
     await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Two agents", brief: "Run codex and grok in same folder", when_done: "card" },
+        id: "call_sw_agent_busy",
+      },
+      { kind: "text", text: "Started." },
       {
         kind: "toolCalls",
         calls: [
@@ -1925,7 +1961,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
           { name: "agent_grok", args: { task: "hi", cwd: "a:/agent" }, id: "call_busy_grok" },
         ],
       },
-      { kind: "text", text: "Codex is running." },
+      { kind: "text", text: "Both agents done." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
@@ -1936,28 +1972,22 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
     await waitUntil(async () => codexFrame !== null, 5000);
-    // The parked Codex job keeps the folder reservation; Grok is refused without reaching the node.
+    // The parked Codex job keeps the folder reservation; Grok waits without reaching the node.
     await waitUntil(async () =>
-      (await s.stub.getToolCalls(s.botId, result.run.id)).some(
-        (call) => call.call_id === "call_busy_grok" && call.status === "error",
+      runInDurableObject(s.rawStub as never, (_bot: BotDO, state) =>
+        state.storage.sql
+          .exec<{ count: number }>("SELECT COUNT(*) AS count FROM bot_folder_waits")
+          .toArray()[0]!.count === 1,
       ),
     );
     expect(node.calls().map((call) => call.mcp.params.name)).toEqual(["agent_codex"]);
-    const grokCall = (await s.stub.getToolCalls(s.botId, result.run.id)).find(
-      (call) => call.call_id === "call_busy_grok",
-    );
-    expect(grokCall?.output).toContain("a:/agent");
-    expect(grokCall?.output).toContain("agent_codex");
+    expect(grokFrame).toBeNull();
     node.ok(codexFrame!.id, "codex done");
-    await waitUntil(async () =>
-      (await s.stub.listEvents(s.botId, 0)).some(
-        (event) =>
-          event.type === "run.finished" &&
-          event.runId === result.run.id &&
-          event.status === "done",
-      ),
-      8000,
-    );
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    }, 8000);
+    expect(node.calls().map((call) => call.mcp.params.name)).toEqual(["agent_codex", "agent_grok"]);
   });
 
   it("renews an expired run credential for a later computer tool call", async () => {
@@ -1966,24 +1996,24 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const pair = await pairMachine(identity, "mbp.local");
     let runId = "";
     let calls = 0;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, async (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, async (frame) => {
       calls += 1;
       if (calls === 1) {
         await waitUntil(async () => runId.length > 0);
-        await expireRunTokenForTest(s, runId, pair.machine_id, ["cua_click"]);
+        await expireRunTokenForTest(s, runId, pair.machine_id, ["fs_write"]);
       }
-      node.ok(frame.id, `click ${calls}`);
+      node.ok(frame.id, `write ${calls}`);
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_token_one_1" },
-      { kind: "toolCall", name: "cua_click", args: { x: 2 }, id: "call_token_one_2" },
-      { kind: "text", text: "Both clicks succeeded." },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_token_one_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 2 }, id: "call_token_one_2" },
+      { kind: "text", text: "Both writes succeeded." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click twice across credential expiry",
+      text: "Write twice across credential expiry",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
@@ -1998,7 +2028,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     expect(toolCalls.some((call) => call.status === "error")).toBe(false);
     expect(toolCalls.filter((call) => call.status === "finished")).toHaveLength(2);
     const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    expect(history.messages.at(-1)?.text).toBe("Both clicks succeeded.");
+    expect(history.messages.at(-1)?.text).toBe("Both writes succeeded.");
   });
 
   it("renews an expired run credential for two parallel computer calls", async () => {
@@ -2011,15 +2041,15 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const node = await connectNode(
       identity,
       pair.machine_id,
-      { tools: [CLICK, FS_READ] },
+      { tools: [FS_WRITE, FS_READ] },
       async (frame) => {
-        if (frame.mcp.params.name === "click") {
+        if (frame.mcp.params.name === "fs_write") {
           if (firstCall) {
             firstCall = false;
             await waitUntil(async () => runId.length > 0);
-            await expireRunTokenForTest(s, runId, pair.machine_id, ["cua_click", "fs_read"]);
+            await expireRunTokenForTest(s, runId, pair.machine_id, ["fs_write", "fs_read"]);
           }
-          node.ok(frame.id, "clicked");
+          node.ok(frame.id, "written");
           return;
         }
         reads.push(frame.id);
@@ -2028,7 +2058,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       },
     );
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_token_parallel_0" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_token_parallel_0" },
       {
         kind: "toolCalls",
         calls: [
@@ -2110,18 +2140,18 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const s = await setupBot("restart-unsafe");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, () => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, () => {
       // Hold the call open across the bot restart.
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_restart_unsafe_1" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_restart_unsafe_1" },
       { kind: "text", text: "After unsafe restart." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click through a bot restart",
+      text: "Write through a bot restart",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
@@ -2233,21 +2263,21 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const s = await setupBot("pause-machine");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
-      node.ok(frame.id, "clicked after resume");
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      node.ok(frame.id, "written after resume");
     });
     await runInDurableObject(s.rawStub as never, async (bot: BotDO) => {
       await bot.setPauseOnNextTool(true);
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_pause_machine_1" },
-      { kind: "text", text: "Resumed and clicked." },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_pause_machine_1" },
+      { kind: "text", text: "Resumed and written." },
     ]);
     const result = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Pause before clicking",
+      text: "Pause before writing",
     });
     expect(result.accepted).toBe(true);
     await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length > 0);
@@ -2267,21 +2297,21 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "routine.local");
     let received: CallFrame | null = null;
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
       received = frame;
-      node.ok(frame.id, "routine clicked");
+      node.ok(frame.id, "routine wrote");
     });
     const routine = await s.hub.createRoutine({
       botId: s.botId,
-      name: "Routine click",
-      prompt: "Click the button.",
+      name: "Routine write",
+      prompt: "Write the status file.",
       schedule: { kind: "daily", time: "08:00" },
       timezone: "UTC",
       nextRunAt: Date.now() - 1_000,
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 7 }, id: "call_routine_click" },
-      { kind: "text", text: "Routine clicked." },
+      { kind: "toolCall", name: "fs_write", args: { x: 7 }, id: "call_routine_write" },
+      { kind: "text", text: "Routine wrote." },
     ]);
     await runInDurableObject(s.hub as never, async (instance) => {
       await (instance as unknown as { alarm(): Promise<void> }).alarm();
@@ -2291,7 +2321,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     if (received!.t === "call") {
       expect(received!.origin).toBe("routine");
       expect(received!.bot).toBe(s.botId);
-      expect(received!.mcp.params.name).toBe("click");
+      expect(received!.mcp.params.name).toBe("fs_write");
     }
     await waitUntil(async () => {
       const current = await s.hub.getRoutine(routine.id);
@@ -2378,6 +2408,13 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       callFrame = frame;
     });
     await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Refactor", brief: "Run Codex refactor", when_done: "card" },
+        id: "call_sw_async_stop",
+      },
+      { kind: "text", text: "Started Codex." },
       { kind: "toolCall", name: "agent_codex", args: { task: "refactor", cwd: "a:/repo" }, id: "call_async_stop" },
       { kind: "text", text: "This must not appear." },
     ]);
@@ -2391,28 +2428,25 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     await waitUntil(async () => callFrame !== null);
     expect(callFrame!.deadline_ms).toBe(14_460_000);
     await waitUntil(async () => (await s.hub.listUsageMarks(pair.machine_id)).length === 1);
-    await s.stub.stop(s.botId, s.sessionId);
+    const work = (await s.stub.listWorks(s.botId))[0]!;
+    await s.stub.controlWork(s.botId, work.id, "stop");
     await waitUntil(async () => node.cancels().some((cancel) => cancel.id === callFrame!.id));
-    await waitUntil(async () =>
-      (await s.stub.listEvents(s.botId, 0)).some(
-        (event) => event.type === "run.finished" && event.status === "stopped",
-      ),
-    );
+    await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "stopped");
     expect(node.calls()).toHaveLength(1);
     await waitUntil(async () => (await s.hub.listUsageMarks(pair.machine_id)).length === 0);
-    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    expect(history.messages.map((message) => message.role)).toEqual(["user"]);
+    const threadHistory = await s.stub.getHistory(s.botId, await s.hub.getSession(work.threadSessionId));
+    expect(threadHistory.messages.map((message) => message.role)).toEqual(["user"]);
   });
 
   it("never re-runs an unsafe computer call during a transient model retry", async () => {
     const s = await setupBot("unsafe-retry");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp.local");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
-      node.ok(frame.id, "clicked once");
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      node.ok(frame.id, "written once");
     });
     await s.stub.scriptTurns([
-      { kind: "toolCall", name: "cua_click", args: { x: 1 }, id: "call_unsafe_retry" },
+      { kind: "toolCall", name: "fs_write", args: { x: 1 }, id: "call_unsafe_retry" },
       { kind: "error", message: "429 Too Many Requests: rate limit" },
       { kind: "text", text: "Finished after the model retry." },
     ]);
@@ -2420,7 +2454,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Click once",
+      text: "Write once",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
@@ -2597,11 +2631,11 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
     const pair = await pairMachine(identity, "mbp.local");
     let runFrame: CallFrame | null = null;
     let otherRunFrame: CallFrame | null = null;
-    let clickFrame: CallFrame | null = null;
+    let screenFrame: CallFrame | null = null;
     const node = await connectNode(
       identity,
       pair.machine_id,
-      { tools: [RUN_EXEC, CLICK] },
+      { tools: [RUN_EXEC, SCREENSHOT] },
       (frame) => {
         if (frame.mcp.params.name === "run_exec") {
           const cwd = (frame.mcp.params.arguments as { cwd?: string } | undefined)?.cwd;
@@ -2611,9 +2645,9 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
             otherRunFrame = frame;
             node.ok(frame.id, "ran in other folder");
           }
-        } else if (frame.mcp.params.name === "click") {
-          clickFrame = frame;
-          node.ok(frame.id, "clicked concurrently");
+        } else if (frame.mcp.params.name === "screenshot") {
+          screenFrame = frame;
+          node.ok(frame.id, "captured concurrently");
         }
       },
     );
@@ -2624,7 +2658,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
           { name: "run_exec", args: { cmd: "make", args: [], cwd: "a:/repo" }, id: "call_res_long" },
           { name: "run_exec", args: { cmd: "test", args: [], cwd: "a:/repo" }, id: "call_res_conflict" },
           { name: "run_exec", args: { cmd: "pwd", args: [], cwd: "a:/other" }, id: "call_res_other" },
-          { name: "cua_click", args: { x: 1 }, id: "call_res_click" },
+          { name: "cua_screenshot", args: {}, id: "call_res_screen" },
         ],
       },
       { kind: "text", text: "Handled concurrently." },
@@ -2633,13 +2667,13 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       botId: s.botId,
       sessionId: s.sessionId,
       sessionTitle: "Chat",
-      text: "Run in repo, conflict, other repo, and click",
+      text: "Run in repo, conflict, other repo, and screenshot",
     });
     expect(result.accepted).toBe(true);
     if (!result.accepted) return;
     await waitUntil(async () => runFrame !== null);
     // Different folder and screen action run immediately while a:/repo is parked.
-    await waitUntil(async () => otherRunFrame !== null && clickFrame !== null);
+    await waitUntil(async () => otherRunFrame !== null && screenFrame !== null);
     // Same-folder chat write was rejected immediately without dispatching to the node.
     expect(node.calls().filter((call) => call.id.endsWith("call_res_conflict"))).toHaveLength(0);
     node.ok(runFrame!.id, "command done");
@@ -3476,8 +3510,6 @@ async function setupCustomImageBot(name: string): Promise<{
     name: `Bot ${name}`,
     modelConnectionId: "custom_openai",
     modelId: "bot-model",
-    // These tests are about tools in the chat itself, so Work is off.
-    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));
@@ -4206,7 +4238,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
     const s = await setupCustomImageBot("prefix-no-computer");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "no-computer-mac");
-    await connectNode(identity, pair.machine_id, { tools: [CLICK] });
+    await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] });
     const bodies: Array<Record<string, unknown>> = [];
     let replies = 0;
     setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -4224,7 +4256,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
     // Default unset means the bot chooses and keeps computer tools.
     await sendCustomTurn(s, "Hello with a computer");
     const computerBody = bodies.at(-1)!;
-    expect(bodyToolsJson(computerBody)).toContain('"cua_click"');
+    expect(bodyToolsJson(computerBody)).toContain('"fs_write"');
     expect(bodyToolsJson(computerBody)).toContain('"list_computers"');
     expect(bodySystemPrompt(computerBody)).toContain("Available machines:");
     expect(bodySystemPrompt(computerBody)).toContain(pair.name);
@@ -4237,7 +4269,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
       botId: s.botId,
       origin: "chat",
       callId: "call_no_computer_dispatch",
-      tool: "click",
+      tool: "fs_write",
       arguments: { x: 1 },
     });
     expect(refused.ok).toBe(false);
@@ -4249,7 +4281,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
     await sendCustomTurn(s, "Hello with no computer");
     const noComputerBody = bodies.at(-1)!;
     const noComputerTools = bodyToolsJson(noComputerBody);
-    expect(noComputerTools).not.toContain('"cua_click"');
+    expect(noComputerTools).not.toContain('"fs_write"');
     expect(noComputerTools).not.toContain('"list_computers"');
     expect(noComputerTools).not.toContain('"machine_note_add"');
     expect(noComputerTools).toContain('"current_time"');
@@ -4267,7 +4299,7 @@ describe("cache-safe conversation prefixes (integration)", () => {
     expect(await s.hub.hasMachineAccess(pair.machine_id, s.botId)).toBe(true);
     await sendCustomTurn(s, "Hello with the computer back");
     const restoredBody = bodies.at(-1)!;
-    expect(bodyToolsJson(restoredBody)).toContain('"cua_click"');
+    expect(bodyToolsJson(restoredBody)).toContain('"fs_write"');
     expect(bodyToolsJson(restoredBody)).toContain('"list_computers"');
     expect(bodySystemPrompt(restoredBody)).toContain("Available machines:");
     expect(bodySystemPrompt(restoredBody)).not.toContain("No computer is selected for this bot.");
@@ -4331,15 +4363,15 @@ describe("cache-safe conversation prefixes (integration)", () => {
 
     await sendCustomTurn(s, "First turn without a machine");
     const toolsBefore = bodyToolsJson(bodies.at(-1)!);
-    expect(toolsBefore).not.toContain('"cua_click"');
+    expect(toolsBefore).not.toContain('"fs_write"');
 
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "late-mac");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
-      node.ok(frame.id, "clicked");
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      node.ok(frame.id, "written");
     });
     await sendCustomTurn(s, "Same turn after pairing");
-    expect(bodyToolsJson(bodies.at(-1)!)).toContain('"cua_click"');
+    expect(bodyToolsJson(bodies.at(-1)!)).toContain('"fs_write"');
     expect(bodySystemPrompt(bodies.at(-1)!)).toContain("late-mac");
     expect(node.calls()).toHaveLength(0);
   });
@@ -4348,11 +4380,11 @@ describe("cache-safe conversation prefixes (integration)", () => {
     const s = await setupCustomImageBot("prefix-machine-rename");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "old-mac");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
-      node.ok(frame.id, "clicked after rename");
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      node.ok(frame.id, "written after rename");
     });
     const bodies: Array<Record<string, unknown>> = [];
-    let phase: "hello" | "click" = "hello";
+    let phase: "hello" | "write" = "hello";
     setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input.clone() : new Request(input, init);
       const url = new URL(request.url);
@@ -4362,17 +4394,17 @@ describe("cache-safe conversation prefixes (integration)", () => {
       const rawBody = await request.text();
       const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
       bodies.push(body);
-      if (phase === "click") {
+      if (phase === "write") {
         const messages = Array.isArray(body.messages)
           ? (body.messages as Array<Record<string, unknown>>)
           : [];
         if (messages.some((message) => message.role === "tool")) {
-          return sseText("Clicked renamed computer.");
+          return sseText("Wrote on renamed computer.");
         }
         return sseToolCalls([
           {
-            id: "call_rename_click",
-            name: "cua_click",
+            id: "call_rename_write",
+            name: "fs_write",
             args: JSON.stringify({ machine: "new-mac", x: 1 }),
           },
         ]);
@@ -4384,32 +4416,32 @@ describe("cache-safe conversation prefixes (integration)", () => {
     // One computer needs no `machine` argument in its tool schemas, so the
     // frozen machine name lives in the leading prompt instead.
     expect(bodySystemPrompt(bodies.at(-1)!)).toContain("old-mac");
-    expect(bodyToolsJson(bodies.at(-1)!)).toContain('"cua_click"');
+    expect(bodyToolsJson(bodies.at(-1)!)).toContain('"fs_write"');
     await s.hub.renameMachine(pair.machine_id, "new-mac");
-    phase = "click";
-    await sendCustomTurn(s, "Click after rename");
-    const clickBodies = bodies.slice(-2);
-    expect(bodySystemPrompt(clickBodies[0]!)).toContain("new-mac");
-    expect(bodySystemPrompt(clickBodies[0]!)).not.toContain("old-mac");
-    expect(bodyToolsJson(clickBodies[0]!)).toContain('"cua_click"');
-    const clickResultBody = clickBodies[1]!;
-    const toolMessages = (clickResultBody.messages as Array<Record<string, unknown>>).filter(
+    phase = "write";
+    await sendCustomTurn(s, "Write after rename");
+    const writeBodies = bodies.slice(-2);
+    expect(bodySystemPrompt(writeBodies[0]!)).toContain("new-mac");
+    expect(bodySystemPrompt(writeBodies[0]!)).not.toContain("old-mac");
+    expect(bodyToolsJson(writeBodies[0]!)).toContain('"fs_write"');
+    const writeResultBody = writeBodies[1]!;
+    const toolMessages = (writeResultBody.messages as Array<Record<string, unknown>>).filter(
       (message) => message.role === "tool",
     );
-    expect(String(toolMessages.at(-1)?.content)).toContain("clicked after rename");
+    expect(String(toolMessages.at(-1)?.content)).toContain("written after rename");
     expect(node.calls()).toHaveLength(1);
-    expect(node.calls()[0]!.mcp.params.name).toBe("click");
+    expect(node.calls()[0]!.mcp.params.name).toBe("fs_write");
   });
 
   it("routes a stale frozen prefix by machine id after a live rename", async () => {
     const s = await setupCustomImageBot("prefix-stale-rename");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "old-stale");
-    const node = await connectNode(identity, pair.machine_id, { tools: [CLICK] }, (frame) => {
-      node.ok(frame.id, "clicked stale prefix");
+    const node = await connectNode(identity, pair.machine_id, { tools: [FS_WRITE] }, (frame) => {
+      node.ok(frame.id, "written stale prefix");
     });
     const bodies: Array<Record<string, unknown>> = [];
-    let phase: "hello" | "click" = "hello";
+    let phase: "hello" | "write" = "hello";
     setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input.clone() : new Request(input, init);
       const url = new URL(request.url);
@@ -4419,17 +4451,17 @@ describe("cache-safe conversation prefixes (integration)", () => {
       const rawBody = await request.text();
       const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
       bodies.push(body);
-      if (phase === "click") {
+      if (phase === "write") {
         const messages = Array.isArray(body.messages)
           ? (body.messages as Array<Record<string, unknown>>)
           : [];
         if (messages.some((message) => message.role === "tool")) {
-          return sseText("Click routed by id.");
+          return sseText("Write routed by id.");
         }
         return sseToolCalls([
           {
-            id: "call_stale_click",
-            name: "cua_click",
+            id: "call_stale_write",
+            name: "fs_write",
             args: JSON.stringify({ machine: "new-stale", x: 1 }),
           },
         ]);
@@ -4475,19 +4507,19 @@ describe("cache-safe conversation prefixes (integration)", () => {
         s.sessionId,
       );
     });
-    phase = "click";
-    await sendCustomTurn(s, "Click after rename with stale prefix");
-    const firstClickBody = bodies.at(-2)!;
-    expect(bodySystemPrompt(firstClickBody)).toContain("old-stale");
-    expect(bodySystemPrompt(firstClickBody)).not.toContain("new-stale");
+    phase = "write";
+    await sendCustomTurn(s, "Write after rename with stale prefix");
+    const firstWriteBody = bodies.at(-2)!;
+    expect(bodySystemPrompt(firstWriteBody)).toContain("old-stale");
+    expect(bodySystemPrompt(firstWriteBody)).not.toContain("new-stale");
     const resultBody = bodies.at(-1)!;
     const toolText = (resultBody.messages as Array<Record<string, unknown>>)
       .filter((message) => message.role === "tool")
       .map((message) => String(message.content))
       .join("\n");
-    expect(toolText).toContain("clicked stale prefix");
+    expect(toolText).toContain("written stale prefix");
     expect(node.calls()).toHaveLength(1);
-    expect(node.calls()[0]!.mcp.params.name).toBe("click");
+    expect(node.calls()[0]!.mcp.params.name).toBe("fs_write");
   });
 
   it("derives image support from the current model on each run", async () => {
@@ -4865,6 +4897,45 @@ describe("truncated tool results and run-scoped artifacts (integration)", () => 
 });
 
 describe("deferred screen catalog (Stage 1)", () => {
+  /**
+   * Mutating screen tools (`cua_click`, `cua_act`, `cua_kill_app`) live on Work
+   * threads under the always-on main-chat boundary. Registering the session in
+   * `bot_work` lets these multi-turn deferred-catalog tests exercise the full
+   * Work-thread screen catalog directly on `s.sessionId`.
+   */
+  async function markWorkSession(s: Setup): Promise<void> {
+    await runInDurableObject(s.rawStub as never, (_bot: BotDO, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO bot_work (
+           id, title, brief, source, thread_session_id, state, when_done,
+           executor, executor_locked, tool_rounds, chain_depth, created_at
+         ) VALUES (?, 'Screen work', 'Screen work', 'chat', ?, 'done', 'card', 'cloud_pi', 0, 0, 0, 1)`,
+        `work_screen_${s.sessionId}`,
+        s.sessionId,
+      );
+    });
+  }
+
+  async function sendWorkTurn(s: Setup, text: string): Promise<string> {
+    const result = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat",
+      text,
+    });
+    expect(result.accepted).toBe(true);
+    if (!result.accepted) throw new Error("send refused");
+    await waitUntil(async () =>
+      runInDurableObject(s.rawStub as never, (_bot: BotDO, state) => {
+        const row = state.storage.sql
+          .exec<{ status: string }>("SELECT status FROM bot_runs WHERE id = ?", result.run.id)
+          .toArray()[0];
+        return row?.status === "done" || row?.status === "stopped" || row?.status === "failed";
+      }),
+    );
+    return result.run.id;
+  }
+
   const GET_CONFIG: ToolDescriptor = {
     def: {
       name: "get_config",
@@ -4893,6 +4964,7 @@ describe("deferred screen catalog (Stage 1)", () => {
 
   it("keeps the tool array frozen while cua_help/cua_observe/cua_act reach the hidden tail", async () => {
     const s = await setupCustomImageBot("deferred-screen");
+    await markWorkSession(s);
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "deferred-mac");
     const nodeCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -4988,7 +5060,7 @@ describe("deferred screen catalog (Stage 1)", () => {
     };
 
     // 1. cua_help returns the hidden action's schema and how to run it.
-    await sendCustomTurn(s, "How do I read the config?");
+    await sendWorkTurn(s, "How do I read the config?");
     const helpBody = bodies.at(-1)!;
     const helpText = toolTextOf(helpBody);
     expect(helpText).toContain("cua_get_config");
@@ -4998,7 +5070,7 @@ describe("deferred screen catalog (Stage 1)", () => {
 
     // 2. cua_observe dispatches the hidden read-only action and audits it by
     // its real name.
-    await sendCustomTurn(s, "Read the cursor config.");
+    await sendWorkTurn(s, "Read the cursor config.");
     expect(toolTextOf(bodies.at(-1)!)).toContain("ran get_config");
     expect(nodeCalls).toHaveLength(1);
     expect(nodeCalls[0]).toEqual({ name: "get_config", args: { section: "cursor" } });
@@ -5009,7 +5081,7 @@ describe("deferred screen catalog (Stage 1)", () => {
     expect(calls.some((call) => call.tool_name === "cua_observe")).toBe(false);
 
     // 3. Missing required args are rejected against the real hidden schema.
-    await sendCustomTurn(s, "Quit the app.");
+    await sendWorkTurn(s, "Quit the app.");
     const invalidText = toolTextOf(bodies.at(-1)!);
     expect(invalidText).toContain("Invalid args for 'cua_kill_app'");
     expect(invalidText).toContain("args.name");
@@ -5017,14 +5089,14 @@ describe("deferred screen catalog (Stage 1)", () => {
     expect(nodeCalls).toHaveLength(1);
 
     // 4. cua_observe refuses an action that changes the screen.
-    await sendCustomTurn(s, "Observe quitting.");
+    await sendWorkTurn(s, "Observe quitting.");
     expect(toolTextOf(bodies.at(-1)!)).toContain(
       "cua_observe only runs read-only actions",
     );
     expect(nodeCalls).toHaveLength(1);
 
     // 5. Unknown actions suggest the closest real action.
-    await sendCustomTurn(s, "Typo an action.");
+    await sendWorkTurn(s, "Typo an action.");
     const typoText = toolTextOf(bodies.at(-1)!);
     expect(typoText).toContain("Unknown screen action 'kill_ap'");
     expect(typoText).toContain("cua_kill_app");
@@ -5033,7 +5105,7 @@ describe("deferred screen catalog (Stage 1)", () => {
     // 6. cua_act enforces look-first when a new run starts after another run held
     // the screen, clears it with a read-only cua_observe, then dispatches with
     // machine targeting and the real args.
-    await sendCustomTurn(s, "Quit Finder.");
+    await sendWorkTurn(s, "Quit Finder.");
     const actText = toolTextOf(bodies.at(-1)!);
     expect(actText).toContain("Take a fresh look with a read-only screen call first");
     expect(actText).toContain("ran kill_app");
@@ -5049,7 +5121,7 @@ describe("deferred screen catalog (Stage 1)", () => {
     expect(calls.some((call) => call.tool_name === "cua_act")).toBe(false);
 
     // 7. cua_help searches the hidden tail.
-    await sendCustomTurn(s, "Find config actions.");
+    await sendWorkTurn(s, "Find config actions.");
     expect(toolTextOf(bodies.at(-1)!)).toContain("cua_get_config");
 
     // The top-level tool array is byte-identical on every request: docs and
@@ -5071,6 +5143,7 @@ describe("deferred screen catalog (Stage 1)", () => {
 
   it("routes a deferred action to the requested computer when definitions differ", async () => {
     const s = await setupCustomImageBot("deferred-two-machines");
+    await markWorkSession(s);
     const macIdentity = await generateIdentity();
     const winIdentity = await generateIdentity();
     const mac = await pairMachine(macIdentity, "mac-deferred", "macos");
@@ -5119,7 +5192,7 @@ describe("deferred screen catalog (Stage 1)", () => {
         },
       ]);
     }) as typeof fetch);
-    await sendCustomTurn(s, "Quit Notepad on Windows");
+    await sendWorkTurn(s, "Quit Notepad on Windows");
     expect(macNode.calls()).toHaveLength(0);
     expect(winNode.calls()).toHaveLength(1);
     expect(winNode.calls()[0]!.mcp.params.name).toBe("kill_app");
@@ -5140,6 +5213,7 @@ describe("deferred screen catalog (Stage 1)", () => {
 
   it("resolves the target variant before enforcing read-only, including args.machine", async () => {
     const s = await setupCustomImageBot("observe-variant");
+    await markWorkSession(s);
     const macIdentity = await generateIdentity();
     const winIdentity = await generateIdentity();
     const mac = await pairMachine(macIdentity, "observe-mac", "macos");
@@ -5259,21 +5333,21 @@ describe("deferred screen catalog (Stage 1)", () => {
 
     // 1. cua_observe must not run the mutating Windows variant: resolving the
     // machine first would have allowed it before this fix.
-    await sendCustomTurn(s, "Observe quitting on Windows.");
+    await sendWorkTurn(s, "Observe quitting on Windows.");
     expect(lastToolText()).toContain("cua_observe only runs read-only actions");
     expect(winCalls).toHaveLength(0);
     expect(macCalls).toHaveLength(0);
 
     // 2. args.machine selects the Windows variant and validates its schema
     // ({target}); the request would fail validation against the macOS variant.
-    await sendCustomTurn(s, "Act on Windows.");
+    await sendWorkTurn(s, "Act on Windows.");
     expect(winCalls).toHaveLength(1);
     expect(winCalls[0]).toEqual({ name: "kill_app", args: { target: "Notepad" } });
     expect(macCalls).toHaveLength(0);
 
     // 3. Without a machine, cua_observe picks the read-only macOS variant and
     // never the mutating alternate.
-    await sendCustomTurn(s, "Observe quitting.");
+    await sendWorkTurn(s, "Observe quitting.");
     expect(macCalls).toHaveLength(1);
     expect(macCalls[0]).toEqual({ name: "kill_app", args: { name: "Finder" } });
     expect(winCalls).toHaveLength(1);
@@ -5294,6 +5368,7 @@ describe("deferred screen catalog (Stage 1)", () => {
 
   it("clears a parked dispatch call on Stop through its cancel handler", async () => {
     const s = await setupCustomImageBot("dispatch-cancel");
+    await markWorkSession(s);
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "cancel-mac");
     const node = await connectNode(
@@ -5343,9 +5418,12 @@ describe("deferred screen catalog (Stage 1)", () => {
       const stopped = await s.stub.stop(s.botId, s.sessionId);
       expect(stopped.stopped).toBe(true);
       await waitUntil(async () =>
-        (await s.stub.listEvents(s.botId, 0)).some(
-          (event) => event.type === "run.finished" && event.runId === sent.run.id,
-        ),
+        runInDurableObject(s.rawStub as never, (_bot: BotDO, state) => {
+          const row = state.storage.sql
+            .exec<{ status: string }>("SELECT status FROM bot_runs WHERE id = ?", sent.run.id)
+            .toArray()[0];
+          return row?.status === "stopped";
+        }),
       );
       // The dispatch cancel handler ran per-tool cleanup for the parked call.
       const after = await s.stub.getDebugState(s.botId);
@@ -5396,8 +5474,8 @@ describe("stale frozen machine coverage", () => {
     const firstNode = await connectNode(
       firstIdentity,
       first.machine_id,
-      { tools: [CLICK] },
-      (frame) => firstNode.ok(frame.id, "clicked"),
+      { tools: [FS_WRITE] },
+      (frame) => firstNode.ok(frame.id, "written"),
     );
     setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input.clone() : new Request(input, init);
@@ -5468,8 +5546,8 @@ describe("stale frozen machine coverage", () => {
       "first-mac",
       "second-mac",
     ]);
-    const click = prefix.broker.specs.find((spec) => spec.wireName === "click")!;
-    const props = click.inputSchema.properties as Record<string, Record<string, unknown>>;
+    const writeSpec = prefix.broker.specs.find((spec) => spec.wireName === "fs_write")!;
+    const props = writeSpec.inputSchema.properties as Record<string, Record<string, unknown>>;
     expect(String(props.machine?.description)).toContain("first-mac");
     expect(String(props.machine?.description)).toContain("second-mac");
   });

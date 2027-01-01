@@ -95,7 +95,7 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): P
   throw new Error(`condition not met within ${timeoutMs}ms`);
 }
 
-async function setup(name: string, workEnabled = false): Promise<Setup> {
+async function setup(name: string): Promise<Setup> {
   const hub = hubStub("hub");
   const botId = `bot_qi_${name}`;
   const sessionId = `sess_qi_${name}`;
@@ -109,7 +109,6 @@ async function setup(name: string, workEnabled = false): Promise<Setup> {
   await hub.createBot({
     id: botId,
     name: "Sunny",
-    workEnabled,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
   });
@@ -147,7 +146,7 @@ async function send(
 
 describe("BotDO interrupt & queue modes", () => {
   it("recovers an exhausted admitted call and drains a new owner turn after wrap-up", async () => {
-    const s = await setup("budget-restart", true);
+    const s = await setup("budget-restart");
     await runInDurableObject(s.stub as never, async (bot: BotDO) => {
       await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 20 });
       await bot.setHoldTool(null, true);
@@ -180,7 +179,7 @@ describe("BotDO interrupt & queue modes", () => {
   });
 
   it("does not spend main-chat active budget during a manual pause", async () => {
-    const s = await setup("budget-pause", true);
+    const s = await setup("budget-pause");
     await runInDurableObject(s.stub as never, async (bot: BotDO) => {
       await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 400 });
       await bot.setHoldTool(null, true);
@@ -206,7 +205,7 @@ describe("BotDO interrupt & queue modes", () => {
   });
 
   it("interrupt-all during a budget-limited run starts the batch with a fresh budget", async () => {
-    const s = await setup("interrupt-budget", true);
+    const s = await setup("interrupt-budget");
     await runInDurableObject(s.stub as never, async (bot: BotDO) => {
       await bot.setWorkLimitsForTests({ mainChatMaxActiveMs: 20 });
       await bot.setHoldTool(null, true);

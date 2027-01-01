@@ -163,7 +163,6 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): P
 async function setupBot(
   name: string,
   options: {
-    workEnabled?: boolean;
     customOpenAi?: boolean;
     pinnedMachineId?: string | null;
   } = {},
@@ -197,7 +196,6 @@ async function setupBot(
     name: `Bot ${name}`,
     modelConnectionId: useCustom ? "custom_openai" : "ai_gateway",
     modelId: useCustom ? "conn-model" : "fake-model",
-    workEnabled: options.workEnabled ?? true,
     ...(options.pinnedMachineId !== undefined ? { pinnedMachineId: options.pinnedMachineId } : {}),
   });
   await hub.createSession({ id: sessionId, botId, title: `Chat ${name}` });
@@ -709,7 +707,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
     expect(formatted).toContain("work_2: Review PR [needs_you (question); executor=claude]");
   });
 
-  it("keeps prompt and boundary fingerprint identical when workEnabled=false, and adds guidance only when enabled", () => {
+  it("always includes main-chat Work guidance on non-Work threads and Work thread guidance on Work threads", () => {
     expect(CONVERSATION_PREFIX_VERSION).toBe(14);
 
     const baseBoundary: PrefixBoundaryInput = {
@@ -724,42 +722,21 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
       machines: [],
       connectors: [],
     };
+    expect(computeBoundaryFingerprint(baseBoundary)).toBe(
+      computeBoundaryFingerprint({ ...baseBoundary, bot: { ...baseBoundary.bot } }),
+    );
     expect(
       computeBoundaryFingerprint({
         ...baseBoundary,
-        bot: { ...baseBoundary.bot, workEnabled: false },
-      }),
-    ).toBe(computeBoundaryFingerprint(baseBoundary));
-    expect(
-      computeBoundaryFingerprint({
-        ...baseBoundary,
-        bot: { ...baseBoundary.bot, workEnabled: true },
+        bot: { ...baseBoundary.bot, computerMode: "none" },
       }),
     ).not.toBe(computeBoundaryFingerprint(baseBoundary));
-
-    const legacyOmitted = buildStaticConversationPrompt({
-      machines: [],
-      botName: "Sunny",
-      botSoul: "You are Sunny.",
-      memoryEnabled: true,
-    });
-    const legacyFalse = buildStaticConversationPrompt({
-      machines: [],
-      botName: "Sunny",
-      botSoul: "You are Sunny.",
-      memoryEnabled: true,
-      workEnabled: false,
-    });
-    expect(legacyFalse).toBe(legacyOmitted);
-    expect(legacyFalse).not.toContain("start_work");
-    expect(legacyFalse).not.toMatch(/\bask_owner\b/);
 
     const mainWorkPrompt = buildStaticConversationPrompt({
       machines: [],
       botName: "Sunny",
       botSoul: "You are Sunny.",
       memoryEnabled: true,
-      workEnabled: true,
       isWorkThread: false,
       workerConnectorNames: ["Linear", "GitHub", "GitHub"],
     });
@@ -786,7 +763,6 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
       botName: "Sunny",
       botSoul: "You are Sunny.",
       memoryEnabled: true,
-      workEnabled: true,
       isWorkThread: false,
       workerConnectorNames: undefined,
     });
@@ -799,7 +775,6 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
       botName: "Sunny",
       botSoul: "You are Sunny.",
       memoryEnabled: true,
-      workEnabled: true,
       isWorkThread: false,
       workerConnectorNames: [],
     });
@@ -822,7 +797,6 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
           updatedAt: 1,
         },
       ],
-      workEnabled: true,
       isWorkThread: true,
     });
     expect(workThreadPrompt).toContain("background Work thread");
@@ -913,64 +887,12 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
 });
 
 // ---------------------------------------------------------------------------
-// 2. Main-chat hard boundary vs workEnabled = false vs Work thread
+// 2. Main-chat hard boundary vs Work thread
 // ---------------------------------------------------------------------------
 
 describe("Main-chat hard boundary and Work thread tool exposure", () => {
-  it("workEnabled = false: keeps all heavy tools, has NO step budget, and uses identical prompt", async () => {
-    const s = await setupBot("disabled-full", { workEnabled: false, customOpenAi: true });
-    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1, mainChatMaxExternalMs: 1 });
-    const paired = await pairAndConnectNode("mac-disabled.local", FULL_MACHINE_TOOLS);
-    await addConnectorForTest(s.botId, "Docs", "search_docs");
-
-    const captured: CapturedRequest[] = [];
-    let callNum = 0;
-    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
-      const req = input instanceof Request ? input.clone() : new Request(input, init);
-      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
-      const body = JSON.parse(await req.text());
-      captured.push(parseCapturedRequest(body));
-      callNum += 1;
-      // Run 5 consecutive external fs_read rounds -> all 5 MUST succeed when workEnabled=false!
-      if (callNum <= 5) {
-        return sseToolCalls([
-          { id: `c_dis_${callNum}`, name: "fs_read", args: JSON.stringify({ path: `/f${callNum}` }) },
-        ]);
-      }
-      return sseText("All 5 reads finished without budget!");
-    }) as typeof fetch);
-
-    const res = await sendChat(s, "Read 5 files");
-    expect(res.accepted).toBe(true);
-    if (!res.accepted || res.queued) return;
-
-    await waitUntil(async () => {
-      const events = await s.stub.listEvents(s.botId);
-      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
-    });
-
-    // All heavy tools present; NO Work tools; NO Work guidance; NO live Works list.
-    const firstReq = captured[0]!;
-    expect(firstReq.toolNames).toContain("agent_codex");
-    expect(firstReq.toolNames).toContain("agent_claude");
-    expect(firstReq.toolNames).toContain("cua_click");
-    expect(firstReq.toolNames).toContain("cua_act");
-    expect(firstReq.toolNames).toContain("cua_screenshot");
-    expect(firstReq.toolNames).toContain("fs_read");
-    expect(firstReq.toolNames).not.toContain("start_work");
-    expect(firstReq.toolNames).not.toContain("send_to_work");
-    expect(firstReq.toolNames).not.toContain("read_work");
-    expect(firstReq.toolNames).not.toContain("control_work");
-    expect(firstReq.toolNames).not.toContain("ask_owner");
-    expect(firstReq.systemText).not.toContain("Background Works:");
-    expect(firstReq.messagesText).not.toContain("Works for this bot");
-
-    // All 5 external calls actually reached FakeNode (no step budget!).
-    expect(paired.node.calls()).toHaveLength(5);
-  });
-
-  it("workEnabled = true: filters agent_* and mutating screen tools from main chat while Work threads keep full heavy tools + ask_owner", async () => {
-    const s = await setupBot("enabled-boundary", { workEnabled: true, customOpenAi: true });
+  it("filters agent_* and mutating screen tools from main chat while Work threads keep full heavy tools + ask_owner", async () => {
+    const s = await setupBot("enabled-boundary", { customOpenAi: true });
     await pairAndConnectNode("mac-enabled.local", FULL_MACHINE_TOOLS);
     await addConnectorForTest(s.botId, "Docs", "search_docs");
 
@@ -1093,8 +1015,8 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
     expect(workReq.messagesText).not.toContain("Works for this bot");
   });
 
-  it("rebuilds the frozen prefix when workEnabled is toggled false -> true -> false on the same chat", async () => {
-    const s = await setupBot("toggle-boundary", { workEnabled: false, customOpenAi: true });
+  it("rebuilds the frozen prefix when bot boundary settings change while keeping the main-chat boundary", async () => {
+    const s = await setupBot("rebuild-boundary", { customOpenAi: true });
     await pairAndConnectNode("mac-toggle.local", FULL_MACHINE_TOOLS);
 
     const captured: CapturedRequest[] = [];
@@ -1106,44 +1028,43 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
       return sseText("ok");
     }) as typeof fetch);
 
-    // Turn 1: workEnabled = false -> heavy tools present, no start_work.
+    // Turn 1: main-chat boundary always enforced on a fresh bot.
     const r1 = await sendChat(s, "Hello 1");
     expect(r1.accepted).toBe(true);
     if (!r1.accepted || r1.queued) return;
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r1.run.id),
     );
-    expect(captured[0]!.toolNames).toContain("agent_codex");
-    expect(captured[0]!.toolNames).toContain("cua_click");
-    expect(captured[0]!.toolNames).toContain("cua_act");
-    expect(captured[0]!.toolNames).not.toContain("start_work");
+    expect(captured[0]!.toolNames).not.toContain("agent_codex");
+    expect(captured[0]!.toolNames).not.toContain("cua_click");
+    expect(captured[0]!.toolNames).not.toContain("cua_act");
+    expect(captured[0]!.toolNames).toContain("cua_screenshot");
+    expect(captured[0]!.toolNames).toContain("start_work");
 
-    // Toggle workEnabled = true -> prefix rebuilds with boundary enforced!
-    await s.hub.updateBot(s.botId, { workEnabled: true });
+    // Switching computerMode = "none" rebuilds the prefix and removes computer tools while keeping Work tools.
+    await s.hub.updateBot(s.botId, { computerMode: "none" });
     const r2 = await sendChat(s, "Hello 2");
     expect(r2.accepted).toBe(true);
     if (!r2.accepted || r2.queued) return;
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r2.run.id),
     );
-    expect(captured[1]!.toolNames).not.toContain("agent_codex");
-    expect(captured[1]!.toolNames).not.toContain("cua_click");
-    expect(captured[1]!.toolNames).not.toContain("cua_act");
-    expect(captured[1]!.toolNames).toContain("cua_screenshot");
+    expect(captured[1]!.toolNames).not.toContain("cua_screenshot");
+    expect(captured[1]!.toolNames).not.toContain("fs_read");
     expect(captured[1]!.toolNames).toContain("start_work");
 
-    // Toggle workEnabled = false -> prefix rebuilds back to full inline tools!
-    await s.hub.updateBot(s.botId, { workEnabled: false });
+    // Switching computerMode back to "auto" restores safe computer tools while keeping heavy tools filtered.
+    await s.hub.updateBot(s.botId, { computerMode: "auto" });
     const r3 = await sendChat(s, "Hello 3");
     expect(r3.accepted).toBe(true);
     if (!r3.accepted || r3.queued) return;
     await waitUntil(async () =>
       (await s.stub.listEvents(s.botId)).some((e) => e.type === "run.finished" && e.runId === r3.run.id),
     );
-    expect(captured[2]!.toolNames).toContain("agent_codex");
-    expect(captured[2]!.toolNames).toContain("cua_click");
-    expect(captured[2]!.toolNames).toContain("cua_act");
-    expect(captured[2]!.toolNames).not.toContain("start_work");
+    expect(captured[2]!.toolNames).not.toContain("agent_codex");
+    expect(captured[2]!.toolNames).not.toContain("cua_click");
+    expect(captured[2]!.toolNames).toContain("cua_screenshot");
+    expect(captured[2]!.toolNames).toContain("start_work");
   });
 });
 
@@ -1151,9 +1072,9 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
 // 3. Main-chat external work
 // ---------------------------------------------------------------------------
 
-describe("Main-chat time boundary (workEnabled = true)", () => {
+describe("Main-chat time boundary", () => {
   it("runs the 5th external round like any other, and Work and internal tools too", async () => {
-    const s = await setupBot("budget-rounds", { workEnabled: true });
+    const s = await setupBot("budget-rounds");
     // This #250 test verifies the time budget across >5 quick rounds.
     await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 20 });
     const paired = await pairAndConnectNode("mac-budget-r.local", [
@@ -1252,7 +1173,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("keeps all five quick connector rounds", async () => {
-    const s = await setupBot("budget-connector", { workEnabled: true });
+    const s = await setupBot("budget-connector");
     let mcpCalls = 0;
     await addConnectorForTest(s.botId, "Docs", "search_docs", (count) => {
       mcpCalls = count;
@@ -1287,7 +1208,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("lets a slow call finish, refuses the next round and ends on successful Work", async () => {
-    const s = await setupBot("budget-time", { workEnabled: true });
+    const s = await setupBot("budget-time");
     // The wrap-up request's start_work must not be cut off by a tiny old grace window.
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60, finishGraceMs: 1 });
     const paired = await pairAndConnectNode(
@@ -1339,7 +1260,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("refuses connector calls and new owner requests together before cards or transport", async () => {
-    const s = await setupBot("no-dispatch", { workEnabled: true });
+    const s = await setupBot("no-dispatch");
     let calls = 0;
     await addConnectorForTest(s.botId, "Docs", "search_docs", () => {
       calls++;
@@ -1374,7 +1295,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("preserves the wrap request's prose alongside Continue after a slow admitted call", async () => {
-    const s = await setupBot("wrap-prose", { workEnabled: true });
+    const s = await setupBot("wrap-prose");
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20 });
     await pairAndConnectNode("wrap-prose.local", [
       makeTool("fs_read", "fs", true, "Read a file."),
@@ -1397,7 +1318,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("keeps earlier prose and a streamed wrap answer without duplicating the partial final prefix", async () => {
-    const s = await setupBot("wrap-prose-prior", { workEnabled: true, customOpenAi: true });
+    const s = await setupBot("wrap-prose-prior", { customOpenAi: true });
     // The wrap-up request must outlive the old grace window (50ms) without being aborted.
     await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20, finishGraceMs: 50 });
     await pairAndConnectNode("wrap-prose-prior.local", [
@@ -1450,7 +1371,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("wraps a failed handoff with a durable Continue action and a fresh next turn", async () => {
-    const s = await setupBot("no-handoff", { workEnabled: true });
+    const s = await setupBot("no-handoff");
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
     await s.stub.scriptTurns([
       { kind: "toolCall", name: "start_work", args: { title: " ", brief: " " }, id: "invalid" },
@@ -1482,7 +1403,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
 
   it.each(["", "Partial answer"])("stops generation at the absolute deadline with visible prose %s", async (partial) => {
     const s = await setupBot("deadline-" + (partial ? "partial" : "hidden"), {
-      workEnabled: true, customOpenAi: true,
+      customOpenAi: true,
     });
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 80, finishGraceMs: 250 });
     let requests = 0;
@@ -1520,7 +1441,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("allows an answer inside grace after the active limit", async () => {
-    const s = await setupBot("stream-grace", { workEnabled: true });
+    const s = await setupBot("stream-grace");
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });
     await s.stub.scriptTurns([{ kind: "text", text: "Here it is" }]);
     const sent = await sendChat(s, "Hello");
@@ -1532,7 +1453,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("persists the budget watchdog as a durable Lifecycle job and wraps after DO eviction", async () => {
-    const s = await setupBot("evict-watchdog", { workEnabled: true, customOpenAi: true });
+    const s = await setupBot("evict-watchdog", { customOpenAi: true });
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 120, finishGraceMs: 250 });
     let requests = 0;
     setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1587,7 +1508,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
   });
 
   it("does NOT apply the main-chat time budget inside a Work thread", async () => {
-    const s = await setupBot("work-no-budget", { workEnabled: true });
+    const s = await setupBot("work-no-budget");
     // Exhaust the main chat immediately. The Work thread still has no chat budget.
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1, mainChatMaxExternalMs: 1 });
     const paired = await pairAndConnectNode("mac-work-nb.local", [
@@ -1626,7 +1547,7 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
 
 describe("Live Work list in main-chat context note and flat selectWorkExecutor routing in start_work", () => {
   it("injects compact live Work list into main-chat context note only when Works exist", async () => {
-    const s = await setupBot("live-list", { workEnabled: true, customOpenAi: true });
+    const s = await setupBot("live-list", { customOpenAi: true });
 
     const mainReqs: CapturedRequest[] = [];
     let mainStep = 0;
@@ -1701,7 +1622,7 @@ describe("Live Work list in main-chat context note and flat selectWorkExecutor r
   });
 
   it("wires selectWorkExecutor flat routing into start_work (returns { executor, why }, tie-breaks by last used, and refuses locked unavailable agent)", async () => {
-    const s = await setupBot("routing-start", { workEnabled: true });
+    const s = await setupBot("routing-start");
     const paired = await pairAndConnectNode("mac-route.local", [
       makeTool("agent_codex", "agent", false, "Codex CLI"),
       makeTool("agent_claude", "agent", false, "Claude CLI"),
@@ -1815,7 +1736,7 @@ describe("Live Work list in main-chat context note and flat selectWorkExecutor r
   });
 
   it("pins a start_work target computer: runs its tools only there and refuses another computer", async () => {
-    const s = await setupBot("target-machine", { workEnabled: true });
+    const s = await setupBot("target-machine");
     // Pair the target after the other computer so auto-selection would not pick it by accident.
     const other = await pairAndConnectNode("mac-other.local", FULL_MACHINE_TOOLS);
     const target = await pairAndConnectNode("mac-target.local", FULL_MACHINE_TOOLS);
@@ -1974,7 +1895,7 @@ describe("Cloud Worker MCP exposure (#313) and delegation / tool-call budget (#3
   }
 
   it("exposes all enabled connector MCPs (including GitHub MCP + remote HTTP) to cloud_pi Workers, enforces policies, excludes disabled connectors, injects auth platform-side without leaking secrets, and reflects changes fresh at Work start", async () => {
-    const s = await setupBot("worker-mcps", { workEnabled: true, customOpenAi: true });
+    const s = await setupBot("worker-mcps", { customOpenAi: true });
     const ghToken = "ghp_superSecretWorkerToken_987654321";
     const remoteToken = "tok_remoteHttpSecret_abcdef";
     const authHeaders = new Map<string, string | null>();
@@ -2231,7 +2152,7 @@ describe("Cloud Worker MCP exposure (#313) and delegation / tool-call budget (#3
   });
 
   it("enforces the small main-chat tool-call budget, reports count to model and UI, and restricts exhaustion to wrap-up or start_work", async () => {
-    const s = await setupBot("tool-call-budget", { workEnabled: true, customOpenAi: true });
+    const s = await setupBot("tool-call-budget", { customOpenAi: true });
     await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
     const paired = await pairAndConnectNode("mac-tcb.local", [
       makeTool("fs_read", "fs", true, "Read a file."),

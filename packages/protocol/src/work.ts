@@ -2,8 +2,8 @@
  * Shared types for the first-class Work runtime.
  *
  * Worker-free so the cloud Worker and web app can both import them.
- * Additive alongside legacy run-based `ApiWorkItem` while `workEnabled`
- * defaults to false per bot.
+ * First-class Work is core and always enabled for every bot; legacy `source`
+ * values (`"schedule"`, `"owner"`) are kept for existing stored records.
  */
 
 export const SESSION_KINDS = ["chat", "work"] as const;

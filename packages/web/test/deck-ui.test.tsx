@@ -6,7 +6,7 @@ import type {
   ApiInboxItem,
   ApiLearnedItem,
   ApiRoutine,
-  ApiWorkItem,
+  ApiWorkV2,
 } from "@tinybots/protocol";
 import App from "../src/App";
 import { executorLabel } from "../src/components/deck/work-format";
@@ -113,33 +113,47 @@ function lost(id: string, createdAt: number, extra: object = {}): ApiInboxItem {
   };
 }
 
-function work(runId: string, extra: Partial<ApiWorkItem> = {}): ApiWorkItem {
+function work(id: string, extra: Partial<ApiWorkV2> = {}): ApiWorkV2 {
+  const now = Date.now();
   return {
-    runId,
+    id,
     botId: "bot_1",
-    sessionId: "s_a",
-    sessionTitle: "Chat a",
-    origin: "chat",
+    title: id,
+    brief: `Brief for ${id}`,
+    source: "chat",
+    originSessionId: "s_a",
+    originRunId: null,
+    originCallId: null,
+    originMessageId: null,
+    routineId: null,
+    occurrenceKey: null,
+    threadSessionId: `wt_${id}`,
     state: "running",
-    waitingOn: null,
-    startedAt: Date.now() - 65_000,
-    activeMs: 0,
-    clockStartedAt: Date.now() - 65_000,
-    action: "Reading files",
-    computer: null,
+    needs: null,
+    whenDone: "continue",
+    executor: "codex",
+    executorLocked: false,
+    targetMachineId: null,
+    targetCwd: null,
+    currentRunId: `run_${id}`,
+    resultSummary: null,
+    resultMessageId: null,
+    toolRounds: 2,
+    chainDepth: 0,
+    reportedAt: null,
+    createdAt: now - 70_000,
+    startedAt: now - 65_000,
     finishedAt: null,
-    result: null,
-    offlineComputers: [],
     ...extra,
   };
 }
-const done = (n: number, extra: Partial<ApiWorkItem> = {}): ApiWorkItem =>
+const done = (n: number, extra: Partial<ApiWorkV2> = {}): ApiWorkV2 =>
   work(`done_${n}`, {
+    title: `Task ${n}`,
     state: "done",
     finishedAt: Date.now() - n * MINUTE,
-    clockStartedAt: null,
-    action: null,
-    result: `Result ${n}`,
+    currentRunId: null,
+    resultSummary: `Result ${n}`,
     ...extra,
   });
 
@@ -147,7 +161,7 @@ describe("Deck states", () => {
   it("is honest about an empty bot: every section says so, and nothing is made up", async () => {
     await openLive(liveServer());
     expect(within(section("Inbox")).getByText("Nothing needs you.")).toBeTruthy();
-    expect(within(section("Work")).getByText("Nothing yet. Ask Sunny for something below.")).toBeTruthy();
+    expect(within(section("Work")).getByText("No Work yet. Ask Sunny for a task below.")).toBeTruthy();
     expect(within(section("Learned")).getByText("Nothing yet. Sunny learns as you chat.")).toBeTruthy();
     expect(
       within(section("Scheduled")).getByText("Nothing scheduled. Ask Sunny to do something later."),
@@ -436,50 +450,52 @@ describe("Deck inbox", () => {
 });
 
 describe("Deck work", () => {
-  it("puts running work first and pauses and stops each run by itself", async () => {
+  it("puts running work first, expands finished rows, and pauses and stops each work by itself", async () => {
     const server = liveServer();
-    server.work = [
-      work("w_wait", { state: "waiting", waitingOn: { kind: "computer", name: "Mac" }, clockStartedAt: null, activeMs: 5_000 }),
-      work("w_run", { sessionId: "s_b", sessionTitle: "Chat b" }),
-      ...[1, 2, 3, 4, 5].map((n) => done(n)),
-      done(6, { state: "failed", result: null }),
+    server.works = [
+      work("w_paused", { title: "Queued check", state: "paused" }),
+      work("w_run", { title: "Audit checkout" }),
+      ...[1, 2, 3, 4, 5, 6].map((n) => done(n)),
+      done(7, { state: "failed", resultSummary: null }),
     ];
     const { store, user } = await openLive(server);
     const box = section("Work");
     await within(box).findByText("Result 1");
-    const active = () => [...box.querySelectorAll("[data-run-id]")].map((row) => row.getAttribute("data-run-id"));
-    expect(active()).toEqual(["w_run", "w_wait"]);
-    expect(within(box).getByText("1:05")).toBeTruthy();
-    expect(screen.getByText("Working on Chat b")).toBeTruthy();
-    expect(within(box).queryByText("Result 4")).toBeNull();
-    await user.click(within(box).getByRole("button", { name: "3 more" }));
+    const active = () =>
+      [...box.querySelectorAll(".dkRows:not(.isPlain) [data-work-id]")].map((row) =>
+        row.getAttribute("data-work-id"),
+      );
+    expect(active()).toEqual(["w_run", "w_paused"]);
+    expect(screen.getByText("Working on Audit checkout")).toBeTruthy();
+    expect(within(box).queryByText("Result 6")).toBeNull();
+    await user.click(within(box).getByRole("button", { name: "2 more" }));
     expect(within(box).getByText("Did not finish")).toBeTruthy();
-    // No run of this device to act on, so no buttons that would do nothing.
-    expect(within(box).queryByRole("button", { name: "Pause Chat b" })).toBeNull();
 
-    const pause = vi.spyOn(store, "pauseRun").mockImplementation(() => undefined);
-    const stop = vi.spyOn(store, "stopRun").mockImplementation(() => undefined);
-    act(() => {
-      server.emit("bot_1", {
-        type: "run.started",
-        sessionId: "s_b",
-        runId: "w_run",
-        run: { id: "w_run", botId: "bot_1", sessionId: "s_b", status: "running", startedAt: 1 },
-      } as never);
-    });
-    await user.click(await within(box).findByRole("button", { name: "Pause Chat b" }));
-    expect(pause).toHaveBeenCalledWith("s_b");
-    await user.click(within(box).getByRole("button", { name: "Stop Chat b" }));
-    expect(stop).toHaveBeenCalledWith("s_b");
+    const control = vi
+      .spyOn(store, "controlWork")
+      .mockResolvedValue({ ok: true, work: server.works[1] });
+    await user.click(within(box).getByRole("button", { name: "Pause Audit checkout" }));
+    expect(control).toHaveBeenCalledWith("bot_1", "w_run", "pause");
+    await user.click(within(box).getByRole("button", { name: "Stop Audit checkout" }));
+    expect(control).toHaveBeenCalledWith("bot_1", "w_run", "stop");
   });
 
-  it("opens the chat a finished run came from", async () => {
+  it("opens the Work thread for a finished Work", async () => {
     const server = liveServer();
-    server.work = [done(1, { sessionId: "s_b", sessionTitle: "Chat b" })];
-    const { store, user } = await openLive(server);
-    await user.click(await within(section("Work")).findByRole("button", { name: /Chat b/ }));
-    expect(store.getState().deckOpen).toBe(false);
-    expect(await screen.findByRole("log", { name: "Chat b with Sunny" })).toBeTruthy();
+    server.works = [done(1, { title: "Verify invoices" })];
+    server.sessions.get("bot_1")!.push({
+      id: "wt_done_1",
+      botId: "bot_1",
+      title: "Work: Verify invoices",
+      kind: "work",
+      lastOpenedAt: 5,
+      createdAt: 1,
+      updatedAt: 5,
+    });
+    server.messages.set("wt_done_1", []);
+    const { user } = await openLive(server);
+    await user.click(await within(section("Work")).findByRole("button", { name: /Verify invoices/ }));
+    expect(await screen.findByRole("dialog", { name: "Verify invoices" })).toBeTruthy();
   });
 });
 

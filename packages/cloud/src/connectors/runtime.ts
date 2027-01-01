@@ -1092,9 +1092,9 @@ export class ConnectorRuntime {
             }),
           );
         } else {
-          // Scheduled Works (`run.workId` set) create a normal 24h approval card and
-          // park as `needs_you` (`approval`) instead of failing. Legacy non-Work
-          // routine runs (`workEnabled = false`, no `workId`) keep failing closed.
+          // Background Works (`run.workId` set) create a normal 24h approval card and
+          // park as `needs_you` (`approval`) instead of failing. Main-chat routine
+          // turns (`origin === "routine"`, no `workId`) keep failing closed.
           if (this.#runOrigin(run) === "routine" && !run.workId) {
             return fail(
               `Approval is required, but this is a routine run with no owner watching. Connector tool '${toolName}' was not run.`,

@@ -339,7 +339,6 @@ describe("BotDO Work limit_hit recording and automatic same-computer fallback", 
             id: string;
             name: string;
             themeColor: string;
-            workEnabled: boolean;
           }): unknown;
           reportMachineTools(
             machineId: string,
@@ -348,7 +347,7 @@ describe("BotDO Work limit_hit recording and automatic same-computer fallback", 
           ): unknown;
         };
       }).store;
-      store.createBot({ id: botId, name: "Sunny", themeColor: "apricot", workEnabled: true });
+      store.createBot({ id: botId, name: "Sunny", themeColor: "apricot" });
       state.storage.sql.exec(
         `INSERT INTO machines
            (id, name, state, pubkey, platform, bots, tools_hash, last_seen, created_at, updated_at, paused, node_version)

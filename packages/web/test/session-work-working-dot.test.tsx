@@ -45,7 +45,7 @@ afterEach(() => {
   });
 });
 
-function liveServer(workEnabled = true): FakeLiveServer {
+function liveServer(): FakeLiveServer {
   const server = new FakeLiveServer();
   server.connections[0] = {
     ...server.connections[0]!,
@@ -63,7 +63,6 @@ function liveServer(workEnabled = true): FakeLiveServer {
     autoMemory: true,
     computerMode: "auto",
     pinnedMachineId: null,
-    workEnabled,
     createdAt: 1,
     updatedAt: 1,
   });

@@ -8,7 +8,6 @@ import { createAppStore, type AppStore } from "../src/lib/store";
 import { AppStoreContext } from "../src/lib/AppContext";
 import { ActivityPanel } from "../src/components/ActivityPanel";
 import { DeckComputers } from "../src/components/deck/DeckComputers";
-import { DeckWork } from "../src/components/deck/DeckWork";
 import { FakeLiveServer } from "./fake-live";
 
 const stores: AppStore[] = [];
@@ -144,18 +143,14 @@ describe("Screen lock UI", () => {
 
     render(
       <AppStoreContext.Provider value={store}>
-        <DeckWork bot={sunny} announce={() => {}} />
         <DeckComputers bot={sunny} />
         <ActivityPanel run={passport.run!} bot={sunny} activeSession={passport} />
       </AppStoreContext.Provider>,
     );
 
-    expect(screen.getByText(/Waiting for the screen\. Pip is using it\./)).toBeTruthy();
     expect(screen.getByText("Waiting for the screen")).toBeTruthy();
     expect(screen.getByText("Pip is using it.")).toBeTruthy();
     expect(screen.getByText("Pip is using it")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Pause Passport renewal" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Stop Passport renewal" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Stop" })).toBeTruthy();
   });

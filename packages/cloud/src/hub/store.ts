@@ -355,8 +355,6 @@ export interface BotRecord {
   runMoneyLimitUsd: number | null;
   /** Whether the default routine run caps apply. Default true. */
   routineCaps: boolean;
-  /** Whether the first-class Work runtime is enabled for this bot. Default false. */
-  workEnabled: boolean;
   /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals. Default false. */
   outlawMode: boolean;
   createdAt: number;
@@ -909,7 +907,6 @@ type BotRow = {
   run_token_limit: number | null;
   run_money_limit_usd: number | null;
   routine_caps: number;
-  work_enabled: number;
   outlaw_mode: number;
   created_at: number;
   updated_at: number;
@@ -1462,7 +1459,6 @@ function rowToBot(row: BotRow): BotRecord {
     runTokenLimit: row.run_token_limit ?? null,
     runMoneyLimitUsd: row.run_money_limit_usd ?? null,
     routineCaps: row.routine_caps !== 0,
-    workEnabled: row.work_enabled === 1,
     outlawMode: row.outlaw_mode === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -2002,7 +1998,6 @@ export class HubStore {
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
-    workEnabled?: boolean;
     createdAt?: number;
   }): BotRecord {
     const name = input.name.trim();
@@ -2027,16 +2022,14 @@ export class HubStore {
     const runTokenLimit = normalizeRunTokenLimit(input.runTokenLimit);
     const runMoneyLimitUsd = normalizeRunMoneyLimit(input.runMoneyLimitUsd);
     const routineCaps = input.routineCaps !== false;
-    // The column itself defaults to 0, so only bots made here start with it on.
-    const workEnabled = input.workEnabled !== false;
     const id = input.id ?? newId("bot_");
     const timestamp = input.createdAt ?? this.now();
     this.sql.exec(
       `INSERT INTO bots
          (id, name, theme_color, avatar, personality, soul, model_connection_id, model_id,
           auto_memory, computer_mode, pinned_machine_id, run_token_limit,
-          run_money_limit_usd, routine_caps, work_enabled, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+          run_money_limit_usd, routine_caps, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
       id,
       name,
       themeColor,
@@ -2050,7 +2043,6 @@ export class HubStore {
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,
-      workEnabled ? 1 : 0,
       timestamp,
       timestamp,
     );
@@ -2186,7 +2178,6 @@ export class HubStore {
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
       routineCaps?: boolean;
-      workEnabled?: boolean;
     },
   ): BotRecord {
     const current = this.getBot(botId);
@@ -2264,14 +2255,13 @@ export class HubStore {
         ? current.runMoneyLimitUsd
         : normalizeRunMoneyLimit(patch.runMoneyLimitUsd);
     const routineCaps = patch.routineCaps === undefined ? current.routineCaps : patch.routineCaps;
-    const workEnabled = patch.workEnabled === undefined ? current.workEnabled : patch.workEnabled;
     const updatedAt = this.now();
     this.sql.exec(
       `UPDATE bots
          SET name = ?, theme_color = ?, avatar = ?, personality = ?,
              model_connection_id = ?, model_id = ?, auto_memory = ?, computer_mode = ?,
              pinned_machine_id = ?, run_token_limit = ?, run_money_limit_usd = ?,
-             routine_caps = ?, work_enabled = ?, updated_at = ?
+             routine_caps = ?, updated_at = ?
        WHERE id = ?`,
       name,
       themeColor,
@@ -2285,7 +2275,6 @@ export class HubStore {
       runTokenLimit,
       runMoneyLimitUsd,
       routineCaps ? 1 : 0,
-      workEnabled ? 1 : 0,
       updatedAt,
       botId,
     );

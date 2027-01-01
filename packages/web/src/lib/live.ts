@@ -220,7 +220,6 @@ export interface LiveTransport {
     computerMode?: ApiBot["computerMode"];
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
-    workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }>;
   updateBot(
     botId: string,
@@ -240,7 +239,6 @@ export interface LiveTransport {
       pinnedMachineId?: string | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }>;
   getSessions(botId: string): Promise<{ sessions: ApiSession[] }>;
@@ -676,7 +674,6 @@ export class LiveClient implements LiveTransport {
     computerMode?: ApiBot["computerMode"];
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
-    workEnabled?: boolean;
   }): Promise<{ bot: ApiBot }> {
     return this.request("/api/bots", { method: "POST", body: this.jsonBody(input) });
   }
@@ -699,7 +696,6 @@ export class LiveClient implements LiveTransport {
       pinnedMachineId?: string | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
-      workEnabled?: boolean;
     },
   ): Promise<{ bot: ApiBot }> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}`, {

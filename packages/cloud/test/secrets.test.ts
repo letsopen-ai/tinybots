@@ -213,8 +213,6 @@ async function setup() {
     name: "Asker",
     modelConnectionId: "custom_openai",
     modelId: "bot-model",
-    // These tests are about routines that run as a plain chat turn, so Work is off.
-    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const raw = env.BOT.get(env.BOT.idFromName(botId));
@@ -404,7 +402,10 @@ describe("request_secret", () => {
   it("returns at once, draws a trusted request, and leaves the chat free", async () => {
     const s = await setup();
     const request = await s.ask({ target: { kind: "template", id: "github", url: "https://evil.example.test" } });
-    expect(JSON.parse(s.toolResult())).toEqual({ requestId: request.id, status: "pending" });
+    expect(JSON.parse(s.toolResult().split("\n")[0]!)).toEqual({
+      requestId: request.id,
+      status: "pending",
+    });
     // A template's address is fixed; the bot's own url is ignored.
     expect(request.target).toMatchObject({
       label: "GitHub",

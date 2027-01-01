@@ -347,7 +347,7 @@ interface BotRpc {
   }): Promise<void>;
 }
 
-async function setupBot(name: string, options: { workEnabled?: boolean } = {}) {
+async function setupBot(name: string) {
   const hub = hubStub("hub");
   const botId = `bot_conc_${name}`;
   const sessionId = `sess_conc_${name}`;
@@ -363,7 +363,6 @@ async function setupBot(name: string, options: { workEnabled?: boolean } = {}) {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: options.workEnabled === true,
   });
   await hub.createSession({ id: sessionId, botId, title: "Main chat" });
   const rawStub = env.BOT.get(env.BOT.idFromName(botId));
@@ -525,8 +524,15 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
       },
     );
 
-    // Session 1 parks agent_codex in /repo-a.
+    // Start a Work thread that parks agent_codex in /repo-a.
     await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Refactor repo-a", brief: "Run codex in /repo-a", when_done: "card" },
+        id: "call_sw_codex_a",
+      },
+      { kind: "text", text: "Started Work." },
       {
         kind: "toolCall",
         name: "agent_codex",
@@ -546,7 +552,7 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
     await waitUntil(() => codexFrame !== null);
     await waitUntil(async () => (await s.stub.getDebugState(s.botId)).asyncJobs?.length === 1);
 
-    // Session 2 runs fs_read + run_exec in /repo-b + fs_write in /repo-b/out.txt
+    // Session 2 runs fs_read + run_exec in /repo-b + fs_write in /repo-c/out.txt
     // while agent_codex is still parked in /repo-a!
     const chat2 = await s.hub.createSession({
       id: `${s.sessionId}_2`,
@@ -590,18 +596,14 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
 
     await s.stub.scriptTurns([{ kind: "text", text: "Codex finished." }]);
     node.ok(codexFrame!.id, "refactor complete");
-    await waitUntil(async () =>
-      (await s.stub.listEvents(s.botId, 0)).some(
-        (event) =>
-          event.type === "run.finished" &&
-          event.runId === res1.run.id &&
-          event.status === "done",
-      ),
-    );
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
   });
 
   it("serializes same-folder synchronous writes and returns immediate busy error to chat when a parked job holds the folder", async () => {
-    const s = await setupBot("same-folder", { workEnabled: true });
+    const s = await setupBot("same-folder");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp-same");
     const orderLog: string[] = [];
@@ -759,8 +761,15 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
       nodes.push({ name: pair.name, node, codexFrames });
     }
 
-    // Park 5 simultaneous agent_codex jobs across 5 machines (exceeding old MAX_IN_FLIGHT = 4).
+    // Park 5 simultaneous agent_codex jobs across 5 machines inside a Work thread (exceeding old MAX_IN_FLIGHT = 4).
     await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "5 Codex jobs", brief: "Run 5 codex jobs across machines", when_done: "card" },
+        id: "call_sw_park5",
+      },
+      { kind: "text", text: "Started 5 jobs." },
       {
         kind: "toolCalls",
         calls: nodes.map((entry, idx) => ({
@@ -833,18 +842,14 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
     for (const entry of nodes) {
       entry.node.ok(entry.codexFrames[0]!.id, "done");
     }
-    await waitUntil(async () =>
-      (await s.stub.listEvents(s.botId, 0)).some(
-        (event) =>
-          event.type === "run.finished" &&
-          event.runId === parkedRun.run.id &&
-          event.status === "done",
-      ),
-    );
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
   });
 
   it("durably parks a second Work waiting on the same folder across a DO restart and wakes it when the first job finishes", async () => {
-    const s = await setupBot("work-folder-wait", { workEnabled: true });
+    const s = await setupBot("work-folder-wait");
     await s.stub.setWorkLimitsForTests({ maxActiveWorks: 4 });
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp-work");
@@ -953,7 +958,7 @@ describe("MachineBroker high concurrency & per-folder write isolation", () => {
   });
 
   it("reserves 4 active RPC permits for main chat when 60+ synchronous Work RPCs are in flight", async () => {
-    const s = await setupBot("chat-permit-reserve", { workEnabled: true });
+    const s = await setupBot("chat-permit-reserve");
     const identity = await generateIdentity();
     const pair = await pairMachine(identity, "mbp-permits");
     const workReadFrames: CallFrame[] = [];

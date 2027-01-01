@@ -2009,6 +2009,14 @@ export function initializeSchema(
     });
   }
 
+  // v44: drop obsolete bots.work_enabled column now that Work is always enabled.
+  if (!applied.has(44)) {
+    transaction(() => {
+      sql.exec("ALTER TABLE bots DROP COLUMN work_enabled");
+      recordMigration(44, "drop_work_enabled");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

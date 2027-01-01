@@ -283,8 +283,6 @@ async function setupBot(name: string) {
     name: "Sunny",
     modelConnectionId: "ai_gateway",
     modelId: "fake",
-    // These tests are about routines that run as a plain chat turn, so Work is off.
-    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Flight" });
   const stub = env.BOT.get(env.BOT.idFromName(botId)) as unknown as BotRpc;

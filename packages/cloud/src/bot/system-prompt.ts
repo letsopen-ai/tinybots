@@ -173,8 +173,6 @@ export interface SystemPromptInput {
   origin?: Origin;
   /** The routine's name when origin is routine. */
   routineName?: string;
-  /** True when this bot has the Work runtime (`work_enabled`) turned on. */
-  workEnabled?: boolean;
   /** True when building the system prompt for a background Work thread. */
   isWorkThread?: boolean;
   /** Distinct enabled connector MCP server names available to background Workers. */
@@ -248,8 +246,6 @@ export interface StaticConversationPromptInput {
   memories?: readonly ApiMemory[];
   /** Immutable computer usage and connector guidance. */
   computerPrompt?: string;
-  /** True when this bot has the Work runtime (`work_enabled`) turned on. */
-  workEnabled?: boolean;
   /** True when this bot has Outlaw mode (`outlaw_mode`) turned on. */
   outlawMode?: boolean;
   /** True when building the system prompt for a background Work thread. */
@@ -268,7 +264,6 @@ interface PromptParts {
   memoryEnabled?: boolean;
   memories?: readonly ApiMemory[];
   computerPrompt?: string;
-  workEnabled?: boolean;
   outlawMode?: boolean;
   isWorkThread?: boolean;
   workerConnectorNames?: readonly string[];
@@ -323,7 +318,7 @@ function buildPrompt(input: PromptParts, volatile: {
   }
   if (input.isWorkThread) {
     lines.push(WORK_THREAD_GUIDE, "");
-  } else if (input.workEnabled) {
+  } else {
     lines.push(MAIN_CHAT_WORK_GUIDE, workerConnectorMcpLine(input.workerConnectorNames), "");
   }
   if (volatile?.routineLine) {
@@ -375,10 +370,12 @@ export function routineContextLine(
   const stop = routineId
     ? ` Only when the task says it should stop, or its goal is reached for good, pause it with routine_update (id "${routineId}", enabled false) or cancel it with routine_delete.`
     : "";
+  const lead = routineName
+    ? `This is a scheduled routine run ("${routineName}").`
+    : "This is a scheduled routine run.";
   return (
-    (routineName
-      ? `This is a scheduled routine run ("${routineName}"). Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.`
-      : "This is a scheduled routine run. Nobody is watching: finish the task on your own, do not ask questions, and reply with only the useful result.") + stop
+    `${lead} Nobody is watching: do not ask questions, do only quick or simple work directly, and hand off heavy or multi-step work to a background Worker with start_work (a successful handoff ends this turn). Reply with only the useful result.` +
+    stop
   );
 }
 

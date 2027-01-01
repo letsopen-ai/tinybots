@@ -123,8 +123,6 @@ export interface ApiBot {
   runMoneyLimitUsd?: number | null;
   /** @deprecated Has no effect. Still accepted and returned for older apps. */
   routineCaps?: boolean;
-  /** Whether first-class Work runtime is enabled for this bot. Default false. */
-  workEnabled?: boolean;
   /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals without asking. Default false. */
   outlawMode?: boolean;
   createdAt: number;

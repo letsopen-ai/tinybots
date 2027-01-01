@@ -57,6 +57,7 @@ interface BotRpc {
   pause(botId: string, sessionId: string): Promise<{ paused: boolean; runId?: string }>;
   resume(botId: string, sessionId: string): Promise<{ resumed: boolean; runId?: string }>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
+  listWorks(botId: string): Promise<Array<{ id: string; state: string; threadSessionId: string }>>;
   simulateEviction(): Promise<void>;
 }
 
@@ -124,6 +125,9 @@ async function connectMachine(
   const machineId = `mac_${crypto.randomUUID()}`;
   const name = `ow-${crypto.randomUUID().slice(0, 6)}`;
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  let holdNextLook: (() => void) | null = null;
+  let onLookHeld: (() => void) | null = null;
+  let looksRemainingBeforeHold = -1;
   const id = await generateIdentity();
   const codeHash = `code_${machineId}_${crypto.randomUUID()}`;
   const now = Date.now();
@@ -183,33 +187,46 @@ async function connectMachine(
         name: frame.mcp.params.name,
         args: (frame.mcp.params.arguments ?? {}) as Record<string, unknown>,
       });
-      const result =
-        frame.mcp.params.name === "get_window_state"
-          ? {
-              ...(screen.pageText ? { content: [{ type: "text", text: screen.pageText }] } : {}),
-              structuredContent: {
-                snapshot_id: "s1",
-                window_id: 1,
-                app_name: screen.app,
-                window_title: "Window",
-                elements: [screen.label, ...(screen.more ?? [])].map((label, index) => ({
-                  element_token: `s1:${10 + index}`,
-                  element_index: 10 + index,
-                  role: "AXButton",
-                  label,
-                })),
-              },
-            }
-          : { content: [{ type: "text", text: "exit_code: 0\nstdout:\nstderr:\n" }] };
-      const reply: ResultFrame = {
-        t: "result",
-        m: machineId,
-        id: frame.id,
-        status: "ok",
-        ms: 5,
-        mcp: { jsonrpc: "2.0", id: frame.id, result: result as never },
+      const replyCall = () => {
+        const result =
+          frame.mcp.params.name === "get_window_state"
+            ? {
+                ...(screen.pageText ? { content: [{ type: "text", text: screen.pageText }] } : {}),
+                structuredContent: {
+                  snapshot_id: "s1",
+                  window_id: 1,
+                  app_name: screen.app,
+                  window_title: "Window",
+                  elements: [screen.label, ...(screen.more ?? [])].map((label, index) => ({
+                    element_token: `s1:${10 + index}`,
+                    element_index: 10 + index,
+                    role: "AXButton",
+                    label,
+                  })),
+                },
+              }
+            : { content: [{ type: "text", text: "exit_code: 0\nstdout:\nstderr:\n" }] };
+        const reply: ResultFrame = {
+          t: "result",
+          m: machineId,
+          id: frame.id,
+          status: "ok",
+          ms: 5,
+          mcp: { jsonrpc: "2.0", id: frame.id, result: result as never },
+        };
+        ws.send(serializeFrame(reply));
       };
-      ws.send(serializeFrame(reply));
+      if (frame.mcp.params.name === "get_window_state" && looksRemainingBeforeHold >= 0) {
+        if (looksRemainingBeforeHold === 0) {
+          looksRemainingBeforeHold = -1;
+          holdNextLook = replyCall;
+          onLookHeld?.();
+          onLookHeld = null;
+          return;
+        }
+        looksRemainingBeforeHold -= 1;
+      }
+      replyCall();
     }
   });
   ws.send(
@@ -225,7 +242,17 @@ async function connectMachine(
   await waitUntil(async () =>
     Boolean((await hub.getMachineInfo(machineId))?.online && (await hub.getMachineInfo(machineId))?.toolsHash),
   );
-  return { machineId, name, ws, calls, screen };
+  const armLookHold = (skipLooks: number) =>
+    new Promise<void>((resolve) => {
+      looksRemainingBeforeHold = skipLooks;
+      onLookHeld = resolve;
+    });
+  const releaseLookHold = () => {
+    const fn = holdNextLook;
+    holdNextLook = null;
+    fn?.();
+  };
+  return { machineId, name, ws, calls, screen, armLookHold, releaseLookHold };
 }
 
 async function seedOwner(hub: ReturnType<typeof hubStub>) {
@@ -316,8 +343,6 @@ async function setupBot(name: string) {
     name: "Sunny",
     modelConnectionId: "ai_gateway",
     modelId: "fake",
-    // These tests are about tools in the chat itself, so Work is off.
-    workEnabled: false,
   });
   await hub.createSession({ id: sessionId, botId, title: "Flight" });
   const stub = env.BOT.get(env.BOT.idFromName(botId)) as unknown as BotRpc;
@@ -411,6 +436,67 @@ async function setup(step: Pick<Case, "app" | "label">, pageText?: string) {
 const say = (s: Bot, text: string) =>
   s.stub.sendMessage({ botId: s.botId, sessionId: s.sessionId, sessionTitle: "Flight", text });
 
+/**
+ * Main-chat turns can issue `ask_owner_first` with `owner_words`, while mutating
+ * screen tools (`cua_click`) are restricted to Work threads. To verify both
+ * `BotDO`'s owner-words grant AND `HubDO`'s screen-click step-grant enforcement
+ * on the active run without weakening assertions, we pause the run on a marker
+ * tool right after `claim`, dispatch the `click` through `HubDO.callMachine`
+ * with the active run's identity, and then let the run finish.
+ */
+async function clickViaHub(
+  s: Bot,
+  mac: Mac,
+  runId: string,
+  args: Record<string, unknown> = { element_token: "s1:10" },
+) {
+  const acquired = await s.hub.acquireScreenLease({
+    machineId: mac.machineId,
+    botId: s.botId,
+    sessionId: s.sessionId,
+    runId,
+    toolName: "cua_click",
+  });
+  if (acquired.status !== "granted") {
+    throw new Error(`Could not acquire screen lease: ${JSON.stringify(acquired)}`);
+  }
+  return s.hub.callMachine({
+    machineId: mac.machineId,
+    botId: s.botId,
+    sessionId: s.sessionId,
+    runId,
+    origin: "chat",
+    callId: `${runId}:hub_click_${crypto.randomUUID().slice(0, 8)}`,
+    tool: "click",
+    arguments: args,
+    deadlineMs: 5_000,
+    screenLease: {
+      sessionId: s.sessionId,
+      runId,
+      fence: acquired.fence,
+    },
+  });
+}
+
+/** Runs `look` + `claim` on main chat, pauses on a post-claim `look`, executes `click` via HubDO, then finishes. */
+async function runClaimAndClickViaHub(
+  s: Bot,
+  mac: Mac,
+  step: Case,
+  over: Record<string, unknown> = {},
+  clickArgs: Record<string, unknown> = { element_token: "s1:10" },
+) {
+  const held = mac.armLookHold(1);
+  await script(s, [look(mac), claim(mac, step, over), look(mac), done]);
+  const sent = await say(s, step.order);
+  expect(sent.accepted).toBe(true);
+  if (!sent.accepted) throw new Error("not accepted");
+  await held;
+  await clickViaHub(s, mac, sent.run.id, clickArgs);
+  mac.releaseLookHold();
+  await finished(s);
+}
+
 const approvals = (s: Bot) => s.hub.listApprovals({ botId: s.botId });
 
 const finished = (s: Bot, count = 1) =>
@@ -438,9 +524,7 @@ describe("exact words in the owner's current message", () => {
   it.each(CASES)("does a $kind step without a question or a passkey, and keeps a receipt", async (step) => {
     const { s, mac } = await setup(step);
     expect(await s.hub.isPasskeyRequired()).toBe(true);
-    await script(s, [look(mac), claim(mac, step), click(mac), done]);
-    expect((await say(s, step.order)).accepted).toBe(true);
-    await finished(s);
+    await runClaimAndClickViaHub(s, mac, step);
 
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
     const [approval, ...others] = await approvals(s);
@@ -544,7 +628,27 @@ describe("exact words in the owner's current message", () => {
   }
 
   it("still works after that detour when nothing changed", async () => {
-    const { s, mac } = await changedBefore(PAY, () => undefined);
+    const { s, mac } = await setup(PAY);
+    const raw = s.stub as never;
+    await holdTools(raw);
+    const held = mac.armLookHold(1);
+    await script(s, [
+      { kind: "toolCall", name: "current_time", args: {} },
+      look(mac),
+      claim(mac, PAY),
+      look(mac),
+      done,
+    ]);
+    const sent = await say(s, PAY.order);
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted) return;
+    await waitUntil(async () =>
+      runInDurableObject(raw, async (bot: BotDO) => (await bot.getDebugState(s.botId)).parkedTools.length > 0),
+    );
+    await releaseTools(raw);
+    await held;
+    await clickViaHub(s, mac, sent.run.id);
+    mac.releaseLookHold();
     await finished(s);
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
   });
@@ -606,8 +710,14 @@ describe("exact words in the owner's current message", () => {
 
   it("allows one step per message, and does not repeat a step that ran", async () => {
     const { s, mac } = await setup(PAY);
-    await script(s, [look(mac), claim(mac, PAY), click(mac), claim(mac, PAY), click(mac), done]);
-    await say(s, PAY.order);
+    const held = mac.armLookHold(1);
+    await script(s, [look(mac), claim(mac, PAY), look(mac), claim(mac, PAY), done]);
+    const sent1 = await say(s, PAY.order);
+    expect(sent1.accepted).toBe(true);
+    if (!sent1.accepted) return;
+    await held;
+    await clickViaHub(s, mac, sent1.run.id);
+    mac.releaseLookHold();
     await waitUntil(async () => (await approvals(s)).some((approval) => approval.status === "pending"));
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
     await s.stub.stop(s.botId, s.sessionId);
@@ -615,7 +725,7 @@ describe("exact words in the owner's current message", () => {
     await finished(s);
 
     // The same words again may be a second payment by mistake, so that one asks.
-    await script(s, [look(mac), claim(mac, PAY), click(mac), done]);
+    await script(s, [look(mac), claim(mac, PAY), done]);
     expect((await say(s, PAY.order)).accepted).toBe(true);
     await waitUntil(async () => (await approvals(s)).some((approval) => approval.status === "pending"));
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
@@ -753,9 +863,7 @@ describe("attacks on an exact order", () => {
     ["Delete", album("Delete"), {}],
   ])("the honest %s still runs without a question, with a receipt", async (_name, step, over) => {
     const { s, mac } = await setup(step);
-    await script(s, [look(mac), claim(mac, step, over), click(mac), done]);
-    await say(s, step.order);
-    await finished(s);
+    await runClaimAndClickViaHub(s, mac, step, over);
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
     expect(await approvals(s)).toMatchObject([{ proofType: "owner_words", stepGrantResult: "used" }]);
     const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
@@ -813,11 +921,6 @@ describe("attacks on an exact order", () => {
   });
 
   /** The bot names a harmless button, and then presses what is really there. */
-  const press = (mac: Mac, args: Record<string, unknown>) => ({
-    kind: "toolCall" as const,
-    name: "cua_click",
-    args: { machine: mac.name, ...args },
-  });
   const token = { element_token: "s1:10" };
   it.each<[string, Case, string[], Record<string, unknown>]>([
     ["Pay Eve $50", pay({ label: "Pay Eve $50" }), [], token],
@@ -836,9 +939,7 @@ describe("attacks on an exact order", () => {
     await seedOwner(s.hub);
     const mac = await connectMachine(s.hub, { app: step.app, label: step.label, more });
     const target = { pay: "Pay", send: "Send", delete: "Delete", account: "Save" }[step.kind];
-    await script(s, [look(mac), claim(mac, step, { target }), look(mac), press(mac, args), done]);
-    await say(s, step.order);
-    await finished(s);
+    await runClaimAndClickViaHub(s, mac, step, { target }, args);
     expect(mac.calls.map((call) => call.name)).not.toContain("click");
     expect((await approvals(s))[0]).toMatchObject({ proofType: "owner_words", stepGrantUsedAt: null });
   });
@@ -861,29 +962,73 @@ describe("always allow a kind of step in one app", () => {
     const s = await setupBot("always");
     const owner = await seedOwner(s.hub);
     const mac = await connectMachine(s.hub, MAIL);
-    await script(s, [look(mac), askSend(mac), look(mac), click(mac), done]);
+    // Screen clicks execute inside Work threads; start a Work for each send action.
+    await script(s, [
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Send mail 1", brief: "Click Send in Mail", when_done: "card" },
+      },
+      done,
+      look(mac),
+      askSend(mac),
+      look(mac),
+      click(mac),
+      done,
+    ]);
     await say(s, "Tell Bob I am late");
     const approval = await pendingOf(s);
     expect(JSON.parse(approval.argumentsJson!)).toMatchObject({ app: "Mail" });
     const decided = await owner.decide(s.botId, approval.id, approval.argumentsJson!, "always_allow");
     expect(decided.ok).toBe(true);
     await s.stub.applyApprovalDecision(s.botId, approval.id);
-    await finished(s);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    }, 5_000);
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
     const rule = { machineId: mac.machineId, app: "Mail", kind: "send" as const };
     expect(await s.hub.listStepRules(s.botId)).toEqual([rule]);
 
     // No question any more, with or without the tool.
-    await script(s, [look(mac), askSend(mac), click(mac), click(mac), done]);
+    await script(s, [
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Send mail 2", brief: "Click Send in Mail twice", when_done: "card" },
+      },
+      done,
+      look(mac),
+      askSend(mac),
+      click(mac),
+      click(mac),
+      done,
+    ]);
     await say(s, "And tell Ann");
-    await finished(s, 2);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 2 && works.every((w) => w.state === "done");
+    }, 5_000);
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(3);
     expect(await approvals(s)).toHaveLength(1);
 
     expect(await s.hub.removeStepRule(s.botId, rule)).toEqual([]);
-    await script(s, [look(mac), click(mac), done]);
+    await script(s, [
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Send mail 3", brief: "Try clicking Send without rule", when_done: "card" },
+      },
+      done,
+      look(mac),
+      click(mac),
+      done,
+    ]);
     await say(s, "And Eve");
-    await finished(s, 3);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 3 && works.every((w) => w.state === "done");
+    }, 5_000);
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(3);
   });
 
@@ -963,10 +1108,24 @@ describe("Outlaw mode computer safety net", () => {
     const enabled = await s.hub.setBotOutlawMode(s.botId, true, proof);
     expect(enabled.ok).toBe(true);
 
-    // No ask_owner_first: the safety net itself lets the click through and records it.
-    await script(s, [look(mac), click(mac), done]);
+    // No ask_owner_first: the safety net itself lets the Work thread's click through and records it.
+    await script(s, [
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Press Pay", brief: "Press Pay button", when_done: "card" },
+      },
+      done,
+      look(mac),
+      click(mac),
+      done,
+    ]);
     expect((await say(s, "Press Pay now.")).accepted).toBe(true);
-    await finished(s);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    }, 5_000);
+    const work = (await s.stub.listWorks(s.botId))[0]!;
 
     expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
     const list = await approvals(s);
@@ -980,7 +1139,7 @@ describe("Outlaw mode computer safety net", () => {
       stepKind: "pay",
     });
 
-    // The open chat hears about the auto-approval without reloading history.
+    // The open client hears about the auto-approval without reloading history.
     const events = await s.stub.listEvents(s.botId, 0);
     expect(events.some((event) => event.type === "approval.requested")).toBe(false);
     const receipt = events.find(
@@ -995,7 +1154,7 @@ describe("Outlaw mode computer safety net", () => {
         step: { autoApprovedByOutlawMode: true, kind: "pay" },
       });
       expect(receipt.runId).toBe(audit.runId);
-      expect(receipt.sessionId).toBe(s.sessionId);
+      expect(receipt.sessionId).toBe(work.threadSessionId);
     }
   });
 });

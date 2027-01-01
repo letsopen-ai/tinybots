@@ -11,6 +11,7 @@ import type {
   ApiWorkV2,
 } from "@tinybots/protocol";
 import App from "../src/App";
+import { deckStatus } from "../src/components/deck/Deck";
 import { LiveApiError } from "../src/lib/live";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
@@ -50,7 +51,7 @@ afterEach(() => {
   });
 });
 
-function workServer(workEnabled = true): FakeLiveServer {
+function workServer(): FakeLiveServer {
   const server = new FakeLiveServer();
   server.connections[0] = {
     ...server.connections[0]!,
@@ -68,7 +69,6 @@ function workServer(workEnabled = true): FakeLiveServer {
     autoMemory: true,
     computerMode: "auto",
     pinnedMachineId: null,
-    workEnabled,
     createdAt: 1,
     updatedAt: 1,
   });
@@ -160,7 +160,7 @@ async function openDeck(server: FakeLiveServer) {
 describe("Work on screen after an approval is answered", () => {
   /** One Work that waits only for an approval. Answers reach the server, events never come back. */
   function approvalServer() {
-    const server = workServer(true);
+    const server = workServer();
     const approval: ApiApproval = {
       id: "apr_1",
       runId: "run_w1",
@@ -276,7 +276,7 @@ describe("Work on screen after an approval is answered", () => {
 
 describe("Deck Redesign & Real Work UI", () => {
   it("auto-collapses empty Inbox, hides empty Outputs, and places Computers below Scheduled & Learned", async () => {
-    const server = workServer(true);
+    const server = workServer();
     await openDeck(server);
 
     const inbox = screen.getByRole("region", { name: "Inbox" });
@@ -294,7 +294,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("renders pending secret requests in Inbox with SecretCard and de-duplicates needs_you Work rows", async () => {
-    const server = workServer(true);
+    const server = workServer();
     const secretReq = makeSecretRequest("sreq_1", "wt_w_sec");
     server.secretRequests.push(secretReq);
     server.inbox = [
@@ -343,7 +343,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("opens Work thread drawer, shows honest waitingBehind, Passkey warning, and sends next_step / Interrupt", async () => {
-    const server = workServer(true);
+    const server = workServer();
     server.works = [makeWork("w_run_1", { title: "Refactor auth", executor: "codex", toolRounds: 7 })];
     server.sessions.get("bot_1")!.push({
       id: "wt_w_run_1",
@@ -384,7 +384,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("renders compact result cards in origin chat with View Work and Follow up", async () => {
-    const server = workServer(true);
+    const server = workServer();
     server.works = [
       makeWork("w_done_1", {
         title: "Verify invoices",
@@ -411,7 +411,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("shows a Work's target computer on its chat card, Deck row, and Work thread", async () => {
-    const server = workServer(true);
+    const server = workServer();
     server.machines = [
       {
         id: "m_1",
@@ -454,7 +454,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("keeps the Work title on its own row and the agent/computer meta on a separate row with full tooltips", async () => {
-    const server = workServer(true);
+    const server = workServer();
     const longMachine = "cnie-macmini-kun-with-a-very-long-name";
     server.machines = [
       {
@@ -507,7 +507,7 @@ describe("Deck Redesign & Real Work UI", () => {
   });
 
   it("renders conditional Outputs strip, Scheduled One-time/Routine + New/Manage, Learned Manage & click-to-chat", async () => {
-    const server = workServer(true);
+    const server = workServer();
     const now = Date.now();
     server.outputs = [
       {
@@ -573,34 +573,40 @@ describe("Deck Redesign & Real Work UI", () => {
     expect(await screen.findByRole("log", { name: "Daily brief with Sunny" })).toBeTruthy();
   });
 
-  it("offers one tap to turn Work on for an older bot, and nothing for a new one", async () => {
-    const server = workServer(false);
-    const { store, user } = await openDeck(server);
-    const work = () => within(screen.getByRole("region", { name: "Work" }));
-    await user.click(work().getByRole("button", { name: "Turn on" }));
-    await waitFor(() => expect(work().queryByRole("button", { name: "Turn on" })).toBeNull());
-    expect(store.getState().bots[0]?.workEnabled).toBe(true);
-    expect(server.bots[0]?.workEnabled).toBe(true);
-    expect(await screen.findByText("Sunny can work in the background now")).toBeTruthy();
+  it("always renders first-class Works and deckStatus without a workEnabled flag (and ignores legacy server fields)", async () => {
+    const server = workServer();
+    // Simulate an older server payload still carrying workEnabled: false.
+    (server.bots[0] as Record<string, unknown>).workEnabled = false;
+    server.works = [
+      makeWork("w_active", { title: "Check billing logs", state: "running" }),
+      makeWork("w_done", {
+        title: "Verify backups",
+        state: "done",
+        resultSummary: "Backups verified.",
+        finishedAt: Date.now() - 10_000,
+      }),
+    ];
+
+    const { store } = await openDeck(server);
+    const bot = store.getState().bots[0]!;
+    expect("workEnabled" in bot).toBe(false);
+
+    const workBox = screen.getByRole("region", { name: "Work" });
+    expect(within(workBox).getByText("Check billing logs")).toBeTruthy();
+    expect(within(workBox).getByText("Verify backups")).toBeTruthy();
+    expect(within(workBox).queryByRole("button", { name: "Turn on" })).toBeNull();
+    expect(deckStatus(store.getState(), bot)).toEqual({
+      text: "Working on Check billing logs",
+      working: true,
+      mode: "working",
+    });
+    expect(screen.getByText("Working on Check billing logs")).toBeTruthy();
   });
 
-  it("keeps Turn on and says why when it could not be saved", async () => {
-    const server = workServer(false);
-    const { store, user } = await openDeck(server);
-    server.updateBot = async () => {
-      throw new Error("The server is away.");
-    };
-    await user.click(screen.getByRole("button", { name: "Turn on" }));
-    expect(await screen.findByText("The server is away.")).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Turn on" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(store.getState().bots[0]?.workEnabled).toBe(false);
-  });
+  it("shows token and cost caps in Bots -> Run limits with no Background Work switch", async () => {
+    const server = workServer();
+    const { user } = await openDeck(server);
 
-  it("toggles Background Work (workEnabled) in Bots -> Run limits and upgrades mobile Chats", async () => {
-    const server = workServer(false);
-    const { store, user } = await openDeck(server);
-
-    // Toggle workEnabled via desktop settings gear -> Run limits
     await user.click(screen.getByRole("button", { name: "Sunny’s settings" }));
     const dialog = await screen.findByRole("dialog", { name: "Bots" });
     await user.click(
@@ -609,19 +615,17 @@ describe("Deck Redesign & Real Work UI", () => {
         { name: "Run limits" },
       ),
     );
-    const toggle = within(dialog).getByRole("switch", { name: "Background Work" });
-    expect(toggle.textContent).not.toContain("Beta");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    await user.click(toggle);
-    await waitFor(() =>
-      expect(within(dialog).getByRole("switch", { name: "Background Work" }).getAttribute("aria-checked")).toBe("true"),
-    );
-    expect(store.getState().bots[0]?.workEnabled).toBe(true);
+    expect(within(dialog).getByLabelText("Per-run token cap")).toBeTruthy();
+    expect(within(dialog).getByLabelText("Per-run cost cap in USD")).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Save limits" })).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: /Usage & budget/ })).toBeTruthy();
+    expect(within(dialog).queryByRole("switch", { name: "Background Work" })).toBeNull();
+    expect(within(dialog).queryByText("Background Work")).toBeNull();
   });
 
   it("shows upgraded mobile Chats with + New chat, working dot, and routine clock", async () => {
     phone = true;
-    const server = workServer(true);
+    const server = workServer();
     server.routines = [
       {
         id: "r_daily",
