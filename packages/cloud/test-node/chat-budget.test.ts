@@ -67,12 +67,18 @@ it("restores overlapping calls at every boundary including a long admitted sibli
   expect(recovered.deadline).toBeNull();
   expect(recovered.admitted).toEqual(["a", "b"]);
   recovered.external = [];
-  endBudgetRound(recovered, 95_000);
-  expect(recovered.deadline).toBe(110_000);
+  endBudgetRound(recovered);
+  expect(recovered.deadline).toBeNull();
+  expect(recovered.outcome).toBeNull();
+  expect(nextBudgetWake(recovered, 20_000, 60_000)).toBeNull();
+  // Exhaustion during tools waits for the one wrap-up request, with no deadline.
+  beginBudgetRequest(recovered);
+  expect(recovered.wrapRequested).toBe(true);
+  expect(recovered.deadline).toBeNull();
   admitRound(recovered, [{ id:"c", name:"run" }, { id:"d", name:"start_work" }], name => name === "run");
   expect(recovered.refused).toEqual(["c"]);
   expect(recovered.admitted).toContain("d");
-  endBudgetRound(recovered, 95_001);
+  endBudgetRound(recovered);
   expect(recovered.outcome).toBe("wrapped");
 });
 
@@ -132,7 +138,7 @@ it("hands off only after exhaustion and lets every admitted sibling settle", () 
   const state = createMainChatBudgetState();
   admitRound(state, [{ id: "pre", name: "start_work" }], () => false);
   rememberHandoff(state, ["existing"], 1);
-  endBudgetRound(state, 2);
+  endBudgetRound(state);
   expect(state.handoffAt).toBeNull();
   expect(state.outcome).toBeNull();
   beginBudgetRequest(state);
@@ -141,11 +147,11 @@ it("hands off only after exhaustion and lets every admitted sibling settle", () 
   rememberHandoff(state, ["existing", "next"], 60_001);
   expect(state.handoffAt).toBe(60_001);
   expect(expireGeneration(state, 180_000)).toBe(false);
-  endBudgetRound(state, 180_000);
+  endBudgetRound(state);
   expect(state.outcome).toBe("handoff");
 });
 
-it.each([false, true])("wraps the absolute deadline once, existing Work %s", hasWork => {
+it.each([false, true])("wraps an ordinary answer at its finish deadline once, existing Work %s", hasWork => {
   const state = createMainChatBudgetState();
   if (hasWork) rememberHandoff(state, ["existing"], 0);
   advanceBudget(state, 61_000);
@@ -163,13 +169,18 @@ it("replays admission across checkpoints and never buys a second wrap request", 
   admitRound(state, calls, () => true);
   expect(state.round).toBe(1);
   expect(state.refused).toEqual([]);
-  endBudgetRound(state, 71_000);
+  endBudgetRound(state);
+  expect(state.deadline).toBeNull();
   beginBudgetRequest(state);
   expect(state.wrapRequested).toBe(true);
+  expect(state.deadline).toBeNull();
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  expect(expireGeneration(state, 900_000)).toBe(false);
+  expect(state.outcome).toBeNull();
   const serialized = structuredClone(state);
   admitRound(serialized, [{ id: "lookup", name: "current_time" }], () => false);
   expect(expireGeneration(serialized, 90_000)).toBe(false);
-  endBudgetRound(serialized, 90_000);
+  endBudgetRound(serialized);
   expect(serialized.outcome).toBe("wrapped");
 });
 
@@ -180,7 +191,7 @@ it("gives a response that already used grace no new timer while tools finish", (
   admitRound(state, [{ id: "internal", name: "current_time" }], () => false);
   expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
   expect(expireGeneration(state, 500_000)).toBe(false);
-  endBudgetRound(state, 500_000);
+  endBudgetRound(state);
   expect(state.deadline).toBe(deadline);
   expect(state.outcome).toBe("wrapped");
 });
@@ -189,7 +200,7 @@ it("allows one ordinary request after a quick successful pre-limit handoff", () 
   const state = createMainChatBudgetState();
   admitRound(state, [{ id: "work", name: "start_work" }], () => false);
   rememberHandoff(state, ["started"], 1);
-  endBudgetRound(state, 10);
+  endBudgetRound(state);
   expect(state.outcome).toBeNull();
   beginBudgetRequest(state);
   advanceBudget(state, 60_001);
@@ -224,7 +235,7 @@ it("only grants the generation already in progress when it reaches the limit", (
   const firstDeadline = state.deadline;
   admitRound(state, [{ id: "new", name: "run" }], () => true);
   expect(state.refused).toEqual(["new"]);
-  endBudgetRound(state, 60_100);
+  endBudgetRound(state);
   expect(state.outcome).toBe("wrapped");
   expect(state.deadline).toBe(firstDeadline);
 });
@@ -238,10 +249,94 @@ it("distinguishes a normal answer finishing in grace from the one wrap request",
   const exhausted = createMainChatBudgetState();
   admitRound(exhausted, [{ id: "held", name: "current_time" }], () => false);
   advanceBudget(exhausted, 60_001);
-  endBudgetRound(exhausted, 61_000);
+  endBudgetRound(exhausted);
   beginBudgetRequest(exhausted);
   finishBudgetAnswer(exhausted);
   expect(exhausted.outcome).toBe("wrapped");
+});
+
+it("gives the wrap-up request no deadline and lets it finish with text after any delay", () => {
+  const state = createMainChatBudgetState();
+  admitRound(state, [{ id: "slow", name: "run" }], () => true);
+  state.external.push("slow");
+  syncBudgetClock(state, 0, false);
+  advanceBudget(state, 20_000);
+  expect(state.reason).toBe("external20s");
+  expect(state.exhaustedAt).toBe(20_000);
+  expect(state.deadline).toBeNull();
+  endBudgetRound(state);
+  expect(state.phase).toBe("between");
+  expect(state.outcome).toBeNull();
+  expect(state.deadline).toBeNull();
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  beginBudgetRequest(state);
+  expect(state.wrapRequested).toBe(true);
+  expect(state.phase).toBe("model");
+  // Far beyond the old 15s grace there is no watchdog wake and no expiry.
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  for (const at of [20_001, 35_000, 500_000]) {
+    advanceBudget(state, at);
+    expect(state.deadline).toBeNull();
+    expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+    expect(expireGeneration(state, at)).toBe(false);
+    expect(state.outcome).toBeNull();
+  }
+  finishBudgetAnswer(state);
+  expect(state.outcome).toBe("wrapped");
+});
+
+it("lets the unlimited wrap-up request hand off via start_work while refusing restricted tools", () => {
+  const state = createMainChatBudgetState(0, 1);
+  admitRound(state, [{ id: "c1", name: "fs_read" }], name => name === "fs_read", 0);
+  expect(state.reason).toBe("toolCalls");
+  expect(state.exhaustedAt).toBe(0);
+  expect(state.deadline).toBeNull();
+  endBudgetRound(state);
+  expect(state.outcome).toBeNull();
+  beginBudgetRequest(state);
+  expect(state.wrapRequested).toBe(true);
+  expect(state.deadline).toBeNull();
+  advanceBudget(state, 500_000);
+  expect(expireGeneration(state, 500_000)).toBe(false);
+  expect(nextBudgetWake(state, 20_000, 60_000)).toBeNull();
+  const gated = (name: string) => name === "fs_read" || name === "ask_owner_first";
+  admitRound(state, [
+    { id: "c2", name: "fs_read" },
+    { id: "ask", name: "ask_owner_first" },
+    { id: "sw", name: "start_work" },
+  ], gated, 500_001);
+  expect(state.refused).toEqual(["c2", "ask"]);
+  expect(state.admitted).toContain("sw");
+  expect(state.toolCallsUsed).toBe(1);
+  rememberHandoff(state, ["work_1"], 500_002);
+  endBudgetRound(state);
+  expect(state.outcome).toBe("handoff");
+});
+
+it("clears a legacy persisted wrap deadline but keeps one for an ordinary in-flight answer", () => {
+  const legacyWrap = {
+    ...createMainChatBudgetState(),
+    exhaustedAt: 60_000,
+    phase: "model" as const,
+    wrapRequested: true,
+    deadline: 75_000,
+    remainingGrace: 10_000,
+  };
+  normalizeBudgetState(legacyWrap);
+  expect(legacyWrap.deadline).toBeNull();
+  expect(legacyWrap.remainingGrace).toBeNull();
+  expect(nextBudgetWake(legacyWrap, 20_000, 60_000)).toBeNull();
+  expect(expireGeneration(legacyWrap, 75_000)).toBe(false);
+  const legacyAnswer = {
+    ...createMainChatBudgetState(),
+    exhaustedAt: 60_000,
+    phase: "model" as const,
+    deadline: 75_000,
+  };
+  normalizeBudgetState(legacyAnswer);
+  expect(legacyAnswer.deadline).toBe(75_000);
+  expect(nextBudgetWake(legacyAnswer, 20_000, 60_000)).toBe(75_000);
+  expect(expireGeneration(legacyAnswer, 75_000)).toBe(true);
 });
 
 it("enforces the small main-chat tool-call budget with running awareness and strict two-option exit", () => {
@@ -255,7 +350,7 @@ it("enforces the small main-chat tool-call budget with running awareness and str
     const note = formatToolCallBudgetNote(state)!;
     expect(note).toContain(`${i}/5`);
     if (i === 4) expect(note).toContain("Only 1 tool call remains");
-    endBudgetRound(state, i * 10 + 5);
+    endBudgetRound(state);
   }
   // 5th gated call is admitted and exhausts the tool-call budget.
   beginBudgetRequest(state);
@@ -270,7 +365,7 @@ it("enforces the small main-chat tool-call budget with running awareness and str
   expect(exhaustedNote).toContain("ONE final wrap-up message");
   expect(exhaustedNote).toContain("start_work");
   expect(exhaustedNote).not.toMatch(/finish briefly or/i);
-  endBudgetRound(state, 55);
+  endBudgetRound(state);
 
   // Next request is the single wrap request: gated calls refused, start_work still admitted.
   beginBudgetRequest(state);
@@ -286,7 +381,7 @@ it("enforces the small main-chat tool-call budget with running awareness and str
   expect(state.admitted).not.toContain("c_6");
   expect(state.toolCallsUsed).toBe(5);
   rememberHandoff(state, ["work_1"], 65);
-  endBudgetRound(state, 70);
+  endBudgetRound(state);
   expect(state.outcome).toBe("handoff");
 
   // Replaying an identical round is idempotent.
@@ -322,7 +417,7 @@ it("keeps tool-call budget wording strict across all exhaustion reasons and back
   expect(restored.maxToolCalls).toBeNull();
   for (let i = 0; i < 10; i++) {
     admitRound(restored, [{ id: `u_${i}`, name: "fs_read" }], () => true, i * 10);
-    endBudgetRound(restored, i * 10 + 1);
+    endBudgetRound(restored);
   }
   expect(restored.exhaustedAt).toBeNull();
   expect(restored.toolCallsUsed).toBe(10);
