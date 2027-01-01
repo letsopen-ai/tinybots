@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.8.0](https://github.com/letsopen-ai/tinybots/compare/v0.7.0...v0.8.0) (2027-01-01)
+
+### Features
+
+* **cloud:** show agents, running Works and tiny stats in list_computers ([#286](https://github.com/letsopen-ai/tinybots/issues/286)) ([7ddfc94](https://github.com/letsopen-ai/tinybots/commit/7ddfc94fc5220fc4720b788b09e52cb439518d49)), closes [#329](https://github.com/letsopen-ai/tinybots/issues/329)
+
 ## [0.7.0](https://github.com/letsopen-ai/tinybots/compare/v0.6.0...v0.7.0) (2027-01-01)
 
 ### Features
