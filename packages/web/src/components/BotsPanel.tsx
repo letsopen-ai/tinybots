@@ -159,6 +159,16 @@ export function BotsPanel({
             />
           ))}
         </div>
+        {state.mode === "live" ? (
+          <button
+            type="button"
+            className="botsSharedRow botsNewBotRow"
+            onClick={() => store.openScreen({ name: "createBot" })}
+          >
+            <ChromeIcon name="plus" size={26} />
+            <span className="grow">New bot</span>
+          </button>
+        ) : null}
       </div>
       <div className="botsContent" style={expanded ? themeStyle(expanded) : undefined}>
         {expanded ? (

@@ -193,6 +193,34 @@ describe("Milestone 1 Bots accordion", () => {
   });
 });
 
+describe("desktop Bots: New bot entry", () => {
+  it("shows New bot in the rail on every Bots view and opens the create flow", async () => {
+    const { store, user } = renderLive(serverWithBot());
+    await waitFor(() => expect(store.getState().bots).toHaveLength(1));
+    for (const view of ["shared", "bot", "overview"] as const) {
+      const panel = openBots(store, view);
+      expect(within(panel).getByRole("button", { name: "New bot" })).toBeTruthy();
+    }
+
+    await user.click(screen.getByRole("button", { name: "New bot" }));
+    expect(store.getState().modalStack.map((screen) => screen.name)).toEqual(["bots", "createBot"]);
+    const create = await screen.findByRole("dialog", { name: "New bot" });
+    expect(within(create).getByLabelText("Bot name")).toBeTruthy();
+    expect(within(create).getByRole("button", { name: "Create bot" })).toBeTruthy();
+
+    await user.click(within(create).getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("dialog", { name: "Bots" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New bot" })).toBeTruthy();
+  });
+
+  it("hides New bot in the demo, where bots cannot be created", () => {
+    const { store } = setup();
+    const panel = openBots(store);
+    expect(store.getState().mode).not.toBe("live");
+    expect(within(panel).queryByRole("button", { name: "New bot" })).toBeNull();
+  });
+});
+
 describe("Milestone 1 App settings skeleton", () => {
   it("groups the left nav and switches pages in place", async () => {
     const { store, user } = setup();
