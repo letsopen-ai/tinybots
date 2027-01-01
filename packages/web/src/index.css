@@ -3468,15 +3468,17 @@ h6.mdHeading {
 }
 
 @media (max-width: 800px) {
-  /* Lock the document to the viewport like a native app. The thread is the
-   * only scroll container; the page itself must not pan or rubber-band to
-   * expose blank space below the composer (notably in iOS standalone PWAs). */
-  html,
-  body {
+  /* Lock the document to the viewport like a native app once the chat shell
+   * is mounted. The thread is the only scroll container; the page itself must
+   * not pan or rubber-band to expose blank space below the composer (notably
+   * in iOS standalone PWAs). Scoped to .appRoot so sign-in, passkey and
+   * onboarding screens outside the shell can still scroll on short screens. */
+  html:has(.appRoot),
+  body:has(.appRoot) {
     overflow: hidden;
     overscroll-behavior: none;
   }
-  body {
+  body:has(.appRoot) {
     position: fixed;
     inset: 0;
   }

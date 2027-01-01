@@ -7,45 +7,95 @@ const css = readFileSync(resolve(import.meta.dirname, "../src/index.css"), "utf8
   "",
 );
 
-const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, selectors, body]) => ({
-  selectors: selectors!
-    .split(",")
-    .map((selector) => selector.trim())
-    .filter(Boolean),
-  body: body!,
-}));
+interface CssRule {
+  selectors: string[];
+  declarations: string;
+  /** Enclosing at-rules, outermost first. */
+  atRules: string[];
+}
 
-function bodies(...selectors: string[]): string[] {
-  return rules
-    .filter((rule) => selectors.every((selector) => rule.selectors.includes(selector)))
-    .map((rule) => rule.body);
+/** Parse the stylesheet while keeping each rule's enclosing @media / @layer context. */
+function parseRules(source: string): CssRule[] {
+  const rules: CssRule[] = [];
+  const stack: string[] = [];
+  let token = "";
+  for (const char of source) {
+    if (char === "{") {
+      stack.push(token.trim());
+      token = "";
+    } else if (char === "}") {
+      const prelude = stack.pop() ?? "";
+      const declarations = token.trim();
+      token = "";
+      const insideKeyframes = stack.some((at) => at.startsWith("@keyframes"));
+      if (prelude && !prelude.startsWith("@") && !insideKeyframes) {
+        rules.push({
+          selectors: prelude.split(",").map((selector) => selector.trim()),
+          declarations,
+          atRules: [...stack],
+        });
+      }
+    } else {
+      token += char;
+    }
+  }
+  return rules;
+}
+
+const MOBILE = "@media (max-width: 800px)";
+const rules = parseRules(css);
+
+function declarations(block: string): Array<[string, string]> {
+  return block.split(";").flatMap((part) => {
+    const colon = part.indexOf(":");
+    if (colon === -1) return [];
+    const name = part.slice(0, colon).trim();
+    const value = part.slice(colon + 1).trim();
+    return /^[\w-]+$/.test(name) && value ? [[name, value] as [string, string]] : [];
+  });
+}
+
+/** Effective mobile declarations for one exact selector, honoring source order. */
+function mobile(selector: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const rule of rules) {
+    if (!rule.atRules.includes(MOBILE) || !rule.selectors.includes(selector)) continue;
+    for (const [name, value] of declarations(rule.declarations)) result[name] = value;
+  }
+  return result;
 }
 
 describe("mobile viewport lock", () => {
   it("sizes the mobile frame from the visual viewport inside the top safe-area padding", () => {
-    const heights = bodies(".frame").flatMap((body) =>
-      [...body.matchAll(/(?:^|;)\s*height:\s*([^;]+);/g)].map(([, height]) => height!.trim()),
-    );
     // --mobile-vh is the full visual viewport height, including the top safe
-    // area. .appRoot pads by that inset, so the frame must subtract it or it
-    // overflows the document by the inset and the page scrolls to show blank space.
-    expect(heights).toContain("calc(var(--mobile-vh, 100dvh) - env(safe-area-inset-top))");
-    expect(heights).not.toContain("var(--mobile-vh, calc(100dvh - env(safe-area-inset-top)))");
+    // area. .appRoot pads by that inset, so the effective mobile frame must
+    // subtract it or it overflows the document by the inset and the page
+    // scrolls to show blank space.
+    expect(mobile(".frame").height).toBe(
+      "calc(var(--mobile-vh, 100dvh) - env(safe-area-inset-top))",
+    );
   });
 
   it("keeps the padded app root clipped to the viewport", () => {
-    const mobileRoot = bodies(".appRoot").find((body) => /(?:^|;)\s*height:\s*100dvh;/.test(body));
-    expect(mobileRoot).toBeDefined();
-    expect(mobileRoot).toMatch(/padding-top:\s*env\(safe-area-inset-top\);/);
-    expect(mobileRoot).toMatch(/overflow:\s*hidden;/);
+    const root = mobile(".appRoot");
+    expect(root.height).toBe("100dvh");
+    expect(root["padding-top"]).toBe("env(safe-area-inset-top)");
+    expect(root.overflow).toBe("hidden");
   });
 
-  it("locks html and body so only the thread scrolls", () => {
-    const root = bodies("html", "body").find((body) => /overflow:\s*hidden;/.test(body));
-    expect(root).toBeDefined();
-    expect(root).toMatch(/overscroll-behavior:\s*none;/);
-    const viewport = bodies("body").find((body) => /position:\s*fixed;/.test(body));
-    expect(viewport).toBeDefined();
-    expect(viewport).toMatch(/inset:\s*0;/);
+  it("locks only the mounted app shell so auth and onboarding screens can still scroll", () => {
+    for (const selector of ["html:has(.appRoot)", "body:has(.appRoot)"]) {
+      expect(mobile(selector).overflow, selector).toBe("hidden");
+      expect(mobile(selector)["overscroll-behavior"], selector).toBe("none");
+    }
+    expect(mobile("body:has(.appRoot)").position).toBe("fixed");
+    expect(mobile("body:has(.appRoot)").inset).toBe("0");
+
+    // Sign-in, passkey and onboarding render outside .appRoot; the bare
+    // document must keep its normal scrolling there.
+    expect(mobile("html").overflow).toBeUndefined();
+    expect(mobile("html").position).toBeUndefined();
+    expect(mobile("body").overflow).toBeUndefined();
+    expect(mobile("body").position).toBeUndefined();
   });
 });
