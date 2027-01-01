@@ -873,7 +873,9 @@ fn write_audit_with_result(
         duration_ms,
         error: error.map(str::to_string),
     };
-    let _ = ctx.audit.append(&record);
+    if let Err(err) = ctx.audit.append(&record) {
+        eprintln!("tinybots: could not append audit record: {err}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

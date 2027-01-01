@@ -757,7 +757,9 @@ fn write_relay_audit(config: &FileRelayConfig, req: &FileFetchRequest, outcome: 
         duration_ms: outcome.duration_ms,
         error: outcome.error.clone(),
     };
-    let _ = config.audit.append(&record);
+    if let Err(err) = config.audit.append(&record) {
+        eprintln!("tinybots: could not append file relay audit record: {err}");
+    }
 }
 
 fn classify_auth_error(path: &Path, reason: &str) -> (FileErrorCode, &'static str, &'static str) {

@@ -20,6 +20,9 @@ pub const AUDIT_RETENTION_MS: u64 = DEFAULT_HISTORY_MAX_AGE_MS;
 pub const AUDIT_MAX_TOTAL_BYTES: u64 = DEFAULT_HISTORY_MAX_BYTES;
 pub const MAX_ARGUMENT_SUMMARY_CHARS: usize = 200;
 const PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1000;
+/// When an append pushes the log over its size budget, evict down to 90% of
+/// the budget so the next appends do not each rewrite the whole log at capacity.
+const SIZE_PRUNE_HEADROOM_DIVISOR: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
@@ -955,6 +958,8 @@ pub struct AuditLog {
     clock: Arc<dyn Clock>,
     policy: HistoryRetention,
     last_prune_ms: AtomicU64,
+    /// Serializes the append / size-check / rewrite sequence and explicit prunes.
+    io_lock: Mutex<()>,
     cache: Mutex<Option<AuditCache>>,
     #[cfg(test)]
     content_reads: AtomicU64,
@@ -996,6 +1001,7 @@ impl AuditLog {
             clock,
             policy,
             last_prune_ms: AtomicU64::new(0),
+            io_lock: Mutex::new(()),
             cache: Mutex::new(None),
             #[cfg(test)]
             content_reads: AtomicU64::new(0),
@@ -1010,23 +1016,47 @@ impl AuditLog {
         self.clock.now_ms()
     }
 
+    fn lock_io(&self) -> io::Result<std::sync::MutexGuard<'_, ()>> {
+        self.io_lock
+            .lock()
+            .map_err(|_| io::Error::other("audit log lock poisoned"))
+    }
+
+    /// The size budget after evicting a little headroom, so appends at capacity
+    /// do not each rewrite the whole log.
+    fn size_prune_target(&self) -> u64 {
+        let max = self.policy.max_total_bytes;
+        max.saturating_sub(max / SIZE_PRUNE_HEADROOM_DIVISOR)
+    }
+
     /// Appends one JSON line. Creates the file with mode 0600 on Unix.
+    ///
+    /// The append, the hourly prune check and any size-triggered rewrite run
+    /// under one lock, so concurrent callers cannot lose each other's lines.
+    /// If this append pushes the log over its total-size budget, the oldest
+    /// records are evicted immediately (with 10% headroom); a pruning failure
+    /// is returned to the caller.
     pub fn append(&self, record: &AuditRecord) -> io::Result<()> {
+        let _guard = self.lock_io()?;
         let now = self.clock.now_ms();
         let last = self.last_prune_ms.load(Ordering::SeqCst);
         if last == 0 || now.saturating_sub(last) >= PRUNE_INTERVAL_MS {
-            let _ = self.prune();
+            let _ = self.prune_locked(now, self.policy);
             self.last_prune_ms.store(now, Ordering::SeqCst);
         }
-        let mut file = open_private_append(&self.path)?;
         let line = serde_json::to_string(record)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let mut file = open_private_append(&self.path)?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
         drop(file);
         if fs::metadata(&self.path)?.len() > self.policy.max_total_bytes {
-            let _ = self.prune();
+            let target = HistoryRetention {
+                max_total_bytes: self.size_prune_target(),
+                ..self.policy
+            };
+            self.prune_locked(now, target)?;
         }
         Ok(())
     }
@@ -1036,6 +1066,12 @@ impl AuditLog {
     /// drops malformed lines. Rewrites atomically while preserving 0600
     /// permissions on Unix.
     pub fn prune(&self) -> io::Result<()> {
+        let _guard = self.lock_io()?;
+        self.prune_locked(self.clock.now_ms(), self.policy)
+    }
+
+    /// Rewrites the log under the caller's `io_lock` with the given policy.
+    fn prune_locked(&self, now_ms: u64, policy: HistoryRetention) -> io::Result<()> {
         let content = match fs::read_to_string(&self.path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1046,7 +1082,7 @@ impl AuditLog {
                 .ok()
                 .map(|record| (record.timestamp, line))
         });
-        let kept = self.policy.retain_jsonl(entries, self.clock.now_ms());
+        let kept = policy.retain_jsonl(entries, now_ms);
         if kept == content {
             return Ok(());
         }
@@ -1462,10 +1498,13 @@ mod tests {
         let base_ts = 1_800_000_000_000u64;
         let clock = Arc::new(ManualClock::new(base_ts));
 
-        let records: Vec<AuditRecord> = (1..=4u64)
+        // Twelve equal-sized records; the budget holds ten lines. When the
+        // eleventh append crosses the budget, append prunes to 90% (nine
+        // lines) so the following appends do not each rewrite the whole log.
+        let records: Vec<AuditRecord> = (1..=12u64)
             .map(|i| {
                 let mut rec = sample_record(base_ts + i * 1_000, "allow", "ok");
-                rec.call_id = format!("run_1:tc_{i}");
+                rec.call_id = format!("run_1:tc_{i:02}");
                 rec
             })
             .collect();
@@ -1476,7 +1515,7 @@ mod tests {
                 .all(|r| (serde_json::to_string(r).expect("json").len() + 1) as u64 == line_bytes)
         );
 
-        let budget = line_bytes * 2;
+        let budget = line_bytes * 10;
         let log = AuditLog::with_policy(
             &path,
             clock.clone(),
@@ -1498,10 +1537,29 @@ mod tests {
                     vec![record.clone()]
                 );
             }
+            if idx == 9 {
+                // Ten records fill the budget exactly; nothing is evicted yet.
+                assert_eq!(file_len, budget);
+                assert_eq!(log.read_all().expect("read full").len(), 10);
+            }
+            if idx == 10 {
+                // The eleventh append crosses the limit and prunes to 90%,
+                // keeping the nine newest records (oldest two evicted first).
+                assert_eq!(file_len, line_bytes * 9);
+                assert_eq!(
+                    log.read_all().expect("read after headroom prune"),
+                    records[2..=10].to_vec()
+                );
+            }
         }
 
+        // The twelfth append fills the headroom again without another rewrite.
         let final_records = log.read_all().expect("read final");
-        assert_eq!(final_records, vec![records[2].clone(), records[3].clone()]);
+        assert_eq!(final_records, records[2..].to_vec());
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").len(),
+            budget
+        );
 
         #[cfg(unix)]
         {
@@ -1513,6 +1571,37 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn concurrent_appends_are_serialized_and_all_survive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let base_ts = 1_800_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+        let log = Arc::new(AuditLog::new(&path, clock));
+        let threads = 8usize;
+        let per_thread = 25usize;
+
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let log = Arc::clone(&log);
+                scope.spawn(move || {
+                    for item in 0..per_thread {
+                        let mut record = sample_record(base_ts, "allow", "ok");
+                        record.call_id = format!("t{thread}-{item}");
+                        log.append(&record).expect("concurrent append");
+                    }
+                });
+            }
+        });
+
+        let records = log.read_all().expect("read concurrent log");
+        assert_eq!(records.len(), threads * per_thread);
+        let mut ids: Vec<String> = records.iter().map(|r| r.call_id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), threads * per_thread, "a concurrent append was lost");
     }
 
     fn activity_record(

@@ -504,7 +504,9 @@ impl Bridge {
             duration_ms: 0,
             error,
         };
-        let _ = audit.append(&record);
+        if let Err(err) = audit.append(&record) {
+            eprintln!("tinybots: could not append ACP audit record: {err}");
+        }
     }
 
     async fn handle_request_permission(
