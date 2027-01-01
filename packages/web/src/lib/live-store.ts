@@ -2805,17 +2805,6 @@ export function createLiveStore(
         }
       }
 
-      const activityByBot = new Map<string, import("@tinybots/protocol").AgentActivitySnapshot[]>();
-      if (transport.getAgentActivity) {
-        const botIds = [...new Set(historyRequests.map((request) => request.botId))];
-        await Promise.all(
-          botIds.map(async (botId) => {
-            const result = await transport.getAgentActivity!(botId).catch(() => null);
-            if (result) activityByBot.set(botId, result.activity);
-          }),
-        );
-      }
-
       const histories = await Promise.all(
         historyRequests.map(async (request) => {
           const history = await transport.getHistory(request.botId, request.sessionId);
@@ -2823,11 +2812,21 @@ export function createLiveStore(
         }),
       );
 
-      // Read the pending list after the histories above. The histories carry
-      // the event sequence this refresh resumes from, so an approval answered
-      // between the two reads is either absent from this list (and clears the
-      // stale mark) or its resolved event is replayed by the new stream.
-      const pendingByBot = await fetchPendingApprovals(apiBots.map((bot) => bot.id));
+      // Read the pending list and the agent activity after the histories above.
+      // The histories carry the event sequence this refresh resumes from, so an
+      // approval answered between the two reads is either absent from this list
+      // (and clears the stale mark) or its resolved event is replayed by the new
+      // stream. Likewise the activity snapshot holds every activity event up to
+      // that sequence, and the new stream replays every later one.
+      const activityByBot = new Map<string, import("@tinybots/protocol").AgentActivitySnapshot[]>();
+      const activityBotIds = [...new Set(historyRequests.map((request) => request.botId))];
+      const [pendingByBot] = await Promise.all([
+        fetchPendingApprovals(apiBots.map((bot) => bot.id)),
+        ...activityBotIds.map(async (botId) => {
+          const result = await transport.getAgentActivity?.(botId).catch(() => null);
+          if (result) activityByBot.set(botId, result.activity);
+        }),
+      ]);
 
       let activeBotId = nextBots.some((bot) => bot.id === state.activeBotId)
         ? state.activeBotId
@@ -2916,20 +2915,20 @@ export function createLiveStore(
   async function loadHistory(botId: string, sessionId: string): Promise<void> {
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
-      const [history, activityResult] = await Promise.all([
-        transport.getHistory(botId, sessionId),
-        transport.getAgentActivity
-          ? transport.getAgentActivity(botId).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const history = await transport.getHistory(botId, sessionId);
       if (closedChats.has(sessionId)) return;
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState:
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
-        applyAgentActivitySnapshots(draft, botId, activityResult?.activity ?? []);
       });
+      // Only after the history: live events it already covers are skipped, so an
+      // older activity snapshot could miss one of them for good.
+      const activityResult = await transport.getAgentActivity?.(botId).catch(() => null);
+      if (activityResult && !closedChats.has(sessionId)) {
+        setState((draft) => applyAgentActivitySnapshots(draft, botId, activityResult.activity));
+      }
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       if (targetBot?.workEnabled && !state.decks?.[botId]?.loaded.works) {
         void deck.loadWorks(botId);
