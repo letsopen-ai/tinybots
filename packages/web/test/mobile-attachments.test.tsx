@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ApiAttachment } from "@tinybots/protocol";
 import App from "../src/App";
@@ -10,6 +10,11 @@ const PNG_BYTES = Uint8Array.from(
   atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l8K0WQAAAABJRU5ErkJggg=="),
   (char) => char.charCodeAt(0),
 );
+const MP4_BYTES = new Uint8Array([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+  0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
+  0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
+]);
 
 let store: AppStore | null = null;
 
@@ -20,12 +25,22 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function stubAttachmentsFetch() {
+function stubAttachmentsFetch(options: { failFirst?: boolean } = {}) {
+  let failedOnce = false;
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/attachments/")) {
+      if (options.failFirst && !failedOnce) {
+        failedOnce = true;
+        return Promise.resolve(new Response("boom", { status: 500 }));
+      }
       if (url.includes("notes.txt")) {
         return Promise.resolve(new Response("hello notes", { status: 200 }));
+      }
+      if (url.includes("video")) {
+        return Promise.resolve(
+          new Response(MP4_BYTES, { status: 200, headers: { "content-type": "video/mp4" } }),
+        );
       }
       return Promise.resolve(
         new Response(PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } }),
@@ -69,6 +84,10 @@ function textFile(name = "notes.txt", text = "hello notes"): File {
   return new File([text], name, { type: "text/plain" });
 }
 
+function mp4File(name = "clip.mp4"): File {
+  return new File([MP4_BYTES], name, { type: "video/mp4" });
+}
+
 async function setupQueuedAttachmentDraft() {
   const rendered = await setup();
   const { server, session, user, container } = rendered;
@@ -85,17 +104,183 @@ async function setupQueuedAttachmentDraft() {
   return { ...rendered, server, session, user };
 }
 
-describe("mobile chat attachments", () => {
-  it("hides attach controls on desktop and shows them on mobile", async () => {
+describe("chat attachments", () => {
+  it("shows the single plus attach control on both desktop and mobile, and omits it on Deck", async () => {
     const desktop = await setup(false);
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Attach image" })).toBeNull();
-    expect(screen.queryByLabelText("Choose images")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Attach file" })).toBeNull();
+    expect(fileInput(desktop.container, "Choose images")).toBeTruthy();
+    expect(fileInput(desktop.container, "Choose videos")).toBeTruthy();
+    expect(fileInput(desktop.container, "Choose files")).toBeTruthy();
+
+    act(() => store!.openDeck("bot_1"));
+    await screen.findByLabelText("Message Sunny in a new chat");
+    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
+
     desktop.unmount();
     store?.destroy();
     store = null;
-    await setup(true);
-    expect(screen.getByRole("button", { name: "Attach image" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach file" })).toBeTruthy();
+
+    const mobile = await setup(true);
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Attach image" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Attach file" })).toBeNull();
+    expect(fileInput(mobile.container, "Choose images")).toBeTruthy();
+    expect(fileInput(mobile.container, "Choose videos")).toBeTruthy();
+    expect(fileInput(mobile.container, "Choose files")).toBeTruthy();
+  });
+
+  it("opens the plus chooser menu with Image, Video, File options and supports keyboard navigation on desktop and mobile", async () => {
+    for (const mobile of [false, true]) {
+      const rendered = await setup(mobile);
+      const { user, container } = rendered;
+      const imageSpy = vi.fn();
+      const videoSpy = vi.fn();
+      const fileSpy = vi.fn();
+      fileInput(container, "Choose images").addEventListener("click", imageSpy);
+      fileInput(container, "Choose videos").addEventListener("click", videoSpy);
+      fileInput(container, "Choose files").addEventListener("click", fileSpy);
+
+      const plus = screen.getByRole("button", { name: "Add attachment" });
+      await user.click(plus);
+      const items = await screen.findAllByRole("menuitem");
+      expect(items.map((item) => item.textContent?.trim())).toEqual(["Image", "Video", "File"]);
+      await user.click(items[0]!);
+      expect(imageSpy).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+      await user.click(plus);
+      await user.click(await screen.findByRole("menuitem", { name: "Video" }));
+      expect(videoSpy).toHaveBeenCalledTimes(1);
+
+      await user.click(plus);
+      await user.click(await screen.findByRole("menuitem", { name: "File" }));
+      expect(fileSpy).toHaveBeenCalledTimes(1);
+
+      // Keyboard: Enter opens, Escape closes and returns focus to plus.
+      plus.focus();
+      await user.keyboard("{Enter}");
+      expect(await screen.findByRole("menu")).toBeTruthy();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      expect(document.activeElement).toBe(plus);
+
+      // Keyboard: Space opens, ArrowDown moves to Video, Enter chooses Video.
+      await user.keyboard(" ");
+      expect(await screen.findByRole("menu")).toBeTruthy();
+      await user.keyboard("{ArrowDown}{Enter}");
+      expect(videoSpy).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+      rendered.unmount();
+      store?.destroy();
+      store = null;
+    }
+  });
+
+  it("supports image and file attachments end to end on desktop", async () => {
+    const { server, session, user, container } = await setup(false);
+    stubAttachmentsFetch();
+    expect(screen.queryByRole("button", { name: "Attach image" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Attach file" })).toBeNull();
+
+    const plus = screen.getByRole("button", { name: "Add attachment" });
+    await user.click(plus);
+    await user.click(await screen.findByRole("menuitem", { name: "Image" }));
+    fireEvent.change(fileInput(container, "Choose images"), { target: { files: [pngFile()] } });
+
+    await screen.findByText("photo.png");
+    await waitFor(() => expect(screen.getByText(/Ready/)).toBeTruthy());
+    expect(server.calls.find((call) => call.method === "uploadAttachment")?.args[1]).toMatchObject({
+      sessionId: session.id,
+      name: "photo.png",
+      mimeType: "image/png",
+      kind: "image",
+    });
+
+    await user.type(screen.getByLabelText("Message"), "Desktop image");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByText("Desktop image");
+    await screen.findByRole("button", { name: "Open image: photo.png" });
+
+    const runId = store!.getState().sessions[0]!.run!.id;
+    server.completeReply("bot_1", session.id, runId, "Got it.");
+    await waitFor(() => expect(store!.getState().sessions[0]?.run ?? null).toBeNull());
+
+    // Attachment-only file send on desktop.
+    await user.click(plus);
+    await user.click(await screen.findByRole("menuitem", { name: "File" }));
+    fireEvent.change(fileInput(container, "Choose files"), { target: { files: [textFile()] } });
+    await screen.findByText("notes.txt");
+    await waitFor(() => expect(screen.getByText(/Ready/)).toBeTruthy());
+    expect(
+      server.calls.filter((call) => call.method === "uploadAttachment").at(-1)?.args[1],
+    ).toMatchObject({
+      name: "notes.txt",
+      mimeType: "text/plain",
+      kind: "file",
+    });
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Download notes.txt" });
+  });
+
+  it("uploads a video attachment, renders it playable in the thread, and rejects unsupported or oversized videos", async () => {
+    const { server, session, user, container } = await setup(true);
+    const fetchMock = stubAttachmentsFetch({ failFirst: true });
+    const videoInput = fileInput(container, "Choose videos");
+
+    const avi = new File(["not avi"], "clip.avi", { type: "video/x-msvideo" });
+    fireEvent.change(videoInput, { target: { files: [avi] } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /Only MP4, MOV, WebM, M4V and 3GP videos are accepted/,
+    );
+    expect(server.calls.some((call) => call.method === "uploadAttachment")).toBe(false);
+
+    const mkv = new File(["not mkv"], "clip.mkv", { type: "video/x-matroska" });
+    fireEvent.change(videoInput, { target: { files: [mkv] } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /Only MP4, MOV, WebM, M4V and 3GP videos are accepted/,
+    );
+    expect(server.calls.some((call) => call.method === "uploadAttachment")).toBe(false);
+
+    const huge = new File(["x"], "huge.mp4", { type: "video/mp4" });
+    Object.defineProperty(huge, "size", { value: 6 * 1024 * 1024 + 1 });
+    fireEvent.change(videoInput, { target: { files: [huge] } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(/larger than 6 MiB/i);
+    expect(server.calls.some((call) => call.method === "uploadAttachment")).toBe(false);
+
+    fireEvent.change(videoInput, { target: { files: [mp4File("demo.mp4")] } });
+    await screen.findByText("demo.mp4");
+    const tray = screen.getByLabelText("Pending attachments");
+    expect(tray.querySelector("img")).toBeNull();
+    expect(tray.querySelector(".composerAttachmentFile svg")).toBeTruthy();
+    await waitFor(() => expect(screen.getByText(/Ready/)).toBeTruthy());
+    expect(server.calls.find((call) => call.method === "uploadAttachment")?.args[1]).toMatchObject({
+      sessionId: session.id,
+      name: "demo.mp4",
+      mimeType: "video/mp4",
+      kind: "video",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(server.calls.filter((call) => call.method === "sendMessage")).toHaveLength(1),
+    );
+    expect(await screen.findByText("Could not load video.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+
+    const videoEl = (await waitFor(() => {
+      const el = container.querySelector<HTMLVideoElement>('video[aria-label="demo.mp4"]');
+      expect(el).toBeTruthy();
+      return el!;
+    })) as HTMLVideoElement;
+    expect(videoEl.controls).toBe(true);
+    expect(videoEl.getAttribute("preload")).toBe("metadata");
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringMatching(/\/api\/bots\/bot_1\/attachments\/att_/),
+      expect.objectContaining({ credentials: "same-origin" }),
+    );
   });
 
   it("uploads a picked image, previews it, sends with text or alone, and renders it in the thread", async () => {

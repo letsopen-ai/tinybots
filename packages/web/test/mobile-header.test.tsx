@@ -281,6 +281,9 @@ describe("mobile chat header", () => {
     expect(document.activeElement).not.toBe(textbox);
     expect(container.querySelector(".mobileChatHeader.isKeyboard")).toBeTruthy();
     await user.tab();
+    expect(document.activeElement?.closest("#composer")).toBeTruthy();
+    expect(container.querySelector(".mobileChatHeader.isKeyboard")).toBeTruthy();
+    await user.tab();
     expect(document.activeElement?.closest("#composer")).toBeNull();
     expect(container.querySelector(".mobileChatHeader.isKeyboard")).toBeNull();
   });

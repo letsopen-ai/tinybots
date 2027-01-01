@@ -107,7 +107,7 @@ describe("composer Enter behavior by primary pointer", () => {
 
   it("keeps Enter-to-send on a narrow viewport with a fine primary pointer", async () => {
     const { server, user, input } = await setup({ mobile: true, coarse: false });
-    expect(screen.getByRole("button", { name: "Attach image" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeTruthy();
 
     await user.type(input, "Narrow desktop{Enter}");
 
@@ -117,7 +117,7 @@ describe("composer Enter behavior by primary pointer", () => {
 
   it("inserts a newline on a wide viewport with a coarse primary pointer", async () => {
     const { server, user, input } = await setup({ mobile: false, coarse: true });
-    expect(screen.queryByRole("button", { name: "Attach image" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Add attachment" })).toBeTruthy();
 
     await user.type(input, "Wide touch{Enter}next line");
 
@@ -187,6 +187,7 @@ describe("composer Enter behavior by primary pointer", () => {
       "Message Sunny in a new chat",
     )) as HTMLTextAreaElement;
     await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
 
     await user.type(input, "Deck line one{Enter}Deck line two");
     expect(input.value).toBe("Deck line one\nDeck line two");
