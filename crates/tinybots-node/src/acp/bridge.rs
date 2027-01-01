@@ -424,6 +424,9 @@ impl Bridge {
     /// Kill and drop all terminals (call on session end).
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Wake any permission waiters so cancelled calls cannot leave pending
+        // approval handlers (or their detached tasks) behind.
+        self.cancel_pending_permissions();
         let entries: Vec<Arc<TerminalEntry>> = {
             let mut map = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, entry)| entry).collect()
@@ -549,26 +552,42 @@ impl Bridge {
                 responder.send_result(id, permission_response_json(option_id.as_deref()));
             }
             ApprovalMode::Ask => {
+                let timeout_min = approval_timeout_min(&settings);
+                let expires_at =
+                    now_epoch_ms().saturating_add(u64::from(timeout_min).saturating_mul(60_000));
                 let (tx, rx) = oneshot::channel();
-                {
+                // Register while holding the same lock shutdown drains, and only
+                // emit the request if the bridge is still open. This keeps a late
+                // handler from reviving an approval card on a finished call.
+                let registered = {
                     let mut pending = self
                         .pending_permissions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    pending.insert(approval_id.clone(), tx);
+                    if self.closed.load(Ordering::SeqCst) {
+                        false
+                    } else {
+                        pending.insert(approval_id.clone(), tx);
+                        self.handle.emit(CallEventPayload::PermissionRequest {
+                            approval_id: approval_id.clone(),
+                            title,
+                            tool_kind,
+                            risk: "agent requests permission".to_string(),
+                            options: options.clone(),
+                            expires_at,
+                        });
+                        true
+                    }
+                };
+                if !registered {
+                    self.handle.emit(CallEventPayload::PermissionResolved {
+                        approval_id,
+                        outcome: PermissionOutcome::Cancelled,
+                        option_id: None,
+                    });
+                    responder.send_result(id, permission_response_json(None));
+                    return;
                 }
-
-                let timeout_min = approval_timeout_min(&settings);
-                let expires_at =
-                    now_epoch_ms().saturating_add(u64::from(timeout_min).saturating_mul(60_000));
-                self.handle.emit(CallEventPayload::PermissionRequest {
-                    approval_id: approval_id.clone(),
-                    title,
-                    tool_kind,
-                    risk: "agent requests permission".to_string(),
-                    options: options.clone(),
-                    expires_at,
-                });
 
                 let wait = tokio::time::timeout(
                     Duration::from_secs(u64::from(timeout_min).saturating_mul(60)),
@@ -1761,6 +1780,109 @@ mod tests {
         assert!(result.get("terminalId").and_then(Value::as_str).is_some());
         assert_eq!(bridge.terminals.lock().expect("terminals").len(), 1);
         bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_pending_permissions_and_rejects_new_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut settings = Settings::default();
+        settings.agents.antigravity = true;
+        settings.agents.approval = crate::permissions::settings::AgentApprovalSetting::Ask;
+
+        let hub = crate::acp::hub::AcpHub::new();
+        let (handle, _controls) = hub.register_call("call-perm-shutdown");
+        let bridge = Bridge::new(
+            BridgeConfig {
+                agent_id: "antigravity".to_string(),
+                session_cwd: dir.path().to_path_buf(),
+                home_dir: None,
+                config_dir: None,
+                path_env: None,
+                settings,
+                settings_path: None,
+                audit: None,
+                bot: "bot-1".to_string(),
+                origin: Origin::Chat,
+                call_id: "call-perm-shutdown".to_string(),
+                tool_name: "agent_antigravity".to_string(),
+            },
+            handle,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let responder: Arc<dyn RpcResponder> = Arc::new(ChannelResponder(tx));
+        let params = json!({
+            "toolCall": { "title": "Run shell", "kind": "execute" },
+            "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+        });
+
+        let pending_bridge = Arc::clone(&bridge);
+        let pending_responder = Arc::clone(&responder);
+        let pending_params = params.clone();
+        let task = tokio::spawn(async move {
+            pending_bridge
+                .handle_request_permission(json!(1), pending_params, pending_responder)
+                .await;
+        });
+        let mut saw_request = false;
+        for _ in 0..200 {
+            if hub.replay().into_iter().any(|e| {
+                e.call_id == "call-perm-shutdown"
+                    && matches!(e.event, CallEventPayload::PermissionRequest { .. })
+            }) {
+                saw_request = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_request, "expected PermissionRequest before shutdown");
+
+        bridge.shutdown();
+        let response = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("shutdown must cancel the pending permission")
+            .expect("permission reply")
+            .expect("cancelled permission result");
+        assert_eq!(
+            response.pointer("/outcome/outcome").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("handler exits after shutdown")
+            .expect("join ok");
+
+        let requests_before = hub
+            .replay()
+            .into_iter()
+            .filter(|e| matches!(e.event, CallEventPayload::PermissionRequest { .. }))
+            .count();
+        bridge
+            .handle_request_permission(json!(2), params, Arc::clone(&responder))
+            .await;
+        let late = rx.recv().await.expect("late reply").expect("late result");
+        assert_eq!(
+            late.pointer("/outcome/outcome").and_then(Value::as_str),
+            Some("cancelled")
+        );
+        let requests_after = hub
+            .replay()
+            .into_iter()
+            .filter(|e| matches!(e.event, CallEventPayload::PermissionRequest { .. }))
+            .count();
+        assert_eq!(
+            requests_before, requests_after,
+            "closed bridge must not emit a new permission request"
+        );
+        assert!(
+            hub.replay().into_iter().any(|e| matches!(
+                e.event,
+                CallEventPayload::PermissionResolved {
+                    outcome: PermissionOutcome::Cancelled,
+                    ..
+                }
+            )),
+            "expected cancelled permission resolution"
+        );
     }
 
     #[test]
