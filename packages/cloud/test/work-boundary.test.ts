@@ -680,7 +680,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
     for (let i = 0; i < 25; i++) {
       advanceBudget(state, i * 100);
       admitRound(state, [{ name: "fs_read", id: String(i) }], () => true, i * 100);
-      endBudgetRound(state, i * 100);
+      endBudgetRound(state);
     }
     expect(state.exhaustedAt).toBeNull();
     expect(state.admitted).toHaveLength(25);
@@ -1288,7 +1288,8 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
 
   it("lets a slow call finish, refuses the next round and ends on successful Work", async () => {
     const s = await setupBot("budget-time", { workEnabled: true });
-    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60 });
+    // The wrap-up request's start_work must not be cut off by a tiny old grace window.
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 60, finishGraceMs: 1 });
     const paired = await pairAndConnectNode(
       "mac-budget-t.local",
       [makeTool("fs_read", "fs", true, "Read a file.")],
@@ -1397,7 +1398,8 @@ describe("Main-chat time boundary (workEnabled = true)", () => {
 
   it("keeps earlier prose and a streamed wrap answer without duplicating the partial final prefix", async () => {
     const s = await setupBot("wrap-prose-prior", { workEnabled: true, customOpenAi: true });
-    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20, finishGraceMs: 5000 });
+    // The wrap-up request must outlive the old grace window (50ms) without being aborted.
+    await s.stub.setWorkLimitsForTests({ mainChatMaxExternalMs: 20, finishGraceMs: 50 });
     await pairAndConnectNode("wrap-prose-prior.local", [
       makeTool("fs_read", "fs", true, "Read a file."),
     ], async (frame, node) => {

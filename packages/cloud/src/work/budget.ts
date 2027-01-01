@@ -3,6 +3,8 @@ import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 export const DEFAULT_MAIN_CHAT_MAX_EXTERNAL_MS = 20_000;
 export const MAIN_CHAT_MAX_ACTIVE_MS = 60_000;
 export const DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS = 5;
+/** Grace for an ordinary answer already streaming when the budget runs out.
+ * The dedicated wrap-up request has no deadline. */
 export const FINISH_GRACE_MS = 15_000;
 
 export type BudgetPhase = "model" | "tools" | "between" | "answer" | "closed";
@@ -59,7 +61,7 @@ export interface MainChatBudgetState {
   exhaustedAt: number | null;
   reason: BudgetReason | null;
   handoffAt: number | null;
-  /** Absolute across eviction, and adjusted across excluded waits via remainingGrace. */
+  /** Finish grace for a normal answer already streaming at exhaustion; never set for the wrap-up request. */
   deadline: number | null;
   remainingGrace: number | null;
   /** Only this request may follow the admitted round that used up the budget. */
@@ -122,6 +124,14 @@ export function normalizeBudgetState(
   }
   if (!Array.isArray(state.countedToolCalls)) state.countedToolCalls = [];
   if (!Array.isArray(state.notedToolCalls)) state.notedToolCalls = [];
+  // Older states could persist a wrap-up deadline. The wrap-up request is unlimited.
+  if (
+    state.exhaustedAt !== null &&
+    (state.wrapRequested || state.phase === "between" || state.phase === "answer" || state.outcome)
+  ) {
+    state.deadline = null;
+    state.remainingGrace = null;
+  }
   return state;
 }
 
@@ -148,9 +158,9 @@ export function nextBudgetWake(
 ): number | null {
   if (state.outcome || state.phase === "answer" || state.tickingSince === null) return null;
   if (state.exhaustedAt !== null) {
-    // Grace can already have been granted when a response returns tools.
-    // Keep the deadline for afterTools but never fire the watchdog during dispatch.
-    return state.phase === "tools" ? null : state.deadline;
+    // Only a normal answer already streaming at exhaustion keeps a finish deadline.
+    // The one wrap-up request may finish naturally, and tools are never interrupted.
+    return state.phase === "model" && !state.wrapRequested ? state.deadline : null;
   }
   const active = state.tickingSince + Math.max(0, activeLimit - state.activeMs);
   const external =
@@ -162,9 +172,10 @@ export function nextBudgetWake(
   return external === null ? active : Math.min(active, external);
 }
 
-/** The only timeout that may interrupt Pi is an expired model request. */
+/** Only an ordinary answer already streaming at exhaustion has a finish deadline. */
 export function expireGeneration(state: MainChatBudgetState, now: number): boolean {
   if (state.phase !== "model" && state.phase !== "between") return false;
+  if (state.wrapRequested) return false;
   if (state.deadline === null || now < state.deadline || state.outcome) return false;
   closeBudget(state);
   return true;
@@ -219,7 +230,9 @@ export function advanceBudget(
   if (wasExhausted || (activeBoundary > now && externalBoundary > now)) return;
   state.reason = externalBoundary <= activeBoundary ? "external20s" : "active60s";
   state.exhaustedAt = Math.min(activeBoundary, externalBoundary);
-  if (state.phase !== "tools") state.deadline = state.exhaustedAt + grace;
+  // A normal answer already streaming may finish within grace. Exhaustion while
+  // tools run waits for the dedicated wrap-up request, which has no deadline.
+  if (state.phase === "model") state.deadline = state.exhaustedAt + grace;
 }
 
 export function syncBudgetClock(state: MainChatBudgetState, now: number, paused: boolean): void {
@@ -229,6 +242,7 @@ export function syncBudgetClock(state: MainChatBudgetState, now: number, paused:
   state.tickingSince = moving ? now : null;
   state.externalSince =
     moving && state.external.some((id) => !state.waiting.includes(id)) ? now : null;
+  if (state.wrapRequested) return;
   if (!moving && state.deadline !== null) {
     state.remainingGrace = Math.max(0, state.deadline - now);
     state.deadline = null;
@@ -240,23 +254,37 @@ export function syncBudgetClock(state: MainChatBudgetState, now: number, paused:
 
 export function beginBudgetRequest(state: MainChatBudgetState): void {
   if (state.outcome) return;
+  if (state.wrapRequested) {
+    state.deadline = null;
+    state.remainingGrace = null;
+  }
   if (state.phase === "between" && state.exhaustedAt !== null) {
     if (state.wrapRequested) {
       closeBudget(state);
       return;
     }
     state.wrapRequested = true;
+    // The wrap-up request is the model's last chance to answer or hand off.
+    // Let it finish naturally, without a finish deadline.
+    state.deadline = null;
+    state.remainingGrace = null;
   }
   state.phase = "model";
 }
 
 /**
- * An answer already being generated may finish normally in grace. A dedicated
- * wrap request is the last chance to hand off; it cannot claim normal success.
+ * An ordinary answer already streaming at exhaustion may finish normally within
+ * its grace. A dedicated wrap request is the last chance to hand off; it has no
+ * deadline and cannot claim normal success.
  */
 export function finishBudgetAnswer(state: MainChatBudgetState): void {
-  if (state.wrapRequested) closeBudget(state);
-  else state.phase = "answer";
+  if (state.wrapRequested) {
+    closeBudget(state);
+    return;
+  }
+  state.phase = "answer";
+  state.deadline = null;
+  state.remainingGrace = null;
 }
 
 export function rememberHandoff(
@@ -315,12 +343,13 @@ export function admitRound(
   }
 }
 
-/** A tool round never gets cut short. Only exhaustion during tools buys one request. */
-export function endBudgetRound(
-  state: MainChatBudgetState,
-  now: number,
-  grace = FINISH_GRACE_MS,
-): void {
+/**
+ * A tool round never gets cut short. Exhaustion during tools leaves the turn
+ * waiting for the one wrap-up request, which has no deadline. A response that
+ * was already streaming at exhaustion had its answer grace, so a tool round it
+ * returns ends the turn as wrapped or handoff.
+ */
+export function endBudgetRound(state: MainChatBudgetState): void {
   state.running = [];
   state.waiting = [];
   state.external = [];
@@ -333,9 +362,7 @@ export function endBudgetRound(
     state.remainingGrace !== null
   ) {
     closeBudget(state);
-    return;
   }
-  state.deadline = now + grace;
 }
 
 /** Replay completed as well as open calls. Parallel intervals count only once. */

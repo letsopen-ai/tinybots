@@ -4101,6 +4101,7 @@ export class BotDO extends DurableObject<Env> {
     this.#updateBudget(runId);
   }
 
+  /** Grace only for an ordinary answer already streaming when the budget runs out. */
   #finishGrace(): number {
     const raw = this.#getKv("test_chat_grace");
     const value = raw === null ? Number.NaN : Number(raw);
@@ -4336,12 +4337,12 @@ export class BotDO extends DurableObject<Env> {
   #budgetAfterRound(conversation: string) {
     const runId = this.#budgetRun(conversation);
     if (!runId) return false;
-    this.#updateBudget(runId, (state, now) => {
+    this.#updateBudget(runId, state => {
       if (state.phase !== "tools") return;
       // A restart may replay a committed start_work without executing its body again.
       const works = this.#budgetWorks(runId);
       state.workIds = works.map(work => work.id);
-      endBudgetRound(state, now, this.#finishGrace());
+      endBudgetRound(state);
     });
     return Boolean(this.#mainChatBudgets.get(runId)?.outcome);
   }
