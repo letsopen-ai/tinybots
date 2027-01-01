@@ -16,7 +16,7 @@ async function lintMessage(message) {
 
 test("accepts conventional commit titles used in this repository", async () => {
   const valid = [
-    "chore(release): 0.4.0 [skip ci]",
+    "chore(release): 0.4.0",
     "feat(cloud,node): raise concurrency limits and drop per-bot chat cap (#260) (#278)",
     "fix(web): make idle mobile composer a rounded rectangle (#246)",
     "feat(ci): add conventional commit checks and semantic-release configuration",

@@ -4,15 +4,17 @@ name: Release
 # Release. This workflow is the sole publisher.
 #
 # Triggers and modes:
-# - Pushing a v* tag builds, verifies and publishes the GitHub Release.
+# - Pushing a v* tag builds, verifies and publishes the GitHub Release. The
+#   tag pushed by .github/workflows/auto-release.yml uses the repository-scoped
+#   SSH deploy key, so this tag push triggers this workflow automatically via
+#   `on: push: tags: ["v*"]`; auto-release does not dispatch it.
 # - A bare workflow_dispatch (default publish=false) is a dry run: it runs the
 #   same gate, builds and assembly checks, keeps the bundle as a workflow
 #   artifact, and never creates or publishes a release.
 # - workflow_dispatch with an exact tag input (vX.Y.Z) and publish=true checks
 #   out that exact tag, verifies it matches the repository version, and
-#   publishes the GitHub Release for that tag. .github/workflows/auto-release.yml
-#   dispatches this workflow automatically with tag and publish=true after
-#   semantic-release creates and pushes a new tag.
+#   publishes the GitHub Release for that tag. This remains for manual recovery
+#   when a tag push did not start a run or a release needs republishing.
 #
 # Signing material is never stored in the repository. The macOS job reads the
 # names documented in docs/release.md; it fails instead of falling back to an
@@ -575,10 +577,9 @@ jobs:
       - linux
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # No environment gate: publishing runs only on a v* tag push or a
-    # workflow_dispatch with an exact tag and publish=true (dispatched by
-    # auto-release.yml after semantic-release pushes the tag, or by a
-    # maintainer with write access).
+    # No environment gate: publishing runs only on a v* tag push (including
+    # the tag pushed automatically by auto-release.yml with its deploy key) or
+    # a workflow_dispatch with an exact tag and publish=true (manual recovery).
     permissions:
       contents: write
     env:

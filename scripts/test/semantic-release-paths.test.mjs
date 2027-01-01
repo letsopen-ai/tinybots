@@ -376,7 +376,7 @@ test("semantic-release-node caps breaking changes to minor on 0.x and allows maj
 
       runGit(root, ["init", "-b", "main"], env);
       runGit(root, ["add", "."], env);
-      runGit(root, ["commit", "-m", `chore(release): ${initialVersion} [skip ci]`], env);
+      runGit(root, ["commit", "-m", `chore(release): ${initialVersion}`], env);
 
       writeFile(root, "crates/tinybots-node/src/breaking.txt", "breaking\n");
       runGit(root, ["add", "crates/tinybots-node/src/breaking.txt"], env);

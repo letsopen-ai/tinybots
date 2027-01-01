@@ -68,7 +68,7 @@ function buildCleanEnv(githubOutputPath, emptyGitConfigPath) {
   return env;
 }
 
-function runGit(cwd, args, env) {
+function runGitRaw(cwd, args, env) {
   const result = spawnSync("git", args, {
     cwd,
     env,
@@ -81,7 +81,23 @@ function runGit(cwd, args, env) {
       `git ${args.join(" ")} failed (exit ${result.status}):\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
     );
   }
-  return result.stdout.trim();
+  return result.stdout;
+}
+
+function runGit(cwd, args, env) {
+  return runGitRaw(cwd, args, env).trim();
+}
+
+// Read the exact commit message stored in the commit object. `git log --format=%B`
+// appends its own trailing newline, so parsing `git cat-file commit` keeps the
+// stored message (Git's single trailing newline included) unambiguous.
+function readCommitMessage(cwd, gitDir, rev, env) {
+  const object = runGitRaw(cwd, ["--git-dir", gitDir, "cat-file", "commit", rev], env);
+  const separator = object.indexOf("\n\n");
+  if (separator === -1) {
+    throw new Error(`commit ${rev} has no header/body separator`);
+  }
+  return object.slice(separator + 2);
 }
 
 function parseGithubOutput(filePath) {
@@ -143,7 +159,7 @@ async function runSimulation(commitsToApply) {
 
     // Baseline release commit + v0.3.1 tag pushed to bare remote.
     runGit(workDir, ["add", "."], env);
-    runGit(workDir, ["commit", "-m", `chore(release): ${BASELINE_VERSION} [skip ci]`], env);
+    runGit(workDir, ["commit", "-m", `chore(release): ${BASELINE_VERSION}`], env);
     runGit(workDir, ["tag", BASELINE_TAG], env);
     runGit(workDir, ["push", "origin", "main", "--tags"], env);
 
@@ -178,9 +194,10 @@ async function runSimulation(commitsToApply) {
       .filter(Boolean)
       .sort();
     const bareHeadSha = runGit(tmpRoot, ["--git-dir", bareDir, "rev-parse", "refs/heads/main"], env);
-    const bareHeadMessage = runGit(
+    const bareHeadMessage = readCommitMessage(
       tmpRoot,
-      ["--git-dir", bareDir, "log", "-1", "--format=%B", "refs/heads/main"],
+      bareDir,
+      "refs/heads/main",
       env,
     );
     const tagCommits = {};
@@ -244,6 +261,16 @@ async function assertReleaseCommitLintable(message) {
   );
 }
 
+// The release commit message must be exactly one header line plus Git's
+// trailing newline: no blank line, no body, and no release notes.
+function assertHeaderOnlyReleaseCommitMessage(message, version) {
+  assert.equal(
+    message,
+    `chore(release): ${version}\n`,
+    `expected header-only release commit message with only Git's trailing newline, got ${JSON.stringify(message)}`,
+  );
+}
+
 const DESKTOP_NOTICE_FILES = [
   "crates/tinybots-node/THIRD_PARTY_NOTICES.md",
   "crates/tinybots-node/packaging/windows/THIRD_PARTY_NOTICES.md",
@@ -298,7 +325,8 @@ test("semantic-release simulation: node feat bumps 0.3.1 -> 0.4.0 and syncs all 
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /^# Changelog/);
   assert.match(result.changelog, /add tray status indicator/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.4.0");
+  assert.equal(result.bareHeadMessage.includes("add tray status indicator"), false);
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -321,7 +349,8 @@ test("semantic-release simulation: node fix bumps 0.3.1 -> 0.3.2", async () => {
   assert.equal(result.versionReport.mismatches.length, 0);
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /handle empty status frame/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.3.2");
+  assert.equal(result.bareHeadMessage.includes("handle empty status frame"), false);
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -346,7 +375,9 @@ test("semantic-release simulation: breaking node commit on 0.3.1 caps to 0.4.0 i
   assert.ok(result.changelog !== null);
   assert.match(result.changelog, /replace legacy pairing handshake/);
   assert.match(result.changelog, /legacy pairing handshake frames are removed/);
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.4.0");
+  assert.equal(result.bareHeadMessage.includes("replace legacy pairing handshake"), false);
+  assert.equal(result.bareHeadMessage.includes("legacy pairing handshake frames are removed"), false);
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
 });
@@ -422,8 +453,8 @@ test("semantic-release simulation: mixed node feat + non-node feat/breaking rele
   assert.equal(result.changelog.includes("drop legacy mobile route"), false);
   assert.equal(result.changelog.includes("legacy mobile route removed"), false);
 
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
-  assert.match(result.bareHeadMessage, /support custom download directory/);
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.4.0");
+  assert.equal(result.bareHeadMessage.includes("support custom download directory"), false);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
   assert.equal(result.bareHeadMessage.includes("drop legacy mobile route"), false);
   assertReleaseNoticesCommitted(result);
@@ -476,8 +507,8 @@ test("semantic-release simulation: mixed node feat + web feat with pnpm-lock cha
   assert.equal(result.changelog.includes("add dark mode switcher"), false);
   assert.equal(result.changelog.includes("update browser dependency"), false);
 
-  assert.ok(result.bareHeadMessage.startsWith("chore(release): 0.4.0 [skip ci]\n"));
-  assert.match(result.bareHeadMessage, /support custom download directory/);
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.4.0");
+  assert.equal(result.bareHeadMessage.includes("support custom download directory"), false);
   assert.equal(result.bareHeadMessage.includes("add dark mode switcher"), false);
   assertReleaseNoticesCommitted(result);
   await assertReleaseCommitLintable(result.bareHeadMessage);
@@ -510,7 +541,61 @@ test("semantic-release simulation: standard Git revert with trailer bumps patch,
   assert.equal(trackedRevert.identity.version, "0.3.2");
   assert.ok(trackedRevert.changelog !== null);
   assert.match(trackedRevert.changelog, /add tray status indicator/);
-  assert.ok(trackedRevert.bareHeadMessage.startsWith("chore(release): 0.3.2 [skip ci]\n"));
+  assertHeaderOnlyReleaseCommitMessage(trackedRevert.bareHeadMessage, "0.3.2");
+  assert.equal(trackedRevert.bareHeadMessage.includes("add tray status indicator"), false);
   assertReleaseNoticesCommitted(trackedRevert);
   await assertReleaseCommitLintable(trackedRevert.bareHeadMessage);
+});
+
+test("semantic-release simulation: skip tokens in source release notes never leak into the header-only release commit", async () => {
+  const skipTokens = [
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip actions]",
+    "[actions skip]",
+    "skip-checks: true",
+  ];
+  const tokenBearingCommit = {
+    message:
+      "fix(node): guard stale reconnect timer [skip ci]\n\n" +
+      "Also mentions [ci skip], [no ci], [skip actions], [actions skip] and skip-checks: true in the source details.",
+    files: {
+      "crates/tinybots-node/src/reconnect_guard.txt": "guarded\n",
+    },
+  };
+  const cleanTriggerCommit = {
+    message: "fix(node): keep retry counter after reconnect",
+    files: {
+      "crates/tinybots-node/src/retry_counter.txt": "preserved\n",
+    },
+  };
+  await assertReleaseCommitLintable(tokenBearingCommit.message);
+  await assertReleaseCommitLintable(cleanTriggerCommit.message);
+
+  const result = await runSimulation([tokenBearingCommit, cleanTriggerCommit]);
+
+  assert.deepEqual(result.bareTags, ["v0.3.1", "v0.3.2"]);
+  assert.equal(result.tagCommits["v0.3.2"], result.bareHeadSha);
+  assert.deepEqual(result.outputs, { version: "0.3.2", tag: "v0.3.2" });
+  assert.equal(result.identity.version, "0.3.2");
+  assert.equal(result.versionReport.mismatches.length, 0);
+
+  assert.ok(result.changelog !== null);
+  assert.match(result.changelog, /\[skip ci\]/i);
+  assert.match(result.changelog, /guard stale reconnect timer/);
+  assert.match(result.changelog, /keep retry counter after reconnect/);
+
+  assertHeaderOnlyReleaseCommitMessage(result.bareHeadMessage, "0.3.2");
+  assert.equal(result.bareHeadMessage.includes("guard stale reconnect timer"), false);
+  assert.equal(result.bareHeadMessage.includes("keep retry counter after reconnect"), false);
+  for (const token of skipTokens) {
+    assert.equal(
+      result.bareHeadMessage.toLowerCase().includes(token.toLowerCase()),
+      false,
+      `release commit message must not contain skip token text: ${token}`,
+    );
+  }
+  assertReleaseNoticesCommitted(result);
+  await assertReleaseCommitLintable(result.bareHeadMessage);
 });

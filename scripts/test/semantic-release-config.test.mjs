@@ -96,7 +96,7 @@ test("no release-please files or mentions remain in release configuration or doc
   }
 });
 
-test(".releaserc.json configures main branch, v-tag format, plugin order, assets and [skip ci]", () => {
+test(".releaserc.json configures main branch, v-tag format, plugin order, header-only release commit message and no skip token", () => {
   const config = readRepoJson(".releaserc.json");
 
   assert.deepEqual(config.branches, ["main"]);
@@ -138,8 +138,17 @@ test(".releaserc.json configures main branch, v-tag format, plugin order, assets
       "packages/web/public/THIRD_PARTY_NOTICES.md",
       "packages/cloud/THIRD_PARTY_NOTICES.md",
     ],
-    message: "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}",
+    message: "chore(release): ${nextRelease.version}",
   });
+  const releaseCommitMessage = config.plugins[3][1].message;
+  assert.equal(releaseCommitMessage, "chore(release): ${nextRelease.version}");
+  assert.equal(releaseCommitMessage.includes("\n"), false, "release commit message must be a single header line with no body");
+  assert.equal(releaseCommitMessage.includes("${nextRelease.notes}"), false, "release commit message must not embed release notes");
+  assert.equal(
+    /\[skip ci\]|\[ci skip\]|\[no ci\]|\[skip actions\]|\[actions skip\]|skip-checks:\s*true/i.test(releaseCommitMessage),
+    false,
+    "release commit message must not contain skip-token text",
+  );
 });
 
 test("NODE_RELEASE_PATHS is frozen, matches auto-release.yml paths exactly, and excludes non-node packages", () => {
@@ -192,27 +201,76 @@ test("commits.yml lints pull request titles as the simulated squash subject with
   assert.match(workflow, /printf '%s \(#%s\)\\n' "\$PR_TITLE" "\$PR_NUMBER" \| pnpm exec commitlint --verbose/);
 });
 
-test("auto-release.yml uses GITHUB_TOKEN (no PAT), serial concurrency, write permissions and explicit dispatch", () => {
+test("auto-release.yml pushes with the RELEASE_DEPLOY_KEY SSH deploy key, minimal read permissions and no dispatch", () => {
   const workflow = readRepoFile(".github/workflows/auto-release.yml");
 
   assert.match(workflow, /^name:\s*Auto release$/m);
   assert.match(workflow, /group:\s*auto-release-main/);
   assert.match(workflow, /cancel-in-progress:\s*false/);
-  assert.match(workflow, /contents:\s*write/);
-  assert.match(workflow, /actions:\s*write/);
   assert.match(workflow, /fetch-depth:\s*0/);
   assert.match(workflow, /node-version:\s*22/);
   assert.match(workflow, /pnpm install --frozen-lockfile/);
-  assert.match(workflow, /GITHUB_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/);
+
+  // Deploy-key checkout: SSH key + persisted credentials + explicit SSH origin.
+  assert.match(workflow, /ssh-key:\s*\$\{\{\s*secrets\.RELEASE_DEPLOY_KEY\s*\}\}/);
+  assert.match(workflow, /persist-credentials:\s*true/);
+  assert.match(workflow, /git remote set-url origin "git@github\.com:\$\{GITHUB_REPOSITORY\}\.git"/);
+  assert.match(workflow, /git remote get-url origin/);
+  assert.equal(/secrets\.(?!RELEASE_DEPLOY_KEY\b)[A-Z0-9_]+/.test(workflow), false, "auto-release.yml must only reference the RELEASE_DEPLOY_KEY secret");
+
+  // Minimal permissions: contents: read only, no actions: write.
+  assert.match(workflow, /^permissions:\n\s+contents:\s*read\s*$/m);
+  assert.equal(/actions:\s*write/.test(workflow), false, "auto-release.yml must not request actions: write");
+  assert.equal(/contents:\s*write/.test(workflow), false, "auto-release.yml must not request contents: write");
+  assert.equal(/GITHUB_TOKEN/.test(workflow.split("jobs:")[1]), false, "auto-release.yml jobs must not use GITHUB_TOKEN");
+
+  // Release commit guard.
+  assert.match(
+    workflow,
+    /if:\s*"?\$\{\{\s*!startsWith\(github\.event\.head_commit\.message, 'chore\(release\): '\)\s*\}\}"?/,
+  );
+
+  // semantic-release step keeps author/committer identity, with no GITHUB_TOKEN.
   assert.match(workflow, /run:\s*pnpm exec semantic-release/);
+  assert.match(workflow, /GIT_AUTHOR_NAME:\s*github-actions\[bot\]/);
+  assert.match(workflow, /GIT_COMMITTER_EMAIL:\s*41898282\+github-actions\[bot\]@users\.noreply\.github\.com/);
+
+  // Non-dispatching verification/report step.
   assert.match(workflow, /if:\s*steps\.release\.outputs\.tag != ''/);
-  assert.match(workflow, /git ls-remote --tags origin "refs\/tags\/\$TAG"/);
-  assert.match(workflow, /gh workflow run release\.yml/);
-  assert.match(workflow, /--repo "\$GITHUB_REPOSITORY"/);
-  assert.match(workflow, /--ref "\$TAG"/);
-  assert.match(workflow, /-f tag="\$TAG"/);
-  assert.match(workflow, /-f publish=true/);
-  assert.equal(/secrets\.(?!GITHUB_TOKEN\b)[A-Z0-9_]+/.test(workflow), false, "auto-release.yml must not use a PAT");
+  assert.match(workflow, /git ls-remote origin "refs\/tags\/\$TAG"/);
+  assert.match(workflow, /GITHUB_STEP_SUMMARY/);
+  assert.match(workflow, /tag push triggers/i);
+  assert.match(workflow, /actions\/workflows\/release\.yml/);
+  assert.match(workflow, /Report no release/);
+
+  // No explicit workflow dispatch or GitHub CLI token.
+  assert.equal(/gh workflow run/.test(workflow), false, "auto-release.yml must not run gh workflow run");
+  assert.equal(/GH_TOKEN/.test(workflow), false, "auto-release.yml must not configure GH_TOKEN");
+  assert.equal(/Dispatch Release workflow/.test(workflow), false, "auto-release.yml must not dispatch Release");
+});
+
+test("release commits without skip tokens are guarded in auto-release.yml, ci.yml and commits.yml", () => {
+  const guard = "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore(release): ')";
+
+  const ci = readRepoFile(".github/workflows/ci.yml");
+  const ciGuards = ci.match(new RegExp(`if: "?\\$\\{\\{ ${guard.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\}\\}"?`, "g")) ?? [];
+  assert.equal(ciGuards.length, 3, "all three ci.yml jobs must skip chore(release): pushes");
+  assert.equal((ci.match(/^  (typescript|rust|rehearsal):$/gm) ?? []).length, 3);
+
+  const commits = readRepoFile(".github/workflows/commits.yml");
+  assert.match(
+    commits,
+    /if:\s*"?\$\{\{\s*github\.event_name != 'push' \|\| !startsWith\(github\.event\.head_commit\.message, 'chore\(release\): '\)\s*\}\}"?/,
+  );
+  assert.equal((commits.match(/^  commits:$/gm) ?? []).length, 1);
+
+  for (const file of [
+    ".github/workflows/auto-release.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/commits.yml",
+  ]) {
+    assert.equal(/\[skip ci\]/i.test(readRepoFile(file).split("jobs:")[1]), false, `${file} jobs must not rely on skip tokens`);
+  }
 });
 
 test("release.yml declares dispatch inputs, checks out exact ref in every job, and gates publish via mode output", () => {
@@ -248,4 +306,9 @@ test("release.yml declares dispatch inputs, checks out exact ref in every job, a
   assert.equal(dryRunConditionMatches.length, 2, "expected 2 dry-run-gated steps in assemble");
   assert.equal(/if:\s*github\.event_name == 'push'/.test(workflow), false);
   assert.equal(/if:\s*github\.event_name == 'workflow_dispatch'/.test(workflow), false);
+
+  // Automatic tag push is the normal trigger; manual workflow_dispatch remains for recovery/dry-run.
+  assert.match(workflow, /tag push triggers this workflow automatically/i);
+  assert.match(workflow, /workflow_dispatch with an exact tag input \(vX\.Y\.Z\) and publish=true/);
+  assert.equal(/dispatched by\s+auto-release\.yml/.test(workflow), false);
 });
