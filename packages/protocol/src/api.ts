@@ -94,6 +94,9 @@ export interface ApiBlocked {
   activeRun?: ApiRun;
 }
 
+export const OUTLAW_MODE_PILL = "Outlaw";
+export const OUTLAW_MODE_LABEL = "Outlaw mode on — this bot can act without asking";
+
 export interface ApiBot {
   id: string;
   name: string;
@@ -121,6 +124,8 @@ export interface ApiBot {
   routineCaps?: boolean;
   /** Whether first-class Work runtime is enabled for this bot. Default false. */
   workEnabled?: boolean;
+  /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals without asking. Default false. */
+  outlawMode?: boolean;
   createdAt: number;
   updatedAt: number;
   /** Only on a single-bot response: every active run, one per running chat. */

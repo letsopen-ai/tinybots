@@ -72,6 +72,8 @@ export interface ApiStepApproval {
   grantExpiresAt: number | null;
   app?: string;
   ownerWords?: StepOwnerWords;
+  /** True when auto-approved by the bot's Outlaw mode (server-set from proof_type). */
+  autoApprovedByOutlawMode?: true;
   result: StepApprovalResult | null;
 }
 

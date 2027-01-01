@@ -119,6 +119,8 @@ export interface ApiApproval {
   resolvedAt: number | null;
   /** The device that answered; absent until answered or on older approvals. */
   decidedBy?: ApiApprovalDecider;
+  /** True when auto-approved by the bot's Outlaw mode (never parked, no owner prompt). */
+  autoApprovedByOutlawMode?: true;
   /** Allowed before passkeys were required, and closed without running. */
   closedReason?: "before-passkeys" | "passkey-reset";
 }
