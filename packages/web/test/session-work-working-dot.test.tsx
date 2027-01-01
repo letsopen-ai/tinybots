@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ApiWorkItem, ApiWorkV2 } from "@tinybots/protocol";
@@ -389,5 +389,76 @@ describe("session working dot for linked background Work", () => {
       const row = within(chatsRegion).getByText("Background research").closest("button");
       expect(row?.querySelector(".dkChatWorking")).toBeNull();
     });
+  });
+});
+
+describe("Work card in the open origin chat", () => {
+  const cardWork = (overrides: Partial<ApiWorkV2> = {}) =>
+    makeWork("w_card", { originSessionId: "s_new", ...overrides });
+  const card = () => screen.queryByRole("article", { name: "Work: Audit checkout flow" });
+
+  async function openChat(server: FakeLiveServer) {
+    const { store } = renderLive(server);
+    await screen.findByRole("log", { name: "Daily brief with Sunny" });
+    await waitFor(() => expect(store.getState().decks?.bot_1?.loaded.works).toBe(true));
+    return store;
+  }
+
+  for (const mobile of [false, true]) {
+    it(`shows a Work whose event never came once the connection is back (${mobile ? "mobile" : "desktop"})`, async () => {
+      setViewport(mobile);
+      const server = liveServer();
+      await openChat(server);
+      act(() => server.simulateDisconnect("bot_1"));
+      server.works.push(cardWork());
+      expect(card()).toBeNull();
+      act(() => server.simulateReconnect("bot_1"));
+      await waitFor(() => expect(card()).not.toBeNull());
+    });
+  }
+
+  it("reads the list again with the chat after a failed read", async () => {
+    const server = liveServer();
+    const store = await openChat(server);
+    const failing = vi.spyOn(server, "listWorks").mockRejectedValue(new Error("offline"));
+    await act(() => store.loadWorks("bot_1"));
+    expect(store.getState().decks?.bot_1?.failed.works).toBe(true);
+    failing.mockRestore();
+    server.works.push(cardWork());
+    act(() => store.selectSession("s_mid"));
+    await waitFor(() => expect(store.getState().decks?.bot_1?.works).toHaveLength(1));
+  });
+
+  it("joins the reconnect Works read when chat history retries a failed read", async () => {
+    const server = liveServer();
+    const store = await openChat(server);
+    const failing = vi.spyOn(server, "listWorks").mockRejectedValueOnce(new Error("offline"));
+    await act(() => store.loadWorks("bot_1"));
+    expect(store.getState().decks?.bot_1?.failed.works).toBe(true);
+    failing.mockRestore();
+
+    let release!: () => void;
+    server.holdDeckReads = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let histories = 0;
+    server.beforeHistory = () => {
+      histories += 1;
+    };
+    const before = server.calls.filter((call) => call.method === "listWorks").length;
+    act(() => server.simulateReconnect("bot_1"));
+    await waitFor(() => expect(histories).toBeGreaterThan(0));
+    // Let the history handler resume and see failed.works while the reconnect read is still held.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const reads = server.calls.filter((call) => call.method === "listWorks").length - before;
+    expect(reads).toBe(1);
+    expect(store.getState().decks?.bot_1?.failed.works).toBe(false);
   });
 });

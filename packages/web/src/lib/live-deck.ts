@@ -180,11 +180,14 @@ export function createLiveDeck(deps: LiveDeckDeps) {
     if (current.again && !deps.isDestroyed()) await load(botId, list);
   }
 
-  /** One read at a time. A call during a read makes it run once more, and waits for that. */
-  function loadWorks(botId: string): Promise<void> {
+  /**
+   * One read at a time. A call during a read makes it run once more, and waits for that,
+   * unless `joinInFlight` is set: then it only waits for the read already running.
+   */
+  function loadWorks(botId: string, joinInFlight = false): Promise<void> {
     const running = worksReads.get(botId);
     if (running) {
-      running.again = true;
+      if (!joinInFlight) running.again = true;
       return running.done;
     }
     const current = { again: false, done: Promise.resolve() };
