@@ -6650,6 +6650,7 @@ html:where([data-scheme="dark"]),
     height: 44px;
     padding: 4px;
     border-radius: 14px;
+    background: var(--mh-avatar-tile);
     display: grid;
     place-items: center;
     flex: none;
@@ -6915,6 +6916,7 @@ html:where([data-scheme="dark"]),
     width: 32px;
     height: 32px;
     border-radius: 10px;
+    background: var(--mh-avatar-tile);
   }
   .mh-chats p,
   .mh-chats button {
@@ -7207,11 +7209,16 @@ html:where([data-scheme="dark"]),
 /* Mobile chrome tokens: light defaults, dark overrides below. */
 :root {
   --mh-dot: #c9d0d7;
+  /* Behind bot portraits; never the bot's own colour, which hides the plush. */
+  --mh-avatar-tile: var(--frost);
   --mint-surface: #e7faee;
   --mint-surface-ink: #0a5c27;
 }
 :root[data-scheme="dark"] {
   --mh-dot: #4c5863;
+  /* Dark frost would swallow the Obsidian plush (and is the header surface);
+     this is the same neutral as the Deck's dark computer screen. */
+  --mh-avatar-tile: #5b626b;
   --mint-surface: #173825;
   --mint-surface-ink: #7fe3a5;
 }

@@ -1,12 +1,3 @@
-export const BOT_TILE: Record<BotThemeToken["id"], string> = {
-  "mint-deep": "#05CA47",
-  apricot: "#F6A35D",
-  citron: "#C0D956",
-  honey: "#E8BE47",
-  obsidian: "#E8BE47",
-  blossom: "#FFD1E4",
-};
-
 export interface BotThemeToken {
   readonly id: "obsidian" | "mint-deep" | "apricot" | "citron" | "honey" | "blossom";
   readonly label: string;

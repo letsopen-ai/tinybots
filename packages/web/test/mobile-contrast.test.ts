@@ -83,3 +83,27 @@ describe("mobile chrome contrast (>= 4.5:1)", () => {
     expect(/\.botSubitem:hover\s*\{[^}]*#eef2f5/.test(css)).toBe(false);
   });
 });
+
+describe("mobile avatar backdrop", () => {
+  function resolved(map: Record<string, string>, name: string): string {
+    const alias = /^var\((--[\w-]+)\)$/.exec(map[name] ?? "");
+    return alias ? resolved(map, alias[1]!) : hex(map, name);
+  }
+
+  it.each([".mh-avatar", ".mh-chats img"])("%s uses the neutral tile", (selector) => {
+    const rule = new RegExp(`\\n\\s*${selector.replaceAll(".", "\\.")} \\{([^}]*)\\}`).exec(css)?.[1];
+    expect(rule).toContain("background: var(--mh-avatar-tile);");
+  });
+
+  it.each([
+    ["light", light],
+    ["dark", { ...light, ...dark }],
+  ])("stands apart from every bot colour in %s", (_scheme, map) => {
+    const tile = resolved(map, "--mh-avatar-tile");
+    for (const theme of BOT_THEMES) {
+      // A "not the bot's own colour" floor, not an accessibility target: the
+      // lowest case is citron on light frost at about 1.44:1.
+      expect(ratio(tile, theme.hex), theme.id).toBeGreaterThanOrEqual(1.4);
+    }
+  });
+});
