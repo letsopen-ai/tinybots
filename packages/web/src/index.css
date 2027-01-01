@@ -3505,6 +3505,43 @@ h6.mdHeading {
   }
 }
 
+@media (min-width: 801px) {
+  /* Desktop widths: pin the mounted app shell to the browser viewport. The
+   * document itself must never scroll or rubber-band; only the inner panes
+   * (sidebar #deck, chat #thread, Deck/Modals scrollers) scroll. Sign-in,
+   * passkey and onboarding screens render outside .appRoot and keep normal
+   * document scrolling on short windows. */
+  html:has(.appRoot),
+  body:has(.appRoot) {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  body:has(.appRoot) {
+    position: fixed;
+    inset: 0;
+  }
+  .appRoot {
+    position: relative;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  /* Scroll panes are containing blocks for their descendants. Visually-hidden
+   * position:absolute labels (e.g. the sidebar "Working" status inside a row
+   * below the fold) otherwise resolve against the initial containing block
+   * and extend the document scroll height, letting the whole page scroll. */
+  #deck,
+  #thread,
+  .dkScroll,
+  .content {
+    position: relative;
+  }
+  #deck,
+  .dkScroll {
+    overscroll-behavior: contain;
+  }
+}
+
 /* Lists in safe Markdown replies must show markers (Tailwind preflight resets them). */
 ul.mdList {
   list-style: disc outside;
