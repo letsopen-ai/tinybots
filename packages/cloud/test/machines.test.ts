@@ -64,6 +64,7 @@ async function resetHub(): Promise<void> {
       "screen_lease_fences",
       "machine_usage_marks",
       "machine_agent_usage",
+      "machine_reports",
       "machine_notes",
       "machines",
       "pairing_codes",

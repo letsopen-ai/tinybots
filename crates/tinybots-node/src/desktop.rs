@@ -18,6 +18,8 @@ use tinybots_protocol::{Origin, Platform};
 
 use crate::NODE_VERSION;
 use crate::agent_usage::AgentUsageLink;
+use crate::executors::ProgramResolver;
+use crate::machine_report::MachineReportLink;
 use crate::audit::{ActivityDetail, AuditLog};
 use crate::autostart::{Autostart, system_autostart};
 use crate::client::BotPresence;
@@ -302,6 +304,7 @@ pub struct DesktopApp {
     notifier: Arc<dyn Notifier>,
     update_link: Arc<UpdateLink>,
     agent_usage_link: Arc<AgentUsageLink>,
+    machine_report_link: Arc<MachineReportLink>,
     file_registry: Arc<FileRegistry>,
     url_opener: Arc<dyn UrlOpener>,
     conversion_notice: StdMutex<Option<String>>,
@@ -328,6 +331,10 @@ impl DesktopApp {
         }
         let engine = Arc::new(PermissionEngine::with_options(engine_options));
         let agent_usage_link = Arc::new(AgentUsageLink::new());
+        let machine_report_link = Arc::new(match &config.program_search_path {
+            Some(path) => MachineReportLink::with_resolver(ProgramResolver::explicit(path.clone())),
+            None => MachineReportLink::new(),
+        });
         let file_registry = Arc::new(FileRegistry::in_dir(&config.paths.config_dir));
         let audit = Arc::new(AuditLog::new(
             config.paths.audit_path.clone(),
@@ -381,6 +388,7 @@ impl DesktopApp {
             notifier: config.notifier,
             update_link: Arc::default(),
             agent_usage_link,
+            machine_report_link,
             file_registry,
             url_opener: config.url_opener,
             conversion_notice: StdMutex::new(conversion_notice),
@@ -617,6 +625,7 @@ impl DesktopApp {
         config.notices = Arc::clone(&self.notices);
         config.update = Some(Arc::clone(&self.update_link));
         config.agent_usage = Some(Arc::clone(&self.agent_usage_link));
+        config.machine_report = Some(Arc::clone(&self.machine_report_link));
         config.file_registry = Some(Arc::clone(&self.file_registry));
         config.settings_path = Some(self.paths.settings_path.clone());
         config.home_dir = self.engine.home_dir().map(PathBuf::from);

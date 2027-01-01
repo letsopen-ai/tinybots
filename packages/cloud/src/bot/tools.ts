@@ -18,6 +18,7 @@ import {
   MAX_MEMORY_CHARS,
   uiHelpText,
   type ApiImage,
+  type ApiRunningWork,
   type ApiUnknownReason,
   type MachineCallResult,
   type Origin,
@@ -169,6 +170,8 @@ export interface ToolDeps extends RoutineToolDeps, WorkToolDeps {
     folderKey?: string | null;
     workId?: string | null;
   }>;
+  /** Read-only snapshot of this bot's running Works currently associated with paired computers. */
+  listRunningWorksOnMachines?: () => ApiRunningWork[];
   /** Durably records a Work tool call parked behind another job's folder reservation. */
   recordFolderWait?(input: {
     callKey: string;

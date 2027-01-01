@@ -64,8 +64,9 @@ describe("@tinybots/protocol thin-envelope v7 §6.4", () => {
       "file_error",
       "call_event",
       "call_control",
+      "machine_report",
     ]);
-    expect(FRAME_TYPES).toHaveLength(21);
+    expect(FRAME_TYPES).toHaveLength(22);
   });
 
   it("declares the exact tool kinds, origins, and result statuses", () => {

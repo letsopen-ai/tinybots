@@ -11,6 +11,7 @@ import {
 import type { TextContent, ImageContent } from "@earendil-works/pi-ai";
 import { MAX_MACHINE_NOTE_CHARS } from "@tinybots/protocol";
 import type {
+  ApiRunningWork,
   ApiScreenLeaseHolder,
   ApiUnknownReason,
   MachineCallInput,
@@ -91,6 +92,7 @@ export interface BrokerHub {
     filter?: { botId?: string },
   ): Promise<UsageMarkRecord[]>;
   listBots(): Promise<BotRecord[]>;
+  listRunningWorks?(excludeBotId: string): Promise<ApiRunningWork[]>;
   listMachineNotes(machineId: string, requestingBotId: string): Promise<MachineNoteRecord[]>;
   addMachineNote(
     machineId: string,
@@ -1345,7 +1347,7 @@ export class MachineBroker {
         defineTool({
           name: LIST_COMPUTERS_TOOL,
           description:
-            "List the computers this bot may use: name, platform, online status or last seen time, paused, what each can do, and which other bots are using it now.",
+            "List the computers this bot may use: name, platform, online status or last seen time, paused, what each can do, available local agent CLIs actually installed (agents), Works currently running on each computer including this bot's own (runningWorks), system stats from TinyStats when installed (stats), and which other bots are using it now (usedBy). Older desktop nodes may omit agents and stats.",
           parameters: compactInputSchema({
             type: "object",
             properties: {},
@@ -3809,14 +3811,30 @@ export class MachineBroker {
       status: "started",
     });
     try {
-      const [allowed, allInfo, marks, bots] = await Promise.all([
+      let ownWorks: ApiRunningWork[] = [];
+      try {
+        ownWorks = this.#deps.listRunningWorksOnMachines?.() ?? [];
+      } catch {
+        ownWorks = [];
+      }
+      const [allowed, allInfo, marks, bots, otherWorks] = await Promise.all([
         this.#hub.listMachinesForBot(this.#botId),
         this.#hub.listMachineInfo(),
         this.#hub.listUsageMarks().catch(() => []),
         this.#hub.listBots().catch(() => []),
+        this.#hub.listRunningWorks?.(this.#botId).catch(() => []) ?? Promise.resolve([]),
       ]);
       const infoById = new Map(allInfo.map((info) => [info.id, info]));
       const botNames = new Map(bots.map((bot) => [bot.id, bot.name]));
+      const worksByMachine = new Map<string, ApiRunningWork[]>();
+      for (const work of [...ownWorks, ...otherWorks]) {
+        const list = worksByMachine.get(work.machineId);
+        if (list) {
+          list.push(work);
+        } else {
+          worksByMachine.set(work.machineId, [work]);
+        }
+      }
       const visible = prepared.lockedMachineId
         ? allowed.filter((record) => record.id === prepared.lockedMachineId)
         : allowed;
@@ -3834,6 +3852,21 @@ export class MachineBroker {
             summary: mark.summary,
             updatedAt: mark.updatedAt,
           }));
+        const runningWorks = (worksByMachine.get(record.id) ?? []).map((work) => ({
+          id: work.id,
+          title: work.title,
+          botId: work.botId,
+          botName: botNames.get(work.botId) ?? work.botId,
+          state: work.state,
+          executor: work.executor,
+          ...(work.runId ? { runId: work.runId } : {}),
+          ...(work.agentId ? { agentId: work.agentId } : {}),
+          ...(work.jobState ? { jobState: work.jobState } : {}),
+          ...(work.cwd ? { cwd: work.cwd } : {}),
+          ...(work.startedAt !== undefined && work.startedAt !== null
+            ? { startedAt: work.startedAt }
+            : {}),
+        }));
         const capabilities = {
           screen: record.capabilities.screen,
           fsRead: record.capabilities.fsRead,
@@ -3854,7 +3887,10 @@ export class MachineBroker {
           lastSeenText: formatLastSeen(lastSeen, Date.now()),
           paused,
           can: capabilityLabels(capabilities),
+          ...(info?.agents !== undefined ? { agents: info.agents } : {}),
           ...(info?.agentUsage && info.agentUsage.length > 0 ? { agentUsage: info.agentUsage } : {}),
+          ...(info?.systemStats ? { stats: info.systemStats } : {}),
+          runningWorks,
           usedBy,
         };
       });

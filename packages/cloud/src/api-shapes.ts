@@ -20,6 +20,8 @@ interface MachineInfoLike {
   droppedTools?: number;
   update?: ApiMachine["update"];
   agentUsage?: ApiMachine["agentUsage"];
+  agents?: ApiMachine["agents"];
+  systemStats?: ApiMachine["systemStats"];
 }
 
 export function toApiBot(bot: BotRecord, activeRuns?: ApiBot["activeRuns"]): ApiBot {

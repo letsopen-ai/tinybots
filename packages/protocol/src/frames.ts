@@ -33,6 +33,11 @@ import { z } from "zod";
  * active ACP-backed local agent calls. Raw ACP JSON-RPC never crosses the
  * WebSocket, and cloud control actions never widen local `settings.toml`. Both
  * frames are gated on `agent-acp` / `hub_features.agent_acp === true`.
+ *
+ * `machine_report` carries the local agent CLIs actually installed on the
+ * computer plus optional compact system stats from TinyStats when installed.
+ * A node sends it only after advertising `machine-report` in
+ * `x-tinybots-node-caps` and receiving `hub_features.machine_report === true`.
  */
 export const FRAME_TYPES = [
   "hello",
@@ -56,6 +61,7 @@ export const FRAME_TYPES = [
   "file_error",
   "call_event",
   "call_control",
+  "machine_report",
 ] as const;
 
 export type FrameType = (typeof FRAME_TYPES)[number];
@@ -73,6 +79,7 @@ export const NODE_TO_HUB_FRAME_TYPES = [
   "lost_calls",
   "file_error",
   "call_event",
+  "machine_report",
 ] as const;
 
 export type NodeToHubFrameType = (typeof NODE_TO_HUB_FRAME_TYPES)[number];
@@ -103,6 +110,8 @@ export const NODE_CAP_KEEP_CALLS = "keep-calls";
 export const NODE_CAP_FILE_RELAY = "file-relay";
 /** The node supports live ACP agent progress (`call_event`) and control (`call_control`). */
 export const NODE_CAP_AGENT_ACP = "agent-acp";
+/** The node reports installed local agent CLIs and optional TinyStats system stats (`machine_report`). */
+export const NODE_CAP_MACHINE_REPORT = "machine-report";
 
 export const PLATFORMS = ["macos", "windows", "linux"] as const;
 export type Platform = (typeof PLATFORMS)[number];
@@ -293,6 +302,8 @@ export const HubFeaturesFrameSchema = z.strictObject({
   file_relay: z.boolean().optional(),
   /** Only sent to nodes that advertise `agent-acp`. */
   agent_acp: z.boolean().optional(),
+  /** Only sent to nodes that advertise `machine-report`. */
+  machine_report: z.boolean().optional(),
 });
 export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
 
@@ -467,6 +478,77 @@ export const AgentUsageFrameSchema = z.strictObject({
     ),
 });
 export type AgentUsageFrame = z.infer<typeof AgentUsageFrameSchema>;
+
+export const MachineCpuStatsSchema = z.strictObject({
+  usage_pct: z.number().int().min(0).max(100).optional(),
+  cores: z.number().int().nonnegative().optional(),
+});
+export type MachineCpuStats = z.infer<typeof MachineCpuStatsSchema>;
+
+export const MachineMemoryStatsSchema = z.strictObject({
+  used_bytes: z.number().int().nonnegative().optional(),
+  total_bytes: z.number().int().nonnegative().optional(),
+  pressure: NonEmptyStringSchema.optional(),
+});
+export type MachineMemoryStats = z.infer<typeof MachineMemoryStatsSchema>;
+
+export const MachineGpuStatsSchema = z.strictObject({
+  name: NonEmptyStringSchema.optional(),
+  usage_pct: z.number().int().min(0).max(100).optional(),
+  cores: z.number().int().nonnegative().optional(),
+});
+export type MachineGpuStats = z.infer<typeof MachineGpuStatsSchema>;
+
+export const MachineNetworkStatsSchema = z.strictObject({
+  interface: NonEmptyStringSchema.optional(),
+  down: NonEmptyStringSchema.optional(),
+  up: NonEmptyStringSchema.optional(),
+});
+export type MachineNetworkStats = z.infer<typeof MachineNetworkStatsSchema>;
+
+export const MachineSmartDiskStatsSchema = z.strictObject({
+  name: NonEmptyStringSchema,
+  status: NonEmptyStringSchema.optional(),
+  temperature_c: z.number().finite().optional(),
+});
+export type MachineSmartDiskStats = z.infer<typeof MachineSmartDiskStatsSchema>;
+
+export const MachineSensorStatsSchema = z.strictObject({
+  count: z.number().int().nonnegative().optional(),
+  batteries: z.number().int().nonnegative().optional(),
+  peripherals: z.number().int().nonnegative().optional(),
+});
+export type MachineSensorStats = z.infer<typeof MachineSensorStatsSchema>;
+
+export const MachineSystemStatsSchema = z.strictObject({
+  source: z.literal("tiny-stats"),
+  measured_at: z.number().int().nonnegative(),
+  cpu: MachineCpuStatsSchema.optional(),
+  memory: MachineMemoryStatsSchema.optional(),
+  gpu: z.array(MachineGpuStatsSchema).optional(),
+  network: MachineNetworkStatsSchema.optional(),
+  volumes: z.number().int().nonnegative().optional(),
+  physical_disks: z.number().int().nonnegative().optional(),
+  smart: z.array(MachineSmartDiskStatsSchema).optional(),
+  processes: z.number().int().nonnegative().optional(),
+  sensors: MachineSensorStatsSchema.optional(),
+  sampler_ms: z.number().finite().nonnegative().optional(),
+});
+export type MachineSystemStats = z.infer<typeof MachineSystemStatsSchema>;
+
+/** Node → Hub report of installed local agent CLIs and optional TinyStats system stats. */
+export const MachineReportFrameSchema = z.strictObject({
+  t: z.literal("machine_report"),
+  m: NonEmptyStringSchema,
+  agents: z
+    .array(AgentUsageIdSchema)
+    .max(MAX_AGENT_USAGE_ENTRIES)
+    .refine((agents) => new Set(agents).size === agents.length, {
+      message: "field 'agents' must not contain duplicate agent entries",
+    }),
+  stats: MachineSystemStatsSchema.optional(),
+});
+export type MachineReportFrame = z.infer<typeof MachineReportFrameSchema>;
 
 export const MAX_CALL_EVENT_FRAME_BYTES = 65_536;
 export const MAX_CALL_EVENT_TEXT_CHARS = 16_384;
@@ -646,6 +728,7 @@ export const FrameSchema = z.discriminatedUnion("t", [
   FileErrorFrameSchema,
   CallEventFrameSchema,
   CallControlFrameSchema,
+  MachineReportFrameSchema,
 ]);
 export type Frame = z.infer<typeof FrameSchema>;
 
@@ -662,6 +745,7 @@ export const NodeToHubFrameSchema = z.discriminatedUnion("t", [
   LostCallsFrameSchema,
   FileErrorFrameSchema,
   CallEventFrameSchema,
+  MachineReportFrameSchema,
 ]);
 export type NodeToHubFrame = z.infer<typeof NodeToHubFrameSchema>;
 

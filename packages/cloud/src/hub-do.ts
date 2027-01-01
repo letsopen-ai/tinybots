@@ -7,7 +7,9 @@ import {
   parseFrameJson,
   serializeFrame,
   type AgentUsageEntry,
+  type AgentUsageId,
   type ApiMachineAgentUsage,
+  type ApiRunningWork,
   type CallFrame,
   type CallEventFrame,
   type CallControlAction,
@@ -27,12 +29,14 @@ import {
   NODE_CAP_FILE_RELAY,
   NODE_CAP_KEEP_CALLS,
   NODE_CAP_BOT_AVATAR,
+  NODE_CAP_MACHINE_REPORT,
   NODE_CAPS_HEADER,
   type MachineCallResult,
   type MachineCancelResult,
   type MachineDispatchResult,
   type MachineJsonRpcResponse,
   type MachineState,
+  type MachineSystemStats,
   type Platform,
   type PongFrame,
   type ResultFrame,
@@ -273,6 +277,8 @@ interface NodeWsAttachment {
   fileRelay?: boolean;
   /** The node advertises `agent-acp` and accepts `hub_features.agent_acp` + `call_control`. */
   agentAcp?: boolean;
+  /** The node advertises `machine-report` and accepts `hub_features.machine_report`. */
+  machineReport?: boolean;
   /** True once this socket sent its first `status` frame (survives hibernation). */
   seenFileRelayStatus?: boolean;
 }
@@ -383,6 +389,8 @@ export interface RpcMachineInfo {
   updatedAt: number;
   update: ApiMachineUpdate;
   agentUsage?: ApiMachineAgentUsage[];
+  agents?: AgentUsageId[];
+  systemStats?: MachineSystemStats;
 }
 
 export type RequestMachineUpdateResult =
@@ -1049,6 +1057,7 @@ export class HubDO extends DurableObject<Env> {
         ...(caps.includes(NODE_CAP_AGENT_USAGE) ? { agentUsage: true } : {}),
         ...(caps.includes(NODE_CAP_FILE_RELAY) ? { fileRelay: true } : {}),
         ...(caps.includes(NODE_CAP_AGENT_ACP) ? { agentAcp: true } : {}),
+        ...(caps.includes(NODE_CAP_MACHINE_REPORT) ? { machineReport: true } : {}),
         connectionId: `${caps.includes(NODE_CAP_KEEP_CALLS) ? KEEPS_CALLS_PREFIX : ""}${crypto.randomUUID()}`,
         connectedAt: now,
         lastHeartbeatAt: now,
@@ -3892,6 +3901,7 @@ export class HubDO extends DurableObject<Env> {
   private toMachineInfo(machine: MachineRecord): RpcMachineInfo {
     const presence = this.getMachinePresence(machine);
     const toolSet = machine.toolsHash ? this.store.getToolSet(machine.toolsHash) : null;
+    const report = this.store.getMachineReport(machine.id);
     return {
       id: machine.id,
       name: machine.name,
@@ -3913,7 +3923,30 @@ export class HubDO extends DurableObject<Env> {
       agentUsage: this.store.listMachineAgentUsage(machine.id, this.now()).map(
         ({ machineId: _machineId, ...entry }) => entry,
       ),
+      ...(report ? { agents: report.agents } : {}),
+      ...(report?.stats ? { systemStats: report.stats } : {}),
     };
+  }
+
+  /** Live read of running Works across all bots except `excludeBotId` (avoids DO re-entry). */
+  async listRunningWorks(excludeBotId: string): Promise<ApiRunningWork[]> {
+    const bots = this.store.listBots().filter((bot) => bot.id !== excludeBotId);
+    if (bots.length === 0) return [];
+    const settled = await Promise.allSettled(
+      bots.map(async (bot) => {
+        const stub = this.env.BOT.get(this.env.BOT.idFromName(bot.id)) as unknown as {
+          listRunningWorksOnMachines(): Promise<ApiRunningWork[]>;
+        };
+        return await stub.listRunningWorksOnMachines();
+      }),
+    );
+    const results: ApiRunningWork[] = [];
+    for (const entry of settled) {
+      if (entry.status === "fulfilled" && Array.isArray(entry.value)) {
+        results.push(...entry.value);
+      }
+    }
+    return results;
   }
 
   private expireMachineUpdates(): void {
@@ -5779,6 +5812,7 @@ export class HubDO extends DurableObject<Env> {
         ...(att.agentUsage ? { agentUsage: true } : {}),
         ...(att.fileRelay ? { fileRelay: true } : {}),
         ...(att.agentAcp ? { agentAcp: true } : {}),
+        ...(att.machineReport ? { machineReport: true } : {}),
       });
       const nodeVersion = att.nodeVersion ?? current.nodeVersion;
       this.store.updateMachineRuntime(machine.id, {
@@ -5804,6 +5838,7 @@ export class HubDO extends DurableObject<Env> {
         ...(att.connectionId.startsWith(KEEPS_CALLS_PREFIX) ? { open_calls: openCalls } : {}),
         ...(att.fileRelay ? { file_relay: true } : {}),
         ...(att.agentAcp ? { agent_acp: true } : {}),
+        ...(att.machineReport ? { machine_report: true } : {}),
       };
       ws.send(serializeFrame(features));
       if (!wasOnline) {
@@ -6111,6 +6146,27 @@ export class HubDO extends DurableObject<Env> {
         // checked lazily on read instead of scheduling an alarm.
         try {
           if (this.store.upsertMachineAgentUsage(boundMachineId, frame.agents, now)) {
+            this.broadcastMachinesChanged();
+          }
+        } catch {
+          ws.close(1008, "machine_not_active");
+        }
+        return;
+      }
+      case "machine_report": {
+        // Deliberately NEVER calls `refreshAlarm()` so idle Hubs stay alarm-free.
+        if (!updatedAtt.machineReport) {
+          return;
+        }
+        try {
+          if (
+            this.store.upsertMachineReport(
+              boundMachineId,
+              frame.agents,
+              frame.stats ?? null,
+              now,
+            )
+          ) {
             this.broadcastMachinesChanged();
           }
         } catch {

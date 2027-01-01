@@ -442,6 +442,51 @@
           }
         ]
       }
+    },
+    {
+      "name": "machine_report_agents_only",
+      "direction": "node_to_hub",
+      "frame": {
+        "t": "machine_report",
+        "m": "m_01JFK8X9Q2N5M7P3R4T6V8W0YZ",
+        "agents": ["codex", "claude", "pi"]
+      }
+    },
+    {
+      "name": "machine_report_with_tiny_stats",
+      "direction": "node_to_hub",
+      "frame": {
+        "t": "machine_report",
+        "m": "m_01JFK8X9Q2N5M7P3R4T6V8W0YZ",
+        "agents": ["codex", "claude", "antigravity", "opencode", "pi", "grok"],
+        "stats": {
+          "source": "tiny-stats",
+          "measured_at": 1798372800000,
+          "cpu": { "usage_pct": 16, "cores": 16 },
+          "memory": { "used_bytes": 42949672960, "total_bytes": 68719476736, "pressure": "Normal" },
+          "gpu": [{ "name": "Apple M4 Max", "usage_pct": 61, "cores": 40 }],
+          "network": { "interface": "en0", "down": "1.2 MiB/s", "up": "17 KiB/s" },
+          "volumes": 1,
+          "physical_disks": 3,
+          "smart": [
+            { "name": "APPLE SSD AP1024Z disk0", "status": "No critical warnings", "temperature_c": 37.9 },
+            { "name": "Built In SDXC Reader", "status": "SMART not exposed by this connection" }
+          ],
+          "processes": 20,
+          "sensors": { "count": 128, "batteries": 1, "peripherals": 0 },
+          "sampler_ms": 12.36
+        }
+      }
+    },
+    {
+      "name": "hub_features_with_machine_report",
+      "direction": "hub_to_node",
+      "frame": {
+        "t": "hub_features",
+        "remote_update": true,
+        "agent_usage": true,
+        "machine_report": true
+      }
     }
   ],
   "invalid": [
@@ -595,6 +640,13 @@
     {"name": "call_control empty steer text", "reason": "steer text must be non-empty", "frame": {"t": "call_control", "m": "m_1", "id": "run_1:tc_1", "action": {"type": "steer", "steer_id": "st_1", "text": ""}}},
     {"name": "call_control unknown action", "reason": "call_control rejects arbitrary ACP methods", "frame": {"t": "call_control", "m": "m_1", "id": "run_1:tc_1", "action": {"type": "set_mode", "mode": "full-access"}}},
     {"name": "call_control invalid permission decision", "reason": "decision must be allow or deny", "frame": {"t": "call_control", "m": "m_1", "id": "run_1:tc_1", "action": {"type": "permission_decision", "approval_id": "ap_1", "decision": "allow_always"}}},
-    {"name": "call_event tool title over unicode char limit", "reason": "activity string limits count Unicode code points", "frame": {"t": "call_event", "m": "m_1", "id": "run_1:tc_1", "seq": 1, "ts": 1, "event": {"kind": "tool_call", "tool_call_id": "tool_emoji", "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀", "status": "pending"}}}
+    {"name": "call_event tool title over unicode char limit", "reason": "activity string limits count Unicode code points", "frame": {"t": "call_event", "m": "m_1", "id": "run_1:tc_1", "seq": 1, "ts": 1, "event": {"kind": "tool_call", "tool_call_id": "tool_emoji", "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀", "status": "pending"}}},
+    {"name": "machine_report duplicate agents", "reason": "agents must be unique", "frame": {"t": "machine_report", "m": "m_1", "agents": ["codex", "codex"]}},
+    {"name": "machine_report unknown agent", "reason": "agents must be known local agent ids", "frame": {"t": "machine_report", "m": "m_1", "agents": ["cursor"]}},
+    {"name": "machine_report too many agents", "reason": "at most 6 agents allowed", "frame": {"t": "machine_report", "m": "m_1", "agents": ["codex", "claude", "antigravity", "opencode", "pi", "grok", "codex"]}},
+    {"name": "machine_report unknown field", "reason": "strict envelope rejects unknown fields", "frame": {"t": "machine_report", "m": "m_1", "agents": ["codex"], "extra": true}},
+    {"name": "machine_report unknown stats field", "reason": "strict stats object rejects unknown fields", "frame": {"t": "machine_report", "m": "m_1", "agents": ["codex"], "stats": {"source": "tiny-stats", "measured_at": 1, "unknown": 1}}},
+    {"name": "machine_report invalid stats source", "reason": "stats.source must be tiny-stats", "frame": {"t": "machine_report", "m": "m_1", "agents": [], "stats": {"source": "other", "measured_at": 1}}},
+    {"name": "machine_report empty machine id", "reason": "m must be non-empty", "frame": {"t": "machine_report", "m": "", "agents": []}}
   ]
 }

@@ -543,6 +543,7 @@ async fn file_relay_end_to_end_loopback_full_range_errors_and_cancel() {
             open_calls: None,
             file_relay: Some(true),
             agent_acp: None,
+            machine_report: None,
         },
     )
     .await;

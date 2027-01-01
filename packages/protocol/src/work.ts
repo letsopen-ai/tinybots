@@ -157,6 +157,21 @@ export interface ApiWorkJob {
   endedAt: number | null;
 }
 
+/** Compact live summary of a running Work associated with a paired computer. */
+export interface ApiRunningWork {
+  machineId: string;
+  id: string;
+  title: string;
+  botId: string;
+  state: WorkState;
+  executor: WorkExecutor;
+  runId?: string | null;
+  agentId?: WorkLocalAgent;
+  cwd?: string;
+  jobState?: WorkJobState;
+  startedAt?: number | null;
+}
+
 export type ApiWorkControlAction = "pause" | "resume" | "stop";
 
 export interface ApiWorkListResponse {

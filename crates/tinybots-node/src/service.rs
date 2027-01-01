@@ -17,6 +17,7 @@ use crate::client::{NodeConfig, NodeHandle, NodeMetrics, spawn_node};
 use crate::clock::SystemClock;
 use crate::executor::ToolExecutor;
 use crate::identity::{KeyStore, KeyStoreError, NodeIdentity};
+use crate::machine_report::MachineReportLink;
 use crate::notify::{ActivityNotifier, NoopNotifier};
 use crate::pairing::{PairedCredentials, PairingError, read_credentials_file};
 use crate::permissions::{PermissionEngine, default_settings_path};
@@ -67,6 +68,7 @@ pub struct ServiceConfig {
     pub paused: bool,
     pub update: Option<Arc<UpdateLink>>,
     pub agent_usage: Option<Arc<AgentUsageLink>>,
+    pub machine_report: Option<Arc<MachineReportLink>>,
     pub file_registry: Option<Arc<FileRegistry>>,
     pub settings_path: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
@@ -110,6 +112,7 @@ impl ServiceConfig {
             paused: false,
             update: None,
             agent_usage: None,
+            machine_report: None,
             file_registry: None,
             settings_path: None,
             home_dir: None,
@@ -185,6 +188,7 @@ impl DesktopNodeHandle {
         node_config.paused = config.paused;
         node_config.update = config.update.clone();
         node_config.agent_usage = config.agent_usage.clone();
+        node_config.machine_report = config.machine_report.clone();
         node_config.hub_url = Some(credentials.hub_url.clone());
         node_config.file_registry = config.file_registry.clone();
         node_config.settings_path = config.settings_path.clone();
