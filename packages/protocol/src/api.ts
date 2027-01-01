@@ -15,6 +15,7 @@ import type { ApiModelConnectionsCapabilities } from "./model-catalog";
 import type { ApiRoutine, ApiRoutineAction } from "./routines";
 import type { ApiMachine, ApiScreenLeaseHolder } from "./machines";
 import type { ApiWorkV2, SessionKind } from "./work";
+import type { CallEventPayload } from "./frames";
 
 export const API_THEME_COLORS = ["mint-deep", "apricot", "citron", "honey", "blossom"] as const;
 export type ApiThemeColor = (typeof API_THEME_COLORS)[number];
@@ -641,6 +642,7 @@ export const API_EVENT_TYPES = [
   "work.removed",
   "soul.changed",
   "memory.tidied",
+  "agent.activity",
 ] as const;
 export type ApiEventType = (typeof API_EVENT_TYPES)[number];
 
@@ -838,6 +840,18 @@ export type ApiEvent =
       sessionIds: string[];
       /** From `memoryBatchText`. */
       text: string;
+    })
+  | (ApiEventBase & {
+      /** Normalized live activity from an ACP-backed local agent call. */
+      type: "agent.activity";
+      sessionId: string;
+      runId?: string;
+      callId: string;
+      machineId: string;
+      /** Per-call monotonic ACP activity sequence (idempotent by callId+seq). */
+      seq: number;
+      ts: number;
+      event: CallEventPayload;
     });
 
 /** Longest message the owner can send to a chat or a Work. */

@@ -223,6 +223,24 @@ interface BotRpc {
     submissionId: string;
     values: unknown;
   }): Promise<ApiSendResult>;
+  listAgentActivity(botId: string): Promise<
+    Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: unknown[];
+    }>
+  >;
+  agentControl(
+    botId: string,
+    callId: string,
+    action:
+      | { type: "cancel" }
+      | { type: "steer"; text: string }
+      | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" },
+  ): Promise<{ ok: boolean; error?: string; steerId?: string }>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
   pause(botId: string, sessionId: string): Promise<{ paused: boolean; runId?: string }>;
   resume(botId: string, sessionId: string): Promise<{ resumed: boolean; runId?: string }>;
@@ -1860,6 +1878,66 @@ export async function handleApi(
         await stub.setSessionPresence(botId, sessionId, auth.deviceId, viewing);
         return json({ ok: true, viewing });
       }
+    }
+
+    // /api/bots/:botId/agent-activity — materialized replay of live local-agent calls.
+    if (parts[1] === "bots" && parts[3] === "agent-activity" && parts.length === 4) {
+      const botId = parts[2]!;
+      if (method !== "GET") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      await getBotOrThrow(hub, botId);
+      const activity = await botStub(env, botId).listAgentActivity(botId);
+      return json({ activity });
+    }
+
+    // /api/bots/:botId/agent-calls/:callId/control — narrow ACP controls only.
+    if (
+      parts[1] === "bots" &&
+      parts[3] === "agent-calls" &&
+      parts[5] === "control" &&
+      parts.length === 6
+    ) {
+      const botId = parts[2]!;
+      if (method !== "POST") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      await getBotOrThrow(hub, botId);
+      let callId: string;
+      try {
+        callId = decodeURIComponent(parts[4]!);
+      } catch {
+        return json(errorBody("invalid_request", "invalid call id"), 400);
+      }
+      const body = await readJson<Record<string, unknown>>(request);
+      const rawAction = body.action;
+      if (!rawAction || typeof rawAction !== "object") {
+        return json(errorBody("invalid_request", "action is required"), 400);
+      }
+      const a = rawAction as Record<string, unknown>;
+      let action:
+        | { type: "cancel" }
+        | { type: "steer"; text: string }
+        | { type: "permission_decision"; approval_id: string; decision: "allow" | "deny" };
+      if (a.type === "cancel") {
+        action = { type: "cancel" };
+      } else if (a.type === "steer" && typeof a.text === "string" && a.text.trim()) {
+        action = { type: "steer", text: a.text };
+      } else if (
+        a.type === "permission_decision" &&
+        typeof a.approval_id === "string" &&
+        a.approval_id &&
+        (a.decision === "allow" || a.decision === "deny")
+      ) {
+        action = { type: "permission_decision", approval_id: a.approval_id, decision: a.decision };
+      } else {
+        return json(errorBody("invalid_request", "unsupported agent control action"), 400);
+      }
+      const result = await botStub(env, botId).agentControl(botId, callId, action);
+      if (!result.ok) {
+        return json(result, result.error === "call_not_found" ? 404 : 409);
+      }
+      return json(result);
     }
 
     // /api/bots/:botId/model
