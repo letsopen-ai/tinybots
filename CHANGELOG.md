@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.0](https://github.com/letsopen-ai/tinybots/compare/v0.5.0...v0.6.0) (2027-01-01)
+
+### Features
+
+* **outlaw:** add per-bot Outlaw mode with generated backward-cap avatar ([#304](https://github.com/letsopen-ai/tinybots/issues/304)) ([5236879](https://github.com/letsopen-ai/tinybots/commit/5236879ddd11b44bc1abe616e9659e11fb1957c5))
+
 ## [0.5.0](https://github.com/letsopen-ai/tinybots/compare/v0.4.3...v0.5.0) (2027-01-01)
 
 ### Features
