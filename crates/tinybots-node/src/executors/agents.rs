@@ -88,6 +88,29 @@ impl AgentKind {
         }
     }
 
+    /// ACP v1 stdio entrypoint when one exists locally for this agent.
+    fn acp_command(self) -> Option<(&'static str, Vec<&'static str>)> {
+        match self {
+            Self::Antigravity => Some(("agy", vec!["acp"])),
+            Self::Opencode => Some(("opencode", vec!["acp"])),
+            // Vendor-maintained adapters; absent adapters keep legacy CLI.
+            Self::Claude => Some(("claude-agent-acp", Vec::new())),
+            Self::Pi => Some(("pi-acp", Vec::new())),
+            Self::Codex | Self::Grok => None,
+        }
+    }
+
+    fn agent_id_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+            Self::Grok => "grok",
+        }
+    }
+
     fn from_tool(tool_name: &str) -> Option<Self> {
         match tool_name {
             "agent_codex" => Some(Self::Codex),
@@ -146,6 +169,8 @@ pub async fn execute(
     config_dir: Option<&Path>,
     resolver: &ProgramResolver,
     agent_usage: Option<&AgentUsageLink>,
+    settings_path: Option<&Path>,
+    audit: Option<&std::sync::Arc<crate::audit::AuditLog>>,
 ) -> ExecutionOutcome {
     let log_path = config_dir.map(|dir| dir.join("provider-errors.jsonl"));
     let provider = AgentKind::from_tool(&request.tool_name)
@@ -196,6 +221,196 @@ pub async fn execute(
         Ok(Err(reason)) => return tool_error(request, reason),
         Err(_) => return tool_error(request, "could not authorize working directory"),
     };
+    let path_env = resolver.path_env();
+    let timeout_min = settings.agents.timeout_min.max(1);
+    let timeout = Duration::from_secs(u64::from(timeout_min) * 60);
+
+    // ---- ACP runtime selection (machine-local settings only) ----
+    use crate::permissions::settings::{AgentApprovalSetting, AgentRuntimeSetting};
+    let approval = settings.agents.approval;
+    if approval == AgentApprovalSetting::Deny {
+        return tool_error(
+            request,
+            format!(
+                "{} is not allowed: agents.approval is set to deny in local settings",
+                kind.display_name()
+            ),
+        );
+    }
+    let runtime = settings.agents.runtime;
+    let acp_entry = kind.acp_command();
+    let acp_program = match (runtime, acp_entry.as_ref()) {
+        (AgentRuntimeSetting::Cli, _) => None,
+        (_, Some((bin, _))) => resolver.resolve_async(bin).await,
+        (_, None) => None,
+    };
+    let want_acp = match runtime {
+        AgentRuntimeSetting::Cli => false,
+        AgentRuntimeSetting::Acp => {
+            if acp_entry.is_none() || acp_program.is_none() {
+                return tool_error(
+                    request,
+                    format!(
+                        "ACP runtime is requested for {} but its ACP entrypoint ({}) is not installed on this computer",
+                        kind.display_name(),
+                        acp_entry.map(|(bin, _)| bin).unwrap_or("none")
+                    ),
+                );
+            }
+            true
+        }
+        AgentRuntimeSetting::Auto => acp_program.is_some() && crate::acp::hub_accepts_events(),
+    };
+    if approval == AgentApprovalSetting::Ask && !want_acp {
+        return tool_error(
+            request,
+            "agents.approval = ask requires the ACP runtime and a Hub that supports agent activity",
+        );
+    }
+    if want_acp {
+        let program = acp_program.expect("checked above");
+        let (_, acp_args) = acp_entry.expect("checked above");
+        let outcome = crate::acp::client::run_acp_call(
+            crate::acp::hub::AcpHub::global_arc(),
+            crate::acp::client::AcpLaunch {
+                program,
+                args: acp_args.iter().map(|arg| (*arg).to_string()).collect(),
+                cwd: resolved_cwd.clone(),
+                env_path: Some(path_env.clone()),
+            },
+            crate::acp::client::AcpCallConfig {
+                call_id: request.call_id.clone(),
+                agent_id: kind.agent_id_str().to_string(),
+                session_cwd: resolved_cwd.clone(),
+                task: task.clone(),
+                timeout,
+                settings_path: settings_path.map(Path::to_path_buf),
+                initial_settings: settings.clone(),
+                audit: audit.cloned(),
+                bot: request.bot.clone(),
+                origin: request.origin,
+                tool_name: request.tool_name.clone(),
+            },
+            request.cancel.clone(),
+        )
+        .await;
+        use crate::acp::client::AcpErrorKind;
+        let startup_failed = outcome
+            .error
+            .as_ref()
+            .is_some_and(|(kind, _)| kind.is_startup_failure());
+        let fallback_ok = runtime == AgentRuntimeSetting::Auto
+            && approval == AgentApprovalSetting::Auto
+            && !outcome.started
+            && startup_failed;
+        if !fallback_ok {
+            let now_ms = now_unix_ms();
+            match outcome.error.as_ref() {
+                Some((AcpErrorKind::AuthRequired, _)) => {
+                    if let Some(link) = agent_usage {
+                        link.record_signed_out(kind.usage_id(), now_ms);
+                    }
+                    log_provider_error(
+                        log_path.as_deref(),
+                        provider,
+                        None,
+                        None,
+                        Some("unauthenticated"),
+                        &unauthenticated_message(kind),
+                        None,
+                    );
+                    return respond_with_meta(
+                        request,
+                        unauthenticated_message(kind),
+                        true,
+                        agent_meta_json(
+                            &AgentRunObservation {
+                                agent_id: kind.usage_id(),
+                                ready: AgentReadyState::SignedOut,
+                                status: AgentUsageStatus::Unknown,
+                                remaining_pct: None,
+                                used_tokens: None,
+                                reset_at: None,
+                                source: AgentUsageSource::RunError,
+                                confidence: AgentUsageConfidence::High,
+                            },
+                            false,
+                        ),
+                    );
+                }
+                Some((AcpErrorKind::Cancelled, msg)) => {
+                    return ExecutionOutcome::error(
+                        ResultStatus::Cancelled,
+                        format!("{} was cancelled ({msg})", kind.binary_name()),
+                    );
+                }
+                Some((AcpErrorKind::Timeout, msg)) => {
+                    return ExecutionOutcome::error(
+                        ResultStatus::Timeout,
+                        format!("{} timed out ({msg})", kind.binary_name()),
+                    );
+                }
+                _ => {}
+            }
+            if outcome.error.is_none() && outcome.stop_reason.as_deref() == Some("cancelled") {
+                return ExecutionOutcome::error(
+                    ResultStatus::Cancelled,
+                    format!("{} was cancelled", kind.display_name()),
+                );
+            }
+            let succeeded =
+                outcome.error.is_none() && outcome.stop_reason.as_deref() == Some("end_turn");
+            let signal = classify_agent_run_signal(
+                kind.usage_id(),
+                succeeded,
+                outcome.used_tokens,
+                None,
+                &[],
+                "",
+                now_ms,
+            );
+            if let Some(link) = agent_usage {
+                link.record(signal.observation.clone(), now_ms);
+            }
+            if !succeeded {
+                let detail = outcome
+                    .error
+                    .as_ref()
+                    .map(|(_, msg)| msg.clone())
+                    .unwrap_or_default();
+                let code = detail_error_code(&detail);
+                log_provider_error(
+                    log_path.as_deref(),
+                    provider,
+                    None,
+                    extract_http_status(&detail),
+                    Some(&code),
+                    &detail,
+                    None,
+                );
+            }
+            let code = if succeeded {
+                "0".to_string()
+            } else {
+                "1".to_string()
+            };
+            let text = format!(
+                "succeeded: {succeeded}
+exit_code: {code}
+
+{}",
+                outcome.final_answer
+            );
+            return respond_with_meta(
+                request,
+                text,
+                false,
+                agent_meta_json(&signal.observation, signal.limit_hit),
+            );
+        }
+        // startup failure in Auto mode: fall through once to the legacy CLI.
+    }
+
     let Some(program) = resolver.resolve_async(kind.binary_name()).await else {
         let now_ms = now_unix_ms();
         if let Some(link) = agent_usage {
@@ -229,11 +444,6 @@ pub async fn execute(
             ),
         );
     };
-    let path_env = resolver.path_env();
-
-    let timeout_min = settings.agents.timeout_min.max(1);
-    let timeout = Duration::from_secs(u64::from(timeout_min) * 60);
-
     // Created before the process guard so dropping/aborting the future kills
     // the child first, then removes the temporary output directory.
     let temp = if kind == AgentKind::Codex {
@@ -599,7 +809,8 @@ fn classify_agent_run_signal(
         let reason = classify_provider_reason(stderr_text, status_code, None);
         let parsed_reset = parse_reset_at_hint(stderr_text, now_ms);
         if reason == "usage_limit" {
-            let reset_at = parsed_reset.or(Some(now_ms.saturating_add(LOW_CONFIDENCE_EXHAUSTED_TTL_MS)));
+            let reset_at =
+                parsed_reset.or(Some(now_ms.saturating_add(LOW_CONFIDENCE_EXHAUSTED_TTL_MS)));
             return ClassifiedRunSignal {
                 observation: AgentRunObservation {
                     agent_id,
@@ -980,11 +1191,7 @@ fn extract_structured_error(val: &Value) -> Option<StructuredError> {
     })
 }
 
-fn parse_codex_json(
-    raw: &str,
-    codex_output: Option<&Path>,
-    cap: usize,
-) -> Option<ParsedAgentRun> {
+fn parse_codex_json(raw: &str, codex_output: Option<&Path>, cap: usize) -> Option<ParsedAgentRun> {
     let mut saw_event = false;
     let mut saw_error = false;
     let mut messages: Vec<String> = Vec::new();
@@ -1174,7 +1381,8 @@ fn parse_claude_stream_json(raw: &str, cap: usize) -> Option<ParsedAgentRun> {
                     _ => None,
                 };
                 if let Some(status) = status {
-                    let reset_at = extract_reset_field(info).or_else(|| extract_reset_field(&value));
+                    let reset_at =
+                        extract_reset_field(info).or_else(|| extract_reset_field(&value));
                     let remaining_pct = extract_utilization_remaining_pct(info)
                         .or_else(|| extract_utilization_remaining_pct(&value));
                     // Keep the tightest / most severe status seen during the run.
@@ -1806,7 +2014,9 @@ fn looks_unauthenticated_text(stdout: &str, stderr: &str) -> bool {
 /// relative duration (`try again in 2 hours 30 minutes`, `resets in 45m`).
 fn parse_reset_at_hint(text: &str, now_ms: u64) -> Option<u64> {
     // 1. Scan for an RFC3339 UTC timestamp token (YYYY-MM-DDTHH:MM:SSZ).
-    for token in text.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')) {
+    for token in text.split(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']')
+    }) {
         let trimmed = token.trim_end_matches('.');
         if trimmed.len() >= 20
             && trimmed.as_bytes().get(4) == Some(&b'-')
@@ -1819,7 +2029,13 @@ fn parse_reset_at_hint(text: &str, now_ms: u64) -> Option<u64> {
 
     // 2. Scan for relative duration after "in " / "after " (e.g. "try again in 2 hours 15 minutes", "resets in 45m").
     let lower = text.to_ascii_lowercase();
-    for marker in ["resets in ", "reset in ", "try again in ", "retry in ", "retry after "] {
+    for marker in [
+        "resets in ",
+        "reset in ",
+        "try again in ",
+        "retry in ",
+        "retry after ",
+    ] {
         if let Some(idx) = lower.find(marker) {
             let rest = &lower[idx + marker.len()..];
             if let Some(delta_ms) = parse_relative_duration_ms(rest) {
@@ -1888,8 +2104,12 @@ fn parse_relative_duration_ms(rest: &str) -> Option<u64> {
 
 /// Pure-std RFC3339 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff]Z`).
 fn parse_rfc3339_utc_ms(input: &str) -> Option<u64> {
-    let stripped = input.strip_suffix('Z').or_else(|| input.strip_suffix('z'))?;
-    let (date, time) = stripped.split_once('T').or_else(|| stripped.split_once('t'))?;
+    let stripped = input
+        .strip_suffix('Z')
+        .or_else(|| input.strip_suffix('z'))?;
+    let (date, time) = stripped
+        .split_once('T')
+        .or_else(|| stripped.split_once('t'))?;
     let mut d = date.split('-');
     let year: i64 = d.next()?.parse().ok()?;
     let month: u32 = d.next()?.parse().ok()?;
@@ -1965,6 +2185,14 @@ fn unauthenticated_message(kind: AgentKind) -> String {
         AgentKind::Grok => {
             "grok is not signed in on this computer. Open a terminal and run `grok login`, then try again.".to_string()
         }
+    }
+}
+
+fn detail_error_code(detail: &str) -> String {
+    if detail.trim().is_empty() {
+        "1".to_string()
+    } else {
+        "1".to_string()
     }
 }
 

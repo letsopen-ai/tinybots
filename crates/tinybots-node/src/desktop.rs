@@ -17,6 +17,7 @@ use serde::Serialize;
 use tinybots_protocol::{Origin, Platform};
 
 use crate::NODE_VERSION;
+use crate::agent_usage::AgentUsageLink;
 use crate::audit::{ActivityDetail, AuditLog};
 use crate::autostart::{Autostart, system_autostart};
 use crate::client::BotPresence;
@@ -24,6 +25,7 @@ use crate::client::NodeMetrics;
 use crate::clock::{Clock, SystemClock};
 use crate::executor::ToolExecutor;
 use crate::executors::{AppExecutor, BackgroundCommand, LocalExecutor};
+use crate::file_registry::FileRegistry;
 use crate::hub_open::{UrlOpener, safe_hub_url, system_url_opener};
 #[cfg(not(feature = "e2e-isolation"))]
 use crate::identity::system_key_store;
@@ -43,8 +45,6 @@ use crate::permissions::{EngineOptions, PermissionEngine};
 use crate::picker::{FolderPicker, system_folder_picker};
 use crate::policy::LocalPolicy;
 use crate::proxy::{ProxyMode, is_loopback_host};
-use crate::agent_usage::AgentUsageLink;
-use crate::file_registry::FileRegistry;
 use crate::remote_update::UpdateLink;
 use crate::screen::{
     PermissionRequester, PermissionsSnapshot, ScreenExecutor, ScreenHost, ScreenHostConfig,
@@ -329,13 +329,18 @@ impl DesktopApp {
         let engine = Arc::new(PermissionEngine::with_options(engine_options));
         let agent_usage_link = Arc::new(AgentUsageLink::new());
         let file_registry = Arc::new(FileRegistry::in_dir(&config.paths.config_dir));
+        let audit = Arc::new(AuditLog::new(
+            config.paths.audit_path.clone(),
+            config.audit_clock.clone(),
+        ));
         let native = Arc::new(
             match &config.program_search_path {
                 Some(path) => LocalExecutor::from_engine_with_search_path(&engine, path.clone()),
                 None => LocalExecutor::from_engine(&engine),
             }
             .with_agent_usage(Arc::clone(&agent_usage_link))
-            .with_file_registry(Arc::clone(&file_registry)),
+            .with_file_registry(Arc::clone(&file_registry))
+            .with_audit(Arc::clone(&audit)),
         );
         let screen_host = match &config.permission_requester {
             Some(requester) => ScreenHost::with_permission_requester(
@@ -349,10 +354,6 @@ impl DesktopApp {
         let screen_executor: Arc<dyn ToolExecutor> = ScreenExecutor::new(Arc::clone(&screen_host));
         let app_executor: Arc<dyn ToolExecutor> =
             Arc::new(AppExecutor::new(native_executor, screen_executor));
-        let audit = Arc::new(AuditLog::new(
-            config.paths.audit_path.clone(),
-            config.audit_clock.clone(),
-        ));
         let paused = read_paused_file(&config.paths.paused_path);
         let notices = Arc::new(ActivityNotifier::new(
             Arc::clone(&config.audit_clock),

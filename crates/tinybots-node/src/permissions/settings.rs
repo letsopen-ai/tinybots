@@ -227,6 +227,49 @@ impl Default for CommandsSettings {
     }
 }
 
+/// How a local agent call runs on this computer. Defaults to the legacy
+/// one-shot CLI so upgrading never changes behaviour silently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRuntimeSetting {
+    /// One-shot headless CLI subprocess (the existing behaviour).
+    #[default]
+    Cli,
+    /// ACP stdio session; an unavailable entrypoint is an error, never a
+    /// silent fallback.
+    Acp,
+    /// ACP when a local entrypoint and the Hub support it, otherwise legacy.
+    Auto,
+}
+
+/// Machine-local approval policy for ACP permission requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentApprovalSetting {
+    /// Answer permission requests locally: allow once, never allow always.
+    #[default]
+    Auto,
+    /// Ask the owner through the Hub; deny when unavailable or timed out.
+    Ask,
+    /// Refuse agent runs outright.
+    Deny,
+}
+
+/// Default local approval timeout in minutes.
+pub const DEFAULT_APPROVAL_TIMEOUT_MIN: u32 = 10;
+
+fn is_default_runtime(value: &AgentRuntimeSetting) -> bool {
+    *value == AgentRuntimeSetting::Cli
+}
+
+fn is_default_approval(value: &AgentApprovalSetting) -> bool {
+    *value == AgentApprovalSetting::Auto
+}
+
+fn is_default_approval_timeout(value: &u32) -> bool {
+    *value == DEFAULT_APPROVAL_TIMEOUT_MIN
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AgentsSettings {
@@ -241,6 +284,14 @@ pub struct AgentsSettings {
     #[serde(skip_serializing_if = "is_true")]
     pub use_own_setup: bool,
     pub timeout_min: u32,
+    /// Legacy CLI, ACP, or Auto. Defaults are omitted from the file so older
+    /// apps can still read it.
+    #[serde(skip_serializing_if = "is_default_runtime")]
+    pub runtime: AgentRuntimeSetting,
+    #[serde(skip_serializing_if = "is_default_approval")]
+    pub approval: AgentApprovalSetting,
+    #[serde(skip_serializing_if = "is_default_approval_timeout")]
+    pub approval_timeout_min: u32,
 }
 
 fn is_true(value: &bool) -> bool {
@@ -258,6 +309,9 @@ impl Default for AgentsSettings {
             grok: false,
             use_own_setup: true,
             timeout_min: DEFAULT_AGENT_TIMEOUT_MIN,
+            runtime: AgentRuntimeSetting::Cli,
+            approval: AgentApprovalSetting::Auto,
+            approval_timeout_min: DEFAULT_APPROVAL_TIMEOUT_MIN,
         }
     }
 }
@@ -1232,9 +1286,15 @@ mod tests {
         let loaded = load_settings_full(&path);
         assert!(loaded.state.valid, "{:?}", loaded.state.reason);
         assert_eq!(loaded.notice, None);
-        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(
+            loaded.state.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
         assert_eq!(SETTINGS_SCHEMA_VERSION, 4);
-        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(
+            loaded.state.settings.limits.concurrency,
+            DEFAULT_CONCURRENCY
+        );
         assert_eq!(DEFAULT_CONCURRENCY, 64);
         assert_eq!(MAX_CONCURRENCY, 64);
     }
@@ -1387,7 +1447,10 @@ timeout_min = 30
         let old_explicit = load_settings(&path);
         assert!(old_explicit.valid, "{:?}", old_explicit.reason);
         assert_eq!(old_explicit.settings.limits.concurrency, 16);
-        assert_eq!(old_explicit.settings.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(
+            old_explicit.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -1419,7 +1482,13 @@ timeout_min = 30
         let loaded = load_settings_full(&path);
         assert!(loaded.state.valid, "{:?}", loaded.state.reason);
         assert!(loaded.notice.is_some());
-        assert_eq!(loaded.state.settings.schema_version, SETTINGS_SCHEMA_VERSION);
-        assert_eq!(loaded.state.settings.limits.concurrency, DEFAULT_CONCURRENCY);
+        assert_eq!(
+            loaded.state.settings.schema_version,
+            SETTINGS_SCHEMA_VERSION
+        );
+        assert_eq!(
+            loaded.state.settings.limits.concurrency,
+            DEFAULT_CONCURRENCY
+        );
     }
 }
