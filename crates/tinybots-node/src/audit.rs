@@ -1041,7 +1041,7 @@ impl AuditLog {
         let now = self.clock.now_ms();
         let last = self.last_prune_ms.load(Ordering::SeqCst);
         if last == 0 || now.saturating_sub(last) >= PRUNE_INTERVAL_MS {
-            let _ = self.prune_locked(now, self.policy);
+            let _ = self.prune_locked(now, self.policy, self.policy.max_total_bytes);
             self.last_prune_ms.store(now, Ordering::SeqCst);
         }
         let line = serde_json::to_string(record)
@@ -1052,11 +1052,8 @@ impl AuditLog {
         file.flush()?;
         drop(file);
         if fs::metadata(&self.path)?.len() > self.policy.max_total_bytes {
-            let target = HistoryRetention {
-                max_total_bytes: self.size_prune_target(),
-                ..self.policy
-            };
-            self.prune_locked(now, target)?;
+            let target = self.size_prune_target();
+            self.prune_locked(now, self.policy, target)?;
         }
         Ok(())
     }
@@ -1067,11 +1064,18 @@ impl AuditLog {
     /// permissions on Unix.
     pub fn prune(&self) -> io::Result<()> {
         let _guard = self.lock_io()?;
-        self.prune_locked(self.clock.now_ms(), self.policy)
+        self.prune_locked(self.clock.now_ms(), self.policy, self.policy.max_total_bytes)
     }
 
-    /// Rewrites the log under the caller's `io_lock` with the given policy.
-    fn prune_locked(&self, now_ms: u64, policy: HistoryRetention) -> io::Result<()> {
+    /// Rewrites the log under the caller's `io_lock`, evicting down to
+    /// `target_bytes` (which is clamped to the policy budget) while keeping the
+    /// newest record whenever it fits the hard budget.
+    fn prune_locked(
+        &self,
+        now_ms: u64,
+        policy: HistoryRetention,
+        target_bytes: u64,
+    ) -> io::Result<()> {
         let content = match fs::read_to_string(&self.path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1082,7 +1086,7 @@ impl AuditLog {
                 .ok()
                 .map(|record| (record.timestamp, line))
         });
-        let kept = policy.retain_jsonl(entries, now_ms);
+        let kept = policy.retain_jsonl_to_target(entries, now_ms, target_bytes);
         if kept == content {
             return Ok(());
         }
@@ -1571,6 +1575,41 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn append_preserves_a_newest_record_that_fits_the_full_budget_above_headroom() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let base_ts = 1_800_000_000_000u64;
+        let clock = Arc::new(ManualClock::new(base_ts));
+
+        let small = sample_record(base_ts, "allow", "ok");
+        let mut large = sample_record(base_ts + 1_000, "allow", "ok");
+        large.bot = "b".repeat(700);
+        let small_bytes = (serde_json::to_string(&small).expect("json").len() + 1) as u64;
+        let large_bytes = (serde_json::to_string(&large).expect("json").len() + 1) as u64;
+        assert!(large_bytes > small_bytes);
+        // Budget fits the large newest record plus a little room, not both; the
+        // 90% headroom target is smaller than the large record itself.
+        let budget = large_bytes + 20;
+        assert!(small_bytes + large_bytes > budget);
+        assert!(large_bytes > budget - budget / SIZE_PRUNE_HEADROOM_DIVISOR);
+        assert!(large_bytes <= budget);
+
+        let log = AuditLog::with_policy(
+            &path,
+            clock,
+            HistoryRetention::new(AUDIT_RETENTION_MS, budget),
+        );
+        log.append(&small).expect("append small");
+        log.append(&large).expect("append large");
+
+        let records = log.read_all().expect("read");
+        assert_eq!(records, vec![large]);
+        let file_len = std::fs::metadata(&path).expect("metadata").len();
+        assert_eq!(file_len, large_bytes);
+        assert!(file_len <= budget);
     }
 
     #[test]

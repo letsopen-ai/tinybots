@@ -59,6 +59,18 @@ impl HistoryRetention {
     where
         I: IntoIterator<Item = (u64, &'a str)>,
     {
+        self.retain_jsonl_to_target(entries, now_ms, self.max_total_bytes)
+    }
+
+    /// Like `retain_jsonl`, but evicts down to `target_bytes` (clamped to
+    /// `max_total_bytes`) instead of the hard budget. The newest eligible
+    /// record is always kept while it fits `max_total_bytes`, even when it is
+    /// larger than the softer target; callers use a smaller target to leave
+    /// headroom without risking the newest record.
+    pub fn retain_jsonl_to_target<'a, I>(&self, entries: I, now_ms: u64, target_bytes: u64) -> String
+    where
+        I: IntoIterator<Item = (u64, &'a str)>,
+    {
         if self.max_total_bytes == 0 {
             return String::new();
         }
@@ -74,14 +86,22 @@ impl HistoryRetention {
         // Sort newest-first: higher timestamp first, then later input index.
         candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
 
+        let target = target_bytes.min(self.max_total_bytes);
         let mut used_bytes: u64 = 0;
         let mut selected: Vec<(usize, &'a str)> = Vec::new();
-        for (index, _, line) in candidates {
+        for (position, (index, _, line)) in candidates.into_iter().enumerate() {
             let line_bytes = (line.len() as u64).saturating_add(1);
             let Some(next_used) = used_bytes.checked_add(line_bytes) else {
                 break;
             };
-            if next_used > self.max_total_bytes {
+            let limit = if position == 0 {
+                // Headroom is optional for the newest record: keep it whenever
+                // the hard budget allows, even if it alone exceeds the target.
+                self.max_total_bytes
+            } else {
+                target
+            };
+            if next_used > limit {
                 break;
             }
             used_bytes = next_used;
@@ -216,5 +236,31 @@ mod tests {
         let oversized = HistoryRetention::new(10_000, 10);
         let entries = [(100, "{}"), (200, r#"{"payload":"too-large!!"}"#)];
         assert_eq!(oversized.retain_jsonl(entries, 300), "");
+    }
+
+    #[test]
+    fn softer_target_never_drops_a_newest_record_that_fits_the_hard_budget() {
+        // Newest line is 950 bytes with its newline: it fits the 1,000 byte
+        // hard budget but not the 900 byte headroom target.
+        let large = "x".repeat(948); // 948 + '\n' = 949 bytes
+        let large_bytes = (large.len() + 1) as u64;
+        assert_eq!(large_bytes, 949);
+        let policy = HistoryRetention::new(10_000, 1_000);
+
+        // With an older small entry present, the soft target still keeps the
+        // newest record instead of emptying the log.
+        let entries = [(100, r#"{"old":1}"#), (200, large.as_str())];
+        let retained = policy.retain_jsonl_to_target(entries, 300, 900);
+        assert_eq!(retained, format!("{large}\n"));
+
+        // Normal records still prune down to the soft target.
+        let entries = [(100, r#"{"id":1}"#), (200, r#"{"id":2}"#), (300, r#"{"id":3}"#)];
+        let retained = policy.retain_jsonl_to_target(entries, 400, 20);
+        assert_eq!(retained, "{\"id\":2}\n{\"id\":3}\n");
+
+        // A newest record over the hard budget is still dropped.
+        let over = "y".repeat(1_100);
+        let entries = [(100, r#"{"id":1}"#), (200, over.as_str())];
+        assert_eq!(policy.retain_jsonl_to_target(entries, 300, 900), "");
     }
 }
