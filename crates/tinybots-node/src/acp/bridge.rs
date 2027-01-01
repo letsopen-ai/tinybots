@@ -62,6 +62,8 @@ pub struct BridgeConfig {
     pub home_dir: Option<PathBuf>,
     /// tinybots config directory, always refused by the local path guard.
     pub config_dir: Option<PathBuf>,
+    /// Resolved login-shell PATH for terminal children (GUI launches have a minimal PATH).
+    pub path_env: Option<std::ffi::OsString>,
     pub settings: Settings,
     pub settings_path: Option<PathBuf>,
     pub audit: Option<Arc<AuditLog>>,
@@ -1078,6 +1080,9 @@ impl Bridge {
             .current_dir(&cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(path) = &self.cfg.path_env {
+            cmd.env("PATH", path);
+        }
         #[cfg(unix)]
         cmd.process_group(0);
         cmd.kill_on_drop(true);

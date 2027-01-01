@@ -161,7 +161,10 @@ describe("ACP agent activity frames", () => {
     node.send(event);
     node.send(event); // duplicate replay is idempotent
     const stub = botObject(botId) as unknown as {
-      listEvents(botId: string, after?: number): Promise<Array<{ type: string; callId?: string }>>;
+      listEvents(
+        botId: string,
+        after?: number,
+      ): Promise<Array<{ seq: number; type: string; callId?: string }>>;
       listAgentActivity(botId: string): Promise<Array<{ callId: string; events: unknown[] }>>;
     };
     await until(async () =>

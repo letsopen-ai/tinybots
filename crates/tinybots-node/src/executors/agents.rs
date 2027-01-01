@@ -261,7 +261,9 @@ pub async fn execute(
         }
         AgentRuntimeSetting::Auto => acp_program.is_some() && crate::acp::hub_accepts_events(),
     };
-    if approval == AgentApprovalSetting::Ask && !want_acp {
+    if approval == AgentApprovalSetting::Ask
+        && (!want_acp || !crate::acp::hub_accepts_events())
+    {
         return tool_error(
             request,
             "agents.approval = ask requires the ACP runtime and a Hub that supports agent activity",

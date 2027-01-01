@@ -2493,6 +2493,11 @@ export class BotDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM bot_session_prefix WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_viewers WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_secret_notes WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec("DELETE FROM bot_agent_activity WHERE session_id = ?", sessionId);
+    this.ctx.storage.sql.exec(
+      "DELETE FROM bot_events WHERE event_type = 'agent.activity' AND json_extract(data_json, '$.sessionId') = ?",
+      sessionId,
+    );
     this.ctx.storage.sql.exec("DELETE FROM bot_unknown_notes WHERE session_id = ?", sessionId);
     this.ctx.storage.sql.exec("DELETE FROM bot_work_notes WHERE origin_session_id = ?", sessionId);
     // Deleting an origin chat clears origin_session_id on BotDO; Works survive.

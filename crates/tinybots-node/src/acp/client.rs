@@ -755,6 +755,7 @@ pub async fn run_acp_call(
                 .settings_path
                 .as_ref()
                 .and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
+            path_env: launch.env_path.clone(),
             settings: cfg.initial_settings.clone(),
             settings_path: cfg.settings_path.clone(),
             audit: cfg.audit.clone(),
