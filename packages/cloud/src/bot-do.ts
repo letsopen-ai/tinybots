@@ -2742,8 +2742,15 @@ export class BotDO extends DurableObject<Env> {
       runId = job?.run_id ?? null;
     }
     if (!runId) return { ok: false };
+    // Runs outlive a deleted chat, so also require the chat itself: a late event
+    // from the computer must not bring back activity that deleteSession removed.
     const run = this.ctx.storage.sql
-      .exec<{ session_id: string }>("SELECT session_id FROM bot_runs WHERE id = ?", runId)
+      .exec<{ session_id: string }>(
+        `SELECT r.session_id FROM bot_runs r
+         JOIN bot_sessions s ON s.hub_id = r.session_id
+         WHERE r.id = ?`,
+        runId,
+      )
       .toArray()[0];
     if (!run) return { ok: false };
     const inserted = this.ctx.storage.sql.exec(
@@ -2791,7 +2798,7 @@ export class BotDO extends DurableObject<Env> {
     await this.#ensureReady();
     const calls = this.ctx.storage.sql
       .exec<{ call_id: string }>(
-        "SELECT call_id FROM bot_agent_activity GROUP BY call_id ORDER BY MAX(created_at) DESC LIMIT 20",
+        "SELECT a.call_id FROM bot_agent_activity a JOIN bot_sessions s ON s.hub_id = a.session_id GROUP BY a.call_id ORDER BY MAX(a.created_at) DESC LIMIT 20",
       )
       .toArray();
     const out: Array<{

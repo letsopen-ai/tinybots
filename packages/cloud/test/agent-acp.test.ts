@@ -107,6 +107,13 @@ async function seedAgentCall(botId: string, callId: string, runId = "run_1", ses
   await runInDurableObject(stub as never, async (_instance, state) => {
     const now = Date.now();
     state.storage.sql.exec(
+      "INSERT OR IGNORE INTO bot_sessions (hub_id, pi_id, title, created_at, last_used_at) VALUES (?, ?, 'Chat', ?, ?)",
+      sessionId,
+      `pi_${sessionId}`,
+      now,
+      now,
+    );
+    state.storage.sql.exec(
       `INSERT OR REPLACE INTO bot_runs
          (id, bot_id, session_id, session_title, operation_id, status, paused, started_at, updated_at,
           usage_before_json, usage_per_conversation, connection_id, connection_kind, model_id, timezone, origin)
@@ -199,6 +206,33 @@ describe("ACP agent activity frames", () => {
     };
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(await stub.listAgentActivity(botId)).toEqual([]);
+  });
+
+  it("drops late activity for a deleted chat", async () => {
+    const { botId, machineId } = await setup("late", { "x-tinybots-node-caps": "keep-calls,agent-acp" });
+    await seedAgentCall(botId, "call_late");
+    const stub = botObject(botId) as unknown as {
+      recordAgentEvent(machineId: string, frame: unknown): Promise<{ ok: boolean }>;
+      deleteSession(botId: string, sessionId: string): Promise<void>;
+      listAgentActivity(botId: string): Promise<Array<{ callId: string }>>;
+      listEvents(botId: string, after?: number): Promise<Array<{ type: string }>>;
+    };
+    const event = (seq: number, state: string) => ({
+      t: "call_event",
+      m: machineId,
+      id: "call_late",
+      seq,
+      ts: seq,
+      event: { kind: "status", state },
+    });
+    expect((await stub.recordAgentEvent(machineId, event(1, "running"))).ok).toBe(true);
+    expect(await stub.listAgentActivity(botId)).toHaveLength(1);
+
+    await stub.deleteSession(botId, "sess_1");
+    expect((await stub.recordAgentEvent(machineId, event(2, "cancelled"))).ok).toBe(false);
+    expect(await stub.listAgentActivity(botId)).toEqual([]);
+    const events = await stub.listEvents(botId, 0);
+    expect(events.filter((e) => e.type === "agent.activity")).toEqual([]);
   });
 
   it("sends narrow call_control actions to the owning computer", async () => {
