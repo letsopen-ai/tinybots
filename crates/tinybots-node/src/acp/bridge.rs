@@ -1017,13 +1017,6 @@ impl Bridge {
                 bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(msg.clone()));
                 return Err((ERR_DENIED, msg));
             }
-            if let Some(pattern) =
-                command_matches_deny(&command_owned, &args_check, &settings.commands.deny)
-            {
-                let msg = format!("command denied by rule '{pattern}'");
-                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(msg.clone()));
-                return Err((ERR_DENIED, msg));
-            }
             let resolved_cwd = match raw_cwd {
                 Some(cwd) => match resolve_existing_contained_path(&bridge.cfg.session_cwd, &cwd) {
                     Ok(p) => p,
@@ -1559,27 +1552,6 @@ pub(crate) fn resolve_write_contained_path(
 
 /// Checks whether the lowercased `"command args..."` string contains any
 /// non-empty lowercased entry from `deny` as a substring.
-pub(crate) fn command_matches_deny(
-    command: &str,
-    args: &[String],
-    deny: &[String],
-) -> Option<String> {
-    let combined = if args.is_empty() {
-        command.to_lowercase()
-    } else {
-        format!("{command} {}", args.join(" ")).to_lowercase()
-    };
-    for entry in deny {
-        if entry.is_empty() {
-            continue;
-        }
-        if combined.contains(&entry.to_lowercase()) {
-            return Some(entry.clone());
-        }
-    }
-    None
-}
-
 fn slice_lines(content: &str, line: Option<usize>, limit: Option<usize>) -> String {
     if line.is_none() && limit.is_none() {
         return content.to_string();
@@ -2009,21 +1981,75 @@ mod tests {
         bridge.shutdown();
     }
 
-    #[test]
-    fn command_deny_pattern_matches_case_insensitively() {
-        let deny = vec!["rm -rf".to_string(), "".to_string(), "sudo".to_string()];
-        assert_eq!(
-            command_matches_deny("RM", &["-RF".to_string(), "/".to_string()], &deny),
-            Some("rm -rf".to_string())
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_create_matches_denied_commands_by_name_not_substring() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("create bin");
+        let npm = bin.join("npm");
+        std::fs::write(&npm, "#!/bin/sh\necho formatted\n").expect("write npm helper");
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut settings = Settings::default();
+        settings.agents.antigravity = true;
+        settings.commands.enabled = true;
+        settings.commands.deny = vec!["rm".to_string()];
+
+        let hub = crate::acp::hub::AcpHub::new();
+        let (handle, _controls) = hub.register_call("call-term-substring");
+        let bridge = Bridge::new(
+            BridgeConfig {
+                agent_id: "antigravity".to_string(),
+                session_cwd: dir.path().to_path_buf(),
+                home_dir: None,
+                config_dir: None,
+                path_env: Some(
+                    std::env::join_paths([bin.as_os_str()]).expect("join test PATH"),
+                ),
+                settings,
+                settings_path: None,
+                audit: None,
+                bot: "bot-1".to_string(),
+                origin: Origin::Chat,
+                call_id: "call-term-substring".to_string(),
+                tool_name: "agent_antigravity".to_string(),
+            },
+            handle,
         );
-        assert_eq!(
-            command_matches_deny("sudo", &["ls".to_string()], &deny),
-            Some("sudo".to_string())
-        );
-        assert_eq!(
-            command_matches_deny("echo", &["hello".to_string()], &deny),
-            None
-        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let responder: Arc<dyn RpcResponder> = Arc::new(ChannelResponder(tx));
+
+        bridge
+            .handle_terminal_create(
+                json!(1),
+                json!({ "command": "rm", "args": ["-rf", "nothing"] }),
+                Arc::clone(&responder),
+            )
+            .await;
+        let (code, _) = rx
+            .recv()
+            .await
+            .expect("reply")
+            .expect_err("denied command must be refused");
+        assert_eq!(code, ERR_DENIED);
+
+        bridge
+            .handle_terminal_create(
+                json!(2),
+                json!({ "command": "npm", "args": ["run", "format"] }),
+                Arc::clone(&responder),
+            )
+            .await;
+        let result = rx
+            .recv()
+            .await
+            .expect("reply")
+            .expect("argument containing a denied name must not reject the command");
+        assert!(result.get("terminalId").and_then(Value::as_str).is_some());
+        bridge.shutdown();
     }
 
     #[test]
