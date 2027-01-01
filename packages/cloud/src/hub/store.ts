@@ -2336,6 +2336,16 @@ export class HubStore {
               AND status = 'approved' AND step_grant_used_at IS NULL AND step_grant_result IS NULL`,
           botId,
         );
+        // A connector call auto-approved under Outlaw mode may be waiting for
+        // sign-in or a token refresh, so close it here before it can be claimed.
+        this.sql.exec(
+          `UPDATE approvals
+              SET status = 'cancelled', resolved_at = ?
+            WHERE bot_id = ? AND kind = 'connector' AND proof_type = 'outlaw_mode'
+              AND status = 'approved' AND used_at IS NULL`,
+          updatedAt,
+          botId,
+        );
       }
       return this.getBot(botId)!;
     });
@@ -7754,14 +7764,20 @@ export class HubStore {
 
   /**
    * Marks an allow as used, just before its call goes out. False means it was
-   * closed in the meantime and nothing may run.
+   * closed in the meantime and nothing may run. An `outlaw_mode` allow also
+   * needs the bot's live Outlaw flag, so a stale one cannot be spent after the
+   * mode was turned off even if its row was not swept.
    */
   claimApprovalUse(id: string): boolean {
     return (
       this.sql
         .exec(
           `UPDATE approvals SET used_at = COALESCE(used_at, ?)
-            WHERE id = ? AND status = 'approved' RETURNING id`,
+            WHERE id = ? AND status = 'approved'
+              AND (COALESCE(proof_type, '') <> 'outlaw_mode' OR EXISTS (
+                SELECT 1 FROM bots WHERE bots.id = approvals.bot_id AND bots.outlaw_mode = 1
+              ))
+            RETURNING id`,
           this.now(),
           id,
         )

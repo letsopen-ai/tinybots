@@ -412,6 +412,107 @@ describe("Outlaw mode store grants and isolation", () => {
     });
   });
 
+  it("revokes unused Outlaw connector approvals when the mode is turned off and refuses stale ones when claimed", async () => {
+    await runInDurableObject(rawHub(), (_hub, state) => {
+      initializeSchema(state.storage.sql);
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('require_passkey', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        now,
+      );
+      const store = new HubStore(state.storage.sql, { now: () => Date.now() });
+      const device = store.createDevice({
+        label: "Outlaw connector Mac",
+        tokenHash: "hash_outlaw_connector",
+      });
+      const proof = {
+        type: "not_required" as const,
+        deviceId: device.id,
+        changeDigest: "digest_outlaw_connector",
+      };
+      const bot = store.createBot({ name: "RexConnector" });
+      const other = store.createBot({ name: "PipConnector" });
+      const session = store.createSession({ botId: bot.id, title: "Main" });
+      const connectorInput = {
+        runId: "run_connector",
+        botId: bot.id,
+        connectorId: "conn_1",
+        connectorName: "Mail",
+        toolName: "send_email",
+        argsSummary: "Send invoice",
+        sessionId: session.id,
+        argumentsJson: JSON.stringify({ to: "owner@example.test" }),
+      };
+      const usedAt = (id: string) =>
+        state.storage.sql
+          .exec<{ used_at: number | null }>("SELECT used_at FROM approvals WHERE id = ?", id)
+          .toArray()[0]?.used_at ?? null;
+
+      store.setBotOutlawMode(bot.id, true, proof, "digest_outlaw_connector");
+
+      // An Outlaw-auto-approved connector call may be waiting for sign-in or a
+      // token refresh before it is claimed.
+      const first = store.createConnectorOutlawApproval({
+        ...connectorInput,
+        callId: "call_conn_1",
+      });
+      expect(first).not.toBeNull();
+      expect(first!.status).toBe("approved");
+      expect(first!.proofType).toBe("outlaw_mode");
+
+      // Turning Outlaw mode off cancels it before it can be claimed.
+      store.setBotOutlawMode(bot.id, false);
+      const revoked = store.getApproval(first!.id)!;
+      expect(revoked.status).toBe("cancelled");
+      expect(revoked.resolvedAt).not.toBeNull();
+      expect(store.claimApprovalUse(first!.id)).toBe(false);
+      expect(usedAt(first!.id)).toBeNull();
+
+      // Even if a row was somehow not swept, claiming checks the live flag.
+      store.setBotOutlawMode(bot.id, true, proof, "digest_outlaw_connector");
+      const second = store.createConnectorOutlawApproval({
+        ...connectorInput,
+        callId: "call_conn_2",
+      });
+      expect(second).not.toBeNull();
+      state.storage.sql.exec("UPDATE bots SET outlaw_mode = 0 WHERE id = ?", bot.id);
+      expect(store.claimApprovalUse(second!.id)).toBe(false);
+      expect(usedAt(second!.id)).toBeNull();
+
+      // While Outlaw mode is on, the same approval is claimable.
+      store.setBotOutlawMode(bot.id, true, proof, "digest_outlaw_connector");
+      const third = store.createConnectorOutlawApproval({
+        ...connectorInput,
+        callId: "call_conn_3",
+      });
+      expect(third).not.toBeNull();
+      expect(store.claimApprovalUse(third!.id)).toBe(true);
+      expect(usedAt(third!.id)).not.toBeNull();
+
+      // Sweeping one bot's mode off leaves other bots' Outlaw approvals alone.
+      const otherSession = store.createSession({ botId: other.id, title: "Main" });
+      const otherDigest = "digest_outlaw_connector_other";
+      store.setBotOutlawMode(
+        other.id,
+        true,
+        { ...proof, changeDigest: otherDigest },
+        otherDigest,
+      );
+      const otherApproval = store.createConnectorOutlawApproval({
+        ...connectorInput,
+        botId: other.id,
+        runId: "run_other",
+        sessionId: otherSession.id,
+        callId: "call_other",
+      });
+      expect(otherApproval).not.toBeNull();
+      store.setBotOutlawMode(bot.id, false);
+      expect(store.getApproval(otherApproval!.id)?.status).toBe("approved");
+      expect(store.claimApprovalUse(otherApproval!.id)).toBe(true);
+    });
+  });
+
   it("askOwnerFirstTool resolves immediately without parking when Outlaw grant succeeds", async () => {
     const events: Array<{ kind: string; approval: ApiApproval }> = [];
     let parked = false;
