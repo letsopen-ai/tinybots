@@ -504,6 +504,13 @@ describe("Deck Redesign & Real Work UI", () => {
     // Truncated meta keeps the full values in tooltips.
     expect(executor.getAttribute("title")).toBe("Agent: Antigravity");
     expect(machine.getAttribute("title")).toBe(`Computer: ${longMachine}`);
+    // The agent carries its own tinted mark; the computer carries a laptop icon.
+    expect(executor.parentElement?.className).toContain("wkMetaExec");
+    expect(executor.parentElement?.className).toContain("is-antigravity");
+    const agentLogo = executor.parentElement?.querySelector('svg[data-agent-logo="antigravity"]');
+    expect(agentLogo?.getAttribute("width")).toBe("13");
+    const computerIcon = machine.parentElement?.querySelector("svg.wkMetaIcon");
+    expect(computerIcon?.getAttribute("width")).toBe("13");
   });
 
   it("renders conditional Outputs strip, Scheduled One-time/Routine + New/Manage, Learned Manage & click-to-chat", async () => {

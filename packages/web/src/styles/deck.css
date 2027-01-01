@@ -979,6 +979,18 @@
   max-width: 560px;
 }
 .wkCard {
+  /* Agent and computer meta tints. Light mode uses deepened brand hues that
+   * stay readable (>= 4.5:1) on --frost; dark mode lifts the same hues into
+   * soft companions on the dark frost. */
+  --wk-agent-claude: #a8491f;
+  --wk-agent-codex: #4a44d0;
+  --wk-agent-antigravity: #1668c4;
+  --wk-agent-grok: #3f4c5c;
+  --wk-agent-opencode: #0b6e82;
+  --wk-agent-pi: #9b3f80;
+  --wk-agent-cloud_pi: #1d6fa5;
+  --wk-agent-gemini: #7b3fc4;
+  --wk-machine-ink: #3d6377;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -988,6 +1000,17 @@
   border-radius: 18px;
   background: var(--frost);
   color: var(--ink);
+}
+:root[data-scheme="dark"] .wkCard {
+  --wk-agent-claude: #f0a487;
+  --wk-agent-codex: #b4b0ff;
+  --wk-agent-antigravity: #7fb6ff;
+  --wk-agent-grok: #b8c4d4;
+  --wk-agent-opencode: #69d4e8;
+  --wk-agent-pi: #e79dd1;
+  --wk-agent-cloud_pi: #8ccdf5;
+  --wk-agent-gemini: #cbaeff;
+  --wk-machine-ink: #9fc3d6;
 }
 .wkCardActions .pill {
   background: var(--paper);
@@ -1062,13 +1085,67 @@
   font-weight: 700;
   opacity: 0.55;
 }
+.wkMetaExec,
+.wkMetaMachine {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+.wkMetaText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Inline 13px marks share the label tint and keep the row's 17.4px line box. */
+.wkMetaIcon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
 .wkMetaExec {
-  max-width: 16ch;
   font-weight: 650;
 }
+.wkMetaExec .wkMetaText {
+  max-width: 16ch;
+}
 .wkMetaMachine {
-  max-width: 22ch;
   font-weight: 550;
+}
+.wkMetaMachine .wkMetaText {
+  max-width: 22ch;
+}
+.wkMetaExec.is-claude {
+  color: var(--wk-agent-claude);
+}
+.wkMetaExec.is-codex {
+  color: var(--wk-agent-codex);
+}
+.wkMetaExec.is-antigravity {
+  color: var(--wk-agent-antigravity);
+}
+.wkMetaExec.is-grok {
+  color: var(--wk-agent-grok);
+}
+.wkMetaExec.is-opencode {
+  color: var(--wk-agent-opencode);
+}
+.wkMetaExec.is-pi {
+  color: var(--wk-agent-pi);
+}
+.wkMetaExec.is-cloud_pi {
+  color: var(--wk-agent-cloud_pi);
+}
+.wkMetaExec.is-gemini {
+  color: var(--wk-agent-gemini);
+}
+/* Auto and unknown executors keep the quiet neutral meta ink. */
+.wkMetaExec.is-fallback {
+  color: var(--secondary);
+}
+.wkMetaMachine {
+  color: var(--wk-machine-ink);
 }
 .wkMetaNote {
   color: #8a4b00;

@@ -2,6 +2,7 @@ import type { ApiWorkV2 } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { serverNow } from "@/lib/deck";
 import { cn } from "@/lib/utils";
+import { AgentLogo, agentToneKey } from "./AgentLogo";
 import { Icon } from "./Icon";
 import { useNow } from "./deck/parts";
 import { StalledWorkActions } from "./deck/StalledWorkActions";
@@ -64,15 +65,21 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
       <div className="wkCardMeta">
         <span className="wkMetaFacts">
           <span className="wkMetaPair">
-            <span className="wkMetaItem wkMetaExec" title={`Agent: ${executor}`}>
-              {executor}
+            <span className={cn("wkMetaItem wkMetaExec", `is-${agentToneKey(work.executor)}`)}>
+              <AgentLogo executor={work.executor} size={13} className="wkMetaIcon" />
+              <span className="wkMetaText" title={`Agent: ${executor}`}>
+                {executor}
+              </span>
             </span>
             {machine || switchedFrom ? <span className="wkMetaSep" aria-hidden="true">·</span> : null}
           </span>
           {machine ? (
             <span className="wkMetaPair">
-              <span className="wkMetaItem wkMetaMachine" title={`Computer: ${machine}`}>
-                {machine}
+              <span className="wkMetaItem wkMetaMachine">
+                <Icon name="laptop" size={13} className="wkMetaIcon" />
+                <span className="wkMetaText" title={`Computer: ${machine}`}>
+                  {machine}
+                </span>
               </span>
               {switchedFrom ? <span className="wkMetaSep" aria-hidden="true">·</span> : null}
             </span>
