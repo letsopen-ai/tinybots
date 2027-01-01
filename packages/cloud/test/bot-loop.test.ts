@@ -1071,6 +1071,41 @@ describe("Bot DO Pi loop", () => {
     );
   });
 
+  it("stores a click under its client id and never runs a retry twice", async () => {
+    const s = await setup("click-client-id");
+    const card = [
+      "```spec",
+      '{"op":"add","path":"/root","value":"card"}',
+      '{"op":"add","path":"/elements/card","value":{"type":"Card","props":{},"children":["go"]}}',
+      '{"op":"add","path":"/elements/go","value":{"type":"ActionButton","props":{"label":"Go"},"children":[],"on":{"press":{"action":"REPLY_ACTION","params":{"message":"Go on"}}}}}',
+      "```",
+    ].join("\n");
+    await s.stub.scriptTurns([{ kind: "text", text: card }]);
+    expect((await send(s, "Show me")).accepted).toBe(true);
+    const finished = (count: number) =>
+      waitUntil(async () =>
+        (await events(s)).filter((event) => event.type === "run.finished").length === count,
+      );
+    await finished(1);
+    const session = (await s.hub.getSession(s.sessionId))!;
+    const history = async () => (await s.stub.getHistory(s.botId, session)) as ApiHistory;
+    const reply = (await history()).messages.at(-1)!;
+    const blockId = reply.blocks!.find((block) => block.type === "ui")!.id;
+    const target = { botId: s.botId, session, messageId: reply.id, blockId, elementId: "go" };
+
+    await s.stub.scriptTurns([{ kind: "text", text: "Gone." }]);
+    const first = await s.stub.clickReply({ ...target, clientId: "click-1" });
+    expect(first.accepted && first.message.id).toBe("click-1");
+    await finished(2);
+    const retry = await s.stub.clickReply({ ...target, clientId: "click-1" });
+    expect(retry.accepted && retry.message.id).toBe("click-1");
+    expect(retry.accepted && first.accepted && retry.run.id === first.run.id).toBe(true);
+    expect(await s.stub.getActiveRuns(s.botId)).toEqual([]);
+    expect((await events(s)).filter((event) => event.type === "run.started")).toHaveLength(2);
+    const clicked = (await history()).messages.filter((message) => message.text === "Go on");
+    expect(clicked).toMatchObject([{ id: "click-1", via: "button" }]);
+  });
+
   it("repairs the real reply whose card children omitted later elements", async () => {
     const s = await setup("repair-reply");
     await s.stub.scriptTurns([{ kind: "text", text: INCOMPLETE_CHILDREN_REPLY }]);

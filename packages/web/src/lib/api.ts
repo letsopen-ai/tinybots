@@ -171,6 +171,14 @@ export interface TaskReceipt {
   createdAt: number;
 }
 
+/** The stored card button or option a click refers to. */
+export interface ReplyClickTarget {
+  messageId: string;
+  elementId: string;
+  blockId?: string;
+  option?: number;
+}
+
 /**
  * A chat message. `text` is plain prose and `rich` is an untrusted,
  * presentational-only json-render payload validated by ReplyContent.
@@ -198,6 +206,8 @@ export interface Message {
   deliveryError?: string;
   /** Local retry metadata: retry by cloning this earlier message's attachments. */
   reuseAttachmentMessageId?: string;
+  /** Local only: the click behind an undelivered message, so Retry repeats the click. */
+  replyClick?: ReplyClickTarget;
   outcome?: ApiMessageOutcome;
   runId?: string;
 }

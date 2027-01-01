@@ -43,6 +43,7 @@ import type {
   ApiConnection,
   ApiConnector,
   ApiCreateRoutineRequest,
+  ApiErrorBody,
   ApiEvent,
   ApiGatewayList,
   ApiGatewayModelCatalog,
@@ -297,6 +298,7 @@ export interface LiveTransport {
     elementId: string,
     blockId?: string,
     option?: number,
+    clientId?: string,
   ): Promise<ApiSendResult>;
   submitForm(
     botId: string,
@@ -857,15 +859,16 @@ export class LiveClient implements LiveTransport {
     );
   }
 
-  clickReply(
+  async clickReply(
     botId: string,
     sessionId: string,
     messageId: string,
     elementId: string,
     blockId?: string,
     option?: number,
+    clientId?: string,
   ): Promise<ApiSendResult> {
-    return this.request(
+    const result = await this.request<ApiSendResult | ApiErrorBody>(
       `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/click`,
       {
         method: "POST",
@@ -873,10 +876,14 @@ export class LiveClient implements LiveTransport {
           elementId,
           ...(blockId ? { blockId } : {}),
           ...(option === undefined ? {} : { option }),
+          ...(clientId ? { clientId } : {}),
         }),
       },
       [400, 409],
     );
+    // An archived chat is refused before the click runs, with a plain error body.
+    if ("error" in result) throw new LiveApiError(409, result.error.code, result.error.message);
+    return result;
   }
 
   submitForm(

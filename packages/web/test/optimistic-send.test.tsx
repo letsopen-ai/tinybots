@@ -155,3 +155,87 @@ it("keeps the refusal reason and actions below the bubble and retains the model 
   expect(alert.textContent).toContain("Nothing ran");
   expect(within(alert).getByRole("button", { name: /Open Model/ })).toBeTruthy();
 });
+
+describe.each(["rich", "blocks"])("reply clicks on a %s card", (kind) => {
+  const spec = {
+    root: "card",
+    elements: {
+      card: { type: "Card", props: { title: "Folder" }, children: ["go"] },
+      go: {
+        type: "ActionButton",
+        props: { label: "Open folder" },
+        children: [],
+        on: { press: { action: "REPLY_ACTION", params: { message: "Open my project folder" } } },
+      },
+    },
+  };
+
+  async function clickSetup() {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    server.messages.set(session.id, [
+      {
+        id: "reply_1",
+        sessionId: session.id,
+        role: "assistant",
+        text: "",
+        ...(kind === "rich"
+          ? { rich: spec }
+          : { blocks: [{ id: "b1", type: "ui" as const, spec }] }),
+        createdAt: 1,
+      },
+    ]);
+    store = createAppStore({ transport: server, storage: null });
+    const user = userEvent.setup();
+    render(<App store={store} />);
+    const button = await screen.findByRole("button", { name: /^Open folder/ });
+    return {
+      server,
+      user,
+      button,
+      mine: () => Array.from(document.querySelectorAll<HTMLElement>(".entry.mine")),
+      clicks: () => server.calls.filter((call) => call.method === "clickReply"),
+    };
+  }
+
+  it("shows Sending… at once and ignores a second click", async () => {
+    const { server, user, button, mine, clicks } = await clickSetup();
+    let release!: () => void;
+    server.config.sendWait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await user.click(button);
+    await user.click(button);
+    expect(mine()).toHaveLength(1);
+    expect(mine()[0]!.querySelector(".bubble")?.textContent).toBe("Open my project folder");
+    expect(within(mine()[0]!).getByText("Sending…")).toBeTruthy();
+    expect(clicks()).toHaveLength(1);
+
+    await act(async () => release());
+    await waitFor(() => expect(mine()[0]!.querySelector(".messageMeta")).toBeNull());
+    expect(mine()).toHaveLength(1);
+    expect(server.activeRuns.size).toBe(1);
+  });
+
+  it("offers Retry, which repeats the click, and Delete", async () => {
+    const { server, user, button, mine, clicks } = await clickSetup();
+    server.config.failSend = true;
+    await user.click(button);
+    await waitFor(() => expect(mine()[0]?.textContent).toContain("Network error"));
+    await user.click(within(mine()[0]!).getByRole("button", { name: "Delete" }));
+    expect(mine()).toHaveLength(0);
+
+    await user.click(button);
+    await waitFor(() => expect(mine()[0]?.textContent).toContain("Network error"));
+    server.config.failSend = false;
+    await user.click(within(mine()[0]!).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(mine()[0]!.querySelector(".messageMeta")).toBeNull());
+    expect(mine()).toHaveLength(1);
+    const [, failed, retried] = clicks();
+    expect(failed!.args.slice(2, 6)).toEqual(["reply_1", "go", kind === "rich" ? null : "b1", null]);
+    expect(failed!.args[6]).toBeTruthy();
+    expect(retried!.args).toEqual(failed!.args);
+    // The fake delivers each click through its own sendMessage; none is extra.
+    expect(server.calls.filter((call) => call.method === "sendMessage")).toHaveLength(3);
+  });
+});

@@ -617,7 +617,7 @@ describe("live store", () => {
       text: "The model connection rejected the key.",
     };
     const clickStore = await liveStore(clickServer);
-    clickStore.clickReply(session.id, "assistant_click", "action");
+    clickStore.clickReply(session.id, "assistant_click", "action", "Clicked");
     await waitFor(() => clickServer.calls.some((call) => call.method === "clickReply"));
     await waitFor(() => clickStore.getState().sessions[0]?.sending === false);
     expect(clickStore.getState().bots[0]?.run).toBeNull();
@@ -1356,6 +1356,228 @@ describe("live store: atomic send", () => {
     expect(sending.draft).toBe("");
     expect(sending.messages.filter((message) => message.role === "user")).toHaveLength(1);
     expect(second.draft).toBe("typed in the second chat");
+  });
+});
+
+describe("live store: optimistic reply clicks", () => {
+  const CARD = {
+    root: "card",
+    elements: {
+      card: { type: "Card", props: {}, children: ["go", "pick"] },
+      go: {
+        type: "ActionButton",
+        props: { label: "Go" },
+        children: [],
+        on: { press: { action: "REPLY_ACTION", params: { message: "Go on" } } },
+      },
+      pick: {
+        type: "Choices",
+        props: { options: [{ label: "Friday" }, { label: "Saturday", message: "Book Saturday" }] },
+        children: [],
+      },
+    },
+  };
+
+  async function clickSetup() {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    server.messages.set(session.id, [
+      {
+        id: "reply_1",
+        sessionId: session.id,
+        role: "assistant",
+        text: "",
+        blocks: [{ id: "b1", type: "ui", spec: CARD }],
+        createdAt: 1,
+      },
+    ]);
+    const store = await liveStore(server);
+    const chat = () => store.getState().sessions[0]!;
+    await waitFor(() => chat().loaded === true);
+    return {
+      server,
+      session,
+      store,
+      chat,
+      mine: () => chat().messages.filter((message) => message.role === "user"),
+      stored: () => server.messages.get(session.id)!.filter((message) => message.role === "user"),
+      clicks: () => server.calls.filter((call) => call.method === "clickReply"),
+      // The fake delivers a click through its own sendMessage, so equal counts
+      // mean the store itself sent no plain message.
+      sends: () => server.calls.filter((call) => call.method === "sendMessage"),
+      hold: () => {
+        let release!: () => void;
+        server.config.sendWait = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return release;
+      },
+      click: () => store.clickReply(session.id, "reply_1", "go", "Go on", "b1"),
+    };
+  }
+
+  it("shows the message before the Hub responds and reconciles onto the same bubble", async () => {
+    const t = await clickSetup();
+    const release = t.hold();
+    t.click();
+
+    expect(t.chat().sending).toBe(true);
+    expect(t.mine()).toMatchObject([{ text: "Go on", delivery: "sending" }]);
+    const { id } = t.mine()[0]!;
+    expect(id).toBeTruthy();
+    expect(t.clicks().map((call) => call.args)).toEqual([
+      ["bot_1", "sess_1", "reply_1", "go", "b1", null, id],
+    ]);
+    expect(t.stored()).toHaveLength(0);
+
+    release();
+    await waitFor(() => !t.chat().sending);
+    expect(t.mine()).toHaveLength(1);
+    const settled = t.mine()[0]!;
+    expect(settled).toMatchObject({ id, text: "Go on" });
+    expect(settled.delivery).toBeUndefined();
+    expect(settled.deliveryError).toBeUndefined();
+    expect(settled.replyClick).toBeUndefined();
+    expect(t.stored().map((message) => message.id)).toEqual([id]);
+    expect(t.chat().run?.id).toBe(settled.runId);
+  });
+
+  it("keeps a click that failed to send, and deletes it on request", async () => {
+    const t = await clickSetup();
+    t.server.config.failSend = true;
+    t.click();
+    await waitFor(() => !t.chat().sending);
+    expect(t.mine()).toMatchObject([
+      {
+        text: "Go on",
+        delivery: "failed",
+        deliveryError: expect.stringContaining("Network error"),
+        replyClick: { messageId: "reply_1", elementId: "go", blockId: "b1" },
+      },
+    ]);
+    expect(t.store.getState().toast).toContain("Network error");
+
+    t.store.discardFailedMessage(t.session.id, t.mine()[0]!.id);
+    expect(t.mine()).toEqual([]);
+    expect(t.store.getState().toast).toBeNull();
+  });
+
+  it("retries the same click, block and option with the same client id", async () => {
+    const t = await clickSetup();
+    t.server.config.failSend = true;
+    t.store.clickReply(t.session.id, "reply_1", "pick", "Book Saturday", "b1", 1);
+    await waitFor(() => !t.chat().sending);
+    const { id } = t.mine()[0]!;
+
+    // The failed click survives a history refresh with its target.
+    t.session.title = "Refreshed";
+    t.store.refresh();
+    await waitFor(() => t.chat().title === "Refreshed");
+
+    t.store.retryMessage(t.session.id, id);
+    expect(t.mine()).toMatchObject([{ id, delivery: "sending" }]);
+    await waitFor(() => !t.chat().sending);
+    expect(t.mine()).toMatchObject([{ id, delivery: "failed" }]);
+
+    t.server.config.failSend = false;
+    t.store.retryMessage(t.session.id, id);
+    await waitFor(() => !t.chat().sending);
+
+    expect(t.clicks()).toHaveLength(3);
+    for (const call of t.clicks()) {
+      expect(call.args).toEqual(["bot_1", "sess_1", "reply_1", "pick", "b1", 1, id]);
+    }
+    expect(t.sends()).toHaveLength(3);
+    expect(t.mine()).toMatchObject([{ id, text: "Book Saturday" }]);
+    expect(t.mine()[0]!.delivery).toBeUndefined();
+    expect(t.mine()[0]!.replyClick).toBeUndefined();
+    expect(t.stored()).toMatchObject([{ id, text: "Book Saturday" }]);
+  });
+
+  it("does not repeat a click whose response was lost", async () => {
+    const t = await clickSetup();
+    const click = t.server.clickReply.bind(t.server);
+    vi.spyOn(t.server, "clickReply").mockImplementationOnce(async (...args) => {
+      await click(...args);
+      throw new Error("Response lost");
+    });
+    t.click();
+    await waitFor(() => !t.chat().sending);
+    const { id } = t.mine()[0]!;
+    expect(t.mine()).toMatchObject([
+      { id, delivery: "failed", deliveryError: "Response lost", replyClick: { elementId: "go" } },
+    ]);
+
+    t.store.retryMessage(t.session.id, id);
+    await waitFor(() => !t.chat().sending);
+    expect(t.mine()).toHaveLength(1);
+    expect(t.mine()[0]!.delivery).toBeUndefined();
+    expect(t.stored().map((message) => message.id)).toEqual([id]);
+  });
+
+  it("allows one click or send in flight at a time", async () => {
+    const t = await clickSetup();
+    let release = t.hold();
+    t.click();
+    t.click();
+    t.store.clickReply(t.session.id, "reply_1", "pick", "Friday", "b1", 0);
+    t.store.sendMessage("Typed meanwhile", t.session.id);
+    expect(t.mine()).toHaveLength(1);
+    expect(t.clicks()).toHaveLength(1);
+    release();
+    await waitFor(() => !t.chat().sending);
+    expect(t.sends()).toHaveLength(1);
+
+    await t.server.stop("bot_1", t.session.id);
+    release = t.hold();
+    t.store.sendMessage("Typed first", t.session.id);
+    t.click();
+    expect(t.clicks()).toHaveLength(1);
+    release();
+    await waitFor(() => !t.chat().sending);
+
+    await t.server.stop("bot_1", t.session.id);
+    t.click();
+    await waitFor(() => !t.chat().sending);
+    expect(t.clicks()).toHaveLength(2);
+    expect(t.mine().map((message) => message.text)).toEqual(["Go on", "Typed first", "Go on"]);
+  });
+
+  it("keeps a refused click with its reason and retries it once the chat is free", async () => {
+    const t = await clickSetup();
+    t.server.config.nextBlocked = {
+      reason: "bot_busy",
+      message: "This chat is already running a task.",
+      recovery: "Open the running chat",
+      nothingRan: true,
+    };
+    t.click();
+    await waitFor(() => !t.chat().sending);
+    const { id } = t.mine()[0]!;
+    expect(t.chat().blocked).toBe(true);
+    expect(t.chat().blockedResult?.reason).toBe("bot_busy");
+    expect(t.mine()).toMatchObject([
+      {
+        delivery: "failed",
+        deliveryError: "This chat is already running a task.",
+        replyClick: { messageId: "reply_1", elementId: "go", blockId: "b1" },
+      },
+    ]);
+
+    t.store.retryMessage(t.session.id, id);
+    await waitFor(() => !t.chat().sending);
+    expect(t.clicks().map((call) => call.args[6])).toEqual([id, id]);
+    expect(t.mine()).toHaveLength(1);
+    expect(t.mine()[0]!.delivery).toBeUndefined();
+    expect(t.chat().blocked).toBe(false);
+  });
+
+  it("ignores a click without text", async () => {
+    const t = await clickSetup();
+    t.store.clickReply(t.session.id, "reply_1", "go", "  ", "b1");
+    expect(t.mine()).toEqual([]);
+    expect(t.clicks()).toEqual([]);
+    expect(t.chat().sending).toBeFalsy();
   });
 });
 

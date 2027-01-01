@@ -95,6 +95,7 @@ import type {
 } from "@tinybots/protocol";
 import {
   MEMORY_RANDOM_TEXT_MESSAGE,
+  choiceMessage,
   filterMemoryText,
   mismatchedKeyProvider,
 } from "@tinybots/protocol";
@@ -1270,14 +1271,46 @@ export class FakeLiveServer implements LiveTransport {
     messageId: string,
     elementId: string,
     blockId?: string,
+    option?: number,
+    clientId?: string,
   ): Promise<ApiSendResult> {
-    this.record("clickReply", botId, sessionId, messageId, elementId, ...(blockId ? [blockId] : []));
+    this.record(
+      "clickReply",
+      botId,
+      sessionId,
+      messageId,
+      elementId,
+      blockId ?? null,
+      option ?? null,
+      clientId ?? null,
+    );
     this.requireAuth();
     const message = (this.messages.get(sessionId) ?? []).find((item) => item.id === messageId);
     const block = message?.blocks?.find((item) => item.id === blockId);
-    const spec = (block?.type === "ui" ? block.spec : message?.rich) as { elements?: Record<string, { on?: { press?: { params?: { message?: string } } } }> } | undefined;
-    const text = spec?.elements?.[elementId]?.on?.press?.params?.message ?? "clicked";
-    const result = await this.sendMessage(botId, sessionId, { text });
+    const spec = (block?.type === "ui" ? block.spec : message?.rich) as
+      | {
+          elements?: Record<
+            string,
+            {
+              type?: string;
+              props?: { options?: Array<{ label: string; message?: string }> };
+              on?: { press?: { params?: { message?: string } } };
+            }
+          >;
+        }
+      | undefined;
+    const element = spec?.elements?.[elementId];
+    const chosen =
+      element?.type === "Choices" && option !== undefined
+        ? element.props?.options?.[option]
+        : undefined;
+    const text = chosen
+      ? choiceMessage(chosen)
+      : (element?.on?.press?.params?.message ?? "clicked");
+    const result = await this.sendMessage(botId, sessionId, {
+      text,
+      ...(clientId ? { clientId } : {}),
+    });
     if (result.accepted && "queued" in result && result.queued) {
       throw new Error("clickReply never queues");
     }
