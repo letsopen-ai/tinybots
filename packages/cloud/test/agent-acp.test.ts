@@ -148,7 +148,7 @@ describe("ACP agent activity frames", () => {
       t: "call_event" as const,
       m: machineId,
       id: "call_1",
-      seq: 1,
+      seq: 7,
       ts: 1234,
       event: {
         kind: "started" as const,
@@ -171,6 +171,9 @@ describe("ACP agent activity frames", () => {
     );
     const eventRows = (await stub.listEvents(botId, 0)).filter((e) => e.type === "agent.activity");
     expect(eventRows).toHaveLength(1);
+    // Top-level event seq stays the Bot DO stream cursor, separate from the call activity seq.
+    expect((eventRows[0] as unknown as { activitySeq: number }).activitySeq).toBe(7);
+    expect(eventRows[0]!.seq).not.toBe(7);
     const activity = await stub.listAgentActivity(botId);
     expect(activity).toHaveLength(1);
     expect(activity[0]!.callId).toBe("call_1");

@@ -1908,7 +1908,7 @@ export function createLiveStore(
           const previous =
             session.agentActivities?.[event.callId] ??
             newAgentActivity(event.callId, event.machineId);
-          const entry = { seq: event.seq, ts: event.ts, event: event.event };
+          const entry = { seq: event.activitySeq, ts: event.ts, event: event.event };
           const log = agentActivityEvents.get(event.callId) ?? [];
           if (!log.some((item) => item.seq === entry.seq)) {
             log.push(entry);

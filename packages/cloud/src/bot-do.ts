@@ -2762,7 +2762,7 @@ export class BotDO extends DurableObject<Env> {
         runId,
         callId,
         machineId,
-        seq: frame.seq,
+        activitySeq: frame.seq,
         ts: frame.ts,
         event: frame.event,
       },

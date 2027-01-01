@@ -848,8 +848,8 @@ export type ApiEvent =
       runId?: string;
       callId: string;
       machineId: string;
-      /** Per-call monotonic ACP activity sequence (idempotent by callId+seq). */
-      seq: number;
+      /** Per-call monotonic ACP activity sequence (idempotent by callId+activitySeq). */
+      activitySeq: number;
       ts: number;
       event: CallEventPayload;
     });
