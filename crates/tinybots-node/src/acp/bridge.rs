@@ -95,18 +95,33 @@ impl OutputBuffer {
     }
 
     fn push(&mut self, chunk: &[u8]) {
-        if self.bytes.len() >= self.max_bytes {
-            if !chunk.is_empty() {
-                self.truncated = true;
-            }
+        if chunk.is_empty() {
             return;
         }
-        let remaining = self.max_bytes - self.bytes.len();
-        if chunk.len() > remaining {
-            self.bytes.extend_from_slice(&chunk[..remaining]);
+        let max = self.max_bytes.max(1);
+        if chunk.len() >= max {
+            if !self.bytes.is_empty() || chunk.len() > max {
+                self.truncated = true;
+            }
+            let mut start = chunk.len() - max;
+            while start < chunk.len() && (chunk[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&chunk[start..]);
+            return;
+        }
+        self.bytes.extend_from_slice(chunk);
+        let excess = self.bytes.len().saturating_sub(max);
+        if excess > 0 {
             self.truncated = true;
-        } else {
-            self.bytes.extend_from_slice(chunk);
+            // Drop the oldest bytes, keeping the newest output at a UTF-8
+            // character boundary (never starting on a continuation byte).
+            let mut start = excess;
+            while start < self.bytes.len() && (self.bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
+            self.bytes.drain(..start);
         }
     }
 
@@ -2050,6 +2065,26 @@ mod tests {
             .expect("argument containing a denied name must not reject the command");
         assert!(result.get("terminalId").and_then(Value::as_str).is_some());
         bridge.shutdown();
+    }
+
+    #[test]
+    fn output_buffer_keeps_newest_tail_at_character_boundary() {
+        let mut buf = OutputBuffer::new(8);
+        buf.push(b"abcdef");
+        assert_eq!(buf.snapshot(), ("abcdef".to_string(), false));
+        buf.push(b"ghij");
+        assert_eq!(buf.snapshot(), ("cdefghij".to_string(), true));
+
+        let mut utf8 = OutputBuffer::new(5);
+        utf8.push("éé".as_bytes());
+        assert_eq!(utf8.snapshot(), ("éé".to_string(), false));
+        // Excess starts inside the first é, so it advances to the next boundary.
+        utf8.push(b"bc");
+        assert_eq!(utf8.snapshot(), ("ébc".to_string(), true));
+
+        let mut big = OutputBuffer::new(4);
+        big.push("ééé".as_bytes());
+        assert_eq!(big.snapshot(), ("éé".to_string(), true));
     }
 
     #[test]
