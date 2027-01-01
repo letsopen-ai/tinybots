@@ -10,7 +10,7 @@ import {
   hasReadyAttachments,
   type PendingAttachment,
 } from "@/lib/attachments";
-import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
+import { COARSE_POINTER_QUERY, MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { AttachmentThumb } from "./ChatAttachments";
 import { Icon } from "./Icon";
 
@@ -62,6 +62,7 @@ export function ComposerBox({
   const sendDisabled = disabled || attachmentsBlocked;
   const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
+  const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
 
   useLayoutEffect(() => {
     const element = textareaRef.current;
@@ -202,6 +203,7 @@ export function ComposerBox({
             if (event.shiftKey) return;
             const native = event.nativeEvent as KeyboardEvent & { keyCode?: number };
             if (native.isComposing || composingRef.current || native.keyCode === 229) return;
+            if (coarsePointer) return;
             event.preventDefault();
             submit();
           }}
@@ -264,7 +266,7 @@ export function ComposerBox({
               type="submit"
               className="composerAction composerQueue"
               aria-label="Queue message"
-              title="Queue message (Enter)"
+              title={coarsePointer ? "Queue message" : "Queue message (Enter)"}
               disabled={sendDisabled || !hasContent}
             >
               <Icon name="queue" size={15} />
