@@ -76,6 +76,16 @@ describe("Table", () => {
     const filteredDialog = await screen.findByRole("dialog", { name: "Hosting plans" });
     const filteredTable = within(filteredDialog).getByRole("table", { name: "Hosting plans" });
     expect(firstColumn(filteredTable)).toEqual(["Business", "Team"]);
+
+    // A filter with no matches keeps its explanation inside the preview.
+    await user.click(within(filteredDialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const search = screen.getByRole("searchbox");
+    await user.clear(search);
+    await user.type(search, "zzz");
+    await user.click(trigger);
+    const emptyDialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    expect(within(emptyDialog).getByText("No matching rows.")).toBeTruthy();
   });
 });
 

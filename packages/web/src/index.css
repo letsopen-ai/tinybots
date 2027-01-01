@@ -4414,6 +4414,10 @@ button.tablePreviewButton:focus-visible {
 .tablePreviewScroll .replyCell {
   max-width: min(28em, 80vw);
 }
+.tablePreviewEmpty {
+  padding: 12px 16px;
+  font-size: 13px;
+}
 /* Reply headers are nowrap inside a bubble; in the preview every header wraps
  * at its capped width and scrolls away with the rows. A tall heading can never
  * stick over the body, and a long sort label cannot bleed into the next column. */
@@ -4426,6 +4430,10 @@ button.tablePreviewButton:focus-visible {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+.tablePreviewScroll thead th button:focus-visible {
+  outline: 2px solid var(--chat-bot-text, #fff);
+  outline-offset: 1px;
 }
 /* The dialog portals outside .markdown, so Markdown links and inline code in
  * previewed table cells need their own styling against the dark surface. */

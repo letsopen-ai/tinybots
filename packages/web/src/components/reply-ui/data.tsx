@@ -157,6 +157,9 @@ export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"T
       {preview ? (
         <TableFullscreenPreview title={title} onClose={() => setPreview(false)}>
           {table}
+          {needle && shown.length === 0 ? (
+            <p className="replyEmpty tablePreviewEmpty">No matching rows.</p>
+          ) : null}
         </TableFullscreenPreview>
       ) : null}
     </div>
