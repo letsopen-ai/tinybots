@@ -3468,11 +3468,26 @@ h6.mdHeading {
 }
 
 @media (max-width: 800px) {
+  /* Lock the document to the viewport like a native app once the chat shell
+   * is mounted. The thread is the only scroll container; the page itself must
+   * not pan or rubber-band to expose blank space below the composer (notably
+   * in iOS standalone PWAs). Scoped to .appRoot so sign-in, passkey and
+   * onboarding screens outside the shell can still scroll on short screens. */
+  html:has(.appRoot),
+  body:has(.appRoot) {
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  body:has(.appRoot) {
+    position: fixed;
+    inset: 0;
+  }
   .appRoot {
     padding-top: env(safe-area-inset-top);
     padding-left: env(safe-area-inset-left);
     padding-right: env(safe-area-inset-right);
     height: 100dvh;
+    overflow: hidden;
   }
   .frame {
     height: calc(100dvh - env(safe-area-inset-top));
@@ -6629,8 +6644,11 @@ html:where([data-scheme="dark"]),
    Mobile chat header, current chat menu and Jump to sheet.
    ------------------------------------------------------------------ */
 @media (max-width: 800px) {
+  /* --mobile-vh is the visual viewport height, which includes the top safe
+   * area. .appRoot adds that safe area as padding, so subtract it here or the
+   * frame overflows the root by the inset and the page scrolls to reveal it. */
   .frame {
-    height: var(--mobile-vh, calc(100dvh - env(safe-area-inset-top)));
+    height: calc(var(--mobile-vh, 100dvh) - env(safe-area-inset-top));
   }
   /* Vertical pan only (native scroll), and no pull-to-refresh chaining out of
      * the thread, so pulling down at the top can expand the header instead. */
