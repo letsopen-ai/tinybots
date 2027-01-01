@@ -130,6 +130,21 @@ export const ResultStatusSchema = z.enum(RESULT_STATUSES);
 
 const NonEmptyStringSchema = z.string().min(1);
 
+/**
+ * Activity strings are length-limited by Unicode code points, matching the
+ * Rust node's `chars().count()` validation and truncation. Zod's own `.max()`
+ * counts UTF-16 code units, which would reject Rust-valid strings containing
+ * astral characters (for example emoji) near the limit.
+ */
+const UnicodeStringSchema = (max: number) =>
+  z.string().refine((value) => Array.from(value).length <= max, {
+    message: `String must contain at most ${max} Unicode characters`,
+  });
+const NonEmptyUnicodeStringSchema = (max: number) =>
+  NonEmptyStringSchema.refine((value) => Array.from(value).length <= max, {
+    message: `String must contain at most ${max} Unicode characters`,
+  });
+
 export const JsonRpcIdSchema = z.union([z.string(), z.number().int()]);
 export type JsonRpcId = z.infer<typeof JsonRpcIdSchema>;
 
@@ -485,16 +500,16 @@ export type SteerOutcome = (typeof STEER_OUTCOMES)[number];
 export const SteerOutcomeSchema = z.enum(STEER_OUTCOMES);
 
 export const PlanEntrySchema = z.strictObject({
-  content: z.string().max(1_024),
-  status: NonEmptyStringSchema.max(64),
-  priority: NonEmptyStringSchema.max(32).optional(),
+  content: UnicodeStringSchema(1_024),
+  status: NonEmptyUnicodeStringSchema(64),
+  priority: NonEmptyUnicodeStringSchema(32).optional(),
 });
 export type PlanEntry = z.infer<typeof PlanEntrySchema>;
 
 export const PermissionOptionSchema = z.strictObject({
-  option_id: NonEmptyStringSchema.max(128),
-  name: NonEmptyStringSchema.max(256),
-  kind: NonEmptyStringSchema.max(64),
+  option_id: NonEmptyUnicodeStringSchema(128),
+  name: NonEmptyUnicodeStringSchema(256),
+  kind: NonEmptyUnicodeStringSchema(64),
 });
 export type PermissionOption = z.infer<typeof PermissionOptionSchema>;
 
@@ -506,27 +521,27 @@ export const CallEventPayloadSchema = z.discriminatedUnion("kind", [
     can_steer: z.boolean(),
     can_permission: z.boolean(),
     protocol_version: z.number().int().positive().optional(),
-    agent_name: NonEmptyStringSchema.max(128).optional(),
-    agent_version: NonEmptyStringSchema.max(64).optional(),
+    agent_name: NonEmptyUnicodeStringSchema(128).optional(),
+    agent_version: NonEmptyUnicodeStringSchema(64).optional(),
   }),
   z.strictObject({
     kind: z.literal("message_delta"),
-    block_id: NonEmptyStringSchema.max(128),
-    text: z.string().max(MAX_CALL_EVENT_TEXT_CHARS),
+    block_id: NonEmptyUnicodeStringSchema(128),
+    text: UnicodeStringSchema(MAX_CALL_EVENT_TEXT_CHARS),
   }),
   z.strictObject({
     kind: z.literal("thought_delta"),
-    block_id: NonEmptyStringSchema.max(128),
-    text: z.string().max(MAX_CALL_EVENT_TEXT_CHARS),
+    block_id: NonEmptyUnicodeStringSchema(128),
+    text: UnicodeStringSchema(MAX_CALL_EVENT_TEXT_CHARS),
   }),
   z.strictObject({
     kind: z.literal("tool_call"),
-    tool_call_id: NonEmptyStringSchema.max(128),
-    title: z.string().max(512),
-    tool_kind: NonEmptyStringSchema.max(64).optional(),
-    status: NonEmptyStringSchema.max(64),
-    locations: z.array(NonEmptyStringSchema.max(512)).max(MAX_TOOL_LOCATIONS).optional(),
-    content: z.string().max(MAX_CALL_EVENT_TEXT_CHARS).optional(),
+    tool_call_id: NonEmptyUnicodeStringSchema(128),
+    title: UnicodeStringSchema(512),
+    tool_kind: NonEmptyUnicodeStringSchema(64).optional(),
+    status: NonEmptyUnicodeStringSchema(64),
+    locations: z.array(NonEmptyUnicodeStringSchema(512)).max(MAX_TOOL_LOCATIONS).optional(),
+    content: UnicodeStringSchema(MAX_CALL_EVENT_TEXT_CHARS).optional(),
   }),
   z.strictObject({
     kind: z.literal("plan"),
@@ -536,36 +551,36 @@ export const CallEventPayloadSchema = z.discriminatedUnion("kind", [
     kind: z.literal("usage"),
     used: z.number().int().nonnegative(),
     size: z.number().int().nonnegative(),
-    cost_amount: NonEmptyStringSchema.max(64).optional(),
-    cost_currency: NonEmptyStringSchema.max(16).optional(),
+    cost_amount: NonEmptyUnicodeStringSchema(64).optional(),
+    cost_currency: NonEmptyUnicodeStringSchema(16).optional(),
   }),
   z.strictObject({
     kind: z.literal("status"),
     state: CallActivityStateSchema,
-    stop_reason: NonEmptyStringSchema.max(64).optional(),
-    message: z.string().max(1_024).optional(),
+    stop_reason: NonEmptyUnicodeStringSchema(64).optional(),
+    message: UnicodeStringSchema(1_024).optional(),
   }),
   z.strictObject({
     kind: z.literal("permission_request"),
-    approval_id: NonEmptyStringSchema.max(128),
-    title: z.string().max(512),
-    tool_kind: NonEmptyStringSchema.max(64).optional(),
-    risk: NonEmptyStringSchema.max(128),
+    approval_id: NonEmptyUnicodeStringSchema(128),
+    title: UnicodeStringSchema(512),
+    tool_kind: NonEmptyUnicodeStringSchema(64).optional(),
+    risk: NonEmptyUnicodeStringSchema(128),
     options: z.array(PermissionOptionSchema).min(1).max(MAX_PERMISSION_OPTIONS),
     expires_at: z.number().int().nonnegative(),
   }),
   z.strictObject({
     kind: z.literal("permission_resolved"),
-    approval_id: NonEmptyStringSchema.max(128),
+    approval_id: NonEmptyUnicodeStringSchema(128),
     outcome: PermissionOutcomeSchema,
-    option_id: NonEmptyStringSchema.max(128).optional(),
+    option_id: NonEmptyUnicodeStringSchema(128).optional(),
   }),
   z.strictObject({
     kind: z.literal("steer_resolved"),
-    steer_id: NonEmptyStringSchema.max(128),
+    steer_id: NonEmptyUnicodeStringSchema(128),
     ok: z.boolean(),
     outcome: SteerOutcomeSchema,
-    message: z.string().max(512).optional(),
+    message: UnicodeStringSchema(512).optional(),
   }),
 ]);
 export type CallEventPayload = z.infer<typeof CallEventPayloadSchema>;
@@ -584,18 +599,18 @@ export type CallEventFrame = z.infer<typeof CallEventFrameSchema>;
 export const CallControlActionSchema = z.discriminatedUnion("type", [
   z.strictObject({
     type: z.literal("steer"),
-    steer_id: NonEmptyStringSchema.max(128),
-    text: NonEmptyStringSchema.max(MAX_CALL_CONTROL_TEXT_CHARS),
+    steer_id: NonEmptyUnicodeStringSchema(128),
+    text: NonEmptyUnicodeStringSchema(MAX_CALL_CONTROL_TEXT_CHARS),
   }),
   z.strictObject({
     type: z.literal("permission_decision"),
-    approval_id: NonEmptyStringSchema.max(128),
+    approval_id: NonEmptyUnicodeStringSchema(128),
     decision: z.enum(["allow", "deny"]),
-    option_id: NonEmptyStringSchema.max(128).optional(),
+    option_id: NonEmptyUnicodeStringSchema(128).optional(),
   }),
   z.strictObject({
     type: z.literal("cancel"),
-    reason: z.string().max(256).optional(),
+    reason: UnicodeStringSchema(256).optional(),
   }),
 ]);
 export type CallControlAction = z.infer<typeof CallControlActionSchema>;
