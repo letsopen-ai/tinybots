@@ -5454,6 +5454,11 @@ html:where([data-scheme="dark"]),
   background: var(--paper);
   color: var(--ink);
 }
+/* Below the scrolling bot list, so it stays visible with many bots. */
+.botsNewBotRow {
+  flex: none;
+  margin-top: 10px;
+}
 .botsSep {
   height: 1px;
   background: var(--line);
