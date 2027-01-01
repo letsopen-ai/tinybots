@@ -199,6 +199,9 @@ describe("desktop Bots: New bot entry", () => {
     await waitFor(() => expect(store.getState().bots).toHaveLength(1));
     for (const view of ["shared", "bot", "overview"] as const) {
       const panel = openBots(store, view);
+      // openBots silently ignores a bot view with no matching bot; make sure
+      // each iteration really rendered the view it claims to cover.
+      expect(store.getState().modalStack.at(-1)).toMatchObject({ name: "bots", view });
       expect(within(panel).getByRole("button", { name: "New bot" })).toBeTruthy();
     }
 
