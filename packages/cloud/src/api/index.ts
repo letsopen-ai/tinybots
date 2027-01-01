@@ -425,6 +425,12 @@ function botSafetyFields(body: Record<string, unknown>): {
     if (typeof body.workEnabled === "boolean") out.workEnabled = body.workEnabled;
     else throw new HubError("invalid_setting", "workEnabled must be a boolean");
   }
+  if (Object.hasOwn(body, "outlawMode")) {
+    throw new HubError(
+      "invalid_setting",
+      "outlawMode must be changed via /api/bots/:botId/outlaw-mode",
+    );
+  }
   return out;
 }
 
@@ -484,9 +490,20 @@ function codeStatus(code: string): number {
     code === "session_archived" ||
     code === "memory_duplicate" ||
     code === "memory_suppressed" ||
-    code === "soul_stale"
+    code === "soul_stale" ||
+    code === "no_passkey"
   ) {
     return 409;
+  }
+  if (code === "passkey_unavailable") return 503;
+  if (
+    code.startsWith("approval_proof_") ||
+    code === "approval_delegation_invalid" ||
+    code === "approval_window_invalid" ||
+    code === "passkey_step_required" ||
+    code.startsWith("passkey_proof_")
+  ) {
+    return 403;
   }
   return 400;
 }
@@ -948,6 +965,34 @@ export async function handleApi(
         return json({ bot: toApiBot(created) }, 201);
       }
       return json(errorBody("method_not_allowed", "method not allowed"), 405);
+    }
+
+    // /api/bots/:botId/outlaw-mode
+    if (parts[1] === "bots" && parts.length === 4 && parts[3] === "outlaw-mode") {
+      const botId = parts[2]!;
+      if (method !== "POST" && method !== "PUT") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      await getBotOrThrow(hub, botId);
+      const body = await readJson<Record<string, unknown>>(request);
+      if (typeof body.enabled !== "boolean") {
+        return json(errorBody("invalid_setting", "enabled must be a boolean"), 400);
+      }
+      const outcome = await hub.setBotOutlawMode(
+        botId,
+        body.enabled,
+        body.enabled
+          ? {
+              deviceId: auth.deviceId,
+              proof: body.proof,
+              site: resolveWebAuthnConfig(request, env),
+            }
+          : undefined,
+      );
+      if (!outcome.ok) {
+        return json(errorBody(outcome.code, outcome.error), codeStatus(outcome.code));
+      }
+      return json({ bot: toApiBot(outcome.result) });
     }
 
     // /api/bots/:botId

@@ -954,3 +954,48 @@ describe("always allow a kind of step in one app", () => {
     await s.stub.stop(s.botId, s.sessionId);
   });
 });
+
+
+describe("Outlaw mode computer safety net", () => {
+  it("auto-approves a screen click without an ask and emits the live resolved receipt", async () => {
+    const { s, mac } = await setup(PAY);
+    const proof = await realAccessProof(s.hub, { kind: "outlaw-mode", botId: s.botId });
+    const enabled = await s.hub.setBotOutlawMode(s.botId, true, proof);
+    expect(enabled.ok).toBe(true);
+
+    // No ask_owner_first: the safety net itself lets the click through and records it.
+    await script(s, [look(mac), click(mac), done]);
+    expect((await say(s, "Press Pay now.")).accepted).toBe(true);
+    await finished(s);
+
+    expect(mac.calls.filter((call) => call.name === "click")).toHaveLength(1);
+    const list = await approvals(s);
+    expect(list).toHaveLength(1);
+    const audit = list[0]!;
+    expect(audit).toMatchObject({
+      status: "approved",
+      proofType: "outlaw_mode",
+      decisionBy: "outlaw_mode",
+      stepGrantResult: "used",
+      stepKind: "pay",
+    });
+
+    // The open chat hears about the auto-approval without reloading history.
+    const events = await s.stub.listEvents(s.botId, 0);
+    expect(events.some((event) => event.type === "approval.requested")).toBe(false);
+    const receipt = events.find(
+      (event) => event.type === "approval.resolved" && event.approval.id === audit.id,
+    );
+    expect(receipt).toBeTruthy();
+    if (receipt?.type === "approval.resolved") {
+      expect(receipt.approval).toMatchObject({
+        id: audit.id,
+        status: "approved",
+        autoApprovedByOutlawMode: true,
+        step: { autoApprovedByOutlawMode: true, kind: "pay" },
+      });
+      expect(receipt.runId).toBe(audit.runId);
+      expect(receipt.sessionId).toBe(s.sessionId);
+    }
+  });
+});

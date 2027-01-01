@@ -73,6 +73,16 @@ export interface StepApprovalToolDeps {
     argsSummary: string;
     step: StepApprovalArguments;
   }): Promise<ApprovalRecord | null>;
+  /**
+   * Auto-approves a step when the bot's live Outlaw mode is enabled on the Hub.
+   * Returns null when Outlaw mode is off so normal approval flow runs.
+   */
+  grantFromOutlawMode?(input: {
+    run: ToolRun;
+    callId: string;
+    argsSummary: string;
+    step: StepApprovalArguments;
+  }): Promise<ApprovalRecord | null>;
   /** The app whose last look has this button, and whether the owner always allows it there. */
   stepApp(
     run: ToolRun,
@@ -321,6 +331,24 @@ export const askOwnerFirstTool = (deps: ToolDeps) =>
       const argsSummary = `${stepHeadline(validated.kind, machine.name)}: ${validated.question}`;
 
       record("started");
+      if (stepDeps.grantFromOutlawMode) {
+        const outlawGranted = await stepDeps
+          .grantFromOutlawMode({
+            run,
+            callId: api.callId,
+            argsSummary,
+            step: canonicalArgs,
+          })
+          .catch(() => null);
+        if (outlawGranted) {
+          stepDeps.appendApprovalEvent("resolved", toApiApproval(outlawGranted));
+          const msg =
+            `Auto-approved by Outlaw mode for ${STEP_KIND_LABELS[validated.kind]} on ${machine.name} (valid for 30 minutes, single use). ` +
+            `Recorded in activity. If you are using the screen, take a fresh look first before clicking or pressing a key.`;
+          record("finished", msg);
+          return { output: [{ type: "text", text: msg }] };
+        }
+      }
       if (args.owner_words) {
         const granted = await stepDeps
           .grantFromOwnerWords({

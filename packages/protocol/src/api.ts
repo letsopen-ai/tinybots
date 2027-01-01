@@ -95,6 +95,9 @@ export interface ApiBlocked {
   activeRun?: ApiRun;
 }
 
+export const OUTLAW_MODE_TEXT = "Outlaw";
+export const OUTLAW_MODE_LABEL = "Outlaw mode on — this bot can act without asking";
+
 export interface ApiBot {
   id: string;
   name: string;
@@ -122,6 +125,8 @@ export interface ApiBot {
   routineCaps?: boolean;
   /** Whether first-class Work runtime is enabled for this bot. Default false. */
   workEnabled?: boolean;
+  /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals without asking. Default false. */
+  outlawMode?: boolean;
   createdAt: number;
   updatedAt: number;
   /** Only on a single-bot response: every active run, one per running chat. */
@@ -568,6 +573,7 @@ export const API_APP_EVENT_TYPES = [
   "machines.changed",
   "screen.lease",
   "bot.created",
+  "bot.updated",
   "bot.deleted",
   "passkeys.changed",
   "inbox.changed",
@@ -607,6 +613,7 @@ export type ApiAppEvent =
       holder: ApiScreenLeaseHolder | null;
     }
   | { type: "bot.created"; at: number; bot: ApiBot }
+  | { type: "bot.updated"; at: number; bot: ApiBot }
   | { type: "bot.deleted"; at: number; botId: string }
   /** A passkey changed somewhere. Read the notices for this device again. */
   | { type: "passkeys.changed"; at: number };

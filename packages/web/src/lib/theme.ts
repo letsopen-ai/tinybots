@@ -3,6 +3,8 @@ export interface BotThemeToken {
   readonly label: string;
   readonly hex: string;
   readonly avatar: string;
+  /** The same plush character actually wearing its Outlaw-mode cap. */
+  readonly outlawAvatar: string;
 }
 
 /** Unified brand green family matched to the Obsidian app icon background. */
@@ -43,6 +45,7 @@ export const CARD_STUDIO_TOKENS = {
 // Obsidian Black plush is both a selectable theme and the fallback for bots
 // without a recognised theme.
 export const DEFAULT_BOT_AVATAR = "/assets/avatars/obsidian-black.webp";
+export const DEFAULT_OUTLAW_AVATAR = "/assets/outlaw/obsidian-black.webp";
 
 export const BOT_THEMES: readonly BotThemeToken[] = [
   {
@@ -50,36 +53,42 @@ export const BOT_THEMES: readonly BotThemeToken[] = [
     label: "Mint Deep",
     hex: CARD_STUDIO_TOKENS.mintDeep,
     avatar: "/assets/avatars/emerald-green.webp",
+    outlawAvatar: "/assets/outlaw/emerald-green.webp",
   },
   {
     id: "apricot",
     label: "Apricot",
     hex: CARD_STUDIO_TOKENS.apricot,
     avatar: "/assets/avatars/apricot-orange.webp",
+    outlawAvatar: "/assets/outlaw/apricot-orange.webp",
   },
   {
     id: "citron",
     label: "Citron",
     hex: CARD_STUDIO_TOKENS.citron,
     avatar: "/assets/avatars/citron-lime.webp",
+    outlawAvatar: "/assets/outlaw/citron-lime.webp",
   },
   {
     id: "honey",
     label: "Honey",
     hex: CARD_STUDIO_TOKENS.honey,
     avatar: "/assets/avatars/honey-gold.webp",
+    outlawAvatar: "/assets/outlaw/honey-gold.webp",
   },
   {
     id: "obsidian",
     label: "Obsidian",
     hex: CARD_STUDIO_TOKENS.obsidian,
     avatar: DEFAULT_BOT_AVATAR,
+    outlawAvatar: DEFAULT_OUTLAW_AVATAR,
   },
   {
     id: "blossom",
     label: "Blossom",
     hex: CARD_STUDIO_TOKENS.blossom,
     avatar: "/assets/avatars/blossom-pink.webp",
+    outlawAvatar: "/assets/outlaw/blossom-pink.webp",
   },
 ] as const;
 
@@ -87,8 +96,10 @@ export function getBotTheme(id: BotThemeToken["id"]): BotThemeToken {
   return BOT_THEMES.find((theme) => theme.id === id) ?? BOT_THEMES[0]!;
 }
 
-export function avatarForTheme(id: BotThemeToken["id"] | undefined): string {
-  return BOT_THEMES.find((theme) => theme.id === id)?.avatar ?? DEFAULT_BOT_AVATAR;
+export function avatarForTheme(id: BotThemeToken["id"] | undefined, outlaw = false): string {
+  const theme = BOT_THEMES.find((candidate) => candidate.id === id);
+  if (outlaw) return theme?.outlawAvatar ?? DEFAULT_OUTLAW_AVATAR;
+  return theme?.avatar ?? DEFAULT_BOT_AVATAR;
 }
 
 /** Text and icon colour that reads crisply on a filled bot accent. */

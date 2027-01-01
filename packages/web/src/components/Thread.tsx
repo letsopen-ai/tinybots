@@ -25,6 +25,7 @@ import { Markdown } from "./Markdown";
 import { ReplyBlocks, ReplyContent } from "./ReplyContent";
 import { SpecPreview } from "./SpecPreview";
 import { BotActor } from "./BotActor";
+import { OutlawAvatar } from "./OutlawAura";
 import { StateMascot } from "./BotBits";
 import { Icon, type IconName } from "./Icon";
 import { ApprovalCard } from "./ApprovalCard";
@@ -324,7 +325,14 @@ function welcomeLine(bot: Bot): string {
 function WelcomeThread({ bot }: { bot: Bot }) {
   return (
     <div className="emptyThread">
-      <BotActor botId={bot.theme} mode="idle" className="emptyThreadActor" />
+      <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+        <BotActor
+          botId={bot.theme}
+          mode="idle"
+          className="emptyThreadActor"
+          outlaw={bot.outlawMode}
+        />
+      </OutlawAvatar>
       <h2>Hi, I’m {bot.name}.</h2>
       <p>{welcomeLine(bot)}</p>
     </div>
@@ -335,7 +343,14 @@ function WelcomeThread({ bot }: { bot: Bot }) {
 function LoadingThread({ bot }: { bot: Bot }) {
   return (
     <div className="emptyThread chatLoading">
-      <BotActor botId={bot.theme} mode="working" className="chatLoadingActor" />
+      <OutlawAvatar outlaw={bot.outlawMode} size="lg">
+        <BotActor
+          botId={bot.theme}
+          mode="working"
+          className="chatLoadingActor"
+          outlaw={bot.outlawMode}
+        />
+      </OutlawAvatar>
       <p role="status">Loading chat…</p>
     </div>
   );

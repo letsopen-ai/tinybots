@@ -238,7 +238,7 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
     const hub = hubStub("hub-v30-upgrade");
     await runInDurableObject(hub as never, (_instance, state) => {
       const sql = state.storage.sql;
-      expect(getSchemaVersion(sql)).toBe(41);
+      expect(getSchemaVersion(sql)).toBe(42);
 
       // Simulate pre-v31 tables without sessions.kind and bots.work_enabled.
       sql.exec(`
@@ -261,14 +261,14 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
         VALUES ('bot_pre31', 'Legacy', 'mint-deep', 'auto', 'Calm', 'Soul', 1, 1, 'auto', 1, 10, 10);
         INSERT INTO sessions (id, bot_id, title, last_opened_at, created_at, updated_at)
         VALUES ('sess_pre31', 'bot_pre31', 'Old Chat', 10, 10, 10);
-        DELETE FROM schema_migrations WHERE version = 31;
+        DELETE FROM schema_migrations WHERE version IN (31, 42);
       `);
 
       const upgraded = initializeSchema(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
-      expect(upgraded.appliedVersions).toEqual([31]);
-      expect(upgraded.version).toBe(41);
+      expect(upgraded.appliedVersions).toEqual([31, 42]);
+      expect(upgraded.version).toBe(42);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),

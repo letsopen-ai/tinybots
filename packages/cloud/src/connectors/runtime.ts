@@ -181,6 +181,23 @@ export interface ConnectorHub {
     argumentsJson?: string | null;
     expiresAt?: number | null;
   }): Promise<ApprovalRecord>;
+  /**
+   * Auto-approves a connector `ask` tool call when the bot's live Outlaw mode is on.
+   * Returns null when Outlaw mode is off so normal approval flow runs.
+   */
+  createConnectorOutlawApproval?(input: {
+    runId: string;
+    botId: string;
+    connectorId: string;
+    connectorName: string;
+    toolName: string;
+    argsSummary: string;
+    sessionId?: string | null;
+    callId?: string | null;
+    argumentsJson?: string | null;
+    createdAt?: number;
+    expiresAt?: number | null;
+  }): Promise<ApprovalRecord | null>;
   getApproval(id: string): Promise<ApprovalRecord | null>;
   closeUnprovenApproval(id: string): Promise<ApprovalRecord | null>;
   listApprovals(filter: {
@@ -1038,14 +1055,6 @@ export class ConnectorRuntime {
         if ("error" in outcome) return fail(outcome.error);
         approvalId = outcome.approvalId;
       } else {
-        // Scheduled Works (`run.workId` set) create a normal 24h approval card and
-        // park as `needs_you` (`approval`) instead of failing. Legacy non-Work
-        // routine runs (`workEnabled = false`, no `workId`) keep failing closed.
-        if (this.#runOrigin(run) === "routine" && !run.workId) {
-          return fail(
-            `Approval is required, but this is a routine run with no owner watching. Connector tool '${toolName}' was not run.`,
-          );
-        }
         const createdAt = this.deps.now().getTime();
         const expiresAt = createdAt + Math.max(0, this.deps.approvalTtlMs() || APPROVAL_TTL_MS);
         let argumentsJson: string;
@@ -1054,49 +1063,87 @@ export class ConnectorRuntime {
         } catch {
           argumentsJson = "{}";
         }
-        let record: ApprovalRecord;
-        try {
-          record = await this.hub.createApproval({
-            runId: run.id,
-            botId: this.botId,
-            machineId: spec.connectorId,
-            toolName: spec.wireName,
-            argsSummary: approvalArgsSummary(args),
-            createdAt,
-            expiresAt,
-            kind: "connector",
-            connectorId: spec.connectorId,
-            connectorName,
-            sessionId: run.sessionId,
-            callId: api.callId,
-            argumentsJson,
-          });
-        } catch (error) {
-          return fail(
-            `Could not ask for approval to run connector tool '${toolName}': ${
-              error instanceof Error ? error.message : "approval could not be stored"
-            }`,
+        // Outlaw mode checks the live Hub bot record inside a transaction and
+        // immediately records an auto-approved decision with proof_type='outlaw_mode'.
+        const outlawRecord = this.hub.createConnectorOutlawApproval
+          ? await this.hub
+              .createConnectorOutlawApproval({
+                runId: run.id,
+                botId: this.botId,
+                connectorId: spec.connectorId,
+                connectorName,
+                toolName: spec.wireName,
+                argsSummary: approvalArgsSummary(args),
+                createdAt,
+                expiresAt,
+                sessionId: run.sessionId,
+                callId: api.callId,
+                argumentsJson,
+              })
+              .catch(() => null)
+          : null;
+        if (outlawRecord) {
+          approvalId = outlawRecord.id;
+          this.deps.appendApprovalEvent(
+            "resolved",
+            toApiApproval({
+              ...outlawRecord,
+              ...parseApprovalRecordFallback(outlawRecord, args, spec, run),
+            }),
           );
+        } else {
+          // Scheduled Works (`run.workId` set) create a normal 24h approval card and
+          // park as `needs_you` (`approval`) instead of failing. Legacy non-Work
+          // routine runs (`workEnabled = false`, no `workId`) keep failing closed.
+          if (this.#runOrigin(run) === "routine" && !run.workId) {
+            return fail(
+              `Approval is required, but this is a routine run with no owner watching. Connector tool '${toolName}' was not run.`,
+            );
+          }
+          let record: ApprovalRecord;
+          try {
+            record = await this.hub.createApproval({
+              runId: run.id,
+              botId: this.botId,
+              machineId: spec.connectorId,
+              toolName: spec.wireName,
+              argsSummary: approvalArgsSummary(args),
+              createdAt,
+              expiresAt,
+              kind: "connector",
+              connectorId: spec.connectorId,
+              connectorName,
+              sessionId: run.sessionId,
+              callId: api.callId,
+              argumentsJson,
+            });
+          } catch (error) {
+            return fail(
+              `Could not ask for approval to run connector tool '${toolName}': ${
+                error instanceof Error ? error.message : "approval could not be stored"
+              }`,
+            );
+          }
+          const apiApproval = toApiApproval({
+            ...record,
+            ...parseApprovalRecordFallback(record, args, spec, run),
+          });
+          this.deps.appendApprovalEvent("requested", apiApproval);
+          this.#rememberParkedApproval(record.id, api.taskId as unknown as number, run.id, api.callId);
+          this.deps.parkTool({
+            runId: run.id,
+            taskId: api.taskId as unknown as number,
+            callId: api.callId,
+            toolName,
+          });
+          this.deps.onRunParked?.(run.id);
+          return {
+            kind: "sleep",
+            checkpoint: { stage: "approval", approvalId: record.id },
+            signals: [ApprovalSignal.key(record.id)],
+            until: record.expiresAt ?? expiresAt,
+          };
         }
-        const apiApproval = toApiApproval({
-          ...record,
-          ...parseApprovalRecordFallback(record, args, spec, run),
-        });
-        this.deps.appendApprovalEvent("requested", apiApproval);
-        this.#rememberParkedApproval(record.id, api.taskId as unknown as number, run.id, api.callId);
-        this.deps.parkTool({
-          runId: run.id,
-          taskId: api.taskId as unknown as number,
-          callId: api.callId,
-          toolName,
-        });
-        this.deps.onRunParked?.(run.id);
-        return {
-          kind: "sleep",
-          checkpoint: { stage: "approval", approvalId: record.id },
-          signals: [ApprovalSignal.key(record.id)],
-          until: record.expiresAt ?? expiresAt,
-        };
       }
     } else if (existingApprovalId) {
       // The owner changed this tool to Allow (or it was turned off above)

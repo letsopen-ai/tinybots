@@ -1,0 +1,202 @@
+/* Outlaw mode: generated Outlaw character art, subtle aura, plain text cue, settings card */
+
+.outlawAura {
+  --outlaw-glow-blur: 5px;
+  --outlaw-glow-opacity: 0.5;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: 999px;
+  isolation: isolate;
+}
+.outlawAura--xs {
+  --outlaw-glow-blur: 2px;
+  --outlaw-glow-opacity: 0.38;
+}
+.outlawAura--sm {
+  --outlaw-glow-blur: 3px;
+  --outlaw-glow-opacity: 0.42;
+}
+.outlawAura--md {
+  --outlaw-glow-blur: 5px;
+  --outlaw-glow-opacity: 0.5;
+}
+.outlawAura--lg {
+  --outlaw-glow-blur: 8px;
+  --outlaw-glow-opacity: 0.56;
+}
+.outlawAuraContent {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: inherit;
+}
+
+/*
+ * Soft halo behind the generated portrait. The art already carries its own
+ * theme-coloured rim light and the leather cap, so this stays a gentle haze.
+ */
+.outlawAuraGlow {
+  position: absolute;
+  inset: -5%;
+  z-index: 0;
+  border-radius: inherit;
+  background: radial-gradient(
+    circle at 50% 42%,
+    rgba(251, 191, 36, 0.32),
+    rgba(139, 92, 246, 0.22) 56%,
+    transparent 74%
+  );
+  filter: blur(var(--outlaw-glow-blur));
+  opacity: var(--outlaw-glow-opacity);
+  pointer-events: none;
+  animation: outlaw-aura-breathe 4.4s ease-in-out infinite;
+}
+
+/*
+ * Large surfaces (Deck, profile, chat mascots, Work): a generated still of the
+ * same plush wearing its Outlaw cap replaces the animated actor, with a quiet
+ * bob and sway instead of the sprite animation.
+ */
+.outlawActorPortrait {
+  display: block;
+  max-width: none;
+  object-fit: contain;
+  object-position: 50% 50%;
+  pointer-events: none;
+  user-select: none;
+  transform-origin: 50% 90%;
+  animation: outlaw-actor-sway 4.2s ease-in-out infinite;
+}
+
+/* These surfaces size the actor host as a direct child: pass the size through. */
+.dkActor > .outlawAura,
+.activityMascot > .outlawAura {
+  width: 100%;
+  height: 100%;
+}
+.dkActor > .outlawAura > .outlawAuraContent,
+.activityMascot > .outlawAura > .outlawAuraContent {
+  width: 100%;
+  height: 100%;
+}
+/* Deck computer screens render a bot face inside a flexed direct-child span. */
+.dkScreen > .outlawAura {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 0;
+}
+.dkScreen > .outlawAura > .outlawAuraGlow {
+  display: none;
+}
+.dkScreen > .outlawAura > .outlawAuraContent {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.dkScreen > .outlawAura > .outlawAuraContent > span {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+/* The generated portrait replaces the full-body face crop on these tiny screens. */
+.dkScreen > .outlawAura > .outlawAuraContent img {
+  position: absolute;
+  inset: 0;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform: none;
+  object-fit: cover;
+  object-position: 50% 30%;
+}
+
+/* Plain-text cue beside a bot's name. No gradient, border, pill or badge. */
+.outlawLabel {
+  display: inline;
+  margin-left: 6px;
+  color: #5b21b6;
+  font-size: 11px;
+  font-weight: 850;
+  line-height: 1.2;
+  letter-spacing: 0.035em;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+:root[data-scheme="dark"] .outlawLabel {
+  color: #fbbf24;
+}
+/* Names laid out with a flex gap already space the cue. */
+.bot b > .outlawLabel,
+.botsPickCard b > .outlawLabel,
+.mh-chats h3 > .outlawLabel {
+  margin-left: 0;
+}
+/* The selected card is filled with the bot's accent: use the card's own text colour. */
+.botCard.selected .outlawLabel,
+:root[data-scheme="dark"] .botCard.selected .outlawLabel {
+  color: inherit;
+}
+
+@keyframes outlaw-aura-breathe {
+  0%,
+  100% {
+    opacity: calc(var(--outlaw-glow-opacity) * 0.78);
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: var(--outlaw-glow-opacity);
+    transform: scale(1.04);
+  }
+}
+@keyframes outlaw-actor-sway {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-1.1deg);
+  }
+  50% {
+    transform: translateY(-4px) rotate(1.3deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .outlawAuraGlow,
+  .outlawActorPortrait {
+    animation: none;
+  }
+}
+
+.outlawSettingsRow {
+  border: 1px solid rgba(124, 58, 237, 0.24);
+  background: linear-gradient(135deg, rgba(254, 249, 195, 0.28), rgba(237, 233, 254, 0.28));
+  border-radius: 14px;
+  padding: 12px 14px;
+}
+:root[data-scheme="dark"] .outlawSettingsRow {
+  border-color: rgba(251, 191, 36, 0.3);
+  background: linear-gradient(135deg, rgba(180, 83, 9, 0.14), rgba(109, 40, 217, 0.18));
+}
+.outlawConfirmList {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+.outlawConfirmNote {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--frost, rgba(0, 0, 0, 0.04));
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--secondary);
+}

@@ -403,6 +403,7 @@ function mapApiBot(
     runTokenLimit: bot.runTokenLimit ?? null,
     runMoneyLimitUsd: bot.runMoneyLimitUsd ?? null,
     workEnabled: bot.workEnabled === true,
+    outlawMode: bot.outlawMode === true,
     delegateToCodex: false,
     pin: bot.pinnedMachineId,
     lastUsed: existing?.lastUsed ?? {},
@@ -2396,6 +2397,7 @@ export function createLiveStore(
         });
         return;
       case "bot.created":
+      case "bot.updated":
         upsertBotFromEvent(event.bot);
         return;
       case "bot.deleted":
@@ -5175,6 +5177,32 @@ export function createLiveStore(
         });
         if (handleAuthError(error)) return "Sign in again to update Background Work.";
         return error instanceof Error ? error.message : "Could not update Background Work.";
+      }
+    },
+
+    async setBotOutlawMode(botId, enabled) {
+      const current = state.bots.find((candidate) => candidate.id === botId);
+      const alreadyOn = current?.outlawMode === true;
+      try {
+        const result =
+          enabled && !alreadyOn
+            ? await withAccessProof(
+                { kind: "outlaw-mode", botId },
+                (proof) => transport.setBotOutlawMode(botId, true, proof),
+              )
+            : await transport.setBotOutlawMode(botId, enabled);
+        setState((draft) => {
+          const bot = draft.bots.find((candidate) => candidate.id === botId);
+          if (bot) bot.outlawMode = result.bot.outlawMode === true;
+        });
+        return null;
+      } catch (error) {
+        if (wasCancelled(error)) return null;
+        if (handleAuthError(error)) return "Sign in again to change Outlaw mode.";
+        return accessChangeErrorMessage(
+          error,
+          enabled ? "Could not turn on Outlaw mode." : "Could not turn off Outlaw mode.",
+        );
       }
     },
 

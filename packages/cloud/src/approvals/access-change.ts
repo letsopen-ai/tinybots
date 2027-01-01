@@ -64,6 +64,11 @@ export type AccessChangeSpec =
       policy: "allow";
     }
   | {
+      kind: "outlaw-mode";
+      botId: string;
+      enabled: true;
+    }
+  | {
       kind: "connector-sign-in";
       connectorId: string;
       url: string;
@@ -457,4 +462,8 @@ export async function secretReplaceSpec(
     headerName: input.auth.headerName,
     secretMac: await hmacAccessSecret(serverKey, "header", input.auth.headerValue),
   };
+}
+
+export function outlawModeSpec(botId: string): AccessChangeSpec {
+  return { kind: "outlaw-mode", botId, enabled: true };
 }

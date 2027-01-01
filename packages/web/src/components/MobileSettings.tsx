@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { botStatus } from "./BotBits";
 import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
+import { OutlawAvatar, OutlawLabel, outlawLabelSuffix } from "./OutlawAura";
 import { BOT_SETTINGS_PAGES, BotPage } from "./bots/BotPages";
 import { SharedMemoryScreen, sharedMemoryCount } from "./bots/SharedMemoryScreen";
 import { APP_SETTINGS_GROUPS } from "./AppSettingsPanel";
@@ -83,13 +84,23 @@ export function MobileBotsPanel({
             <button
               type="button"
               className="mBotHead"
-              aria-label={`${bot.name} settings`}
+              aria-label={`${bot.name} settings${outlawLabelSuffix(bot.outlawMode)}`}
               aria-expanded={expanded}
               onClick={() => setOpenId(expanded ? null : bot.id)}
             >
-              <img src={avatarForTheme(bot.theme)} alt="" width={44} height={44} />
+              <OutlawAvatar outlaw={bot.outlawMode} size="md">
+                <img
+                  src={avatarForTheme(bot.theme, bot.outlawMode)}
+                  alt=""
+                  width={44}
+                  height={44}
+                />
+              </OutlawAvatar>
               <span className="grow">
-                <b>{bot.name}</b>
+                <b>
+                  {bot.name}
+                  {bot.outlawMode ? <OutlawLabel /> : null}
+                </b>
                 <small>{botStatus(bot) || bot.role}</small>
               </span>
               <Icon name="down" size={17} className={cn("mChev", expanded && "open")} />
@@ -209,7 +220,14 @@ export function MobileSettingsHub({ scope = "app" }: { scope?: "bot" | "app" }) 
           className={cn("mScopeTab", scope === "bot" && "is-on")}
           onClick={() => setScope("bot")}
         >
-          <img src={avatarForTheme(bot.theme)} alt="" width={26} height={26} />
+          <OutlawAvatar outlaw={bot.outlawMode} size="sm">
+            <img
+              src={avatarForTheme(bot.theme, bot.outlawMode)}
+              alt=""
+              width={26}
+              height={26}
+            />
+          </OutlawAvatar>
           This bot
         </button>
         <button
@@ -222,7 +240,14 @@ export function MobileSettingsHub({ scope = "app" }: { scope?: "bot" | "app" }) 
           {state.bots.length > 0 ? (
             <span className="mScopeFaces" aria-hidden="true">
               {state.bots.slice(0, state.bots.length > 5 ? 4 : 5).map((b) => (
-                <img key={b.id} src={avatarForTheme(b.theme)} alt="" width={18} height={18} />
+                <OutlawAvatar key={b.id} outlaw={b.outlawMode} size="xs">
+                  <img
+                    src={avatarForTheme(b.theme, b.outlawMode)}
+                    alt=""
+                    width={18}
+                    height={18}
+                  />
+                </OutlawAvatar>
               ))}
               {state.bots.length > 5 ? <i>+{state.bots.length - 4}</i> : null}
             </span>

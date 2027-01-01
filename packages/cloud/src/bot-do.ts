@@ -1217,6 +1217,22 @@ export class BotDO extends DurableObject<Env> {
           argsSummary: string;
           step: StepApprovalArguments;
         }) => this.#grantFromOwnerWords(input),
+        grantFromOutlawMode: (input: {
+          run: ToolRun;
+          callId: string;
+          argsSummary: string;
+          step: StepApprovalArguments;
+        }) =>
+          this.#hub().grantStepFromOutlawMode({
+            runId: input.run.id,
+            botId: this.botId,
+            sessionId: input.run.sessionId,
+            callId: input.callId,
+            machineId: input.step.machineId,
+            machineName: input.step.machineName,
+            argsSummary: input.argsSummary,
+            step: input.step,
+          }),
         stepApp: (run: ToolRun, machineId: string, kind: StepKind, target: string) =>
           this.#hub().appOfStep({ botId: this.botId, runId: run.id, machineId, kind, target }),
         getApproval: (approvalId: string) => this.#hub().getApproval(approvalId),
@@ -7217,6 +7233,7 @@ export class BotDO extends DurableObject<Env> {
             computerMode: bot.computerMode,
             pinnedMachineId: bot.pinnedMachineId,
             workEnabled: bot.workEnabled,
+            outlawMode: bot.outlawMode,
           },
           machines: machines.map((machine) => ({
             id: machine.id,
@@ -7498,6 +7515,7 @@ export class BotDO extends DurableObject<Env> {
           .filter(Boolean)
           .join("\n"),
         workEnabled: bot.workEnabled,
+        outlawMode: bot.outlawMode,
         isWorkThread,
         // On a transient load failure, omit the server list rather than claiming none are enabled.
         workerConnectorNames: connectorSetup.loadFailed
@@ -7555,6 +7573,7 @@ export class BotDO extends DurableObject<Env> {
                 computerMode: bot.computerMode,
                 pinnedMachineId: bot.pinnedMachineId,
                 workEnabled: bot.workEnabled,
+                outlawMode: bot.outlawMode,
               },
               machines: [],
               connectors: [],
@@ -10717,6 +10736,17 @@ export class BotDO extends DurableObject<Env> {
       );
     });
     this.#faux.setResponses(steps);
+  }
+
+  /**
+   * Emits an approval the Hub resolved outside this bot's tool loop, such as
+   * Outlaw mode's computer safety-net receipts, so open chats update live.
+   */
+  async publishApprovalResolved(approvalId: string): Promise<void> {
+    await this.#ensureReady();
+    const approval = await this.#hub().getApproval(approvalId).catch(() => null);
+    if (!approval || approval.botId !== this.botId) return;
+    this.#emitApprovalEvent("resolved", toApiApproval(approval));
   }
 
   async applyApprovalDecision(botId: string, approvalId: string): Promise<void> {
