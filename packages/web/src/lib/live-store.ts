@@ -335,6 +335,11 @@ function mapApiRun(run: ApiRun, existing?: TaskRun | null): TaskRun {
       : sameRun
         ? { waitingOn: existing?.waitingOn }
         : {}),
+    ...(run.toolUse !== undefined
+      ? { toolUse: run.toolUse }
+      : sameRun && existing?.toolUse !== undefined
+        ? { toolUse: existing.toolUse }
+        : {}),
     ...(sameRun ? { computer: existing?.computer } : {}),
     live: true,
     status: run.status,
@@ -414,6 +419,7 @@ function mapApiMessage(message: ApiMessage): Message {
     ...(message.images !== undefined ? { images: message.images } : {}),
     ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
     ...(message.outcome ? { outcome: message.outcome } : {}),
+    ...(message.toolUse ? { toolUse: message.toolUse } : {}),
     ...(message.runId ? { runId: message.runId } : {}),
     createdAt: message.createdAt,
   };
@@ -1895,6 +1901,7 @@ export function createLiveStore(
               ...session.run,
               currentTool: label,
               toolLabel: label,
+              ...(event.toolUse !== undefined ? { toolUse: event.toolUse } : {}),
               ...(nextActive ?? {}),
             };
             syncBotRun(draft, botId);
@@ -1945,6 +1952,12 @@ export function createLiveStore(
           finishedRunIds.add(event.runId);
           const session = ensureSession(draft, botId, event.sessionId);
           if (event.message) upsertMessage(session, mapApiMessage(event.message));
+          if (event.toolUse) {
+            const assistant = session.messages.find(
+              (candidate) => candidate.role === "assistant" && candidate.runId === event.runId,
+            );
+            if (assistant && !assistant.toolUse) assistant.toolUse = event.toolUse;
+          }
           clearRunStreaming(session, event.runId);
           if (event.outcome || event.status !== "done") {
             const text =

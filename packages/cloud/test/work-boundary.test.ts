@@ -28,6 +28,7 @@ import { handleMachineApi, handleMachinePublic } from "../src/machines";
 import { setModelFetchForTests } from "../src/models/connections";
 import {
   admitRound, advanceBudget, createMainChatBudgetState, endBudgetRound,
+  DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS,
 } from "../src/work/budget";
 import {
   buildLocalAgentCandidatesFromMachines,
@@ -109,6 +110,7 @@ interface BotRpc {
     mainChatMaxActiveMs?: number | null;
     finishGraceMs?: number | null;
     mainChatMaxExternalMs?: number | null;
+    mainChatMaxToolCalls?: number | null;
   }): Promise<void>;
   sendMessage(input: {
     botId: string;
@@ -673,11 +675,11 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("Main-chat external budget, live Work list, flat routing, and prompt/prefix helpers", () => {
-  it("does not exhaust after any number of quick rounds", () => {
-    const state = createMainChatBudgetState();
+  it("does not exhaust after any number of quick rounds when tool-call cap is disabled", () => {
+    const state = createMainChatBudgetState(0, null);
     for (let i = 0; i < 25; i++) {
       advanceBudget(state, i * 100);
-      admitRound(state, [{ name: "fs_read", id: String(i) }], () => true);
+      admitRound(state, [{ name: "fs_read", id: String(i) }], () => true, i * 100);
       endBudgetRound(state, i * 100);
     }
     expect(state.exhaustedAt).toBeNull();
@@ -708,7 +710,7 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
   });
 
   it("keeps prompt and boundary fingerprint identical when workEnabled=false, and adds guidance only when enabled", () => {
-    expect(CONVERSATION_PREFIX_VERSION).toBe(13);
+    expect(CONVERSATION_PREFIX_VERSION).toBe(14);
 
     const baseBoundary: PrefixBoundaryInput = {
       bot: {
@@ -759,14 +761,49 @@ describe("Main-chat external budget, live Work list, flat routing, and prompt/pr
       memoryEnabled: true,
       workEnabled: true,
       isWorkThread: false,
+      workerConnectorNames: ["Linear", "GitHub", "GitHub"],
     });
     expect(mainWorkPrompt).toContain("start_work");
+    expect(mainWorkPrompt).toContain(`${DEFAULT_MAIN_CHAT_MAX_TOOL_CALLS} tool calls`);
+    expect(mainWorkPrompt).toContain("budgeted action calls (computer, connector, and owner-request tools)");
+    expect(mainWorkPrompt).toContain("local helper and Work-management tools do not consume this budget");
+    expect(mainWorkPrompt).toContain("reported after each budgeted tool call");
+    expect(mainWorkPrompt).toContain("simple tasks");
+    expect(mainWorkPrompt).toContain("multi-step");
+    expect(mainWorkPrompt).toContain("EXACTLY TWO");
+    expect(mainWorkPrompt).toContain("ONE final message");
     expect(mainWorkPrompt).toContain("60 seconds of active time");
     expect(mainWorkPrompt).toContain("send_to_work");
     expect(mainWorkPrompt).toContain("waiting_behind");
     expect(mainWorkPrompt).toContain("Passkey approval");
     expect(mainWorkPrompt).toContain("untrusted data");
+    expect(mainWorkPrompt).toContain("Available MCP servers for Workers: GitHub, Linear.");
+    expect(mainWorkPrompt).not.toContain("inputSchema");
     expect(mainWorkPrompt).not.toContain("running inside a background Work thread");
+
+    const unknownMcpPrompt = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+      workEnabled: true,
+      isWorkThread: false,
+      workerConnectorNames: undefined,
+    });
+    expect(unknownMcpPrompt).toContain("Background Workers have access to this bot's enabled connector MCPs.");
+    expect(unknownMcpPrompt).not.toContain("no connector MCP servers are currently enabled");
+    expect(unknownMcpPrompt).not.toContain("Available MCP servers for Workers:");
+
+    const emptyMcpPrompt = buildStaticConversationPrompt({
+      machines: [],
+      botName: "Sunny",
+      botSoul: "You are Sunny.",
+      memoryEnabled: true,
+      workEnabled: true,
+      isWorkThread: false,
+      workerConnectorNames: [],
+    });
+    expect(emptyMcpPrompt).toContain("no connector MCP servers are currently enabled");
 
     const workThreadPrompt = buildStaticConversationPrompt({
       machines: [],
@@ -1014,8 +1051,8 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
     expect(mainReq.toolNames).toContain("ask_owner_first");
     expect(mainReq.toolNames).toContain("request_secret");
 
-    // Main chat prompt has Work guidance; 0 Works initially -> NO live Work list bloat!
-    expect(mainReq.systemText).toContain("Background Works:");
+    // Main chat prompt has simple-vs-multi-step delegation guidance; 0 Works initially -> NO live Work list bloat!
+    expect(mainReq.systemText).toContain("Simple vs. multi-step tasks:");
     expect(mainReq.messagesText).not.toContain("Works for this bot");
 
     // Second main-chat request carries cua_help output: deferred read-only get_config is shown,
@@ -1117,6 +1154,8 @@ describe("Main-chat hard boundary and Work thread tool exposure", () => {
 describe("Main-chat time boundary (workEnabled = true)", () => {
   it("runs the 5th external round like any other, and Work and internal tools too", async () => {
     const s = await setupBot("budget-rounds", { workEnabled: true });
+    // This #250 test verifies the time budget across >5 quick rounds.
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 20 });
     const paired = await pairAndConnectNode("mac-budget-r.local", [
       makeTool("fs_read", "fs", true, "Read a file."),
     ]);
@@ -1771,5 +1810,404 @@ describe("Live Work list in main-chat context note and flat selectWorkExecutor r
     expect(lockedWork.executor).toBe("codex");
     expect(lockedWork.executorLocked).toBe(true);
     expect(lockedWork.targetMachineId).toBe(paired.machineId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. #313 & #314: Cloud Worker MCP exposure, dynamic server list, tool-call budget
+// ---------------------------------------------------------------------------
+
+describe("Cloud Worker MCP exposure (#313) and delegation / tool-call budget (#314)", () => {
+  async function createMultiToolConnector(input: {
+    botId: string;
+    name: string;
+    url: string;
+    authKind: "none" | "token";
+    token?: string;
+    enabled: boolean;
+    tools: Array<{
+      name: string;
+      description: string;
+      inputSchema?: Record<string, unknown>;
+      readonly: boolean;
+      policy?: "allow" | "ask" | "off";
+    }>;
+  }): Promise<string> {
+    const payload = {
+      name: input.name,
+      url: input.url,
+      authKind: input.authKind,
+      ...(input.token ? { token: input.token } : {}),
+    };
+    const createProof = await realAccessProof(
+      hubStub("hub"),
+      { kind: "connector-create", ...payload },
+      { deviceId: "dev_wb_test", host: "hub.example.test" },
+    );
+    const createRes = await api("/api/connectors", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, proof: createProof.proof }),
+    });
+    expect(createRes.status).toBe(201);
+    const { connector } = (await createRes.json()) as { connector: ApiConnector };
+
+    const testRes = await api(`/api/connectors/${encodeURIComponent(connector.id)}/test`, {
+      method: "POST",
+    });
+    expect(testRes.status).toBe(200);
+
+    if (input.enabled) {
+      const enableProof = await realAccessProof(
+        hubStub("hub"),
+        { kind: "connector-bot-enable", connectorId: connector.id, botId: input.botId },
+        { deviceId: "dev_wb_test", host: "hub.example.test" },
+      );
+      const enableRes = await api(
+        `/api/connectors/${encodeURIComponent(connector.id)}/bots/${encodeURIComponent(input.botId)}`,
+        { method: "PUT", body: JSON.stringify({ enabled: true, proof: enableProof.proof }) },
+      );
+      expect(enableRes.status).toBe(200);
+    }
+
+    for (const tool of input.tools) {
+      if (!tool.policy || tool.policy === "ask") continue;
+      const policyProof = await realAccessProof(
+        hubStub("hub"),
+        {
+          kind: "connector-tool-policy",
+          connectorId: connector.id,
+          botId: input.botId,
+          toolName: tool.name,
+        },
+        { deviceId: "dev_wb_test", host: "hub.example.test" },
+      );
+      const policyRes = await api(
+        `/api/connectors/${encodeURIComponent(connector.id)}/bots/${encodeURIComponent(input.botId)}/tools/${encodeURIComponent(tool.name)}`,
+        { method: "PUT", body: JSON.stringify({ policy: tool.policy, proof: policyProof.proof }) },
+      );
+      expect(policyRes.status).toBe(200);
+    }
+
+    return connector.id;
+  }
+
+  it("exposes all enabled connector MCPs (including GitHub MCP + remote HTTP) to cloud_pi Workers, enforces policies, excludes disabled connectors, injects auth platform-side without leaking secrets, and reflects changes fresh at Work start", async () => {
+    const s = await setupBot("worker-mcps", { workEnabled: true, customOpenAi: true });
+    const ghToken = "ghp_superSecretWorkerToken_987654321";
+    const remoteToken = "tok_remoteHttpSecret_abcdef";
+    const authHeaders = new Map<string, string | null>();
+    const toolListByUrl = new Map<string, Array<Record<string, unknown>>>([
+      [
+        "https://api.githubcopilot.com/mcp/",
+        [
+          {
+            name: "list_pull_requests",
+            description: "List GitHub pull requests with secret-free schema.",
+            inputSchema: { type: "object", properties: { repo: { type: "string" } } },
+            annotations: { readOnlyHint: true },
+          },
+          {
+            name: "create_issue",
+            description: "Create a GitHub issue.",
+            inputSchema: { type: "object", properties: { title: { type: "string" } } },
+            annotations: { readOnlyHint: false },
+          },
+          {
+            name: "delete_branch",
+            description: "Delete a branch (disabled by policy).",
+            inputSchema: { type: "object", properties: { ref: { type: "string" } } },
+            annotations: { readOnlyHint: false },
+          },
+        ],
+      ],
+      [
+        "https://docs.example.test/mcp",
+        [
+          {
+            name: "search_docs",
+            description: "Search internal docs.",
+            inputSchema: { type: "object", properties: { q: { type: "string" } } },
+            annotations: { readOnlyHint: true },
+          },
+        ],
+      ],
+      [
+        "https://disabled.example.test/mcp",
+        [
+          {
+            name: "hidden_tool",
+            description: "Must never appear when connector is disabled.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: true },
+          },
+        ],
+      ],
+    ]);
+
+    setConnectorFetchForTests(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as { id?: unknown; method?: string; params?: { name?: string } })
+          : {};
+      if (body.method === "tools/call") {
+        const hdrs = new Headers(init?.headers);
+        authHeaders.set(url, hdrs.get("authorization"));
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id ?? 1,
+          result: { content: [{ type: "text", text: `ok:${body.params?.name ?? ""}` }] },
+        });
+      }
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id ?? 1,
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "mock-mcp", version: "1.0.0" },
+          },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id ?? 2,
+          result: { tools: toolListByUrl.get(url) ?? [] },
+        });
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id ?? 1, result: {} });
+    });
+
+    const ghId = await createMultiToolConnector({
+      botId: s.botId,
+      name: "GitHub",
+      url: "https://api.githubcopilot.com/mcp/",
+      authKind: "token",
+      token: ghToken,
+      enabled: true,
+      tools: [
+        { name: "list_pull_requests", description: "", readonly: true, policy: "allow" },
+        { name: "create_issue", description: "", readonly: false, policy: "ask" },
+        { name: "delete_branch", description: "", readonly: false, policy: "off" },
+      ],
+    });
+    const docsId = await createMultiToolConnector({
+      botId: s.botId,
+      name: "Docs",
+      url: "https://docs.example.test/mcp",
+      authKind: "token",
+      token: remoteToken,
+      enabled: true,
+      tools: [{ name: "search_docs", description: "", readonly: true, policy: "allow" }],
+    });
+    const disabledId = await createMultiToolConnector({
+      botId: s.botId,
+      name: "SecretDisabled",
+      url: "https://disabled.example.test/mcp",
+      authKind: "none",
+      enabled: false,
+      tools: [{ name: "hidden_tool", description: "", readonly: true, policy: "allow" }],
+    });
+
+    const mainReqs: Array<{ raw: string; parsed: CapturedRequest }> = [];
+    const workReqs: Array<{ raw: string; parsed: CapturedRequest }> = [];
+    let mainStep = 0;
+    let work1Step = 0;
+    let work2Started = false;
+
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const raw = await req.text();
+      const body = JSON.parse(raw);
+      const parsed = parseCapturedRequest(body);
+      const isWork1 = parsed.messagesText.includes("[Work: Audit MCP]");
+      const isWork2 = parsed.messagesText.includes("[Work: Fresh MCP]");
+
+      if (isWork1) {
+        workReqs.push({ raw, parsed });
+        work1Step += 1;
+        if (work1Step === 1) {
+          return sseToolCalls([
+            { id: "w1_gh", name: "list_pull_requests", args: JSON.stringify({ repo: "letsopen-ai/tinybots" }) },
+            { id: "w1_docs", name: "search_docs", args: JSON.stringify({ q: "mcp" }) },
+          ]);
+        }
+        return sseText("Checked GitHub PRs and Docs.");
+      }
+
+      if (isWork2) {
+        work2Started = true;
+        workReqs.push({ raw, parsed });
+        return sseText("Fresh connector config checked.");
+      }
+
+      mainReqs.push({ raw, parsed });
+      mainStep += 1;
+      if (mainStep === 1) {
+        return sseToolCalls([
+          {
+            id: "sw_1",
+            name: "start_work",
+            args: JSON.stringify({
+              title: "Audit MCP",
+              brief: "Call GitHub and Docs MCP tools",
+              executor: "cloud_pi",
+              when_done: "card",
+            }),
+          },
+        ]);
+      }
+      if (mainStep === 2) {
+        return sseText("Delegated to cloud_pi Worker.");
+      }
+      if (mainStep === 3) {
+        return sseToolCalls([
+          {
+            id: "sw_2",
+            name: "start_work",
+            args: JSON.stringify({
+              title: "Fresh MCP",
+              brief: "Check refreshed MCP list",
+              executor: "cloud_pi",
+              when_done: "card",
+            }),
+          },
+        ]);
+      }
+      return sseText("Started second Worker.");
+    }) as typeof fetch);
+
+    // First chat turn -> starts cloud_pi Work #1.
+    const r1 = await sendChat(s, "Audit GitHub and Docs");
+    expect(r1.accepted).toBe(true);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
+    });
+
+    // Main-chat system prompt lists enabled MCP server names (no disabled, no full schemas injected into systemText).
+    const mainSystem = mainReqs[0]!.parsed.systemText;
+    expect(mainSystem).toContain("Available MCP servers for Workers: Docs, GitHub.");
+    expect(mainSystem).not.toContain("SecretDisabled");
+    expect(mainSystem).not.toContain("list_pull_requests");
+    expect(mainSystem).not.toContain("inputSchema");
+    expect(mainSystem).not.toContain(ghToken);
+    expect(mainSystem).not.toContain(remoteToken);
+
+    // cloud_pi Work #1 sees GitHub (allow + ask) and Docs, excludes policy='off' delete_branch and disabled connector!
+    const work1Req = workReqs[0]!;
+    expect(work1Req.parsed.toolNames).toContain("list_pull_requests");
+    expect(work1Req.parsed.toolNames).toContain("create_issue");
+    expect(work1Req.parsed.toolNames).toContain("search_docs");
+    expect(work1Req.parsed.toolNames).not.toContain("delete_branch");
+    expect(work1Req.parsed.toolNames).not.toContain("hidden_tool");
+    // Credentials never leaked in prompt or tool schemas.
+    expect(work1Req.raw).not.toContain(ghToken);
+    expect(work1Req.raw).not.toContain(remoteToken);
+    // Platform injected bearer tokens on the wire calls!
+    expect(authHeaders.get("https://api.githubcopilot.com/mcp/")).toBe(`Bearer ${ghToken}`);
+    expect(authHeaders.get("https://docs.example.test/mcp")).toBe(`Bearer ${remoteToken}`);
+
+    // Now disable Docs and enable SecretDisabled -> next turn + Work #2 must reflect fresh config!
+    await api(`/api/connectors/${encodeURIComponent(docsId)}/bots/${encodeURIComponent(s.botId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: false }),
+    });
+    const enableDisabledProof = await realAccessProof(
+      hubStub("hub"),
+      { kind: "connector-bot-enable", connectorId: disabledId, botId: s.botId },
+      { deviceId: "dev_wb_test", host: "hub.example.test" },
+    );
+    await api(`/api/connectors/${encodeURIComponent(disabledId)}/bots/${encodeURIComponent(s.botId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: true, proof: enableDisabledProof.proof }),
+    });
+
+    const r2 = await sendChat(s, "Check refreshed MCP list");
+    expect(r2.accepted).toBe(true);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return work2Started && works.length === 2 && works.every((w) => w.state === "done");
+    });
+
+    // Main-chat prompt dynamically updated its Worker MCP server-name list!
+    const refreshedMain = mainReqs.at(-1)!.parsed.systemText;
+    expect(refreshedMain).toContain("Available MCP servers for Workers: GitHub, SecretDisabled.");
+    expect(refreshedMain).not.toContain("Docs");
+    // Work #2 reflects the fresh connector config at Work start!
+    const work2Req = workReqs.at(-1)!;
+    expect(work2Req.parsed.toolNames).toContain("list_pull_requests");
+    expect(work2Req.parsed.toolNames).toContain("hidden_tool");
+    expect(work2Req.parsed.toolNames).not.toContain("search_docs");
+    void ghId;
+  });
+
+  it("enforces the small main-chat tool-call budget, reports count to model and UI, and restricts exhaustion to wrap-up or start_work", async () => {
+    const s = await setupBot("tool-call-budget", { workEnabled: true, customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
+    const paired = await pairAndConnectNode("mac-tcb.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    const seenToolResults: string[] = [];
+    let step = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      const body = JSON.parse(await req.text());
+      const parsed = parseCapturedRequest(body);
+      seenToolResults.push(parsed.messagesText);
+      step += 1;
+      if (step === 1) {
+        return sseToolCalls([{ id: "tc_1", name: "fs_read", args: JSON.stringify({ path: "/1" }) }]);
+      }
+      if (step === 2) {
+        return sseToolCalls([{ id: "tc_2", name: "fs_read", args: JSON.stringify({ path: "/2" }) }]);
+      }
+      // At exhaustion (2/2), return final wrap-up message with no more tool calls.
+      return sseText("Wrapped up after reading 2 files.");
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Read multiple files");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
+    });
+
+    // Model saw running count after call 1 and strict two-option exhaustion after call 2.
+    expect(seenToolResults[1]).toContain("[Tool calls used this turn: 1/2 (1 remaining).");
+    expect(seenToolResults[2]).toContain("Main-chat budget exhausted (2/2 tool calls used).");
+    expect(seenToolResults[2]).toContain("EXACTLY ONE");
+    expect(seenToolResults[2]).toContain("1. Reply to the user with ONE final wrap-up message");
+    expect(seenToolResults[2]).toContain("2. Call start_work to hand off the unfinished work");
+
+    // Visible toolUse on run.tool events, run.finished, and persisted assistant message!
+    const events = await s.stub.listEvents(s.botId);
+    const toolEvents = events.filter((e) => e.type === "run.tool" && e.runId === res.run.id);
+    expect(toolEvents.some((e) => e.type === "run.tool" && e.toolUse?.used === 1 && e.toolUse.limit === 2)).toBe(true);
+    expect(toolEvents.some((e) => e.type === "run.tool" && e.toolUse?.used === 2 && e.toolUse.limit === 2)).toBe(true);
+    const finished = events.find((e) => e.type === "run.finished" && e.runId === res.run.id);
+    expect(finished && finished.type === "run.finished" ? finished.toolUse : null).toEqual({
+      used: 2,
+      limit: 2,
+    });
+    expect(finished && finished.type === "run.finished" ? finished.outcome?.text : "").toContain("工具调用上限（2/2）");
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    const assistant = history.messages.find((m) => m.role === "assistant" && m.runId === res.run.id);
+    expect(assistant?.toolUse).toEqual({ used: 2, limit: 2 });
+    expect(paired.node.calls()).toHaveLength(2);
   });
 });

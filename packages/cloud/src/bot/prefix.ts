@@ -20,8 +20,10 @@ import {
  * Bumped to 10 for `ask_owner_first` and the ask-first rule.
  * Bumped to 11 for `Audio` and `File` reply card guidance after `share_file`.
  * Bumped to 12 for `owner_words`, so existing chats follow exact instructions.
+ * Bumped to 14 for explicit simple-vs-complex delegation, tool-call budget,
+ * strict two-option exhaustion guidance, and dynamic Worker MCP server list.
  */
-export const CONVERSATION_PREFIX_VERSION = 13;
+export const CONVERSATION_PREFIX_VERSION = 14;
 
 /**
  * Persisted immutable prefix for one Hub session/conversation. Built on the
