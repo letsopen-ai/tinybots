@@ -1,0 +1,236 @@
+VERIFICATION — Obsidian Outlaw full pack (#328) — decoded delivered WebP files
+Tool: webpinfo 1.6.0 headers + Pillow 13 decode; motion measured on #1d2228 composite vs frame 0 (512x512).
+
+== idle.webp  bytes=117568  sha256=208c8cfeb3cc36305fa8b5f5f3e776cd8ed885cae7639d556c4f3bafa4eaf3ea
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=10 total_ms=4000
+   durations_ms=[1320, 40, 40, 80, 40, 40, 40, 40, 40, 2320]
+   f00 dur=1320ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f01 dur=  40ms vs_rest MAD= 2.538 px>8=  6025 bbox=[138, 245, 374, 283] prev_MAD= 2.538 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f02 dur=  40ms vs_rest MAD= 3.194 px>8=  9582 bbox=[138, 245, 374, 306] prev_MAD= 0.913 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f03 dur=  80ms vs_rest MAD= 3.257 px>8= 10490 bbox=[138, 245, 374, 311] prev_MAD= 0.425 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f04 dur=  40ms vs_rest MAD= 3.182 px>8=  9221 bbox=[138, 245, 374, 303] prev_MAD= 0.477 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f05 dur=  40ms vs_rest MAD= 2.983 px>8=  7228 bbox=[138, 245, 374, 298] prev_MAD= 0.549 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f06 dur=  40ms vs_rest MAD= 1.944 px>8=  4678 bbox=[138, 245, 374, 298] prev_MAD= 1.261 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f07 dur=  40ms vs_rest MAD= 0.954 px>8=  2577 bbox=[139, 245, 373, 298] prev_MAD= 1.161 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f08 dur=  40ms vs_rest MAD= 0.349 px>8=  1325 bbox=[139, 245, 373, 298] prev_MAD= 0.644 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f09 dur=2320ms vs_rest MAD= 0.080 px>8=    12 bbox=[145, 253, 369, 298] prev_MAD= 0.284 alpha>0=195815 alpha>128=190863 meanA=0.7271
+
+== idle-v2.webp  bytes=134348  sha256=63a8179cb792aba7ac73637e8a834dccc2034ff6c9868d260aa43fc84eaa4e0e
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=18 total_ms=4000
+   durations_ms=[3120, 40, 40, 80, 40, 40, 40, 40, 40, 160, 40, 40, 80, 40, 40, 40, 40, 40]
+   f00 dur=3120ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f01 dur=  40ms vs_rest MAD= 2.537 px>8=  6006 bbox=[138, 245, 374, 283] prev_MAD= 2.537 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f02 dur=  40ms vs_rest MAD= 3.193 px>8=  9600 bbox=[138, 245, 374, 305] prev_MAD= 0.912 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f03 dur=  80ms vs_rest MAD= 3.259 px>8= 10547 bbox=[138, 245, 374, 311] prev_MAD= 0.425 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f04 dur=  40ms vs_rest MAD= 3.181 px>8=  9203 bbox=[138, 245, 374, 305] prev_MAD= 0.478 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f05 dur=  40ms vs_rest MAD= 2.982 px>8=  7234 bbox=[138, 245, 374, 300] prev_MAD= 0.550 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f06 dur=  40ms vs_rest MAD= 1.941 px>8=  4684 bbox=[138, 245, 374, 300] prev_MAD= 1.263 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f07 dur=  40ms vs_rest MAD= 0.950 px>8=  2570 bbox=[139, 245, 373, 300] prev_MAD= 1.163 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f08 dur=  40ms vs_rest MAD= 0.344 px>8=  1323 bbox=[139, 245, 373, 300] prev_MAD= 0.644 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f09 dur= 160ms vs_rest MAD= 0.077 px>8=     9 bbox=[228, 246, 373, 300] prev_MAD= 0.283 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f10 dur=  40ms vs_rest MAD= 2.568 px>8=  6008 bbox=[138, 245, 374, 300] prev_MAD= 2.534 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f11 dur=  40ms vs_rest MAD= 3.203 px>8=  9602 bbox=[138, 245, 374, 305] prev_MAD= 0.911 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f12 dur=  80ms vs_rest MAD= 3.260 px>8= 10547 bbox=[138, 245, 374, 311] prev_MAD= 0.423 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f13 dur=  40ms vs_rest MAD= 3.182 px>8=  9203 bbox=[138, 245, 374, 305] prev_MAD= 0.478 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f14 dur=  40ms vs_rest MAD= 2.983 px>8=  7234 bbox=[138, 245, 374, 300] prev_MAD= 0.550 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f15 dur=  40ms vs_rest MAD= 1.941 px>8=  4684 bbox=[138, 245, 374, 300] prev_MAD= 1.263 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f16 dur=  40ms vs_rest MAD= 0.950 px>8=  2570 bbox=[139, 245, 373, 300] prev_MAD= 1.163 alpha>0=195815 alpha>128=190863 meanA=0.7271
+   f17 dur=  40ms vs_rest MAD= 0.344 px>8=  1323 bbox=[139, 245, 373, 300] prev_MAD= 0.644 alpha>0=195815 alpha>128=190863 meanA=0.7271
+
+== working.webp  bytes=231464  sha256=93834bf13ae8ce3d4060ce793d07dc9554186ad910acf7f0b63ddc8516c34664
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=19 total_ms=4800
+   durations_ms=[2856, 40, 40, 80, 40, 40, 40, 40, 40, 416, 48, 48, 48, 48, 376, 120, 240, 120, 120]
+   f00 dur=2856ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f01 dur=  40ms vs_rest MAD= 2.518 px>8=  6216 bbox=[138, 246, 374, 282] prev_MAD= 2.518 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f02 dur=  40ms vs_rest MAD= 3.153 px>8=  9936 bbox=[138, 246, 374, 305] prev_MAD= 0.901 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f03 dur=  80ms vs_rest MAD= 3.220 px>8= 10973 bbox=[138, 246, 374, 311] prev_MAD= 0.443 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f04 dur=  40ms vs_rest MAD= 3.147 px>8=  9778 bbox=[138, 246, 374, 311] prev_MAD= 0.495 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f05 dur=  40ms vs_rest MAD= 2.968 px>8=  7694 bbox=[138, 246, 374, 311] prev_MAD= 0.555 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f06 dur=  40ms vs_rest MAD= 1.971 px>8=  5326 bbox=[138, 246, 374, 311] prev_MAD= 1.249 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f07 dur=  40ms vs_rest MAD= 0.994 px>8=  3414 bbox=[138, 246, 374, 311] prev_MAD= 1.170 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f08 dur=  40ms vs_rest MAD= 0.413 px>8=  2375 bbox=[138, 246, 374, 311] prev_MAD= 0.644 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f09 dur= 416ms vs_rest MAD= 0.155 px>8=  1079 bbox=[138, 246, 374, 311] prev_MAD= 0.280 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f10 dur=  48ms vs_rest MAD= 0.403 px>8=  4599 bbox=[110, 60, 374, 311] prev_MAD= 0.247 alpha>0=196297 alpha>128=191866 meanA=0.731
+   f11 dur=  48ms vs_rest MAD= 0.926 px>8=  9582 bbox=[110, 60, 374, 311] prev_MAD= 0.782 alpha>0=196297 alpha>128=191896 meanA=0.7311
+   f12 dur=  48ms vs_rest MAD= 0.768 px>8= 11591 bbox=[110, 60, 404, 311] prev_MAD= 0.763 alpha>0=196297 alpha>128=191916 meanA=0.7312
+   f13 dur=  48ms vs_rest MAD= 0.744 px>8= 11924 bbox=[110, 60, 420, 441] prev_MAD= 0.325 alpha>0=196297 alpha>128=191916 meanA=0.7312
+   f14 dur= 376ms vs_rest MAD= 0.744 px>8= 12043 bbox=[110, 60, 420, 441] prev_MAD= 0.082 alpha>0=196297 alpha>128=191916 meanA=0.7312
+   f15 dur= 120ms vs_rest MAD= 3.181 px>8= 41171 bbox=[0, 36, 509, 511] prev_MAD= 3.268 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f16 dur= 240ms vs_rest MAD= 3.621 px>8= 44002 bbox=[0, 36, 509, 511] prev_MAD= 1.999 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f17 dur= 120ms vs_rest MAD= 3.181 px>8= 41171 bbox=[0, 36, 509, 511] prev_MAD= 1.999 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f18 dur= 120ms vs_rest MAD= 2.916 px>8= 37502 bbox=[0, 37, 509, 511] prev_MAD= 2.013 alpha>0=196297 alpha>128=191844 meanA=0.7309
+
+== working-v2.webp  bytes=229454  sha256=5f903014d61d538b4278b32b60b9e9fdc995199691ce49e9f1c15af4f0295f08
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=18 total_ms=4800
+   durations_ms=[3090, 50, 50, 50, 50, 340, 110, 220, 110, 370, 40, 40, 80, 40, 40, 40, 40, 40]
+   f00 dur=3090ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f01 dur=  50ms vs_rest MAD= 0.183 px>8=  2391 bbox=[282, 130, 420, 433] prev_MAD= 0.183 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f02 dur=  50ms vs_rest MAD= 0.818 px>8=  7241 bbox=[256, 70, 420, 433] prev_MAD= 0.852 alpha>0=196297 alpha>128=191861 meanA=0.731
+   f03 dur=  50ms vs_rest MAD= 0.699 px>8= 10951 bbox=[140, 60, 420, 433] prev_MAD= 1.026 alpha>0=196297 alpha>128=191914 meanA=0.7312
+   f04 dur=  50ms vs_rest MAD= 0.597 px>8= 10830 bbox=[110, 60, 420, 433] prev_MAD= 0.315 alpha>0=196297 alpha>128=191933 meanA=0.7313
+   f05 dur= 340ms vs_rest MAD= 0.614 px>8= 11102 bbox=[110, 60, 420, 433] prev_MAD= 0.034 alpha>0=196297 alpha>128=191933 meanA=0.7313
+   f06 dur= 110ms vs_rest MAD= 3.230 px>8= 41831 bbox=[0, 36, 509, 511] prev_MAD= 3.264 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f07 dur= 220ms vs_rest MAD= 3.684 px>8= 44271 bbox=[0, 36, 509, 511] prev_MAD= 2.048 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f08 dur= 110ms vs_rest MAD= 3.230 px>8= 41831 bbox=[0, 36, 509, 511] prev_MAD= 2.048 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f09 dur= 370ms vs_rest MAD= 2.919 px>8= 37378 bbox=[0, 37, 509, 511] prev_MAD= 2.095 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f10 dur=  40ms vs_rest MAD= 5.360 px>8= 43170 bbox=[0, 37, 509, 511] prev_MAD= 2.522 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f11 dur=  40ms vs_rest MAD= 5.960 px>8= 46753 bbox=[0, 37, 509, 511] prev_MAD= 0.897 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f12 dur=  80ms vs_rest MAD= 6.014 px>8= 47708 bbox=[0, 37, 509, 511] prev_MAD= 0.443 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f13 dur=  40ms vs_rest MAD= 5.941 px>8= 46513 bbox=[0, 37, 509, 511] prev_MAD= 0.495 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f14 dur=  40ms vs_rest MAD= 5.761 px>8= 44429 bbox=[0, 37, 509, 511] prev_MAD= 0.555 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f15 dur=  40ms vs_rest MAD= 4.764 px>8= 42059 bbox=[0, 37, 509, 511] prev_MAD= 1.249 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f16 dur=  40ms vs_rest MAD= 3.786 px>8= 40146 bbox=[0, 37, 509, 511] prev_MAD= 1.170 alpha>0=196297 alpha>128=191844 meanA=0.7309
+   f17 dur=  40ms vs_rest MAD= 3.205 px>8= 39107 bbox=[0, 37, 509, 511] prev_MAD= 0.644 alpha>0=196297 alpha>128=191844 meanA=0.7309
+
+== searching.webp  bytes=245154  sha256=8609fb52cda23f9d156dd16f3932da51ac39830afdf040cef3b45beeb095a3b8
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=19 total_ms=4400
+   durations_ms=[2702, 40, 40, 80, 40, 40, 40, 40, 332, 46, 46, 46, 46, 46, 291, 105, 210, 105, 105]
+   f00 dur=2702ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f01 dur=  40ms vs_rest MAD= 2.400 px>8=  6132 bbox=[138, 254, 374, 291] prev_MAD= 2.400 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f02 dur=  40ms vs_rest MAD= 3.168 px>8=  9678 bbox=[138, 254, 374, 311] prev_MAD= 1.011 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f03 dur=  80ms vs_rest MAD= 3.214 px>8= 10202 bbox=[138, 254, 374, 313] prev_MAD= 0.315 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f04 dur=  40ms vs_rest MAD= 3.123 px>8=  8971 bbox=[138, 254, 374, 313] prev_MAD= 0.498 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f05 dur=  40ms vs_rest MAD= 2.492 px>8=  6560 bbox=[138, 254, 374, 313] prev_MAD= 0.911 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f06 dur=  40ms vs_rest MAD= 1.382 px>8=  4220 bbox=[138, 254, 374, 313] prev_MAD= 1.334 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f07 dur=  40ms vs_rest MAD= 0.620 px>8=  2628 bbox=[138, 254, 374, 313] prev_MAD= 0.909 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f08 dur= 332ms vs_rest MAD= 0.150 px>8=  1014 bbox=[138, 254, 374, 313] prev_MAD= 0.509 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f09 dur=  46ms vs_rest MAD= 0.396 px>8=  4552 bbox=[112, 60, 374, 313] prev_MAD= 0.246 alpha>0=195237 alpha>128=190797 meanA=0.7269
+   f10 dur=  46ms vs_rest MAD= 0.912 px>8=  9465 bbox=[112, 60, 374, 313] prev_MAD= 0.774 alpha>0=195237 alpha>128=190821 meanA=0.727
+   f11 dur=  46ms vs_rest MAD= 0.726 px>8= 10921 bbox=[112, 60, 404, 313] prev_MAD= 0.769 alpha>0=195237 alpha>128=190844 meanA=0.7271
+   f12 dur=  46ms vs_rest MAD= 1.352 px>8= 17070 bbox=[112, 60, 420, 398] prev_MAD= 0.917 alpha>0=195237 alpha>128=190844 meanA=0.7271
+   f13 dur=  46ms vs_rest MAD= 0.865 px>8= 14285 bbox=[112, 60, 420, 426] prev_MAD= 0.736 alpha>0=195237 alpha>128=190844 meanA=0.7271
+   f14 dur= 291ms vs_rest MAD= 0.864 px>8= 14416 bbox=[112, 60, 420, 426] prev_MAD= 0.063 alpha>0=195237 alpha>128=190844 meanA=0.7271
+   f15 dur= 105ms vs_rest MAD= 3.322 px>8= 44428 bbox=[0, 36, 509, 511] prev_MAD= 3.398 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f16 dur= 210ms vs_rest MAD= 3.717 px>8= 46734 bbox=[0, 36, 509, 511] prev_MAD= 2.117 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f17 dur= 105ms vs_rest MAD= 3.322 px>8= 44428 bbox=[0, 36, 509, 511] prev_MAD= 2.117 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f18 dur= 105ms vs_rest MAD= 3.079 px>8= 40889 bbox=[0, 36, 509, 511] prev_MAD= 2.080 alpha>0=195237 alpha>128=190774 meanA=0.7268
+
+== searching-v2.webp  bytes=243804  sha256=62333ba96df5b3ba69d3ead392f95f516ab3b997f09e704a9eafd6d7ebaa20af
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=18 total_ms=4400
+   durations_ms=[2860, 94, 188, 94, 304, 50, 50, 50, 50, 50, 290, 40, 40, 80, 40, 40, 40, 40]
+   f00 dur=2860ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f01 dur=  94ms vs_rest MAD= 3.399 px>8= 44967 bbox=[0, 36, 509, 511] prev_MAD= 3.399 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f02 dur= 188ms vs_rest MAD= 3.848 px>8= 47285 bbox=[0, 36, 509, 511] prev_MAD= 2.149 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f03 dur=  94ms vs_rest MAD= 3.399 px>8= 44967 bbox=[0, 36, 509, 511] prev_MAD= 2.149 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f04 dur= 304ms vs_rest MAD= 3.080 px>8= 40830 bbox=[0, 36, 509, 511] prev_MAD= 2.193 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f05 dur=  50ms vs_rest MAD= 3.135 px>8= 41524 bbox=[0, 36, 509, 511] prev_MAD= 0.145 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f06 dur=  50ms vs_rest MAD= 3.233 px>8= 41522 bbox=[0, 36, 509, 511] prev_MAD= 0.490 alpha>0=195237 alpha>128=190774 meanA=0.7268
+   f07 dur=  50ms vs_rest MAD= 3.561 px>8= 42099 bbox=[0, 36, 509, 511] prev_MAD= 1.024 alpha>0=195237 alpha>128=190791 meanA=0.7269
+   f08 dur=  50ms vs_rest MAD= 3.239 px>8= 41864 bbox=[0, 36, 509, 511] prev_MAD= 1.003 alpha>0=195237 alpha>128=190845 meanA=0.7271
+   f09 dur=  50ms vs_rest MAD= 3.123 px>8= 41461 bbox=[0, 36, 509, 511] prev_MAD= 0.316 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f10 dur= 290ms vs_rest MAD= 3.123 px>8= 41454 bbox=[0, 36, 509, 511] prev_MAD= 0.001 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f11 dur=  40ms vs_rest MAD= 5.446 px>8= 47228 bbox=[0, 36, 509, 511] prev_MAD= 2.398 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f12 dur=  40ms vs_rest MAD= 6.179 px>8= 50628 bbox=[0, 36, 509, 511] prev_MAD= 1.010 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f13 dur=  80ms vs_rest MAD= 6.216 px>8= 51064 bbox=[0, 36, 509, 511] prev_MAD= 0.316 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f14 dur=  40ms vs_rest MAD= 6.124 px>8= 49823 bbox=[0, 36, 509, 511] prev_MAD= 0.497 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f15 dur=  40ms vs_rest MAD= 5.491 px>8= 47393 bbox=[0, 36, 509, 511] prev_MAD= 0.911 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f16 dur=  40ms vs_rest MAD= 4.382 px>8= 45053 bbox=[0, 36, 509, 511] prev_MAD= 1.334 alpha>0=195237 alpha>128=190863 meanA=0.7272
+   f17 dur=  40ms vs_rest MAD= 3.619 px>8= 43457 bbox=[0, 36, 509, 511] prev_MAD= 0.909 alpha>0=195237 alpha>128=190863 meanA=0.7272
+
+== waiting.webp  bytes=253012  sha256=5f13866e94046eb593b6052905b71e21830999f793a45d20ab5cc5f3c49b06ad
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=21 total_ms=5000
+   durations_ms=[2940, 48, 48, 96, 48, 48, 48, 48, 48, 48, 400, 120, 240, 120, 400, 50, 50, 50, 50, 50, 50]
+   f00 dur=2940ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f01 dur=  48ms vs_rest MAD= 2.149 px>8=  5431 bbox=[138, 250, 374, 282] prev_MAD= 2.149 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f02 dur=  48ms vs_rest MAD= 2.801 px>8=  8903 bbox=[138, 250, 374, 304] prev_MAD= 0.910 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f03 dur=  96ms vs_rest MAD= 2.889 px>8= 10124 bbox=[138, 250, 374, 311] prev_MAD= 0.483 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f04 dur=  48ms vs_rest MAD= 2.825 px>8=  9099 bbox=[138, 250, 374, 311] prev_MAD= 0.463 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f05 dur=  48ms vs_rest MAD= 2.745 px>8=  7623 bbox=[138, 250, 374, 311] prev_MAD= 0.522 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f06 dur=  48ms vs_rest MAD= 2.210 px>8=  5814 bbox=[138, 250, 374, 311] prev_MAD= 0.821 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f07 dur=  48ms vs_rest MAD= 1.372 px>8=  4100 bbox=[138, 250, 374, 311] prev_MAD= 1.061 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f08 dur=  48ms vs_rest MAD= 0.672 px>8=  2709 bbox=[138, 250, 374, 311] prev_MAD= 0.879 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f09 dur=  48ms vs_rest MAD= 0.321 px>8=  1948 bbox=[138, 250, 374, 311] prev_MAD= 0.433 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f10 dur= 400ms vs_rest MAD= 0.144 px>8=   938 bbox=[138, 250, 374, 311] prev_MAD= 0.204 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f11 dur= 120ms vs_rest MAD= 3.339 px>8= 46360 bbox=[18, 37, 508, 511] prev_MAD= 3.363 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f12 dur= 240ms vs_rest MAD= 3.601 px>8= 47761 bbox=[18, 37, 508, 511] prev_MAD= 1.968 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f13 dur= 120ms vs_rest MAD= 3.339 px>8= 46360 bbox=[18, 37, 508, 511] prev_MAD= 1.968 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f14 dur= 400ms vs_rest MAD= 3.157 px>8= 43790 bbox=[18, 37, 508, 511] prev_MAD= 1.929 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f15 dur=  50ms vs_rest MAD= 3.254 px>8= 44385 bbox=[18, 37, 508, 511] prev_MAD= 0.260 alpha>0=193015 alpha>128=188411 meanA=0.718
+   f16 dur=  50ms vs_rest MAD= 3.666 px>8= 46141 bbox=[18, 37, 508, 511] prev_MAD= 1.022 alpha>0=193015 alpha>128=188440 meanA=0.718
+   f17 dur=  50ms vs_rest MAD= 3.408 px>8= 45703 bbox=[18, 37, 508, 511] prev_MAD= 1.095 alpha>0=193015 alpha>128=188462 meanA=0.7182
+   f18 dur=  50ms vs_rest MAD= 3.232 px>8= 44837 bbox=[18, 37, 508, 511] prev_MAD= 0.567 alpha>0=193015 alpha>128=188462 meanA=0.7182
+   f19 dur=  50ms vs_rest MAD= 3.256 px>8= 45047 bbox=[18, 37, 508, 511] prev_MAD= 0.186 alpha>0=193015 alpha>128=188462 meanA=0.7182
+   f20 dur=  50ms vs_rest MAD= 3.218 px>8= 44798 bbox=[18, 37, 508, 511] prev_MAD= 0.089 alpha>0=193015 alpha>128=188462 meanA=0.7182
+
+== waiting-v2.webp  bytes=249528  sha256=dabcac5b7c1f4e87b1379061943b0d4eb2980d4535bd1c89adfe5a353a8f84c6
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=20 total_ms=5200
+   durations_ms=[3244, 54, 54, 54, 54, 54, 386, 112, 224, 112, 372, 48, 48, 96, 48, 48, 48, 48, 48, 48]
+   f00 dur=3244ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f01 dur=  54ms vs_rest MAD= 0.098 px>8=  1478 bbox=[378, 392, 418, 484] prev_MAD= 0.098 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f02 dur=  54ms vs_rest MAD= 0.223 px>8=  2709 bbox=[352, 130, 421, 484] prev_MAD= 0.270 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f03 dur=  54ms vs_rest MAD= 1.415 px>8= 12198 bbox=[118, 70, 421, 484] prev_MAD= 1.404 alpha>0=193015 alpha>128=188415 meanA=0.718
+   f04 dur=  54ms vs_rest MAD= 0.907 px>8= 15182 bbox=[110, 62, 421, 484] prev_MAD= 1.542 alpha>0=193015 alpha>128=188463 meanA=0.7182
+   f05 dur=  54ms vs_rest MAD= 0.794 px>8= 14804 bbox=[110, 62, 421, 484] prev_MAD= 0.302 alpha>0=193015 alpha>128=188477 meanA=0.7182
+   f06 dur= 386ms vs_rest MAD= 0.810 px>8= 15090 bbox=[110, 62, 421, 484] prev_MAD= 0.035 alpha>0=193015 alpha>128=188477 meanA=0.7182
+   f07 dur= 112ms vs_rest MAD= 3.442 px>8= 47948 bbox=[18, 37, 508, 511] prev_MAD= 3.507 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f08 dur= 224ms vs_rest MAD= 3.817 px>8= 50539 bbox=[18, 37, 508, 511] prev_MAD= 1.977 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f09 dur= 112ms vs_rest MAD= 3.442 px>8= 47948 bbox=[18, 37, 508, 511] prev_MAD= 1.977 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f10 dur= 372ms vs_rest MAD= 3.234 px>8= 45357 bbox=[18, 37, 508, 511] prev_MAD= 1.992 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f11 dur=  48ms vs_rest MAD= 5.272 px>8= 50283 bbox=[18, 37, 508, 511] prev_MAD= 2.111 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f12 dur=  48ms vs_rest MAD= 5.846 px>8= 53470 bbox=[18, 37, 508, 511] prev_MAD= 0.873 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f13 dur=  96ms vs_rest MAD= 5.919 px>8= 54614 bbox=[18, 37, 508, 511] prev_MAD= 0.480 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f14 dur=  48ms vs_rest MAD= 5.857 px>8= 53695 bbox=[18, 37, 508, 511] prev_MAD= 0.456 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f15 dur=  48ms vs_rest MAD= 5.779 px>8= 52216 bbox=[18, 37, 508, 511] prev_MAD= 0.519 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f16 dur=  48ms vs_rest MAD= 5.281 px>8= 50411 bbox=[18, 37, 508, 511] prev_MAD= 0.783 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f17 dur=  48ms vs_rest MAD= 4.470 px>8= 48831 bbox=[18, 37, 508, 511] prev_MAD= 1.036 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f18 dur=  48ms vs_rest MAD= 3.781 px>8= 47497 bbox=[18, 37, 508, 511] prev_MAD= 0.870 alpha>0=193015 alpha>128=188390 meanA=0.7179
+   f19 dur=  48ms vs_rest MAD= 3.435 px>8= 46776 bbox=[18, 37, 508, 511] prev_MAD= 0.426 alpha>0=193015 alpha>128=188390 meanA=0.7179
+
+== done.webp  bytes=245134  sha256=91576a1ce8a5843e1fe7ea04bc8b052f989937ea18134b0ecc67ee0872c0c6fb
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=19 total_ms=4600
+   durations_ms=[2806, 40, 40, 80, 40, 40, 40, 40, 336, 48, 48, 48, 48, 48, 323, 115, 230, 115, 115]
+   f00 dur=2806ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f01 dur=  40ms vs_rest MAD= 1.259 px>8=  3025 bbox=[264, 246, 374, 281] prev_MAD= 1.259 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f02 dur=  40ms vs_rest MAD= 1.572 px>8=  4909 bbox=[264, 246, 374, 306] prev_MAD= 0.444 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f03 dur=  80ms vs_rest MAD= 1.600 px>8=  5267 bbox=[264, 246, 374, 311] prev_MAD= 0.203 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f04 dur=  40ms vs_rest MAD= 1.548 px>8=  4343 bbox=[264, 246, 374, 311] prev_MAD= 0.276 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f05 dur=  40ms vs_rest MAD= 1.248 px>8=  3123 bbox=[264, 246, 374, 311] prev_MAD= 0.449 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f06 dur=  40ms vs_rest MAD= 0.601 px>8=  1878 bbox=[264, 246, 374, 311] prev_MAD= 0.753 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f07 dur=  40ms vs_rest MAD= 0.229 px>8=  1109 bbox=[264, 246, 374, 311] prev_MAD= 0.415 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f08 dur= 336ms vs_rest MAD= 0.072 px>8=   453 bbox=[264, 246, 374, 311] prev_MAD= 0.168 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f09 dur=  48ms vs_rest MAD= 0.324 px>8=  4053 bbox=[110, 62, 374, 311] prev_MAD= 0.252 alpha>0=195021 alpha>128=190570 meanA=0.7261
+   f10 dur=  48ms vs_rest MAD= 0.844 px>8=  8959 bbox=[110, 62, 374, 311] prev_MAD= 0.789 alpha>0=195021 alpha>128=190591 meanA=0.7262
+   f11 dur=  48ms vs_rest MAD= 0.655 px>8= 10368 bbox=[110, 62, 404, 311] prev_MAD= 0.773 alpha>0=195021 alpha>128=190613 meanA=0.7263
+   f12 dur=  48ms vs_rest MAD= 0.847 px>8= 13869 bbox=[110, 62, 423, 425] prev_MAD= 0.504 alpha>0=195021 alpha>128=190615 meanA=0.7263
+   f13 dur=  48ms vs_rest MAD= 0.951 px>8= 16031 bbox=[110, 62, 442, 447] prev_MAD= 0.453 alpha>0=195021 alpha>128=190629 meanA=0.7265
+   f14 dur= 323ms vs_rest MAD= 0.837 px>8= 14908 bbox=[110, 62, 442, 447] prev_MAD= 0.240 alpha>0=195021 alpha>128=190629 meanA=0.7265
+   f15 dur= 115ms vs_rest MAD= 3.496 px>8= 46495 bbox=[0, 36, 509, 511] prev_MAD= 3.554 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f16 dur= 230ms vs_rest MAD= 3.989 px>8= 48821 bbox=[0, 36, 509, 511] prev_MAD= 2.188 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f17 dur= 115ms vs_rest MAD= 3.496 px>8= 46495 bbox=[0, 36, 509, 511] prev_MAD= 2.188 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f18 dur= 115ms vs_rest MAD= 3.138 px>8= 42086 bbox=[0, 37, 509, 511] prev_MAD= 2.242 alpha>0=195021 alpha>128=190551 meanA=0.726
+
+== done-v2.webp  bytes=246752  sha256=d6c82e7fcf3a2dae0bf831531f3552aac7350d30c2c17fd0451ca3d95fe4aa37
+   canvas=[512, 512] loop=0 alpha=True encoded_frames=19 total_ms=4800
+   durations_ms=[3107, 107, 214, 107, 361, 54, 54, 54, 54, 54, 274, 40, 40, 80, 40, 40, 40, 40, 40]
+   f00 dur=3107ms vs_rest MAD= 0.000 px>8=     0 bbox=None prev_MAD= 0.000 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f01 dur= 107ms vs_rest MAD= 3.521 px>8= 46490 bbox=[0, 36, 509, 511] prev_MAD= 3.521 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f02 dur= 214ms vs_rest MAD= 4.090 px>8= 48813 bbox=[0, 36, 509, 511] prev_MAD= 2.285 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f03 dur= 107ms vs_rest MAD= 3.521 px>8= 46490 bbox=[0, 36, 509, 511] prev_MAD= 2.285 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f04 dur= 361ms vs_rest MAD= 3.140 px>8= 42183 bbox=[0, 37, 509, 511] prev_MAD= 2.319 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f05 dur=  54ms vs_rest MAD= 3.419 px>8= 44577 bbox=[0, 37, 509, 511] prev_MAD= 0.420 alpha>0=195021 alpha>128=190551 meanA=0.726
+   f06 dur=  54ms vs_rest MAD= 3.256 px>8= 43238 bbox=[0, 37, 509, 511] prev_MAD= 0.602 alpha>0=195021 alpha>128=190582 meanA=0.7263
+   f07 dur=  54ms vs_rest MAD= 3.671 px>8= 44526 bbox=[0, 37, 509, 511] prev_MAD= 0.869 alpha>0=195021 alpha>128=190600 meanA=0.7264
+   f08 dur=  54ms vs_rest MAD= 3.314 px>8= 43456 bbox=[0, 37, 509, 511] prev_MAD= 1.029 alpha>0=195021 alpha>128=190648 meanA=0.7266
+   f09 dur=  54ms vs_rest MAD= 3.207 px>8= 43355 bbox=[0, 37, 509, 511] prev_MAD= 0.324 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f10 dur= 274ms vs_rest MAD= 3.209 px>8= 43413 bbox=[0, 37, 509, 511] prev_MAD= 0.034 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f11 dur=  40ms vs_rest MAD= 5.651 px>8= 49232 bbox=[0, 37, 509, 511] prev_MAD= 2.522 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f12 dur=  40ms vs_rest MAD= 6.239 px>8= 52734 bbox=[0, 37, 509, 511] prev_MAD= 0.893 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f13 dur=  80ms vs_rest MAD= 6.300 px>8= 53746 bbox=[0, 37, 509, 511] prev_MAD= 0.447 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f14 dur=  40ms vs_rest MAD= 6.223 px>8= 52489 bbox=[0, 37, 509, 511] prev_MAD= 0.500 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f15 dur=  40ms vs_rest MAD= 6.057 px>8= 50520 bbox=[0, 37, 509, 511] prev_MAD= 0.553 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f16 dur=  40ms vs_rest MAD= 5.058 px>8= 48120 bbox=[0, 37, 509, 511] prev_MAD= 1.252 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f17 dur=  40ms vs_rest MAD= 4.080 px>8= 46176 bbox=[0, 37, 509, 511] prev_MAD= 1.173 alpha>0=195021 alpha>128=190660 meanA=0.7266
+   f18 dur=  40ms vs_rest MAD= 3.497 px>8= 45118 bbox=[0, 37, 509, 511] prev_MAD= 0.645 alpha>0=195021 alpha>128=190660 meanA=0.7266
+
+== STATIC POSTERS (cwebp q75 alpha_q100) ==
+   idle-static.webp: 512x512 RGBA frames=1 bytes=46388 sha256=00f27a9604db4b7498e46f12f10178b0cf4de5d430156e34e316b4adad8e5a69
+   working-static.webp: 512x512 RGBA frames=1 bytes=40952 sha256=03dd817ba979f740fc0559e8da1f4686c5545693be304438e32707a6cdf28e0e
+   searching-static.webp: 512x512 RGBA frames=1 bytes=42850 sha256=a5a1188fb99b9927acd5213325220426438ae44576ee63a20e888ce9df1e0d1c
+   waiting-static.webp: 512x512 RGBA frames=1 bytes=43320 sha256=751c3b93cfbf30276040a631d35fe20a7ddc424ebbcbe06a2ece5d65f6d1da23
+   done-static.webp: 512x512 RGBA frames=1 bytes=43210 sha256=80b49e4f054067372a1be9d664cead48975050fe1c3b3fae05dee45955cb3e4f
+
+Notes:
+- idle.webp is the already-accepted v2 output (q94, 117,568 B, unchanged).
+- idle-v2.webp re-encoded at q94 from the final rotated timeline (134,348 B).
+- All other animated files: img2webp -loop 0 -lossy -q 72 -m 6.
+- Effects loops: lossy codec residual makes late-frame MAD vs frame 0 larger than the source-level change; source-level motion was verified separately (working A: blink peak MAD 3.2/px 10.5k, glint peak ~0.49/px~3k, rim pulse peak ~1.2/px~17k at 512; all confined to eyes/metal/violet pixels). Visual review of every decoded sheet: see previews/sheets/*.png.
