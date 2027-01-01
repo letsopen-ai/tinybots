@@ -27,6 +27,12 @@ import { z } from "zod";
  * `hub_features.file_relay` and `file_fetch`/`file_cancel` only to a node that
  * advertises `file-relay`. `file_error` signals both pre-POST rejections and
  * mid-upload failures (including non-2xx upload responses and I/O errors).
+ *
+ * `call_event` and `call_control` carry bounded, normalized live progress and
+ * narrow control actions (steer, one-shot permission decision, cancel) for
+ * active ACP-backed local agent calls. Raw ACP JSON-RPC never crosses the
+ * WebSocket, and cloud control actions never widen local `settings.toml`. Both
+ * frames are gated on `agent-acp` / `hub_features.agent_acp === true`.
  */
 export const FRAME_TYPES = [
   "hello",
@@ -48,6 +54,8 @@ export const FRAME_TYPES = [
   "file_fetch",
   "file_cancel",
   "file_error",
+  "call_event",
+  "call_control",
 ] as const;
 
 export type FrameType = (typeof FRAME_TYPES)[number];
@@ -64,6 +72,7 @@ export const NODE_TO_HUB_FRAME_TYPES = [
   "agent_usage",
   "lost_calls",
   "file_error",
+  "call_event",
 ] as const;
 
 export type NodeToHubFrameType = (typeof NODE_TO_HUB_FRAME_TYPES)[number];
@@ -79,6 +88,7 @@ export const HUB_TO_NODE_FRAME_TYPES = [
   "update",
   "file_fetch",
   "file_cancel",
+  "call_control",
 ] as const;
 
 export type HubToNodeFrameType = (typeof HUB_TO_NODE_FRAME_TYPES)[number];
@@ -91,6 +101,8 @@ export const NODE_CAP_AGENT_USAGE = "agent-usage";
 export const NODE_CAP_KEEP_CALLS = "keep-calls";
 /** The node supports outbound HTTPS streaming file relay controlled by `file_fetch` / `file_cancel`. */
 export const NODE_CAP_FILE_RELAY = "file-relay";
+/** The node supports live ACP agent progress (`call_event`) and control (`call_control`). */
+export const NODE_CAP_AGENT_ACP = "agent-acp";
 
 export const PLATFORMS = ["macos", "windows", "linux"] as const;
 export type Platform = (typeof PLATFORMS)[number];
@@ -264,6 +276,8 @@ export const HubFeaturesFrameSchema = z.strictObject({
   open_calls: z.array(NonEmptyStringSchema).optional(),
   /** Only sent to nodes that advertise `file-relay`. */
   file_relay: z.boolean().optional(),
+  /** Only sent to nodes that advertise `agent-acp`. */
+  agent_acp: z.boolean().optional(),
 });
 export type HubFeaturesFrame = z.infer<typeof HubFeaturesFrameSchema>;
 
@@ -439,6 +453,162 @@ export const AgentUsageFrameSchema = z.strictObject({
 });
 export type AgentUsageFrame = z.infer<typeof AgentUsageFrameSchema>;
 
+export const MAX_CALL_EVENT_FRAME_BYTES = 65_536;
+export const MAX_CALL_EVENT_TEXT_CHARS = 16_384;
+export const MAX_CALL_CONTROL_TEXT_CHARS = 8_192;
+export const MAX_PLAN_ENTRIES = 64;
+export const MAX_TOOL_LOCATIONS = 32;
+export const MAX_PERMISSION_OPTIONS = 16;
+
+export const AGENT_RUNTIMES = ["acp", "cli"] as const;
+export type AgentRuntime = (typeof AGENT_RUNTIMES)[number];
+export const AgentRuntimeSchema = z.enum(AGENT_RUNTIMES);
+
+export const CALL_ACTIVITY_STATES = [
+  "starting",
+  "running",
+  "waiting_permission",
+  "cancelling",
+  "completed",
+  "failed",
+  "cancelled",
+] as const;
+export type CallActivityState = (typeof CALL_ACTIVITY_STATES)[number];
+export const CallActivityStateSchema = z.enum(CALL_ACTIVITY_STATES);
+
+export const PERMISSION_OUTCOMES = ["allowed", "denied", "cancelled", "expired"] as const;
+export type PermissionOutcome = (typeof PERMISSION_OUTCOMES)[number];
+export const PermissionOutcomeSchema = z.enum(PERMISSION_OUTCOMES);
+
+export const STEER_OUTCOMES = ["injected", "unsupported", "ended", "denied"] as const;
+export type SteerOutcome = (typeof STEER_OUTCOMES)[number];
+export const SteerOutcomeSchema = z.enum(STEER_OUTCOMES);
+
+export const PlanEntrySchema = z.strictObject({
+  content: z.string().max(1_024),
+  status: NonEmptyStringSchema.max(64),
+  priority: NonEmptyStringSchema.max(32).optional(),
+});
+export type PlanEntry = z.infer<typeof PlanEntrySchema>;
+
+export const PermissionOptionSchema = z.strictObject({
+  option_id: NonEmptyStringSchema.max(128),
+  name: NonEmptyStringSchema.max(256),
+  kind: NonEmptyStringSchema.max(64),
+});
+export type PermissionOption = z.infer<typeof PermissionOptionSchema>;
+
+export const CallEventPayloadSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("started"),
+    runtime: AgentRuntimeSchema,
+    agent: AgentUsageIdSchema,
+    can_steer: z.boolean(),
+    can_permission: z.boolean(),
+    protocol_version: z.number().int().positive().optional(),
+    agent_name: NonEmptyStringSchema.max(128).optional(),
+    agent_version: NonEmptyStringSchema.max(64).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("message_delta"),
+    block_id: NonEmptyStringSchema.max(128),
+    text: z.string().max(MAX_CALL_EVENT_TEXT_CHARS),
+  }),
+  z.strictObject({
+    kind: z.literal("thought_delta"),
+    block_id: NonEmptyStringSchema.max(128),
+    text: z.string().max(MAX_CALL_EVENT_TEXT_CHARS),
+  }),
+  z.strictObject({
+    kind: z.literal("tool_call"),
+    tool_call_id: NonEmptyStringSchema.max(128),
+    title: z.string().max(512),
+    tool_kind: NonEmptyStringSchema.max(64).optional(),
+    status: NonEmptyStringSchema.max(64),
+    locations: z.array(NonEmptyStringSchema.max(512)).max(MAX_TOOL_LOCATIONS).optional(),
+    content: z.string().max(MAX_CALL_EVENT_TEXT_CHARS).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("plan"),
+    entries: z.array(PlanEntrySchema).max(MAX_PLAN_ENTRIES),
+  }),
+  z.strictObject({
+    kind: z.literal("usage"),
+    used: z.number().int().nonnegative(),
+    size: z.number().int().nonnegative(),
+    cost_amount: NonEmptyStringSchema.max(64).optional(),
+    cost_currency: NonEmptyStringSchema.max(16).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("status"),
+    state: CallActivityStateSchema,
+    stop_reason: NonEmptyStringSchema.max(64).optional(),
+    message: z.string().max(1_024).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("permission_request"),
+    approval_id: NonEmptyStringSchema.max(128),
+    title: z.string().max(512),
+    tool_kind: NonEmptyStringSchema.max(64).optional(),
+    risk: NonEmptyStringSchema.max(128),
+    options: z.array(PermissionOptionSchema).min(1).max(MAX_PERMISSION_OPTIONS),
+    expires_at: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    kind: z.literal("permission_resolved"),
+    approval_id: NonEmptyStringSchema.max(128),
+    outcome: PermissionOutcomeSchema,
+    option_id: NonEmptyStringSchema.max(128).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("steer_resolved"),
+    steer_id: NonEmptyStringSchema.max(128),
+    ok: z.boolean(),
+    outcome: SteerOutcomeSchema,
+    message: z.string().max(512).optional(),
+  }),
+]);
+export type CallEventPayload = z.infer<typeof CallEventPayloadSchema>;
+
+/** Node → Hub live activity event for an active ACP-backed agent call. */
+export const CallEventFrameSchema = z.strictObject({
+  t: z.literal("call_event"),
+  m: NonEmptyStringSchema,
+  id: NonEmptyStringSchema,
+  seq: z.number().int().positive(),
+  ts: z.number().int().nonnegative(),
+  event: CallEventPayloadSchema,
+});
+export type CallEventFrame = z.infer<typeof CallEventFrameSchema>;
+
+export const CallControlActionSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("steer"),
+    steer_id: NonEmptyStringSchema.max(128),
+    text: NonEmptyStringSchema.max(MAX_CALL_CONTROL_TEXT_CHARS),
+  }),
+  z.strictObject({
+    type: z.literal("permission_decision"),
+    approval_id: NonEmptyStringSchema.max(128),
+    decision: z.enum(["allow", "deny"]),
+    option_id: NonEmptyStringSchema.max(128).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("cancel"),
+    reason: z.string().max(256).optional(),
+  }),
+]);
+export type CallControlAction = z.infer<typeof CallControlActionSchema>;
+
+/** Hub → Node narrow control action for an active ACP-backed agent call. */
+export const CallControlFrameSchema = z.strictObject({
+  t: z.literal("call_control"),
+  m: NonEmptyStringSchema,
+  id: NonEmptyStringSchema,
+  action: CallControlActionSchema,
+});
+export type CallControlFrame = z.infer<typeof CallControlFrameSchema>;
+
 export const FrameSchema = z.discriminatedUnion("t", [
   HelloFrameSchema,
   ChallengeFrameSchema,
@@ -459,6 +629,8 @@ export const FrameSchema = z.discriminatedUnion("t", [
   FileFetchFrameSchema,
   FileCancelFrameSchema,
   FileErrorFrameSchema,
+  CallEventFrameSchema,
+  CallControlFrameSchema,
 ]);
 export type Frame = z.infer<typeof FrameSchema>;
 
@@ -474,6 +646,7 @@ export const NodeToHubFrameSchema = z.discriminatedUnion("t", [
   AgentUsageFrameSchema,
   LostCallsFrameSchema,
   FileErrorFrameSchema,
+  CallEventFrameSchema,
 ]);
 export type NodeToHubFrame = z.infer<typeof NodeToHubFrameSchema>;
 
@@ -488,6 +661,7 @@ export const HubToNodeFrameSchema = z.discriminatedUnion("t", [
   UpdateFrameSchema,
   FileFetchFrameSchema,
   FileCancelFrameSchema,
+  CallControlFrameSchema,
 ]);
 export type HubToNodeFrame = z.infer<typeof HubToNodeFrameSchema>;
 
