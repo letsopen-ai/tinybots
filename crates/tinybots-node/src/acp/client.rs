@@ -617,6 +617,24 @@ fn flush_coalescer(coalescer: &mut DeltaCoalescer, handle: &CallHandle) {
     }
 }
 
+/// Stops a prompt write that may be blocked on a full stdin pipe.
+async fn abort_prompt_send(task: &mut Option<JoinHandle<()>>) {
+    if let Some(task) = task.take() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+/// Best-effort `session/cancel` notification: a stalled agent must not block
+/// cancellation or timeout handling on stdin writes.
+async fn notify_session_cancel(rpc: &RpcClient, session_id: &str) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        rpc.notify("session/cancel", json!({ "sessionId": session_id })),
+    )
+    .await;
+}
+
 fn handle_steer_control(
     rpc: RpcClient,
     handle: CallHandle,
@@ -953,43 +971,26 @@ pub async fn run_acp_call(
         message: None,
     });
 
-    // 4. Send session/prompt
+    // 4. Send session/prompt under supervision. A large prompt can block on a
+    // full stdin pipe if the agent stops reading, so the write itself must be
+    // covered by the timeout and by the cancel/control path.
     let prompt_params = json!({
         "sessionId": session_id,
         "prompt": [{ "type": "text", "text": cfg.task }],
     });
-    let prompt_rx = match transport
-        .rpc
-        .send_request("session/prompt", prompt_params)
-        .await
-    {
-        Ok((_id, rx)) => rx,
-        Err(err) => {
-            let msg = format_error_with_stderr(err.message, &transport.stderr_summary());
-            handle.emit(CallEventPayload::Status {
-                state: CallActivityState::Failed,
-                stop_reason: None,
-                message: Some(msg.clone()),
-            });
-            transport
-                .teardown(&bridge, &handle, Some(&session_id), false)
-                .await;
-            return AcpOutcome {
-                stop_reason: None,
-                final_answer: String::new(),
-                used_tokens: None,
-                error: Some((AcpErrorKind::Prompt, msg)),
-                started: true,
-            };
-        }
-    };
-
+    let prompt_deadline = Instant::now() + cfg.timeout;
+    let (prompt_send_tx, mut prompt_send_rx) =
+        oneshot::channel::<Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), RpcError>>();
+    let prompt_rpc = transport.rpc.clone();
+    let mut prompt_send_task = Some(tokio::spawn(async move {
+        let result = prompt_rpc.send_request("session/prompt", prompt_params).await;
+        let _ = prompt_send_tx.send(result);
+    }));
+    let mut prompt_send_in_flight = true;
+    let mut prompt_started = false;
     let (prompt_done_tx, mut prompt_done_rx) = oneshot::channel();
-    let prompt_timeout = cfg.timeout;
-    let prompt_task = tokio::spawn(async move {
-        let res = tokio::time::timeout(prompt_timeout, prompt_rx).await;
-        let _ = prompt_done_tx.send(res);
-    });
+    let mut prompt_done_tx = Some(prompt_done_tx);
+    let mut prompt_task: Option<JoinHandle<()>> = None;
 
     let mut normalizer = Normalizer::new();
     let mut coalescer = DeltaCoalescer::new();
@@ -1002,7 +1003,61 @@ pub async fn run_acp_call(
 
     let outcome = loop {
         tokio::select! {
-            res = &mut prompt_done_rx => {
+            res = &mut prompt_send_rx, if prompt_send_in_flight => {
+                prompt_send_in_flight = false;
+                prompt_send_task = None;
+                match res {
+                    Ok(Ok((_id, prompt_rx))) => {
+                        prompt_started = true;
+                        if !events_open {
+                            // stdout closed before this request entered the pending map;
+                            // fail it now so the prompt phase cannot wait for the timeout.
+                            fail_all_pending(&transport.rpc.pending, AGENT_STDOUT_CLOSED);
+                        }
+                        let remaining = prompt_deadline.saturating_duration_since(Instant::now());
+                        let tx = prompt_done_tx.take();
+                        prompt_task = Some(tokio::spawn(async move {
+                            let res = tokio::time::timeout(remaining, prompt_rx).await;
+                            if let Some(tx) = tx {
+                                let _ = tx.send(res);
+                            }
+                        }));
+                    }
+                    Ok(Err(err)) => {
+                        flush_coalescer(&mut coalescer, &handle);
+                        let msg = format_error_with_stderr(err.message, &transport.stderr_summary());
+                        handle.emit(CallEventPayload::Status {
+                            state: CallActivityState::Failed,
+                            stop_reason: None,
+                            message: Some(msg.clone()),
+                        });
+                        break (false, AcpOutcome {
+                            stop_reason: None,
+                            final_answer: normalizer.take_final_answer(),
+                            used_tokens: normalizer.used_tokens(),
+                            error: Some((AcpErrorKind::Prompt, msg)),
+                            started: true,
+                        });
+                    }
+                    Err(_) => {
+                        flush_coalescer(&mut coalescer, &handle);
+                        let msg = "prompt send task stopped".to_string();
+                        handle.emit(CallEventPayload::Status {
+                            state: CallActivityState::Failed,
+                            stop_reason: None,
+                            message: Some(msg.clone()),
+                        });
+                        break (false, AcpOutcome {
+                            stop_reason: None,
+                            final_answer: normalizer.take_final_answer(),
+                            used_tokens: normalizer.used_tokens(),
+                            error: Some((AcpErrorKind::Prompt, msg)),
+                            started: true,
+                        });
+                    }
+                }
+            }
+            res = &mut prompt_done_rx, if prompt_started => {
                 // Updates and the prompt response are separate frames; apply every
                 // update that arrived before (or with) the final response first.
                 while let Ok(ev) = transport.events_rx.try_recv() {
@@ -1136,10 +1191,7 @@ pub async fn run_acp_call(
                     Ok(Err(_timeout)) => {
                         flush_coalescer(&mut coalescer, &handle);
                         bridge.cancel_pending_permissions();
-                        transport
-                            .rpc
-                            .notify("session/cancel", json!({ "sessionId": session_id }))
-                            .await;
+                        notify_session_cancel(&transport.rpc, &session_id).await;
                         let msg = "timed out".to_string();
                         handle.emit(CallEventPayload::Status {
                             state: CallActivityState::Failed,
@@ -1209,10 +1261,11 @@ pub async fn run_acp_call(
                     message: cancel_reason.clone(),
                 });
                 bridge.cancel_pending_permissions();
-                transport
-                    .rpc
-                    .notify("session/cancel", json!({ "sessionId": session_id }))
-                    .await;
+                if prompt_send_in_flight {
+                    abort_prompt_send(&mut prompt_send_task).await;
+                    prompt_send_in_flight = false;
+                }
+                notify_session_cancel(&transport.rpc, &session_id).await;
             }
             ctrl = controls_rx.recv(), if controls_open => {
                 match ctrl {
@@ -1228,10 +1281,11 @@ pub async fn run_acp_call(
                                 message: cancel_reason.clone(),
                             });
                             bridge.cancel_pending_permissions();
-                            transport
-                                .rpc
-                                .notify("session/cancel", json!({ "sessionId": session_id }))
-                                .await;
+                            if prompt_send_in_flight {
+                                abort_prompt_send(&mut prompt_send_task).await;
+                                prompt_send_in_flight = false;
+                            }
+                            notify_session_cancel(&transport.rpc, &session_id).await;
                         }
                     }
                     Some(CallControlAction::Steer { steer_id, text }) => {
@@ -1240,7 +1294,7 @@ pub async fn run_acp_call(
                             handle.clone(),
                             session_id.clone(),
                             can_steer,
-                            !cancelling,
+                            !cancelling && prompt_started,
                             steer_id,
                             text,
                         );
@@ -1255,6 +1309,25 @@ pub async fn run_acp_call(
                         controls_open = false;
                     }
                 }
+            }
+            _ = tokio::time::sleep_until(prompt_deadline), if prompt_send_in_flight => {
+                abort_prompt_send(&mut prompt_send_task).await;
+                flush_coalescer(&mut coalescer, &handle);
+                bridge.cancel_pending_permissions();
+                notify_session_cancel(&transport.rpc, &session_id).await;
+                let msg = "timed out".to_string();
+                handle.emit(CallEventPayload::Status {
+                    state: CallActivityState::Failed,
+                    stop_reason: None,
+                    message: Some(msg.clone()),
+                });
+                break (false, AcpOutcome {
+                    stop_reason: None,
+                    final_answer: normalizer.take_final_answer(),
+                    used_tokens: normalizer.used_tokens(),
+                    error: Some((AcpErrorKind::Timeout, msg)),
+                    started: true,
+                });
             }
             _ = tokio::time::sleep_until(flush_deadline.unwrap_or_else(Instant::now)), if flush_deadline.is_some() => {
                 flush_coalescer(&mut coalescer, &handle);
@@ -1281,7 +1354,10 @@ pub async fn run_acp_call(
         }
     };
 
-    prompt_task.abort();
+    abort_prompt_send(&mut prompt_send_task).await;
+    if let Some(task) = prompt_task.take() {
+        task.abort();
+    }
     transport
         .teardown(&bridge, &handle, Some(&session_id), outcome.0)
         .await;
@@ -1582,6 +1658,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-1"}})
         if mode == "close_before_prompt":
             os.close(1)
+        if mode == "stall_stdin":
+            threading.Event().wait(60)
     elif method == "session/prompt":
         sid = params.get("sessionId", "sess-1")
         t = threading.Thread(target=handle_prompt, args=(rid, sid), daemon=True)
@@ -2180,6 +2258,97 @@ for line in sys.stdin:
             outcome.error.as_ref().map(|(k, _)| *k),
             Some(AcpErrorKind::ProcessExited)
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_prompt_write_times_out() {
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(AcpHub::new());
+        let launch = base_launch(&script, &["--mode", "stall_stdin"], dir.path().to_path_buf());
+        let mut cfg = base_cfg(
+            "call-stall-timeout",
+            dir.path().to_path_buf(),
+            AgentApprovalSetting::Auto,
+        );
+        cfg.task = "x".repeat(1024 * 1024);
+        cfg.timeout = Duration::from_millis(300);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(8),
+            run_acp_call(Arc::clone(&hub), launch, cfg, CancelToken::new()),
+        )
+        .await
+        .expect("stalled prompt write must be covered by the call timeout");
+        let _ = std::fs::remove_file(&script);
+
+        assert!(outcome.started);
+        assert_eq!(
+            outcome.error.as_ref().map(|(k, _)| *k),
+            Some(AcpErrorKind::Timeout)
+        );
+        assert!(hub.replay().into_iter().any(|e| {
+            e.call_id == "call-stall-timeout"
+                && matches!(
+                    e.event,
+                    CallEventPayload::Status {
+                        state: CallActivityState::Failed,
+                        ..
+                    }
+                )
+        }));
+    }
+
+    #[tokio::test]
+    async fn stalled_prompt_write_can_be_cancelled() {
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(AcpHub::new());
+        let launch = base_launch(&script, &["--mode", "stall_stdin"], dir.path().to_path_buf());
+        let mut cfg = base_cfg(
+            "call-stall-cancel",
+            dir.path().to_path_buf(),
+            AgentApprovalSetting::Auto,
+        );
+        cfg.task = "x".repeat(1024 * 1024);
+        cfg.timeout = Duration::from_secs(30);
+        let cancel = CancelToken::new();
+        let task_cancel = cancel.clone();
+        let task_hub = Arc::clone(&hub);
+        let task = tokio::spawn(async move {
+            run_acp_call(task_hub, launch, cfg, task_cancel).await
+        });
+
+        let started = wait_for_event(&hub, "call-stall-cancel", Duration::from_secs(5), |ev| {
+            matches!(ev, CallEventPayload::Started { .. })
+        })
+        .await;
+        assert!(started.is_some(), "expected Started event");
+        // Let the prompt write fill the pipe and block before cancelling.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cancel.cancel();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .expect("cancelled stalled write must return promptly")
+            .expect("join ok");
+        let _ = std::fs::remove_file(&script);
+        assert!(outcome.started);
+        assert_eq!(
+            outcome.error.as_ref().map(|(k, _)| *k),
+            Some(AcpErrorKind::Cancelled)
+        );
+        let states: Vec<CallActivityState> = hub
+            .replay()
+            .into_iter()
+            .filter(|e| e.call_id == "call-stall-cancel")
+            .filter_map(|e| match e.event {
+                CallEventPayload::Status { state, .. } => Some(state),
+                _ => None,
+            })
+            .collect();
+        assert!(states.contains(&CallActivityState::Cancelling));
+        assert!(states.contains(&CallActivityState::Cancelled));
     }
 
     #[tokio::test]
