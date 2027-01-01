@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { addBusyDemo, addWorkDemo } from "../src/lib/demo-deck";
 import App from "../src/App";
 import { createAppStore, getActiveSession, type AppStore } from "../src/lib/store";
+import { avatarForTheme, BOT_THEMES } from "../src/lib/theme";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
 const stores: AppStore[] = [];
@@ -388,6 +389,27 @@ describe("mobile chat header", () => {
     expect(create).toHaveBeenCalledWith("sunny");
     expect(screen.queryByRole("dialog", { name: "Jump to" })).toBeNull();
   });
+
+  it.each(BOT_THEMES.map((theme) => theme.id))(
+    "leaves the %s avatar tiles to the neutral stylesheet backdrop",
+    async (theme) => {
+      const { user } = setup((store) => {
+        for (const bot of store.getState().bots) bot.theme = theme;
+      });
+      const avatar = screen.getByRole("button", { name: "Open chat menu, current Sunny" });
+      expect(avatar.classList.contains("mh-avatar")).toBe(true);
+      expect(avatar.querySelector("img")?.getAttribute("src")).toBe(avatarForTheme(theme));
+      expect(avatar.style.background).toBe("");
+      await user.click(screen.getByRole("button", { name: "Jump to" }));
+      const sheet = await screen.findByRole("dialog", { name: "Jump to" });
+      const portraits = Array.from(sheet.querySelectorAll<HTMLImageElement>(".mh-chats h3 img"));
+      expect(portraits).toHaveLength(2);
+      for (const portrait of portraits) {
+        expect(portrait.getAttribute("src")).toBe(avatarForTheme(theme));
+        expect(portrait.style.background).toBe("");
+      }
+    },
+  );
 
   it("opens another chat with the current bot from Jump to", async () => {
     const { user, store } = setup();

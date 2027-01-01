@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveRunComputer } from "@/lib/selectors";
 import { getActiveBot, getActiveSession } from "@/lib/store";
-import { avatarForTheme, BOT_TILE, getBotTheme } from "@/lib/theme";
+import { avatarForTheme, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { attachDrag } from "@/lib/gestures";
 import { ActiveComputerBadge } from "./BotBits";
@@ -166,7 +166,6 @@ export function MobileChatHeader() {
           <button
             type="button"
             className="mh-avatar"
-            style={{ background: BOT_TILE[bot.theme] }}
             aria-label={`${expanded ? "Close" : "Open"} chat menu, current ${bot.name}`}
             aria-controls="mobile-chat-menu"
             aria-expanded={expanded}

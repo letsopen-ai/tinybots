@@ -3,7 +3,7 @@ import { useAppState, useAppStore } from "@/lib/AppContext";
 import { isSessionWorking, sortedSessionsForBot } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
 import { selectWorksV2, serverNow } from "@/lib/deck";
-import { avatarForTheme, BOT_TILE } from "@/lib/theme";
+import { avatarForTheme } from "@/lib/theme";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import { ChromeIcon } from "./Art";
 import { useNow } from "./deck/parts";
@@ -79,11 +79,7 @@ export function JumpToSheet({
           return (
             <section key={candidate.id} aria-label={candidate.name}>
               <h3>
-                <img
-                  src={avatarForTheme(candidate.theme)}
-                  style={{ background: BOT_TILE[candidate.theme] }}
-                  alt=""
-                />
+                <img src={avatarForTheme(candidate.theme)} alt="" />
                 <span className="mh-title">{candidate.name}</span>
                 {current ? <small>Other chats</small> : null}
               </h3>
