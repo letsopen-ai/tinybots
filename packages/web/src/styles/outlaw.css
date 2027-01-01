@@ -1,4 +1,39 @@
 /* Outlaw mode: animated gold-to-violet avatar aura, pill, and settings card */
+/*
+ * Some surfaces used to size the BotActor host or face image as a direct child
+ * (width/height 100%). When the shared aura wrapper is present it becomes that
+ * child, so let the wrapper and its content fill the same box.
+ */
+.dkActor > .outlawAura,
+.activityMascot > .outlawAura {
+  width: 100%;
+  height: 100%;
+}
+.dkActor > .outlawAura > .outlawAuraContent,
+.activityMascot > .outlawAura > .outlawAuraContent {
+  width: 100%;
+  height: 100%;
+}
+
+/* Deck computer screens render a bot face inside a flexed direct-child span. */
+.dkScreen > .outlawAura {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+.dkScreen > .outlawAura > .outlawAuraContent {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.dkScreen > .outlawAura > .outlawAuraContent > span {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
 .outlawAura {
   --outlaw-pad: 3px;
   --outlaw-ring: 2px;
