@@ -171,6 +171,7 @@ function safeBotSettings(bot: BotRecord): Record<string, unknown> {
     autoMemory: bot.autoMemory,
     computerMode: bot.computerMode,
     pinnedMachineId: bot.pinnedMachineId,
+    outlawMode: bot.outlawMode,
     createdAt: bot.createdAt,
     updatedAt: bot.updatedAt,
   };

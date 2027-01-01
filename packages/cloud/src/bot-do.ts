@@ -1209,6 +1209,22 @@ export class BotDO extends DurableObject<Env> {
           argsSummary: string;
           step: StepApprovalArguments;
         }) => this.#grantFromOwnerWords(input),
+        grantFromOutlawMode: (input: {
+          run: ToolRun;
+          callId: string;
+          argsSummary: string;
+          step: StepApprovalArguments;
+        }) =>
+          this.#hub().grantStepFromOutlawMode({
+            runId: input.run.id,
+            botId: this.botId,
+            sessionId: input.run.sessionId,
+            callId: input.callId,
+            machineId: input.step.machineId,
+            machineName: input.step.machineName,
+            argsSummary: input.argsSummary,
+            step: input.step,
+          }),
         stepApp: (run: ToolRun, machineId: string, kind: StepKind, target: string) =>
           this.#hub().appOfStep({ botId: this.botId, runId: run.id, machineId, kind, target }),
         getApproval: (approvalId: string) => this.#hub().getApproval(approvalId),
@@ -6919,6 +6935,7 @@ export class BotDO extends DurableObject<Env> {
             computerMode: bot.computerMode,
             pinnedMachineId: bot.pinnedMachineId,
             workEnabled: bot.workEnabled,
+            outlawMode: bot.outlawMode,
           },
           machines: machines.map((machine) => ({
             id: machine.id,
@@ -7198,6 +7215,7 @@ export class BotDO extends DurableObject<Env> {
           .filter(Boolean)
           .join("\n"),
         workEnabled: bot.workEnabled,
+        outlawMode: bot.outlawMode,
         isWorkThread,
       });
       const allowedBotNames = new Set<string>(
@@ -7248,6 +7266,7 @@ export class BotDO extends DurableObject<Env> {
               computerMode: bot.computerMode,
               pinnedMachineId: bot.pinnedMachineId,
               workEnabled: bot.workEnabled,
+              outlawMode: bot.outlawMode,
             },
             machines: [],
             connectors: [],

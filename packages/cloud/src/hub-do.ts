@@ -1152,7 +1152,7 @@ export class HubDO extends DurableObject<Env> {
       }
       if (enabled && !current.outlawMode) {
         if (!auth) {
-          throw new HubError("passkey_required", "turning on Outlaw mode requires a passkey");
+          throw new HubError("approval_proof_required", "turning on Outlaw mode requires a passkey");
         }
         const expectedDigest = await accessChangeDigest(outlawModeSpec(botId));
         await this.proofs.verifyAccessChange({
