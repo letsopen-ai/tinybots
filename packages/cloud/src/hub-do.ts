@@ -1150,19 +1150,21 @@ export class HubDO extends DurableObject<Env> {
       if (!current) {
         throw new HubError("bot_not_found", `bot ${botId} does not exist`);
       }
+      let proof: VerifiedAccessProof | null = null;
+      let expectedDigest: string | undefined;
       if (enabled && !current.outlawMode) {
         if (!auth) {
           throw new HubError("approval_proof_required", "turning on Outlaw mode requires a passkey");
         }
-        const expectedDigest = await accessChangeDigest(outlawModeSpec(botId));
-        await this.proofs.verifyAccessChange({
+        expectedDigest = await accessChangeDigest(outlawModeSpec(botId));
+        proof = await this.proofs.verifyAccessChange({
           deviceId: auth.deviceId,
           changeDigest: expectedDigest,
           proof: auth.proof,
           site: auth.site,
         });
       }
-      const updated = this.store.setBotOutlawMode(botId, enabled);
+      const updated = this.store.setBotOutlawMode(botId, enabled, proof, expectedDigest);
       this.broadcastAppEvent({ type: "bot.updated", at: this.now(), bot: toApiBot(updated) });
       return updated;
     });
@@ -4446,6 +4448,21 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Tells the bot to put a Hub-recorded approval receipt on its live event
+   * stream, so an open chat shows it without reloading history.
+   */
+  private publishApprovalResolved(botId: string, approvalId: string): void {
+    try {
+      const stub = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
+        publishApprovalResolved(approvalId: string): Promise<void>;
+      };
+      this.ctx.waitUntil(stub.publishApprovalResolved(approvalId).catch(() => undefined));
+    } catch {
+      // History reload still shows the recorded approval.
+    }
+  }
+
   async callMachine(input: MachineCallInput): Promise<MachineCallResult> {
     return (await this.startMachineCall(input, false)) as MachineCallResult;
   }
@@ -4736,6 +4753,7 @@ export class HubDO extends DurableObject<Env> {
                   question: `Run recursive delete ${targetLabel}`,
                 })
               : null;
+          if (outlawAudit) this.publishApprovalResolved(botId, outlawAudit.id);
           if (!outlawAudit && !this.store.getBotOutlawMode(botId)) {
             if (screenInflight) this.completeScreenInflight(callId, false);
             const refusalCount = effectiveRunId
@@ -4866,6 +4884,7 @@ export class HubDO extends DurableObject<Env> {
                   question: `Use "${inspection.label}" on ${machine.name}`,
                 })
               : null;
+          if (outlawAudit) this.publishApprovalResolved(botId, outlawAudit.id);
           if (!outlawAudit && !this.store.getBotOutlawMode(botId)) {
             if (screenInflight) this.completeScreenInflight(callId, false);
             const refusalCount = effectiveRunId

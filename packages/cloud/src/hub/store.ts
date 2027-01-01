@@ -2297,20 +2297,48 @@ export class HubStore {
    * Dedicated owner-only setter for Outlaw mode. Never called from `updateBot`
    * or any bot tool; turning it on is passkey-gated by `HubDO.setBotOutlawMode`.
    */
-  setBotOutlawMode(botId: string, enabled: boolean): BotRecord {
-    const current = this.getBot(botId);
-    if (!current) {
-      throw new HubError("bot_not_found", `bot ${botId} does not exist`);
-    }
-    if (current.outlawMode === enabled) return current;
-    const updatedAt = this.now();
-    this.sql.exec(
-      "UPDATE bots SET outlaw_mode = ?, updated_at = ? WHERE id = ?",
-      enabled ? 1 : 0,
-      updatedAt,
-      botId,
-    );
-    return this.getBot(botId)!;
+  setBotOutlawMode(
+    botId: string,
+    enabled: boolean,
+    proof?: VerifiedAccessProof | null,
+    expectedChangeDigest?: string,
+  ): BotRecord {
+    return this.tx(() => {
+      const current = this.getBot(botId);
+      if (!current) {
+        throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+      }
+      if (current.outlawMode === enabled) return current;
+      if (enabled) {
+        if (!expectedChangeDigest) {
+          throw new HubError(
+            "passkey_proof_required",
+            "turning on Outlaw mode needs a passkey proof",
+          );
+        }
+        // Re-check the device and passkey rows, and save the assertion counter,
+        // in the same transaction that widens access.
+        this.claimAccessProof(proof, expectedChangeDigest);
+      }
+      const updatedAt = this.now();
+      this.sql.exec(
+        "UPDATE bots SET outlaw_mode = ?, updated_at = ? WHERE id = ?",
+        enabled ? 1 : 0,
+        updatedAt,
+        botId,
+      );
+      if (!enabled) {
+        // An allow that existed only because of Outlaw mode must not outlive it.
+        this.sql.exec(
+          `UPDATE approvals
+              SET step_grant_result = CASE WHEN step_grant_saw_unknown = 1 THEN 'unknown' ELSE 'cancelled' END
+            WHERE bot_id = ? AND kind = 'step' AND proof_type = 'outlaw_mode'
+              AND status = 'approved' AND step_grant_used_at IS NULL AND step_grant_result IS NULL`,
+          botId,
+        );
+      }
+      return this.getBot(botId)!;
+    });
   }
 
   createSession(input: {
@@ -8127,6 +8155,9 @@ export class HubStore {
               AND status = 'approved'
               AND decision IN ('allow_once', 'always_allow')
               AND proof_type IS NOT NULL
+              AND (proof_type <> 'outlaw_mode' OR EXISTS (
+                SELECT 1 FROM bots WHERE bots.id = approvals.bot_id AND bots.outlaw_mode = 1
+              ))
               AND bot_id = ?
               AND session_id = ?
               AND run_id = ?

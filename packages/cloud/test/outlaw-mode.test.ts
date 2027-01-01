@@ -109,13 +109,58 @@ describe("Outlaw mode API and passkey gating", () => {
     expect(disabledRes.status).toBe(200);
     expect(((await disabledRes.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
   });
+
+  it("rejects enabling from a device with an unfinished passkey step when Require passkey is off", async () => {
+    const begun = await sendJson(owner, "POST", "/api/auth/require-passkey/options", {});
+    expect(begun.status).toBe(200);
+    const { options } = (await begun.json()) as { options: { challenge: string } };
+    const off = await sendJson(owner, "POST", "/api/auth/require-passkey", {
+      enabled: false,
+      response: await owner.answer(options.challenge),
+    });
+    expect(off.status).toBe(200);
+
+    // A setup-link device that has not checked its passkey yet must not widen access.
+    const unfinished = await ownerSession(HOST, "Unfinished setup", null, "setup");
+    const refused = await sendJson(unfinished, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: true,
+      proof: { type: "not_required" },
+    });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({
+      error: { code: "passkey_step_required", message: "Check your passkey on this device first." },
+    });
+    const stillOff = await owner.send(`/api/bots/${botId}`);
+    expect(((await stillOff.json()) as { bot: ApiBot }).bot.outlawMode).toBe(false);
+
+    // A device that finished its passkey step still turns it on without a prompt.
+    const allowed = await sendJson(owner, "POST", `/api/bots/${botId}/outlaw-mode`, {
+      enabled: true,
+    });
+    expect(allowed.status).toBe(200);
+    expect(((await allowed.json()) as { bot: ApiBot }).bot.outlawMode).toBe(true);
+  });
 });
 
 describe("Outlaw mode store grants and isolation", () => {
   it("auto-grants steps, connector asks, and computer gates only when outlaw_mode is on", async () => {
     await runInDurableObject(rawHub(), (_hub, state) => {
       initializeSchema(state.storage.sql);
+      // This test is about the grant rules, so keep the account passkey setting
+      // off and still use a real finished device for the enabling proof.
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('require_passkey', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        now,
+      );
       const store = new HubStore(state.storage.sql, { now: () => Date.now() });
+      const device = store.createDevice({ label: "Outlaw test Mac", tokenHash: "hash_outlaw_test" });
+      const proof = {
+        type: "not_required" as const,
+        deviceId: device.id,
+        changeDigest: "digest_outlaw_test",
+      };
       const rex = store.createBot({ name: "RexOutlaw" });
       const pip = store.createBot({ name: "PipNormal" });
       const rexSession = store.createSession({ botId: rex.id, title: "Main" });
@@ -187,7 +232,7 @@ describe("Outlaw mode store grants and isolation", () => {
       ).toBeNull();
 
       // Enable Outlaw mode only for Rex
-      store.setBotOutlawMode(rex.id, true);
+      store.setBotOutlawMode(rex.id, true, proof, "digest_outlaw_test");
 
       // Step grant is pre-approved, marked outlaw_mode, single-use
       const stepGrant = store.grantStepFromOutlawMode({
@@ -299,6 +344,71 @@ describe("Outlaw mode store grants and isolation", () => {
       ).toBeNull();
       // Pre-existing pending approval is still pending
       expect(store.getApproval(pendingBefore.id)?.status).toBe("pending");
+    });
+  });
+
+  it("revokes unused Outlaw grants when the mode is turned off and refuses stale ones when consumed", async () => {
+    await runInDurableObject(rawHub(), (_hub, state) => {
+      initializeSchema(state.storage.sql);
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO hub_settings (key, value_json, updated_at) VALUES ('require_passkey', 'false', ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        now,
+      );
+      const store = new HubStore(state.storage.sql, { now: () => Date.now() });
+      const device = store.createDevice({ label: "Outlaw revoke Mac", tokenHash: "hash_outlaw_revoke" });
+      const proof = {
+        type: "not_required" as const,
+        deviceId: device.id,
+        changeDigest: "digest_outlaw_revoke",
+      };
+      const bot = store.createBot({ name: "RexRevoke" });
+      const session = store.createSession({ botId: bot.id, title: "Main" });
+      const grantInput = {
+        runId: "run_revoke",
+        botId: bot.id,
+        sessionId: session.id,
+        machineId: "mach_1",
+        machineName: "MacBook",
+        argsSummary: "Pay: Pay $42 to Acme?",
+        step: {
+          kind: "pay" as const,
+          question: "Pay $42 to Acme?",
+          facts: [{ label: "Amount", value: "$42" }],
+          machineId: "mach_1",
+          machineName: "MacBook",
+          target: "Pay now",
+        },
+      };
+      const consume = (callId: string) =>
+        store.consumeStepGrant({
+          botId: bot.id,
+          sessionId: session.id,
+          runId: "run_revoke",
+          machineId: "mach_1",
+          kinds: ["pay"],
+          callId,
+          label: "Pay now",
+        });
+
+      store.setBotOutlawMode(bot.id, true, proof, "digest_outlaw_revoke");
+      const first = store.grantStepFromOutlawMode({ ...grantInput, callId: "call_1" });
+      expect(first).not.toBeNull();
+
+      // Turning Outlaw mode off cancels the unused grant before it can be spent.
+      store.setBotOutlawMode(bot.id, false);
+      const revoked = store.getApproval(first!.id)!;
+      expect(revoked.stepGrantResult).toBe("cancelled");
+      expect(consume("call_after_off")).toBeNull();
+
+      // Even if a grant row was somehow not swept, spending it checks the live flag.
+      store.setBotOutlawMode(bot.id, true, proof, "digest_outlaw_revoke");
+      const second = store.grantStepFromOutlawMode({ ...grantInput, callId: "call_2" });
+      expect(second).not.toBeNull();
+      state.storage.sql.exec("UPDATE bots SET outlaw_mode = 0 WHERE id = ?", bot.id);
+      expect(consume("call_stale")).toBeNull();
+      expect(store.getApproval(second!.id)?.stepGrantUsedAt).toBeNull();
     });
   });
 

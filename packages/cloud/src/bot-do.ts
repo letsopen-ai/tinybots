@@ -10422,6 +10422,17 @@ export class BotDO extends DurableObject<Env> {
     this.#faux.setResponses(steps);
   }
 
+  /**
+   * Emits an approval the Hub resolved outside this bot's tool loop, such as
+   * Outlaw mode's computer safety-net receipts, so open chats update live.
+   */
+  async publishApprovalResolved(approvalId: string): Promise<void> {
+    await this.#ensureReady();
+    const approval = await this.#hub().getApproval(approvalId).catch(() => null);
+    if (!approval || approval.botId !== this.botId) return;
+    this.#emitApprovalEvent("resolved", toApiApproval(approval));
+  }
+
   async applyApprovalDecision(botId: string, approvalId: string): Promise<void> {
     void botId;
     await this.#ensureReady();
