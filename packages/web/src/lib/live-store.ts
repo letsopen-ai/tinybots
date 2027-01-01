@@ -77,6 +77,13 @@ import {
 } from "./api";
 import { getTopSessionForBot } from "./selectors";
 import {
+  attachmentKindForFile,
+  attachmentProblem,
+  blobToBase64,
+  inferredMimeForFile,
+  type PendingAttachment,
+} from "./attachments";
+import {
   APPROVAL_WINDOW_SESSION,
   APPROVAL_WINDOW_TRUSTED,
   isShorterApprovalWindow,
@@ -85,6 +92,7 @@ import {
   PAIRING_CODE_TTL_MS,
   connectorMatchesMcpProvider,
   isMcpSetupProviderId,
+  type ApiAttachment,
   type ApiFormSubmitRequest,
   type ApiPasskeyNotice,
   type ApprovalWindowChoice,
@@ -148,6 +156,13 @@ interface PendingSend {
   clientId: string;
   text: string;
   createdAt: number;
+  attachments?: ApiAttachment[];
+  /** Retry by cloning this earlier message's bound attachments. */
+  reuseAttachmentMessageId?: string;
+}
+
+function sameAttachmentIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
 // Kept from the pre-rebrand build so unsent drafts survive the upgrade. This is
@@ -395,6 +410,7 @@ function mapApiMessage(message: ApiMessage): Message {
     ...(message.rich !== undefined ? { rich: message.rich } : {}),
     ...(message.richFallback !== undefined ? { richFallback: message.richFallback } : {}),
     ...(message.images !== undefined ? { images: message.images } : {}),
+    ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
     ...(message.outcome ? { outcome: message.outcome } : {}),
     ...(message.runId ? { runId: message.runId } : {}),
     createdAt: message.createdAt,
@@ -410,6 +426,11 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
     ...(session.kind ? { kind: session.kind } : existing?.kind ? { kind: existing.kind } : {}),
     messages: existing?.messages ?? [],
     draft: existing?.draft ?? draft,
+    ...(existing?.pendingAttachments?.length
+      ? { pendingAttachments: existing.pendingAttachments }
+      : {}),
+    ...(existing?.attachmentError ? { attachmentError: existing.attachmentError } : {}),
+    ...(existing?.queuedRetry ? { queuedRetry: existing.queuedRetry } : {}),
     blocked: existing?.blocked ?? false,
     ...(existing?.blockedResult ? { blockedResult: existing.blockedResult } : {}),
     lastOpenedAt: session.lastOpenedAt,
@@ -916,6 +937,10 @@ function localMessage(session: Session, pending: PendingSend): Message {
     id: pending.clientId,
     role: "user",
     text: pending.text,
+    ...(pending.attachments?.length ? { attachments: pending.attachments } : {}),
+    ...(pending.reuseAttachmentMessageId
+      ? { reuseAttachmentMessageId: pending.reuseAttachmentMessageId }
+      : {}),
     createdAt: pending.createdAt,
   };
   session.messages.push(message);
@@ -924,12 +949,22 @@ function localMessage(session: Session, pending: PendingSend): Message {
 
 function markSending(session: Session, pending: PendingSend): void {
   const message = localMessage(session, pending);
+  if (pending.reuseAttachmentMessageId) {
+    message.reuseAttachmentMessageId = pending.reuseAttachmentMessageId;
+  } else {
+    delete message.reuseAttachmentMessageId;
+  }
   message.delivery = "sending";
   delete message.deliveryError;
 }
 
 function markFailed(session: Session, pending: PendingSend, reason: string): void {
   const message = localMessage(session, pending);
+  if (pending.reuseAttachmentMessageId) {
+    message.reuseAttachmentMessageId = pending.reuseAttachmentMessageId;
+  } else {
+    delete message.reuseAttachmentMessageId;
+  }
   message.delivery = "failed";
   message.deliveryError = reason;
 }
@@ -1158,6 +1193,7 @@ export function createLiveStore(
   // optimistic message visible across a history refresh and rejects a second
   // submit while the first round trip is still open.
   const pendingSends = new Map<string, PendingSend>();
+  const pendingFiles = new Map<string, File>();
   const pendingQueues = new Map<string, Map<string, ApiQueuedMessage>>();
   // Per-bot request sequence for the Computer setting, so a late success or
   // failure from an older choice cannot overwrite a newer one.
@@ -3837,16 +3873,173 @@ export function createLiveStore(
     }
   }
 
+  function restoreUploadedAttachments(
+    session: Session,
+    attachments: readonly ApiAttachment[] | undefined,
+  ): void {
+    if (!attachments?.length) return;
+    const existing = session.pendingAttachments ?? [];
+    const known = new Set(existing.map((item) => item.attachment?.id).filter(Boolean));
+    const restored: PendingAttachment[] = [];
+    for (const attachment of attachments) {
+      if (known.has(attachment.id)) continue;
+      restored.push({
+        localId: randomId(),
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+        kind: attachment.kind,
+        status: "uploaded",
+        attachment,
+      });
+    }
+    if (restored.length > 0) {
+      session.pendingAttachments = [...existing, ...restored];
+    }
+  }
+
+  async function uploadPendingAttachment(
+    botId: string,
+    sessionId: string,
+    localId: string,
+    fileOverride?: File,
+  ): Promise<void> {
+    const file = fileOverride ?? pendingFiles.get(localId);
+    if (!file) return;
+    const current = state.sessions
+      .find((candidate) => candidate.id === sessionId)
+      ?.pendingAttachments?.find((item) => item.localId === localId);
+    if (!current) return;
+    setState((draft) => {
+      const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+      const item = session?.pendingAttachments?.find((candidate) => candidate.localId === localId);
+      if (!session || !item) return;
+      item.status = "uploading";
+      delete item.error;
+      session.attachmentError = null;
+    });
+    try {
+      const data = await blobToBase64(file);
+      const result = await transport.uploadAttachment(botId, {
+        sessionId,
+        name: current.name,
+        mimeType: current.mimeType,
+        kind: current.kind,
+        data,
+      });
+      pendingFiles.delete(localId);
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const item = session?.pendingAttachments?.find((candidate) => candidate.localId === localId);
+        if (!session || !item) return;
+        item.status = "uploaded";
+        item.attachment = result.attachment;
+        delete item.error;
+        session.attachmentError = null;
+      });
+    } catch (error) {
+      if (handleAuthError(error)) return;
+      const message = error instanceof Error && error.message
+        ? error.message
+        : "Could not upload the attachment.";
+      setState((draft) => {
+        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+        const item = session?.pendingAttachments?.find((candidate) => candidate.localId === localId);
+        if (!session || !item) return;
+        item.status = "error";
+        item.error = message;
+        session.attachmentError = message;
+      });
+    }
+  }
+
+  function attachFilesToSession(sessionId: string, files: File[]): void {
+    const session = state.sessions.find((candidate) => candidate.id === sessionId);
+    if (!session || files.length === 0) return;
+    const existing = session.pendingAttachments ?? [];
+    let totalBytes = existing.reduce((sum, item) => sum + item.size, 0);
+    const accepted: PendingAttachment[] = [];
+    const errors: string[] = [];
+    for (const file of files) {
+      const problem = attachmentProblem(file, {
+        count: existing.length + accepted.length,
+        bytes: totalBytes,
+      });
+      if (problem) {
+        errors.push(problem);
+        continue;
+      }
+      const localId = randomId();
+      const kind = attachmentKindForFile(file);
+      const mimeType = inferredMimeForFile(file);
+      const previewUrl =
+        kind === "image" &&
+        typeof URL !== "undefined" &&
+        typeof URL.createObjectURL === "function"
+          ? URL.createObjectURL(file)
+          : undefined;
+      pendingFiles.set(localId, file);
+      accepted.push({
+        localId,
+        name: file.name.trim() || "attachment",
+        mimeType,
+        size: file.size,
+        kind,
+        ...(previewUrl ? { previewUrl } : {}),
+        status: "uploading",
+      });
+      totalBytes += file.size;
+    }
+    if (accepted.length === 0 && errors.length === 0) return;
+    setState((draft) => {
+      const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+      if (!current) return;
+      current.pendingAttachments = [...(current.pendingAttachments ?? []), ...accepted];
+      current.attachmentError = errors.length > 0 ? errors.join(" ") : null;
+    });
+    for (const item of accepted) {
+      void uploadPendingAttachment(session.botId, sessionId, item.localId);
+    }
+  }
+
+  function removePendingAttachmentFromSession(sessionId: string, localId: string): void {
+    const session = state.sessions.find((candidate) => candidate.id === sessionId);
+    const item = session?.pendingAttachments?.find((candidate) => candidate.localId === localId);
+    if (item?.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+    pendingFiles.delete(localId);
+    setState((draft) => {
+      const current = draft.sessions.find((candidate) => candidate.id === sessionId);
+      if (!current) return;
+      current.pendingAttachments = (current.pendingAttachments ?? []).filter(
+        (candidate) => candidate.localId !== localId,
+      );
+      if (current.pendingAttachments.length === 0) current.attachmentError = null;
+    });
+  }
+
+  function retryPendingAttachmentUpload(sessionId: string, localId: string): void {
+    const session = state.sessions.find((candidate) => candidate.id === sessionId);
+    const item = session?.pendingAttachments?.find((candidate) => candidate.localId === localId);
+    if (!session || !item || item.status !== "error") return;
+    const file = pendingFiles.get(localId);
+    if (file) void uploadPendingAttachment(session.botId, sessionId, localId, file);
+  }
+
   function handleSendResult(
     botId: string,
     sessionId: string,
     result: ApiSendMessageResult | ApiSendResult,
     sentText: string,
     clientId: string,
+    sentAttachments?: ApiAttachment[],
+    reuseAttachmentMessageId?: string,
   ): void {
     setState((draft) => {
       const session = ensureSession(draft, botId, sessionId);
       session.sending = false;
+      delete session.queuedRetry;
       if (result.accepted) {
         session.blocked = false;
         delete session.blockedResult;
@@ -3877,7 +4070,10 @@ export function createLiveStore(
         if (message.id !== clientId) discardOptimisticMessage(session, clientId);
         upsertMessage(session, message);
         if (session.title === "New chat") {
-          const title = sentText.replace(/\s+/g, " ").trim().slice(0, 60);
+          const title = (sentText || sentAttachments?.[0]?.name || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 60);
           if (title) session.title = title;
         }
         // The composer was cleared when the send started; do not clear it
@@ -3891,7 +4087,17 @@ export function createLiveStore(
         session.blocked = true;
         session.blockedResult = result.blocked;
         const reason = result.blocked.message || result.blocked.reason || "Message was not sent.";
-        markFailed(session, { clientId, text: sentText, createdAt: now() }, reason);
+        markFailed(
+          session,
+          {
+            clientId,
+            text: sentText,
+            createdAt: now(),
+            ...(sentAttachments?.length ? { attachments: sentAttachments } : {}),
+            ...(reuseAttachmentMessageId ? { reuseAttachmentMessageId } : {}),
+          },
+          reason,
+        );
         if (session.queuedMessages?.some((item) => item.id === clientId)) {
           session.queuedMessages = session.queuedMessages.filter((item) => item.id !== clientId);
         }
@@ -3978,7 +4184,10 @@ export function createLiveStore(
         if (!returned.has(item.id)) discardOptimisticMessage(session, item.id);
       }
       if (session.title === "New chat" && items[0]) {
-        const title = items[0].text.replace(/\s+/g, " ").trim().slice(0, 60);
+        const title = (items[0].text || items[0].attachments?.[0]?.name || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 60);
         if (title) session.title = title;
       }
       if (!finishedRunIds.has(result.run.id)) {
@@ -3989,19 +4198,32 @@ export function createLiveStore(
     });
   }
 
-  async function queueToSession(botId: string, sessionId: string, rawText: string): Promise<void> {
+  async function queueToSession(
+    botId: string,
+    sessionId: string,
+    rawText: string,
+    attachments?: ApiAttachment[],
+    clientIdOverride?: string,
+  ): Promise<void> {
     const text = rawText.trim();
-    if (!text) return;
+    if (!text && !attachments?.length) return;
     if (state.auth === "signin") return;
-    const clientId = randomId();
+    const clientId = clientIdOverride ?? randomId();
     const createdAt = now();
-    const optimistic: ApiQueuedMessage = { id: clientId, sessionId, text, createdAt };
+    const optimistic: ApiQueuedMessage = {
+      id: clientId,
+      sessionId,
+      text,
+      ...(attachments?.length ? { attachments } : {}),
+      createdAt,
+    };
     let sessionQueue = pendingQueues.get(sessionId);
     if (!sessionQueue) {
       sessionQueue = new Map();
       pendingQueues.set(sessionId, sessionQueue);
     }
     sessionQueue.set(clientId, optimistic);
+    const clearedPending = state.sessions.find((candidate) => candidate.id === sessionId)?.pendingAttachments ?? [];
     setState((draft) => {
       const session = ensureSession(draft, botId, sessionId);
       const existing = session.queuedMessages ?? [];
@@ -4009,18 +4231,29 @@ export function createLiveStore(
         session.queuedMessages = [...existing, optimistic];
       }
       session.draft = "";
+      session.pendingAttachments = [];
+      session.attachmentError = null;
+      delete session.queuedRetry;
     });
+    for (const item of clearedPending) {
+      if (item.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    }
     setDraftValue(sessionId, "");
     try {
       const result = await transport.sendMessage(botId, sessionId, {
         text,
+        ...(attachments?.length
+          ? { attachmentIds: attachments.map((item) => item.id) }
+          : {}),
         clientId,
         timeZone: timeZone(),
         mode: "queue",
       });
       pendingQueues.get(sessionId)?.delete(clientId);
       if (pendingQueues.get(sessionId)?.size === 0) pendingQueues.delete(sessionId);
-      handleSendResult(botId, sessionId, result, text, clientId);
+      handleSendResult(botId, sessionId, result, text, clientId, attachments);
     } catch (error) {
       pendingQueues.get(sessionId)?.delete(clientId);
       if (pendingQueues.get(sessionId)?.size === 0) pendingQueues.delete(sessionId);
@@ -4034,10 +4267,16 @@ export function createLiveStore(
           session.queuedMessages = (session.queuedMessages ?? []).filter(
             (item) => item.id !== clientId,
           );
-          if (!session.draft) {
+          if (!session.draft && text) {
             session.draft = text;
             restoreDraft = text;
           }
+          restoreUploadedAttachments(session, attachments);
+          session.queuedRetry = {
+            clientId,
+            text,
+            attachmentIds: (attachments ?? []).map((item) => item.id),
+          };
         }
       });
       if (restoreDraft !== null) setDraftValue(sessionId, restoreDraft);
@@ -4050,22 +4289,38 @@ export function createLiveStore(
     sessionId: string,
     input: string | Message,
     mode?: ApiSendMode,
+    explicitAttachments?: ApiAttachment[],
+    clientIdOverride?: string,
   ): Promise<void> {
     if (typeof input === "string" && mode === "queue") {
-      await queueToSession(botId, sessionId, input);
+      await queueToSession(botId, sessionId, input, explicitAttachments, clientIdOverride);
       return;
     }
     const retry = typeof input === "string" ? undefined : input;
     const text = typeof input === "string" ? input.trim() : input.text;
-    if (!text) return;
+    const attachments = (retry?.attachments ?? explicitAttachments ?? []).filter(
+      (item) => item.id,
+    );
+    if (!text && attachments.length === 0) return;
     if (state.auth === "signin") return;
     if (pendingSends.has(sessionId)) return;
-    const clientId = retry?.id ?? randomId();
-    const pending = { clientId, text, createdAt: retry?.createdAt ?? now() };
+    const clientId = retry?.id ?? clientIdOverride ?? randomId();
+    const pending: PendingSend = {
+      clientId,
+      text,
+      createdAt: retry?.createdAt ?? now(),
+      ...(attachments.length > 0 ? { attachments } : {}),
+      ...(retry?.reuseAttachmentMessageId
+        ? { reuseAttachmentMessageId: retry.reuseAttachmentMessageId }
+        : {}),
+    };
     pendingSends.set(sessionId, pending);
     // This try replaces the one that failed, so its message no longer applies.
     if (sendProblem !== null && state.toast === sendProblem) updateToast(null);
     sendProblem = null;
+    const clearedPending = retry
+      ? []
+      : state.sessions.find((candidate) => candidate.id === sessionId)?.pendingAttachments ?? [];
     // Atomic send: the thread entry and the cleared composer are one state
     // update, so nothing on screen waits for the Hub round trip. The Hub uses
     // the client id as the message id, so its echo and the acceptance response
@@ -4080,12 +4335,24 @@ export function createLiveStore(
       markSending(session, pending);
       if (retry) return;
       session.draft = "";
+      session.pendingAttachments = [];
+      session.attachmentError = null;
       if (session.title === "New chat") {
-        const title = text.replace(/\s+/g, " ").trim().slice(0, 60);
+        const title = (text || attachments[0]?.name || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 60);
         if (title) session.title = title;
       }
     });
-    if (!retry) setDraftValue(sessionId, "");
+    if (!retry) {
+      setDraftValue(sessionId, "");
+      for (const item of clearedPending) {
+        if (item.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+    }
     await deliverSend(botId, sessionId, pending, mode);
   }
 
@@ -4095,15 +4362,28 @@ export function createLiveStore(
     pending: PendingSend,
     mode?: ApiSendMode,
   ): Promise<void> {
-    const { text, clientId } = pending;
+    const { text, clientId, attachments, reuseAttachmentMessageId } = pending;
     try {
       const result = await transport.sendMessage(botId, sessionId, {
         text,
+        ...(reuseAttachmentMessageId
+          ? { reuseAttachmentMessageId }
+          : attachments?.length
+            ? { attachmentIds: attachments.map((item) => item.id) }
+            : {}),
         clientId,
         timeZone: timeZone(),
         ...(mode ? { mode } : {}),
       });
-      handleSendResult(botId, sessionId, result, text, clientId);
+      handleSendResult(
+        botId,
+        sessionId,
+        result,
+        text,
+        clientId,
+        attachments,
+        reuseAttachmentMessageId,
+      );
     } catch (error) {
       if (handleAuthError(error)) return;
       const reason = (error instanceof Error && error.message) || "Could not send.";
@@ -4150,7 +4430,14 @@ export function createLiveStore(
         }
       });
       if (result.accepted) {
-        handleSendResult(botId, sessionId, result, result.message.text, result.message.id);
+        handleSendResult(
+          botId,
+          sessionId,
+          result,
+          result.message.text,
+          result.message.id,
+          result.message.attachments,
+        );
       }
     } catch (error) {
       if (handleAuthError(error)) return;
@@ -4175,7 +4462,14 @@ export function createLiveStore(
         const { message, recovery } = result.blocked;
         return { ok: false, message: [message, recovery].filter(Boolean).join(" ") };
       }
-      handleSendResult(botId, sessionId, result, result.message.text, result.message.id);
+      handleSendResult(
+        botId,
+        sessionId,
+        result,
+        result.message.text,
+        result.message.id,
+        result.message.attachments,
+      );
       return { ok: true };
     } catch (error) {
       if (handleAuthError(error)) return { ok: false, message: "Sign in again to send this." };
@@ -4323,15 +4617,53 @@ export function createLiveStore(
 
     sendMessage(rawText, explicitSessionId, mode) {
       const text = rawText.trim();
-      if (!text) return;
       const bot = state.bots.find((candidate) => candidate.id === state.activeBotId);
       if (!bot) return;
       const session = explicitSessionId
         ? state.sessions.find((candidate) => candidate.id === explicitSessionId)
         : state.sessions.find((candidate) => candidate.id === state.openSessionByBot[bot.id]);
       if (!session) return;
+      const pending = session.pendingAttachments ?? [];
+      const notReady = pending.filter((item) => item.status !== "uploaded" || !item.attachment);
+      if (notReady.length > 0) {
+        if (notReady.some((item) => item.status === "error")) {
+          updateToast("Remove or retry failed attachments before sending.");
+        }
+        return;
+      }
+      const attachments = pending
+        .map((item) => item.attachment)
+        .filter((item): item is ApiAttachment => item !== undefined);
+      if (!text && attachments.length === 0) return;
       if (mode !== "queue" && (session.sending || pendingSends.has(session.id))) return;
-      void sendToSession(session.botId, session.id, text, mode);
+      const queuedRetry = session.queuedRetry;
+      const attachmentIds = attachments.map((item) => item.id);
+      const clientIdOverride =
+        queuedRetry &&
+        queuedRetry.text === text &&
+        sameAttachmentIds(queuedRetry.attachmentIds, attachmentIds)
+          ? queuedRetry.clientId
+          : undefined;
+      void sendToSession(
+        session.botId,
+        session.id,
+        rawText,
+        mode,
+        attachments,
+        clientIdOverride,
+      );
+    },
+
+    attachFiles(sessionId, files) {
+      attachFilesToSession(sessionId, files);
+    },
+
+    removePendingAttachment(sessionId, localId) {
+      removePendingAttachmentFromSession(sessionId, localId);
+    },
+
+    retryPendingAttachment(sessionId, localId) {
+      retryPendingAttachmentUpload(sessionId, localId);
     },
 
     removeQueuedMessage(sessionId, id) {
@@ -4393,7 +4725,12 @@ export function createLiveStore(
       if (!session || !item || session.sending || pendingSends.has(sessionId)) return;
       const botId = session.botId;
       const previous = (session.queuedMessages ?? []).slice();
-      pendingSends.set(sessionId, { clientId: item.id, text: item.text, createdAt: item.createdAt });
+      pendingSends.set(sessionId, {
+        clientId: item.id,
+        text: item.text,
+        createdAt: item.createdAt,
+        ...(item.attachments?.length ? { attachments: item.attachments } : {}),
+      });
       setState((draft) => {
         const current = draft.sessions.find((candidate) => candidate.id === sessionId);
         if (!current) return;
@@ -4408,7 +4745,7 @@ export function createLiveStore(
         .dispatchQueuedMessage(botId, sessionId, id)
         .then((result) => {
           if (result.accepted) {
-            handleSendResult(botId, sessionId, result, item.text, item.id);
+            handleSendResult(botId, sessionId, result, item.text, item.id, item.attachments);
           } else {
             setState((draft) => {
               const current = draft.sessions.find((candidate) => candidate.id === sessionId);
@@ -4448,6 +4785,7 @@ export function createLiveStore(
         clientId: items[0]!.id,
         text: items[0]!.text,
         createdAt: items[0]!.createdAt,
+        ...(items[0]!.attachments?.length ? { attachments: items[0]!.attachments } : {}),
       });
       const flushedIds = new Set(items.map((item) => item.id));
       setState((draft) => {
@@ -4464,6 +4802,7 @@ export function createLiveStore(
             clientId: item.id,
             text: item.text,
             createdAt: item.createdAt,
+            ...(item.attachments?.length ? { attachments: item.attachments } : {}),
           });
         }
         if (current.run) {
@@ -4496,8 +4835,23 @@ export function createLiveStore(
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message || message.role !== "user") return;
       if (message.delivery === "sending") return;
-      const input = message.delivery === "failed" ? message : message.text;
-      void sendToSession(session.botId, session.id, input);
+      if (message.delivery === "failed") {
+        void sendToSession(session.botId, session.id, message);
+        return;
+      }
+      if (message.attachments?.length) {
+        const retry: Message = {
+          id: randomId(),
+          role: "user",
+          text: message.text,
+          attachments: message.attachments,
+          createdAt: now(),
+          reuseAttachmentMessageId: message.id,
+        };
+        void sendToSession(session.botId, session.id, retry);
+        return;
+      }
+      void sendToSession(session.botId, session.id, message.text);
     },
 
     discardFailedMessage(sessionId, messageId) {

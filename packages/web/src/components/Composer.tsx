@@ -3,10 +3,20 @@ import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
+import {
+  FILE_ACCEPT,
+  IMAGE_ACCEPT,
+  formatBytes,
+  hasReadyAttachments,
+  type PendingAttachment,
+} from "@/lib/attachments";
+import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
+import { AttachmentThumb } from "./ChatAttachments";
 import { Icon } from "./Icon";
 
 /** The message box, shared by a chat and the Deck. */
 export function ComposerBox({
+  botId,
   botName,
   label = "Message",
   placeholder,
@@ -15,7 +25,14 @@ export function ComposerBox({
   working = false,
   onChange,
   onSubmit,
+  attachments = [],
+  attachmentError = null,
+  allowAttachments = false,
+  onAddFiles,
+  onRemoveAttachment,
+  onRetryAttachment,
 }: {
+  botId?: string;
   botName: string;
   label?: string;
   placeholder: string;
@@ -26,11 +43,24 @@ export function ComposerBox({
   working?: boolean;
   onChange: (text: string) => void;
   onSubmit: (text: string) => void;
+  attachments?: readonly PendingAttachment[];
+  attachmentError?: string | null;
+  /** Mobile composer shows image/file pickers. */
+  allowAttachments?: boolean;
+  onAddFiles?: (files: File[]) => void;
+  onRemoveAttachment?: (localId: string) => void;
+  onRetryAttachment?: (localId: string) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
+  const readyAttachments = hasReadyAttachments(attachments);
+  const attachmentsBlocked = attachments.length > 0 && !readyAttachments;
+  const sendDisabled = disabled || attachmentsBlocked;
+  const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
 
   useLayoutEffect(() => {
@@ -45,9 +75,16 @@ export function ComposerBox({
   }, [value]);
 
   function submit(): void {
-    if (disabled) return;
+    if (sendDisabled) return;
     const text = value.trim();
-    if (text) onSubmit(text);
+    if (text || readyAttachments) onSubmit(text);
+  }
+
+  function pickFiles(input: HTMLInputElement | null, event: React.ChangeEvent<HTMLInputElement>): void {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (files.length > 0) onAddFiles?.(files);
+    void input;
   }
 
   return (
@@ -61,6 +98,85 @@ export function ComposerBox({
       {pasteCut ? (
         <p className="composerWarning" role="status">
           {PASTE_CUT_NOTE}
+        </p>
+      ) : null}
+      {attachments.length > 0 ? (
+        <div
+          className={`composerAttachments${attachments.length <= 2 ? " wrap" : ""}`}
+          aria-label="Pending attachments"
+        >
+          {attachments.map((item) => {
+            const attachment =
+              item.attachment ?? {
+                id: item.localId,
+                name: item.name,
+                mimeType: item.mimeType,
+                size: item.size,
+                kind: item.kind,
+                createdAt: 0,
+              };
+            const statusLabel =
+              item.status === "uploading"
+                ? "Uploading…"
+                : item.status === "error"
+                  ? "Upload failed"
+                  : "Ready";
+            return (
+              <div
+                key={item.localId}
+                className={`composerAttachment ${item.status}`}
+                data-status={item.status}
+              >
+                {item.kind === "image" && (item.previewUrl || item.attachment) ? (
+                  <AttachmentThumb
+                    botId={botId ?? ""}
+                    attachment={attachment}
+                    {...(item.previewUrl ? { previewUrl: item.previewUrl } : {})}
+                  />
+                ) : (
+                  <span className="composerAttachmentFile" aria-hidden="true">
+                    <Icon name={item.kind === "image" ? "image" : "file"} size={18} />
+                  </span>
+                )}
+                <span className="composerAttachmentMeta">
+                  <b title={item.name}>{item.name}</b>
+                  <small>
+                    {formatBytes(item.size)} · {statusLabel}
+                  </small>
+                  {item.status === "error" && item.error ? (
+                    <small className="composerAttachmentError" role="alert">
+                      {item.error}
+                    </small>
+                  ) : null}
+                </span>
+                {item.status === "error" && onRetryAttachment ? (
+                  <button
+                    type="button"
+                    className="composerAttachmentAction"
+                    aria-label={`Retry upload: ${item.name}`}
+                    title="Retry upload"
+                    onClick={() => onRetryAttachment(item.localId)}
+                  >
+                    <Icon name="retry" size={14} />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="composerAttachmentRemove"
+                  aria-label={`Remove attachment: ${item.name}`}
+                  title="Remove attachment"
+                  onClick={() => onRemoveAttachment?.(item.localId)}
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+      {attachmentError ? (
+        <p className="composerError" role="alert">
+          {attachmentError}
         </p>
       ) : null}
       <form
@@ -96,6 +212,52 @@ export function ComposerBox({
             composingRef.current = false;
           }}
         />
+        {allowAttachments ? (
+          <div className="composerAttachGroup">
+            <input
+              ref={imageInputRef}
+              type="file"
+              className="srOnly"
+              accept={IMAGE_ACCEPT}
+              multiple
+              tabIndex={-1}
+              aria-label="Choose images"
+              onChange={(event) => pickFiles(imageInputRef.current, event)}
+            />
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="srOnly"
+              accept={FILE_ACCEPT}
+              multiple
+              tabIndex={-1}
+              aria-label="Choose files"
+              onChange={(event) => pickFiles(fileInputRef.current, event)}
+            />
+            <button
+              type="button"
+              className="composerAttach"
+              aria-label="Attach image"
+              title="Attach image"
+              tabIndex={-1}
+              disabled={disabled}
+              onClick={() => imageInputRef.current?.click()}
+            >
+              <Icon name="image" size={19} />
+            </button>
+            <button
+              type="button"
+              className="composerAttach"
+              aria-label="Attach file"
+              title="Attach file"
+              tabIndex={-1}
+              disabled={disabled}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon name="file" size={19} />
+            </button>
+          </div>
+        ) : null}
         {working ? (
           <div className="composerActions">
             <button
@@ -103,7 +265,7 @@ export function ComposerBox({
               className="composerAction composerQueue"
               aria-label="Queue message"
               title="Queue message (Enter)"
-              disabled={disabled || !hasText}
+              disabled={sendDisabled || !hasContent}
             >
               <Icon name="queue" size={15} />
               <span>Queue</span>
@@ -114,7 +276,7 @@ export function ComposerBox({
             type="submit"
             className="round send"
             aria-label="Send message"
-            disabled={disabled}
+            disabled={sendDisabled}
           >
             <Icon name="up" size={23} />
           </button>
@@ -127,6 +289,7 @@ export function ComposerBox({
 export function Composer() {
   const state = useAppState();
   const store = useAppStore();
+  const isMobile = useMediaQuery(MOBILE_QUERY);
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
   const hasRun = (session.run ?? null) !== null;
@@ -135,7 +298,14 @@ export function Composer() {
 
   return (
     <ComposerBox
+      botId={bot.id}
       botName={bot.name}
+      allowAttachments={isMobile}
+      attachments={session.pendingAttachments ?? []}
+      attachmentError={session.attachmentError ?? null}
+      onAddFiles={(files) => store.attachFiles(session.id, files)}
+      onRemoveAttachment={(localId) => store.removePendingAttachment(session.id, localId)}
+      onRetryAttachment={(localId) => store.retryPendingAttachment(session.id, localId)}
       placeholder={
         hasRun
           ? "Queue your next message…"

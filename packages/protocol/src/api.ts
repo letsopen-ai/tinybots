@@ -173,6 +173,98 @@ export interface ApiImage {
   removed?: true;
 }
 
+/** Owner uploads: raster images are validated by bytes; other files by type/name. */
+export const OWNER_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+export type OwnerImageMimeType = (typeof OWNER_IMAGE_MIME_TYPES)[number];
+export type ApiAttachmentKind = "image" | "file";
+
+/**
+ * Metadata of an owner attachment. Bytes are stored by the bot's Durable
+ * Object and fetched from its authenticated download route; never embed them
+ * in protocol messages or history.
+ */
+export interface ApiAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: ApiAttachmentKind;
+  width?: number;
+  height?: number;
+  createdAt: number;
+}
+
+/**
+ * Upload limits for owner attachments. Each attachment is stored as one Durable
+ * Object SQLite row, whose maximum size is 8 MB, so keep the 6 MiB byte cap
+ * comfortably below that including base64/JSON and row overhead.
+ */
+export const MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 6;
+export const MAX_ATTACHMENTS_TOTAL_BYTES = 24 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_BOT_BYTES = 500 * 1024 * 1024;
+export const MAX_ATTACHMENT_NAME_CHARS = 200;
+
+/** Body for POST /api/bots/:botId/attachments. `data` is base64 or a data URL. */
+export interface ApiAttachmentUploadRequest {
+  sessionId?: string;
+  name: string;
+  mimeType: string;
+  kind: ApiAttachmentKind;
+  data: string;
+}
+
+export interface ApiAttachmentUploadResponse {
+  attachment: ApiAttachment;
+}
+
+export type AttachmentIdsResult =
+  | { ok: true; ids: string[] }
+  | { ok: false; error: string };
+
+/** Validate the optional attachmentIds field of a send request. */
+export function attachmentIdsFromInput(value: unknown): AttachmentIdsResult {
+  if (value === undefined || value === null) return { ok: true, ids: [] };
+  if (!Array.isArray(value)) return { ok: false, error: "attachmentIds must be an array." };
+  if (value.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+    return {
+      ok: false,
+      error: `At most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments are allowed per message.`,
+    };
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim().length === 0 || entry.length > 128) {
+      return { ok: false, error: "Each attachment id must be a non-empty string." };
+    }
+    if (seen.has(entry)) return { ok: false, error: "Duplicate attachment id." };
+    seen.add(entry);
+    ids.push(entry);
+  }
+  return { ok: true, ids };
+}
+
+export type ReuseAttachmentMessageIdResult =
+  | { ok: true; id?: string }
+  | { ok: false; error: string };
+
+/** Validate the optional reuseAttachmentMessageId field of a send request. */
+export function reuseAttachmentMessageIdFromInput(
+  value: unknown,
+): ReuseAttachmentMessageIdResult {
+  if (value === undefined || value === null) return { ok: true };
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > 128) {
+    return { ok: false, error: "reuseAttachmentMessageId must be a non-empty string." };
+  }
+  return { ok: true, id: value };
+}
+
 export interface ApiReplyFallback {
   /** Raw inner text of the model's ```spec block so the user can inspect it. */
   raw: string;
@@ -208,6 +300,8 @@ export interface ApiMessage {
   richFallback?: ApiReplyFallback;
   /** Images this reply showed with show_image. Metadata only, never bytes. */
   images?: ApiImage[];
+  /** Files or images the owner attached to this user message. Metadata only, never bytes. */
+  attachments?: ApiAttachment[];
   /** Set on the user message when its run failed or was stopped. */
   outcome?: ApiMessageOutcome;
   runId?: string;
@@ -253,6 +347,7 @@ export interface ApiQueuedMessage {
   id: string;
   sessionId: string;
   text: string;
+  attachments?: ApiAttachment[];
   createdAt: number;
 }
 
@@ -751,6 +846,15 @@ export const MAX_MESSAGE_CHARS = 100_000;
 /** Body for `POST /api/bots/:botId/sessions/:sessionId/messages`. */
 export interface ApiSendRequest {
   text: string;
+  /** Uploaded attachment ids (from POST /attachments) to bind to this message. */
+  attachmentIds?: string[];
+  /**
+   * Id of an earlier user message in this chat whose already-bound
+   * attachments should be cloned for this new message (for retrying a failed
+   * or stopped message with its attachments). Do not combine with
+   * `attachmentIds`.
+   */
+  reuseAttachmentMessageId?: string;
   /** Optional client idempotency key; becomes the stored user message id. */
   clientId?: string;
   /** Browser IANA time zone, used for the prompt date and current_time. */

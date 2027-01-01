@@ -144,6 +144,12 @@ function sessionMarkdown(
         `[Image not included in this export: ${image.caption ?? image.sourceLabel} (${image.id})]`,
       );
     }
+    for (const attachment of message.attachments ?? []) {
+      lines.push(
+        "",
+        `[Attachment not included in this export: ${attachment.name} (${attachment.kind}, ${attachment.mimeType}, ${attachment.size} bytes, ${attachment.id})]`,
+      );
+    }
     if (message.outcome) {
       lines.push("", `_Outcome (${message.outcome.status}): ${message.outcome.text}_`);
     }
@@ -233,7 +239,7 @@ export function createExportResponse(
           "- routines.json: routines and schedules",
           "- machine-notes.json: machine notes",
           "",
-          "Shown images are listed in chats but their image files are not included.",
+          "Shown images and owner attachments are listed in chats but their files are not included.",
           "Secrets, device data and keys are never included.",
           "",
         ].join("\n"),

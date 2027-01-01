@@ -27,6 +27,7 @@ import { MemoryNotice } from "./MemoryBatch";
 import { SoulNotice } from "./SoulNotice";
 import { SecretCard } from "./SecretCard";
 import { ImageGallery, ImageLightboxProvider } from "./BotImages";
+import { MessageAttachments } from "./ChatAttachments";
 import { WorkResultCard } from "./WorkResultCard";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
@@ -204,7 +205,12 @@ function MessageEntry({
             {streaming?.spec ? <SpecPreview key={message.runId} {...streaming.spec} /> : null}
           </>
         ) : (
-          message.text
+          <>
+            {message.attachments?.length ? (
+              <MessageAttachments botId={botId} attachments={message.attachments} />
+            ) : null}
+            {message.text}
+          </>
         )}
       </div>
       {mine && message.delivery === "sending" ? (

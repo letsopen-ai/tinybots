@@ -19,6 +19,7 @@ import type {
   ApiConnectionStatus,
   ApiConnector,
   ApiImage,
+  ApiAttachment,
   ApiMessageOutcome,
   ApiPushConfig,
   ApiQueuedMessage,
@@ -40,6 +41,7 @@ import type {
 } from "@tinybots/protocol";
 import { isWorkRunning } from "@tinybots/protocol";
 import type { ReplyBlock } from "@tinybots/protocol";
+import type { PendingAttachment } from "./attachments";
 import type { DeckData } from "./deck";
 import type { BotThemeToken } from "./theme";
 
@@ -187,13 +189,24 @@ export interface Message {
   /** Which reply form this message answers. */
   formRef?: ApiFormRef;
   images?: ApiImage[];
+  /** Owner-uploaded images/files attached to a user message. Metadata only. */
+  attachments?: ApiAttachment[];
   ticket?: boolean;
   createdAt: number;
   /** Local delivery state for user messages awaiting confirmation from the Hub. */
   delivery?: "sending" | "failed";
   deliveryError?: string;
+  /** Local retry metadata: retry by cloning this earlier message's attachments. */
+  reuseAttachmentMessageId?: string;
   outcome?: ApiMessageOutcome;
   runId?: string;
+}
+
+/** Idempotency details kept when a queued send's response was lost. */
+export interface QueuedRetry {
+  clientId: string;
+  text: string;
+  attachmentIds: string[];
 }
 
 export interface Session {
@@ -204,6 +217,10 @@ export interface Session {
   kind?: SessionKind;
   messages: Message[];
   draft: string;
+  /** Files picked in this chat, kept per session until sent or removed. */
+  pendingAttachments?: PendingAttachment[];
+  /** Inline composer attachment validation/upload error. */
+  attachmentError?: string | null;
   blocked: boolean;
   blockedResult?: ApiBlocked;
   sample?: boolean;
@@ -229,6 +246,8 @@ export interface Session {
   run?: TaskRun | null;
   /** Messages queued behind an active run in this session, in FIFO order. */
   queuedMessages?: ApiQueuedMessage[];
+  /** Restored queue send awaiting an identical resubmit with its original client id. */
+  queuedRetry?: QueuedRetry;
   loaded?: boolean;
   sending?: boolean;
 }
