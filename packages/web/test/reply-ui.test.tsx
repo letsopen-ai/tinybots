@@ -50,8 +50,6 @@ describe("Table", () => {
     await user.click(trigger);
 
     const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
-    // Reply table column headings stay sticky while the preview scrolls.
-    expect(dialog.classList.contains("tablePreviewNoStickyHeader")).toBe(false);
     const dialogTable = within(dialog).getByRole("table", { name: "Hosting plans" });
     expect(firstColumn(dialogTable)).toEqual(["Starter", "Team", "Business"]);
 

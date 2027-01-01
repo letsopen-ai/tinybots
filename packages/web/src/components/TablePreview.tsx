@@ -6,13 +6,10 @@ export function TableFullscreenPreview({
   title,
   onClose,
   children,
-  stickyHeader = true,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
-  /** Reply tables keep their heading visible; Markdown headings can be any height, so they scroll away. */
-  stickyHeader?: boolean;
 }) {
   const titleId = useId();
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -35,10 +32,7 @@ export function TableFullscreenPreview({
       className="tablePreviewOverlay"
     >
       <Modal className="tablePreviewModal">
-        <Dialog
-          aria-labelledby={titleId}
-          className={stickyHeader ? "tablePreview" : "tablePreview tablePreviewNoStickyHeader"}
-        >
+        <Dialog aria-labelledby={titleId} className="tablePreview">
           <div className="tablePreviewBar">
             <span id={titleId} className="tablePreviewTitle">
               {title}

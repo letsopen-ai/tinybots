@@ -4414,16 +4414,18 @@ button.tablePreviewButton:focus-visible {
 .tablePreviewScroll .replyCell {
   max-width: min(28em, 80vw);
 }
-/* Reply headers are nowrap inside a bubble; in the preview a long header must
- * wrap at its capped width instead of bleeding into the next sticky column. */
+/* Reply headers are nowrap inside a bubble; in the preview every header wraps
+ * at its capped width and scrolls away with the rows. A tall heading can never
+ * stick over the body, and a long sort label cannot bleed into the next column. */
 .tablePreviewScroll thead th {
+  position: static;
   white-space: normal;
   overflow-wrap: break-word;
 }
-/* Raw Markdown headings can be any height; let them scroll away instead of
- * sticking over the body rows on a short landscape viewport. */
-.tablePreviewNoStickyHeader .tablePreviewScroll thead th {
-  position: static;
+.tablePreviewScroll thead th button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 /* The dialog portals outside .markdown, so Markdown links and inline code in
  * previewed table cells need their own styling against the dark surface. */
