@@ -49,6 +49,8 @@ export interface WorkRow extends Record<string, SqlStorageValue> {
   executor: string;
   executor_locked: number;
   target_machine_id: string | null;
+  /** 1 when start_work explicitly requested target_machine_id and the Work may not use another computer. */
+  target_machine_pinned: number;
   target_cwd: string | null;
   current_run_id: string | null;
   result_summary: string | null;

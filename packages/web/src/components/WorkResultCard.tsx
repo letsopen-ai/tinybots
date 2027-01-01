@@ -8,6 +8,7 @@ import { StalledWorkActions } from "./deck/StalledWorkActions";
 import {
   executorLabel,
   workDurationLabel,
+  workMachineLabel,
   workNeedsInbox,
   workStallText,
   workStateLabel,
@@ -22,6 +23,7 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
   const store = useAppStore();
   const now = serverNow(state, useNow(1000, work.state === "running"));
   const duration = workDurationLabel(work, now);
+  const machine = workMachineLabel(work, state.machines);
   const needsInbox = workNeedsInbox(work);
   const stall = work.stalled ? workStallText(work.stalled, now) : null;
   const look = stall ? "needs_you" : work.state;
@@ -60,6 +62,11 @@ export function WorkResultCard({ work }: { work: ApiWorkV2 }) {
         </span>
         <span className="wkCardMeta">
           <span className="wkExecBadge">{executorLabel(work.executor)}</span>
+          {machine ? (
+            <span className="wkMachineBadge" title="Computer">
+              {machine}
+            </span>
+          ) : null}
           {work.switchedFrom ? <span className="wkSwitchNote">Switched</span> : null}
           {duration && !stall ? <span className="dkNum">{duration}</span> : null}
         </span>

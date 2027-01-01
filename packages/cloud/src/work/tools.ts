@@ -47,6 +47,7 @@ export interface WorkToolDeps {
     brief: string;
     executor?: WorkExecutor;
     whenDone?: WorkWhenDone;
+    machine?: string;
   }): Promise<MemoryToolOutcome>;
   readWorkFromTool(input: {
     callId: string;
@@ -181,7 +182,7 @@ export function createWorkTools(deps: WorkToolDeps): Record<AnyWorkToolName, Too
   const startWork = defineTool({
     name: "start_work",
     description:
-      "Start a background Work in its own thread so this chat stays responsive. Use for heavy, multi-step, coding-agent, or screen-control work — do not delegate quick 1-step lookups. Returns immediately with { work_id, state, executor, why } without waiting for completion.",
+      "Start a background Work in its own thread so this chat stays responsive. Use for heavy, multi-step, coding-agent, or screen-control work — do not delegate quick 1-step lookups. Returns immediately with { work_id, state, executor, why } without waiting for completion. Pass machine only when the Work must run on one specific computer; omit it to let the app choose automatically.",
     replay: "safe",
     parameters: obj({
       title: str({ description: "Short clear title for the Work (1-120 chars)." }),
@@ -200,6 +201,12 @@ export function createWorkTools(deps: WorkToolDeps): Record<AnyWorkToolName, Too
             "What happens when the Work finishes: 'continue' (default; record result and wake this chat when idle) or 'card' (record result only).",
         }),
       ),
+      machine: opt(
+        str({
+          description:
+            "Optional target computer: a computer name or id from list_computers. Omit to let the app choose automatically. When set, the Work is pinned to and runs on that computer only; if it is unknown, not allowed for this bot, offline, or paused the call fails and names the computer instead of routing elsewhere.",
+        }),
+      ),
     }),
     execute: (args, api) =>
       runWorkTool(deps, "start_work", api, (run) =>
@@ -212,6 +219,7 @@ export function createWorkTools(deps: WorkToolDeps): Record<AnyWorkToolName, Too
           brief: args.brief,
           executor: args.executor,
           whenDone: args.when_done,
+          machine: args.machine,
         }),
       ),
   });

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type {
   ApiApproval,
   ApiInboxItem,
+  ApiMachine,
   ApiOutputItem,
   ApiRoutine,
   ApiSecretRequest,
@@ -407,6 +408,49 @@ describe("Deck Redesign & Real Work UI", () => {
     await user.click(within(card).getByRole("button", { name: "Follow up" }));
     const dialog = await screen.findByRole("dialog", { name: "Verify invoices" });
     expect(within(dialog).getByLabelText("Guidance for Verify invoices")).toBeTruthy();
+  });
+
+  it("shows a Work's target computer on its chat card, Deck row, and Work thread", async () => {
+    const server = workServer(true);
+    server.machines = [
+      {
+        id: "m_1",
+        name: "Studio Mac",
+        state: "active",
+        platform: "macos",
+        bots: null,
+        toolsHash: null,
+        tools: [],
+        paused: false,
+        nodeVersion: "0.2.0",
+        online: true,
+        lastSeen: Date.now(),
+        createdAt: 1,
+        updatedAt: 1,
+      } as ApiMachine,
+    ];
+    server.works = [
+      makeWork("w_machine", {
+        title: "Pinned report",
+        state: "running",
+        targetMachineId: "m_1",
+      }),
+    ];
+
+    const store = createAppStore({ transport: server, storage: null });
+    stores.push(store);
+    render(<App store={store} />);
+    const card = await screen.findByRole("article", { name: "Work: Pinned report" });
+    expect(within(card).getByText("Studio Mac")).toBeTruthy();
+
+    act(() => store.openDeck("bot_1"));
+    await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    const workBox = screen.getByRole("region", { name: "Work" });
+    expect(within(workBox).getAllByText("Studio Mac").length).toBeGreaterThanOrEqual(1);
+
+    act(() => store.openWorkThread("bot_1", "w_machine"));
+    const dialog = await screen.findByRole("dialog", { name: "Pinned report" });
+    expect(within(dialog).getByText("Studio Mac")).toBeTruthy();
   });
 
   it("renders conditional Outputs strip, Scheduled One-time/Routine + New/Manage, Learned Manage & click-to-chat", async () => {
