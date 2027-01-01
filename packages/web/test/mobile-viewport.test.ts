@@ -81,6 +81,9 @@ describe("mobile viewport lock", () => {
     expect(root.height).toBe("100dvh");
     expect(root["padding-top"]).toBe("env(safe-area-inset-top)");
     expect(root.overflow).toBe("hidden");
+    // iOS may pan the visual viewport upward for the keyboard; the shell follows it.
+    expect(root.position).toBe("relative");
+    expect(root.top).toBe("var(--mobile-vv-top, 0px)");
   });
 
   it("locks only the mounted app shell so auth and onboarding screens can still scroll", () => {

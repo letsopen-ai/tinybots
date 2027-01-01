@@ -3483,6 +3483,9 @@ h6.mdHeading {
     inset: 0;
   }
   .appRoot {
+    /* iOS pans the visual viewport up for the keyboard; stay anchored to it. */
+    position: relative;
+    top: var(--mobile-vv-top, 0px);
     padding-top: env(safe-area-inset-top);
     padding-left: env(safe-area-inset-left);
     padding-right: env(safe-area-inset-right);
