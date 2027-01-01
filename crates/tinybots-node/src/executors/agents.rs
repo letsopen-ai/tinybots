@@ -390,18 +390,7 @@ pub async fn execute(
                     None,
                 );
             }
-            let code = if succeeded {
-                "0".to_string()
-            } else {
-                "1".to_string()
-            };
-            let text = format!(
-                "succeeded: {succeeded}
-exit_code: {code}
-
-{}",
-                outcome.final_answer
-            );
+            let text = acp_result_text(succeeded, &outcome.final_answer);
             return respond_with_meta(
                 request,
                 text,
@@ -723,6 +712,17 @@ fn agent_meta_json(obs: &AgentRunObservation, limit_hit: bool) -> Value {
 ///
 /// NEVER inspects assistant answer text: only structured CLI events
 /// (`rate_limit_event`, structured error events) or stderr on a failed run.
+/// Formats an ACP tool result, bounding the final answer with the same
+/// explicit truncation marker the CLI runtimes use.
+fn acp_result_text(succeeded: bool, final_answer: &str) -> String {
+    let code = if succeeded { "0" } else { "1" };
+    let answer = cap_text(final_answer, DEFAULT_MAX_OUTPUT_BYTES);
+    format!("succeeded: {succeeded}
+exit_code: {code}
+
+{answer}")
+}
+
 /// Classifies an ACP run from its failure detail (the JSON-RPC error plus any
 /// captured stderr tail). ACP has no structured CLI events, so the detail is
 /// evaluated like stderr text: usage-limit hits are detected with low confidence.
@@ -2544,6 +2544,22 @@ mod tests {
             low.observation.reset_at,
             Some(now + LOW_CONFIDENCE_EXHAUSTED_TTL_MS)
         );
+    }
+
+    #[test]
+    fn acp_result_text_bounds_large_final_answer() {
+        let big = format!("START-{}END", "a".repeat(DEFAULT_MAX_OUTPUT_BYTES + 4096));
+        let text = acp_result_text(true, &big);
+        assert!(text.contains("[truncated:"));
+        assert!(text.ends_with("END"));
+        assert!(!text.contains("START-"));
+        assert!(text.len() <= DEFAULT_MAX_OUTPUT_BYTES + 256);
+
+        let small = acp_result_text(false, "short");
+        assert_eq!(small, "succeeded: false
+exit_code: 1
+
+short");
     }
 
     #[test]
