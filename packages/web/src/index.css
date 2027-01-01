@@ -8246,6 +8246,14 @@ header .botText {
     align-self: center;
   }
 }
+/* Desktop shell (>800px): the plus sits to the left of the message input,
+   bottom-aligned with Send/Queue like the old right-hand placement. Mobile
+   layouts keep the rules above unchanged. */
+@media (min-width: 801px) {
+  #composer .composerAttach {
+    order: -1;
+  }
+}
 
 /* ACP local-agent live activity card */
 .agentActivityEntry { display: flex; }
