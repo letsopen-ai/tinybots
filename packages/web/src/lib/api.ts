@@ -10,6 +10,7 @@ import type {
   ApiPasskeyStep,
   ApiSecretList,
   ApiSecretRequest,
+  ApiToolUse,
   ApiMemoryBatchReceipt,
   ApiMemoryUse,
   ApiSoulReceipt,
@@ -208,6 +209,7 @@ export interface Message {
   /** Local only: the click behind an undelivered message, so Retry repeats the click. */
   replyClick?: ReplyClickTarget;
   outcome?: ApiMessageOutcome;
+  toolUse?: ApiToolUse;
   runId?: string;
 }
 
@@ -289,6 +291,7 @@ export interface TaskRun {
   currentTool?: string;
   activeMachineId?: string;
   activeMachineName?: string;
+  toolUse?: ApiToolUse;
 }
 
 export interface UsageMark {

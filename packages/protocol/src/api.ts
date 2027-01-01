@@ -149,6 +149,13 @@ export interface ApiInteractive {
   spec: unknown;
 }
 
+/** Tool-call usage for one run. Shown live in ActivityPanel and under replies. */
+export interface ApiToolUse {
+  used: number;
+  /** Main-chat tool-call budget when capped; omitted/null when uncapped. */
+  limit?: number | null;
+}
+
 /** A short, trusted record of how a run ended. */
 export interface ApiMessageOutcome {
   /**
@@ -310,6 +317,8 @@ export interface ApiMessage {
   attachments?: ApiAttachment[];
   /** Set on the user message when its run failed or was stopped. */
   outcome?: ApiMessageOutcome;
+  /** Trusted tool-call count for an assistant reply. */
+  toolUse?: ApiToolUse;
   runId?: string;
   createdAt: number;
 }
@@ -347,6 +356,8 @@ export interface ApiRun {
   action?: string | null;
   /** What this run is currently waiting on, when known. Absent on an older Worker. */
   waitingOn?: ApiWorkWaiting | null;
+  /** Running tool-call count for this turn (and budget limit when capped). */
+  toolUse?: ApiToolUse;
 }
 
 export interface ApiQueuedMessage {
@@ -716,6 +727,8 @@ export type ApiEvent =
        * name for a remote connector tool.
        */
       machineName?: string;
+      /** Running tool-call count for this turn (and budget limit when capped). */
+      toolUse?: ApiToolUse;
     })
   | (ApiEventBase & {
       type: "run.image";
@@ -752,6 +765,8 @@ export type ApiEvent =
        * an unexpected stop keeps the older `stopped` outcome.
        */
       outcome?: ApiMessageOutcome;
+      /** Final tool-call count for this turn (and budget limit when capped). */
+      toolUse?: ApiToolUse;
       sessionId: string;
       runId: string;
       status: "done" | "stopped" | "failed";
