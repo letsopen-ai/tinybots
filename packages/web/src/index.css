@@ -4335,6 +4335,8 @@ button.tablePreviewButton:focus-visible {
   position: fixed;
   inset: 0;
   z-index: 1200;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
   background: #0b0e11;
   color: white;
 }
@@ -4357,7 +4359,6 @@ button.tablePreviewButton:focus-visible {
   align-items: center;
   gap: 12px;
   padding: 10px 12px;
-  padding-top: max(10px, env(safe-area-inset-top));
   background: #0b0e11;
   border-bottom: 1px solid rgb(255 255 255 / 9%);
 }
@@ -4418,6 +4419,11 @@ button.tablePreviewButton:focus-visible {
 .tablePreviewScroll thead th {
   white-space: normal;
   overflow-wrap: break-word;
+}
+/* Raw Markdown headings can be any height; let them scroll away instead of
+ * sticking over the body rows on a short landscape viewport. */
+.tablePreviewNoStickyHeader .tablePreviewScroll thead th {
+  position: static;
 }
 /* The dialog portals outside .markdown, so Markdown links and inline code in
  * previewed table cells need their own styling against the dark surface. */

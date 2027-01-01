@@ -136,6 +136,8 @@ describe("safe Markdown replies", () => {
     await user.click(trigger);
 
     const dialog = await screen.findByRole("dialog", { name: "Table" });
+    // Raw Markdown headers have no length limit, so they scroll away instead of sticking.
+    expect(dialog.classList.contains("tablePreviewNoStickyHeader")).toBe(true);
     const scroll = dialog.querySelector(".tablePreviewScroll");
     expect(scroll).toBeTruthy();
     expect(scroll?.classList.contains("replyTableScroll")).toBe(true);

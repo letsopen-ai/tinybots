@@ -316,7 +316,7 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
     <div className="markdown">
       {blocks}
       {previewTable ? (
-        <TableFullscreenPreview title="Table" onClose={() => setPreviewIndex(null)}>
+        <TableFullscreenPreview title="Table" onClose={() => setPreviewIndex(null)} stickyHeader={false}>
           {previewTable}
         </TableFullscreenPreview>
       ) : null}
