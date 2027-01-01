@@ -495,10 +495,11 @@ impl Transport {
 
         self.rpc.writer.close().await;
 
+        let group_pid = self.child.id();
         let already_exited = matches!(self.child.try_wait(), Ok(Some(_)));
         if !already_exited {
             #[cfg(unix)]
-            if let Some(pid) = self.child.id() {
+            if let Some(pid) = group_pid {
                 send_unix_group_signal(pid, libc::SIGTERM);
             }
             #[cfg(not(unix))]
@@ -509,12 +510,24 @@ impl Transport {
             let exited = tokio::time::timeout(PROCESS_TERM_GRACE, self.child.wait()).await;
             if exited.is_err() {
                 #[cfg(unix)]
-                if let Some(pid) = self.child.id() {
+                if let Some(pid) = group_pid {
                     send_unix_group_signal(pid, libc::SIGKILL);
                 }
                 let _ = self.child.kill().await;
                 let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
             }
+        }
+
+        // Even when the direct child already exited (or exited on SIGTERM), the
+        // agent may have left descendants in its process group. Kill the whole
+        // group before disarming the last-resort drop guard.
+        if let Some(pid) = group_pid {
+            #[cfg(unix)]
+            send_unix_group_signal(pid, libc::SIGKILL);
+            #[cfg(windows)]
+            kill_windows_process_tree(pid);
+            #[cfg(all(not(unix), not(windows)))]
+            let _ = pid;
         }
 
         self.guard.disarm();

@@ -1443,6 +1443,32 @@ export function createLiveStore(
   /** Raw live activity events received since load, used to merge over a raced snapshot. */
   const agentActivityEvents = new Map<string, import("@tinybots/protocol").AgentActivityEvent[]>();
 
+  function applyAgentActivitySnapshots(
+    draft: AppState,
+    botId: string,
+    snapshots: readonly import("@tinybots/protocol").AgentActivitySnapshot[],
+  ): void {
+    for (const snapshot of snapshots) {
+      // Never resurrect an archived/deleted chat from an activity snapshot.
+      const target = draft.sessions.find(
+        (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
+      );
+      if (!target || target.archivedAt != null) continue;
+      // Start from the durable snapshot, then re-apply only live events that
+      // raced the request and are newer than the snapshot's last sequence.
+      let merged = reduceAgentActivitySnapshot(snapshot);
+      for (const entry of agentActivityEvents.get(snapshot.callId) ?? []) {
+        if (entry.seq > merged.seq) {
+          merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
+        }
+      }
+      target.agentActivities = {
+        ...(target.agentActivities ?? {}),
+        [snapshot.callId]: merged,
+      };
+    }
+  }
+
   function applyHistoryToDraft(
     draft: AppState,
     botId: string,
@@ -2779,6 +2805,17 @@ export function createLiveStore(
         }
       }
 
+      const activityByBot = new Map<string, import("@tinybots/protocol").AgentActivitySnapshot[]>();
+      if (transport.getAgentActivity) {
+        const botIds = [...new Set(historyRequests.map((request) => request.botId))];
+        await Promise.all(
+          botIds.map(async (botId) => {
+            const result = await transport.getAgentActivity!(botId).catch(() => null);
+            if (result) activityByBot.set(botId, result.activity);
+          }),
+        );
+      }
+
       const histories = await Promise.all(
         historyRequests.map(async (request) => {
           const history = await transport.getHistory(request.botId, request.sessionId);
@@ -2835,6 +2872,7 @@ export function createLiveStore(
         // Build against a temporary state so the shared reducer stays consistent.
         const draft = structuredClone(nextState);
         applyHistoryToDraft(draft, botId, history, { initial: true });
+        applyAgentActivitySnapshots(draft, botId, activityByBot.get(botId) ?? []);
         nextState.bots = draft.bots;
         nextState.sessions = draft.sessions;
       }
@@ -2890,25 +2928,7 @@ export function createLiveStore(
           preserveLiveState:
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
-        for (const snapshot of activityResult?.activity ?? []) {
-          // Never resurrect an archived/deleted chat from an activity snapshot.
-          const target = draft.sessions.find(
-            (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
-          );
-          if (!target || target.archivedAt != null) continue;
-          // Start from the durable snapshot, then re-apply only live events that
-          // raced the request and are newer than the snapshot's last sequence.
-          let merged = reduceAgentActivitySnapshot(snapshot);
-          for (const entry of agentActivityEvents.get(snapshot.callId) ?? []) {
-            if (entry.seq > merged.seq) {
-              merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
-            }
-          }
-          target.agentActivities = {
-            ...(target.agentActivities ?? {}),
-            [snapshot.callId]: merged,
-          };
-        }
+        applyAgentActivitySnapshots(draft, botId, activityResult?.activity ?? []);
       });
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       if (targetBot?.workEnabled && !state.decks?.[botId]?.loaded.works) {

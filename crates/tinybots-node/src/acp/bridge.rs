@@ -1102,11 +1102,12 @@ impl Bridge {
         };
 
         let entry = Arc::new(TerminalEntry::new(child.id(), output_limit));
+        let mut output_readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            spawn_output_reader(stdout, Arc::clone(&entry));
+            output_readers.push(spawn_output_reader(stdout, Arc::clone(&entry)));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_output_reader(stderr, Arc::clone(&entry));
+            output_readers.push(spawn_output_reader(stderr, Arc::clone(&entry)));
         }
 
         let wait_entry = Arc::clone(&entry);
@@ -1121,6 +1122,11 @@ impl Bridge {
             // The direct child may have spawned background descendants in the
             // same process group; clean them up before reporting exit.
             wait_entry.cleanup_process_group();
+            // Drain buffered stdout/stderr before publishing the exit status so
+            // wait_for_exit + output never miss the tail of a short command.
+            for reader in output_readers {
+                let _ = reader.await;
+            }
             wait_entry.set_exit_status(status);
         });
 
@@ -1259,7 +1265,7 @@ impl Bridge {
 fn spawn_output_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     entry: Arc<TerminalEntry>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
@@ -1268,7 +1274,7 @@ fn spawn_output_reader<R: AsyncRead + Unpin + Send + 'static>(
                 Ok(n) => entry.push_output(&buf[..n]),
             }
         }
-    });
+    })
 }
 
 fn agent_enabled(settings: &Settings, agent_id: &str) -> bool {
