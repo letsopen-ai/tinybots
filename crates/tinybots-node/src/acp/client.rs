@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::acp::bridge::{Bridge, BridgeConfig, RpcResponder};
 use crate::acp::hub::{AcpHub, CallHandle};
-use crate::acp::normalize::{DeltaCoalescer, Normalizer};
+use crate::acp::normalize::{DeltaCoalescer, Normalizer, sanitize_text};
 use crate::audit::AuditLog;
 use crate::executor::CancelToken;
 use crate::permissions::settings::Settings;
@@ -609,6 +609,13 @@ fn close_supported(init_result: &Value) -> bool {
         == Some(true)
 }
 
+/// Sanitizes optional agent metadata for `Started`: protocol fields must be
+/// non-empty and bounded, so empty/whitespace values are omitted.
+fn bounded_agent_metadata(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let value = sanitize_text(value?.trim(), max_chars);
+    if value.is_empty() { None } else { Some(value) }
+}
+
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     match input.char_indices().nth(max_chars) {
         Some((idx, _)) => input[..idx].to_string(),
@@ -871,17 +878,22 @@ pub async fn run_acp_call(
     let protocol_version = init_result
         .get("protocolVersion")
         .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    let agent_name = init_result
-        .get("agentInfo")
-        .and_then(|info| info.get("name"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let agent_version = init_result
-        .get("agentInfo")
-        .and_then(|info| info.get("version"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0);
+    let agent_name = bounded_agent_metadata(
+        init_result
+            .get("agentInfo")
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str),
+        128,
+    );
+    let agent_version = bounded_agent_metadata(
+        init_result
+            .get("agentInfo")
+            .and_then(|info| info.get("version"))
+            .and_then(Value::as_str),
+        64,
+    );
     let can_steer = steering_supported(&init_result);
     let can_close = close_supported(&init_result);
 
@@ -1451,7 +1463,7 @@ def call_client(method, params):
     return holder.get("msg", {})
 
 def handle_prompt(req_id, session_id):
-    if mode == "stream":
+    if mode in ("stream", "metadata_overflow", "metadata_empty"):
         notify_update(session_id, {
             "sessionUpdate": "agent_thought_chunk",
             "content": {"type": "text", "text": "thinking step"},
@@ -1650,12 +1662,17 @@ for line in sys.stdin:
         caps = {"sessionCapabilities": {"close": {}}}
         if steering:
             caps["_meta"] = {"steering": {"supported": True}}
+        agent_info = {"name": "fake-acp", "version": "0.1.0"}
+        if mode == "metadata_overflow":
+            agent_info = {"name": "n" * 200, "version": "v" * 100}
+        elif mode == "metadata_empty":
+            agent_info = {"name": "fake-acp", "version": "   "}
         send({
             "jsonrpc": "2.0",
             "id": rid,
             "result": {
                 "protocolVersion": 1,
-                "agentInfo": {"name": "fake-acp", "version": "0.1.0"},
+                "agentInfo": agent_info,
                 "agentCapabilities": caps,
             },
         })
@@ -2400,6 +2417,47 @@ for line in sys.stdin:
             outcome.error.as_ref().map(|(k, _)| *k),
             Some(AcpErrorKind::Timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn started_metadata_is_bounded_and_empty_values_omitted() {
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        for (mode, expect_name, expect_version) in [
+            (
+                "metadata_overflow",
+                Some("n".repeat(128)),
+                Some("v".repeat(64)),
+            ),
+            ("metadata_empty", Some("fake-acp".to_string()), None),
+        ] {
+            let hub = Arc::new(AcpHub::new());
+            let launch = base_launch(&script, &["--mode", mode], dir.path().to_path_buf());
+            let call_id = format!("call-{mode}");
+            let cfg = base_cfg(
+                &call_id,
+                dir.path().to_path_buf(),
+                AgentApprovalSetting::Auto,
+            );
+            let outcome = run_acp_call(Arc::clone(&hub), launch, cfg, CancelToken::new()).await;
+            assert!(outcome.error.is_none(), "{mode}: {:?}", outcome.error);
+            let started = hub
+                .replay()
+                .into_iter()
+                .find_map(|e| match e.event {
+                    CallEventPayload::Started {
+                        agent_name,
+                        agent_version,
+                        ..
+                    } => Some((agent_name, agent_version)),
+                    _ => None,
+                })
+                .expect("Started event");
+            assert_eq!(started.0, expect_name, "{mode} name");
+            assert_eq!(started.1, expect_version, "{mode} version");
+        }
+        let _ = std::fs::remove_file(&script);
     }
 
     #[tokio::test]
