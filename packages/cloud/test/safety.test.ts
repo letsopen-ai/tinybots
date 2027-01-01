@@ -134,29 +134,6 @@ beforeEach(async () => {
 });
 
 describe("unattended safety ceilings", () => {
-  it("stops a run at the configured turn limit with a clear chat message", async () => {
-    const s = await setupBot("turns", { maxTurns: 2 });
-    await s.stub.scriptTurns([
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_t1" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_t2" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "call_t3" },
-      { kind: "text", text: "This answer must not appear." },
-    ]);
-    const result = await send(s, "Keep going");
-    expect(result.accepted).toBe(true);
-    if (!result.accepted) return;
-    const finish = await waitFinished(s, result.run.id);
-    expect(finish.type === "run.finished" && finish.status).toBe("failed");
-    const text = finish.type === "run.finished" ? finish.text ?? "" : "";
-    expect(text).toContain("turn limit (2 turns)");
-
-    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    expect(history.messages.map((message) => message.role)).toEqual(["user"]);
-    expect(history.messages[0]?.outcome?.text).toContain("turn limit (2 turns)");
-    const calls = await s.stub.getToolCalls(s.botId, result.run.id);
-    expect(calls.filter((call) => call.status === "started")).toHaveLength(2);
-  });
-
   it("checks the per-run token cap during the run and says it hit the cap", async () => {
     const s = await setupBot("tokens", { runTokenLimit: 1000 });
     await s.stub.scriptTurns([
@@ -279,7 +256,6 @@ describe("unattended safety ceilings", () => {
   it("still enforces explicit manual bot limits on routine runs", async () => {
     const s = await setupBot("routine-manual-cap", {
       runTokenLimit: 1000,
-      maxTurns: 3,
     });
     const routine = await s.hub.createRoutine({
       id: "rt_safety_manual_cap",
@@ -410,7 +386,6 @@ describe("unattended safety ceilings", () => {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          maxTurns: 12,
           runTokenLimit: 5000,
           runMoneyLimitUsd: 1.5,
           routineCaps: false,
@@ -423,7 +398,6 @@ describe("unattended safety ceilings", () => {
     expect(response.status).toBe(200);
     const body = (await response.json()) as { bot: ApiBot };
     expect(body.bot).toMatchObject({
-      maxTurns: 12,
       runTokenLimit: 5000,
       runMoneyLimitUsd: 1.5,
       routineCaps: false,
@@ -432,7 +406,7 @@ describe("unattended safety ceilings", () => {
       new Request(`https://tinybot.test/api/bots/${s.botId}`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxTurns: 0 }),
+        body: JSON.stringify({ runTokenLimit: 0 }),
       }),
       env,
       createExecutionContext(),
@@ -655,7 +629,7 @@ describe("completion notifications", () => {
     await waitUntil(async () => pushes.length === 3);
 
     // A long chat run pushes when the owner is away, but not while that chat is open.
-    const chatBot = await setupBot("chat-push", { maxTurns: 10 });
+    const chatBot = await setupBot("chat-push");
     await runInDurableObject(chatBot.rawStub as never, async (bot: BotDO) => {
       await bot.setLongChatNotifyMsForTests(0);
     });

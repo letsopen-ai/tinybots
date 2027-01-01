@@ -1752,14 +1752,10 @@ async function main() {
       label: "limits screen",
     });
     await shot("09b-limits");
-    await page.fillByAria("Turn limit", "60");
     await page.clickByText("Save limits", { exact: true });
     await page.waitFor("document.body.innerText.includes('Limits saved.')", {
       label: "limits saved",
     });
-    const botsAfterLimits = await api("/api/bots");
-    const savedBot = botsAfterLimits.data.bots.find((bot) => bot.id === routine.botId);
-    assert(savedBot?.maxTurns === 60, "the bot turn limit should save from Settings");
     await closeModal();
     await page.clickByAria(`New chat with ${BOT_NAME}`);
     await page.waitFor(

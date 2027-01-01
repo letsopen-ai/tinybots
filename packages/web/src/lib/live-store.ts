@@ -390,7 +390,6 @@ function mapApiBot(
     modelSet: bot.modelConnectionId !== null,
     autoMemory: bot.autoMemory,
     computerMode: bot.computerMode ?? "auto",
-    maxTurns: bot.maxTurns ?? null,
     runTokenLimit: bot.runTokenLimit ?? null,
     runMoneyLimitUsd: bot.runMoneyLimitUsd ?? null,
     workEnabled: bot.workEnabled === true,
@@ -2606,7 +2605,6 @@ export function createLiveStore(
   async function saveBotLimits(
     botId: string,
     patch: {
-      maxTurns?: number | null;
       runTokenLimit?: number | null;
       runMoneyLimitUsd?: number | null;
     },
@@ -2616,7 +2614,6 @@ export function createLiveStore(
       setState((draft) => {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
         if (!bot) return;
-        if (patch.maxTurns !== undefined) bot.maxTurns = patch.maxTurns;
         if (patch.runTokenLimit !== undefined) bot.runTokenLimit = patch.runTokenLimit;
         if (patch.runMoneyLimitUsd !== undefined) {
           bot.runMoneyLimitUsd = patch.runMoneyLimitUsd;

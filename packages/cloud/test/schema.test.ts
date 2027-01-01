@@ -523,7 +523,6 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
       sql.exec("ALTER TABLE machine_calls DROP COLUMN deadline_at");
       sql.exec("ALTER TABLE machine_calls DROP COLUMN result_json");
       sql.exec("ALTER TABLE machine_calls DROP COLUMN async");
-      sql.exec("ALTER TABLE bots DROP COLUMN max_turns");
       sql.exec("ALTER TABLE bots DROP COLUMN run_token_limit");
       sql.exec("ALTER TABLE bots DROP COLUMN run_money_limit_usd");
       sql.exec("ALTER TABLE bots DROP COLUMN routine_caps");
@@ -547,7 +546,6 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
       expect(old.personality).toBe("Calm.");
       // Existing bots keep the routine safety defaults on after migration.
       expect(old.routineCaps).toBe(true);
-      expect(old.maxTurns).toBeNull();
       expect(old.runTokenLimit).toBeNull();
       const columns = sql
         .exec<{ name: string }>("PRAGMA table_info(machine_calls)")
@@ -583,7 +581,6 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
           avatar              TEXT NOT NULL DEFAULT 'auto' CHECK (avatar IN ('auto', 'obsidian')),
           personality         TEXT NOT NULL DEFAULT 'Warm, curious and concise.',
           soul                TEXT NOT NULL DEFAULT '',
-          max_turns           INTEGER,
           run_token_limit     INTEGER,
           run_money_limit_usd REAL,
           routine_caps        INTEGER NOT NULL DEFAULT 1 CHECK (routine_caps IN (0, 1))

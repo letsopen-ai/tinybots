@@ -113,8 +113,6 @@ export interface ApiBot {
   /** "none" disables paired-computer tools; "auto" keeps the existing choice. */
   computerMode: ApiComputerMode;
   pinnedMachineId: string | null;
-  /** Per-run turn ceiling; absent/null uses the default (50). */
-  maxTurns?: number | null;
   /** Per-run token ceiling; absent/null means no ceiling. */
   runTokenLimit?: number | null;
   /** Per-run cost ceiling in USD; absent/null means no ceiling. */

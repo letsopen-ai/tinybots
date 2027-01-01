@@ -65,7 +65,7 @@ function dialog(name: string | RegExp): HTMLElement {
 }
 
 describe("per-bot limits and retry state", () => {
-  it("saves turn and per-run caps from Run limits", async () => {
+  it("saves per-run caps from Run limits", async () => {
     const server = serverWithBot();
     const { user } = renderLive(server);
     await screen.findByRole("button", { name: /App settings/ });
@@ -85,7 +85,6 @@ describe("per-bot limits and retry state", () => {
     // Limits are off unless the owner sets one; the old routine switch is gone.
     expect(within(sheet).queryByText(/per routine run/)).toBeNull();
     expect(within(sheet).queryByRole("switch", { name: "Default caps for routines" })).toBeNull();
-    expect(within(sheet).getByLabelText("Turn limit").getAttribute("placeholder")).toBe("200");
     expect(within(sheet).getByLabelText("Per-run token cap").getAttribute("placeholder")).toBe(
       "No cap",
     );
@@ -93,10 +92,8 @@ describe("per-bot limits and retry state", () => {
       within(sheet).getByLabelText("Per-run cost cap in USD").getAttribute("placeholder"),
     ).toBe("No cap");
 
-    const turns = within(sheet).getByLabelText("Turn limit") as HTMLInputElement;
     const tokens = within(sheet).getByLabelText("Per-run token cap") as HTMLInputElement;
     const money = within(sheet).getByLabelText("Per-run cost cap in USD") as HTMLInputElement;
-    await user.type(turns, "12");
     await user.type(tokens, "5000");
     await user.type(money, "1.5");
     await user.click(within(sheet).getByRole("button", { name: "Save limits" }));
@@ -104,7 +101,6 @@ describe("per-bot limits and retry state", () => {
     expect(await within(sheet).findByText("Limits saved.")).toBeTruthy();
     const call = server.calls.find((entry) => entry.method === "updateBot");
     expect(call?.args[1]).toEqual({
-      maxTurns: 12,
       runTokenLimit: 5000,
       runMoneyLimitUsd: 1.5,
     });
@@ -145,7 +141,7 @@ describe("per-bot limits and retry state", () => {
           before,
         );
       } else {
-        await waitFor(() => expect(within(panel).getByLabelText("Turn limit")).toBeTruthy());
+        await waitFor(() => expect(within(panel).getByLabelText("Per-run token cap")).toBeTruthy());
         await new Promise((resolve) => setTimeout(resolve, 0));
         expect(within(panel).queryByText(note)).toBeNull();
       }

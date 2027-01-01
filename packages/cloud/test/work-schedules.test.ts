@@ -271,7 +271,6 @@ async function setupBot(
   name: string,
   options: {
     workEnabled?: boolean;
-    maxTurns?: number | null;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
@@ -293,7 +292,6 @@ async function setupBot(
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
     workEnabled: options.workEnabled ?? true,
-    ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
