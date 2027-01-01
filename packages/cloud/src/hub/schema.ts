@@ -1983,6 +1983,16 @@ export function initializeSchema(
     });
   }
 
+  // v42: per-bot Outlaw mode flag (default 0). Only the owner can turn it on
+  // through a passkey-verified access change; turning it off is always allowed.
+  if (!applied.has(42)) {
+    transaction(() => {
+      sql.exec(`ALTER TABLE bots ADD COLUMN outlaw_mode INTEGER NOT NULL DEFAULT 0
+        CHECK (outlaw_mode IN (0, 1))`);
+      recordMigration(42, "bot_outlaw_mode");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

@@ -71,15 +71,24 @@ export function toApiApproval(record: ApprovalRecord): ApiApproval {
             ...(record.proofType === "owner_words" && stepArgs.ownerWords
               ? { ownerWords: stepArgs.ownerWords }
               : {}),
+            ...(record.proofType === "outlaw_mode"
+              ? { autoApprovedByOutlawMode: true as const }
+              : {}),
           },
         }
+      : {}),
+    ...(record.proofType === "outlaw_mode"
+      ? { autoApprovedByOutlawMode: true as const }
       : {}),
     ...(record.decisionDeviceId
       ? {
           decidedBy: {
             deviceId: record.decisionDeviceId,
             label: record.decisionDeviceLabel ?? "a removed device",
-            proof: record.proofType === "owner_words" ? null : record.proofType,
+            proof:
+              record.proofType === "owner_words" || record.proofType === "outlaw_mode"
+                ? null
+                : record.proofType,
           },
         }
       : {}),

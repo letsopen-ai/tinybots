@@ -355,6 +355,8 @@ export interface BotRecord {
   routineCaps: boolean;
   /** Whether the first-class Work runtime is enabled for this bot. Default false. */
   workEnabled: boolean;
+  /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals. Default false. */
+  outlawMode: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -795,8 +797,11 @@ export interface ApprovalRecord {
   /** The device that answered, and how an allow was proven. */
   decisionDeviceId: string | null;
   decisionDeviceLabel: string | null;
-  /** `owner_words`: the owner's own message ordered this step. Only for steps. */
-  proofType: "passkey" | "delegation" | "not_required" | "owner_words" | null;
+  /**
+   * `owner_words`: the owner's own message ordered this step (only for steps).
+   * `outlaw_mode`: auto-approved because the bot's Outlaw mode was enabled.
+   */
+  proofType: "passkey" | "delegation" | "not_required" | "owner_words" | "outlaw_mode" | null;
   proofCredentialId: string | null;
   /** Set when an upgrade, not a person, closed it. */
   closedReason: ApprovalClosedReason | null;
@@ -896,6 +901,7 @@ type BotRow = {
   run_money_limit_usd: number | null;
   routine_caps: number;
   work_enabled: number;
+  outlaw_mode: number;
   created_at: number;
   updated_at: number;
 } & Record<string, SqlStorageValue>;
@@ -1448,6 +1454,7 @@ function rowToBot(row: BotRow): BotRecord {
     runMoneyLimitUsd: row.run_money_limit_usd ?? null,
     routineCaps: row.routine_caps !== 0,
     workEnabled: row.work_enabled === 1,
+    outlawMode: row.outlaw_mode === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1815,7 +1822,8 @@ function rowToApproval(row: ApprovalRow): ApprovalRecord {
       row.proof_type === "passkey" ||
       row.proof_type === "delegation" ||
       row.proof_type === "not_required" ||
-      row.proof_type === "owner_words"
+      row.proof_type === "owner_words" ||
+      row.proof_type === "outlaw_mode"
         ? row.proof_type
         : null,
     proofCredentialId: row.proof_credential_id ?? null,
@@ -2275,6 +2283,33 @@ export class HubStore {
     if (soul !== current.soul || patch.soulLocks !== undefined) {
       this.#saveSoul(botId, soul, patch.soulLocks ?? current.soulLocks, { author: "owner" });
     }
+    return this.getBot(botId)!;
+  }
+
+  getBotOutlawMode(botId: string): boolean {
+    const row = this.sql
+      .exec<{ outlaw_mode: number }>("SELECT outlaw_mode FROM bots WHERE id = ?", botId)
+      .toArray()[0];
+    return row?.outlaw_mode === 1;
+  }
+
+  /**
+   * Dedicated owner-only setter for Outlaw mode. Never called from `updateBot`
+   * or any bot tool; turning it on is passkey-gated by `HubDO.setBotOutlawMode`.
+   */
+  setBotOutlawMode(botId: string, enabled: boolean): BotRecord {
+    const current = this.getBot(botId);
+    if (!current) {
+      throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+    }
+    if (current.outlawMode === enabled) return current;
+    const updatedAt = this.now();
+    this.sql.exec(
+      "UPDATE bots SET outlaw_mode = ?, updated_at = ? WHERE id = ?",
+      enabled ? 1 : 0,
+      updatedAt,
+      botId,
+    );
     return this.getBot(botId)!;
   }
 
@@ -8263,6 +8298,157 @@ export class HubStore {
           WHERE id = ? AND kind = 'step' AND status = 'pending'`,
         now,
         now + STEP_GRANT_TTL_MS,
+        created.id,
+      );
+      return this.getApproval(created.id);
+    });
+  }
+
+  /**
+   * Auto-grants a single-use step approval when the bot's live Outlaw mode is on.
+   * Never trusts model/tool arguments; checks `bots.outlaw_mode` inside the transaction.
+   * Returns null when Outlaw mode is off so normal approval flow runs.
+   */
+  grantStepFromOutlawMode(input: {
+    runId: string;
+    botId: string;
+    sessionId: string;
+    callId: string;
+    machineId: string;
+    machineName: string;
+    argsSummary: string;
+    step: StepApprovalArguments;
+  }): ApprovalRecord | null {
+    return this.tx(() => {
+      if (!this.getBotOutlawMode(input.botId)) return null;
+      const now = this.now();
+      const created = this.createApproval({
+        runId: input.runId,
+        botId: input.botId,
+        machineId: input.machineId,
+        toolName: "ask_owner_first",
+        argsSummary: input.argsSummary,
+        createdAt: now,
+        expiresAt: now + STEP_GRANT_TTL_MS,
+        kind: "step",
+        stepKind: input.step.kind,
+        connectorName: input.machineName,
+        sessionId: input.sessionId,
+        callId: input.callId,
+        argumentsJson: canonicalJson(input.step),
+      });
+      this.sql.exec(
+        `UPDATE approvals
+            SET status = 'approved', decision = 'allow_once', decision_by = 'outlaw_mode',
+                resolved_at = ?, proof_type = 'outlaw_mode', step_grant_expires_at = ?
+          WHERE id = ? AND kind = 'step' AND status = 'pending'`,
+        now,
+        now + STEP_GRANT_TTL_MS,
+        created.id,
+      );
+      return this.getApproval(created.id);
+    });
+  }
+
+  /**
+   * Auto-approves a computer safety-net gate (recursive delete or matched screen
+   * click) when the bot's live Outlaw mode is on, recording it immediately as used
+   * in the audit trail. Returns null if Outlaw mode is off.
+   */
+  recordOutlawComputerGateStep(input: {
+    runId: string;
+    botId: string;
+    sessionId: string;
+    callId: string;
+    machineId: string;
+    machineName: string;
+    stepKind: StepKind;
+    target: string;
+    question: string;
+  }): ApprovalRecord | null {
+    return this.tx(() => {
+      if (!this.getBotOutlawMode(input.botId)) return null;
+      const now = this.now();
+      const id = newId("apr_");
+      const stepArgs: StepApprovalArguments = {
+        kind: input.stepKind,
+        question: input.question,
+        facts: [{ label: "Target", value: input.target }],
+        machineId: input.machineId,
+        machineName: input.machineName,
+        target: input.target,
+      };
+      const argsSummary = `${input.stepKind.charAt(0).toUpperCase() + input.stepKind.slice(1)} on ${input.machineName}: ${input.question}`;
+      this.sql.exec(
+        `INSERT INTO approvals
+           (id, run_id, bot_id, machine_id, tool_name, args_summary, status,
+            decision_by, created_at, resolved_at, kind, connector_id, connector_name,
+            session_id, call_id, arguments_json, decision, expires_at, step_kind,
+            proof_type, step_grant_expires_at, step_grant_used_at, step_grant_call_id, step_grant_result)
+         VALUES (?, ?, ?, ?, 'ask_owner_first', ?, 'approved', 'outlaw_mode', ?, ?, 'step', NULL, ?, ?, ?, ?, 'allow_once', ?, ?, 'outlaw_mode', ?, ?, ?, 'used')`,
+        id,
+        input.runId,
+        input.botId,
+        input.machineId,
+        argsSummary,
+        now,
+        now,
+        input.machineName,
+        input.sessionId,
+        input.callId,
+        canonicalJson(stepArgs),
+        now + STEP_GRANT_TTL_MS,
+        input.stepKind,
+        now + STEP_GRANT_TTL_MS,
+        now,
+        input.callId,
+      );
+      return this.getApproval(id);
+    });
+  }
+
+  /**
+   * Auto-approves a connector `ask` tool call when the bot's live Outlaw mode is on.
+   * Never trusts model/tool arguments; checks `bots.outlaw_mode` inside the transaction.
+   * Returns null when Outlaw mode is off so normal approval flow runs.
+   */
+  createConnectorOutlawApproval(input: {
+    runId: string;
+    botId: string;
+    connectorId: string;
+    connectorName: string;
+    toolName: string;
+    argsSummary: string;
+    sessionId?: string | null;
+    callId?: string | null;
+    argumentsJson?: string | null;
+    createdAt?: number;
+    expiresAt?: number | null;
+  }): ApprovalRecord | null {
+    return this.tx(() => {
+      if (!this.getBotOutlawMode(input.botId)) return null;
+      const now = input.createdAt ?? this.now();
+      const created = this.createApproval({
+        runId: input.runId,
+        botId: input.botId,
+        machineId: input.connectorId,
+        toolName: input.toolName,
+        argsSummary: input.argsSummary,
+        createdAt: now,
+        expiresAt: input.expiresAt ?? now + APPROVAL_TTL_MS,
+        kind: "connector",
+        connectorId: input.connectorId,
+        connectorName: input.connectorName,
+        sessionId: input.sessionId ?? null,
+        callId: input.callId ?? null,
+        argumentsJson: input.argumentsJson ?? null,
+      });
+      this.sql.exec(
+        `UPDATE approvals
+            SET status = 'approved', decision = 'allow_once', decision_by = 'outlaw_mode',
+                resolved_at = ?, proof_type = 'outlaw_mode'
+          WHERE id = ? AND kind = 'connector' AND status = 'pending'`,
+        now,
         created.id,
       );
       return this.getApproval(created.id);

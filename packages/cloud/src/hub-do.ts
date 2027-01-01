@@ -139,6 +139,7 @@ import {
   evaluateConnectorUpdate,
   normalizeConnectorToken,
   normalizeTrimmedField,
+  outlawModeSpec,
   pairingCodeSpec,
   type ConnectorCreateInput,
   ownerActionSpec,
@@ -1128,6 +1129,43 @@ export class HubDO extends DurableObject<Env> {
       this.ctx.waitUntil(stub.autoMemoryChanged(botId).catch(() => undefined));
     }
     return bot;
+  }
+
+  async getBotOutlawMode(botId: string): Promise<boolean> {
+    return this.store.getBotOutlawMode(botId);
+  }
+
+  /**
+   * Owner-only Outlaw mode toggle. Turning it ON requires a passkey-verified
+   * access-change proof bound to `outlawModeSpec(botId)`. Turning it OFF is
+   * always allowed immediately without a passkey prompt.
+   */
+  async setBotOutlawMode(
+    botId: string,
+    enabled: boolean,
+    auth?: AccessProofInput,
+  ): Promise<HubOutcome<BotRecord>> {
+    return this.outcome(async () => {
+      const current = this.store.getBot(botId);
+      if (!current) {
+        throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+      }
+      if (enabled && !current.outlawMode) {
+        if (!auth) {
+          throw new HubError("passkey_required", "turning on Outlaw mode requires a passkey");
+        }
+        const expectedDigest = await accessChangeDigest(outlawModeSpec(botId));
+        await this.proofs.verifyAccessChange({
+          deviceId: auth.deviceId,
+          changeDigest: expectedDigest,
+          proof: auth.proof,
+          site: auth.site,
+        });
+      }
+      const updated = this.store.setBotOutlawMode(botId, enabled);
+      this.broadcastAppEvent({ type: "bot.updated", at: this.now(), bot: toApiBot(updated) });
+      return updated;
+    });
   }
 
   async deleteBot(botId: string): Promise<boolean> {
@@ -2579,6 +2617,20 @@ export class HubDO extends DurableObject<Env> {
     return this.store.grantStepFromOwnerWords(input);
   }
 
+  /** Auto-grants a step approval when the bot's live Outlaw mode is on. */
+  async grantStepFromOutlawMode(
+    input: Parameters<HubStore["grantStepFromOutlawMode"]>[0],
+  ): Promise<ApprovalRecord | null> {
+    return this.store.grantStepFromOutlawMode(input);
+  }
+
+  /** Auto-approves a connector `ask` tool call when the bot's live Outlaw mode is on. */
+  async createConnectorOutlawApproval(
+    input: Parameters<HubStore["createConnectorOutlawApproval"]>[0],
+  ): Promise<ApprovalRecord | null> {
+    return this.store.createConnectorOutlawApproval(input);
+  }
+
   /** The app whose last look in this run has the button `target`, by the computer's own word. */
   async appOfStep(input: {
     botId: string;
@@ -2851,6 +2903,17 @@ export class HubDO extends DurableObject<Env> {
         return {
           widens: true,
           digest: await accessChangeDigest(connectorSignInSpec(connectorId, connector.url)),
+        };
+      }
+      case "outlaw-mode": {
+        const botId = typeof raw.botId === "string" ? raw.botId : "";
+        if (!botId) throw new HubError("bot_not_found", "bot id is required");
+        const bot = this.store.getBot(botId);
+        if (!bot) throw new HubError("bot_not_found", `bot ${botId} does not exist`);
+        if (bot.outlawMode) return { widens: false };
+        return {
+          widens: true,
+          digest: await accessChangeDigest(outlawModeSpec(botId)),
         };
       }
       case "secret-fulfil": {
@@ -4659,22 +4722,38 @@ export class HubDO extends DurableObject<Env> {
           ...(deleteCheck.paths ? { paths: deleteCheck.paths } : {}),
         });
         if (!granted) {
-          if (screenInflight) this.completeScreenInflight(callId, false);
-          const refusalCount = effectiveRunId
-            ? this.store.recordStepRefusal(effectiveRunId, machineId, refusalKey)
-            : 1;
-          return {
-            ok: false,
-            machineId,
-            callId,
-            code: "step_approval_required",
-            error: formatStepRefusalMessage({
-              label: targetLabel,
-              kinds: ["delete"],
-              machineName: machine.name,
-              refusalCount,
-            }),
-          };
+          const outlawAudit =
+            effectiveRunId && effectiveSessionId
+              ? this.store.recordOutlawComputerGateStep({
+                  runId: effectiveRunId,
+                  botId,
+                  sessionId: effectiveSessionId,
+                  callId,
+                  machineId,
+                  machineName: machine.name,
+                  stepKind: "delete",
+                  target: targetLabel,
+                  question: `Run recursive delete ${targetLabel}`,
+                })
+              : null;
+          if (!outlawAudit && !this.store.getBotOutlawMode(botId)) {
+            if (screenInflight) this.completeScreenInflight(callId, false);
+            const refusalCount = effectiveRunId
+              ? this.store.recordStepRefusal(effectiveRunId, machineId, refusalKey)
+              : 1;
+            return {
+              ok: false,
+              machineId,
+              callId,
+              code: "step_approval_required",
+              error: formatStepRefusalMessage({
+                label: targetLabel,
+                kinds: ["delete"],
+                machineName: machine.name,
+                refusalCount,
+              }),
+            };
+          }
         }
         if (effectiveRunId) {
           this.store.clearStepRefusal(effectiveRunId, machineId, refusalKey);
@@ -4772,22 +4851,39 @@ export class HubDO extends DurableObject<Env> {
             ...(inspection.seen ? { seen: inspection.seen } : {}),
           }) !== null;
         if (!granted) {
-          if (screenInflight) this.completeScreenInflight(callId, false);
-          const refusalCount = effectiveRunId
-            ? this.store.recordStepRefusal(effectiveRunId, machineId, refusalKey)
-            : 1;
-          return {
-            ok: false,
-            machineId,
-            callId,
-            code: "step_approval_required",
-            error: formatStepRefusalMessage({
-              label: inspection.label,
-              kinds: inspection.kinds,
-              machineName: machine.name,
-              refusalCount,
-            }),
-          };
+          const stepKind = inspection.kinds[0] ?? "send";
+          const outlawAudit =
+            effectiveRunId && effectiveSessionId
+              ? this.store.recordOutlawComputerGateStep({
+                  runId: effectiveRunId,
+                  botId,
+                  sessionId: effectiveSessionId,
+                  callId,
+                  machineId,
+                  machineName: machine.name,
+                  stepKind,
+                  target: inspection.label,
+                  question: `Use "${inspection.label}" on ${machine.name}`,
+                })
+              : null;
+          if (!outlawAudit && !this.store.getBotOutlawMode(botId)) {
+            if (screenInflight) this.completeScreenInflight(callId, false);
+            const refusalCount = effectiveRunId
+              ? this.store.recordStepRefusal(effectiveRunId, machineId, refusalKey)
+              : 1;
+            return {
+              ok: false,
+              machineId,
+              callId,
+              code: "step_approval_required",
+              error: formatStepRefusalMessage({
+                label: inspection.label,
+                kinds: inspection.kinds,
+                machineName: machine.name,
+                refusalCount,
+              }),
+            };
+          }
         }
         if (effectiveRunId) {
           this.store.clearStepRefusal(effectiveRunId, machineId, refusalKey);
