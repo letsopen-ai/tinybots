@@ -12,19 +12,22 @@ import { avatarForTheme, getBotTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { BotActor } from "./BotActor";
 import { Icon } from "./Icon";
+import { OutlawAvatar } from "./OutlawAura";
 
 export function Stamp({ bot }: { bot: Bot; size?: number }) {
   const style = { "--bot-accent": getBotTheme(bot.theme).hex } as CSSProperties;
   return (
-    <span className="stamp" style={style}>
-      <img
-        src={avatarForTheme(bot.theme)}
-        alt=""
-        aria-hidden="true"
-        loading="lazy"
-        decoding="async"
-      />
-    </span>
+    <OutlawAvatar outlaw={bot.outlawMode} size="sm">
+      <span className="stamp" style={style}>
+        <img
+          src={avatarForTheme(bot.theme)}
+          alt=""
+          aria-hidden="true"
+          loading="lazy"
+          decoding="async"
+        />
+      </span>
+    </OutlawAvatar>
   );
 }
 
@@ -58,7 +61,9 @@ export function MascotMoment({
           decoding="async"
         />
       ) : bot ? (
-        <BotActor botId={getBotTheme(bot.theme).id} mode="idle" className="mascotMomentActor" />
+        <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
+          <BotActor botId={getBotTheme(bot.theme).id} mode="idle" className="mascotMomentActor" />
+        </OutlawAvatar>
       ) : null}
       <b>{title}</b>
       <small>{body}</small>
@@ -77,11 +82,13 @@ export function StateMascot({
   className?: string;
 }) {
   return (
-    <BotActor
-      botId={getBotTheme(bot.theme).id}
-      mode={state}
-      className={cn("stateMascotActor", className)}
-    />
+    <OutlawAvatar outlaw={bot.outlawMode} size="md" shape="rounded">
+      <BotActor
+        botId={getBotTheme(bot.theme).id}
+        mode={state}
+        className={cn("stateMascotActor", className)}
+      />
+    </OutlawAvatar>
   );
 }
 
@@ -96,16 +103,18 @@ export function UsageMarks({ machineId }: { machineId: string }) {
         return (
           <span key={mark.botId}>
             {bot ? (
-              <img
-                className="usageAvatar"
-                src={avatarForTheme(bot.theme)}
-                width={16}
-                height={16}
-                alt=""
-                aria-hidden="true"
-                loading="lazy"
-                decoding="async"
-              />
+              <OutlawAvatar outlaw={bot.outlawMode} size="xs">
+                <img
+                  className="usageAvatar"
+                  src={avatarForTheme(bot.theme)}
+                  width={16}
+                  height={16}
+                  alt=""
+                  aria-hidden="true"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </OutlawAvatar>
             ) : (
               <Icon name={mark.botGlyph} size={16} />
             )}

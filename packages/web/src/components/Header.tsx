@@ -7,6 +7,7 @@ import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
 import { ActiveComputerBadge, Stamp } from "./BotBits";
 import { MachinePicker } from "./MachinePicker";
+import { OutlawPill } from "./OutlawAura";
 
 export function Header() {
   const state = useAppState();
@@ -37,7 +38,7 @@ export function Header() {
         <Stamp bot={bot} size={25} />
         <span className="botText">
           <b>
-            {bot.name} <Icon name="down" size={17} />
+            {bot.name} {bot.outlawMode ? <OutlawPill /> : null} <Icon name="down" size={17} />
           </b>
           <small>{waiting ? "Approval needed" : bot.role}</small>
         </span>

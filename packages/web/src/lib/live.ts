@@ -443,6 +443,11 @@ export interface LiveTransport {
     policy: string,
     proof?: ApiAccessChangeProof,
   ): Promise<{ connector: ApiConnector }>;
+  setBotOutlawMode(
+    botId: string,
+    enabled: boolean,
+    proof?: ApiAccessChangeProof,
+  ): Promise<{ bot: ApiBot }>;
   beginApproval(
     botId: string,
     approvalId: string,
@@ -1371,6 +1376,17 @@ export class LiveClient implements LiveTransport {
       `/api/connectors/${encodeURIComponent(connectorId)}/bots/${encodeURIComponent(botId)}/tools/${encodeURIComponent(toolName)}`,
       { method: "PUT", body: this.jsonBody({ policy, ...(proof ? { proof } : {}) }) },
     );
+  }
+
+  setBotOutlawMode(
+    botId: string,
+    enabled: boolean,
+    proof?: ApiAccessChangeProof,
+  ): Promise<{ bot: ApiBot }> {
+    return this.request(`/api/bots/${encodeURIComponent(botId)}/outlaw-mode`, {
+      method: "POST",
+      body: this.jsonBody({ enabled, ...(proof ? { proof } : {}) }),
+    });
   }
 
   beginApproval(

@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { botStatus } from "./BotBits";
 import { ChromeIcon } from "./Art";
 import { Icon } from "./Icon";
+import { OutlawAvatar, OutlawPill } from "./OutlawAura";
 import { BOT_SETTINGS_PAGES, BotPage } from "./bots/BotPages";
 import { SharedMemoryScreen, sharedMemoryCount } from "./bots/SharedMemoryScreen";
 
@@ -45,15 +46,20 @@ function AccordionRow({
           expanded ? store.openBots("overview") : store.expandBotsBot(bot.id)
         }
       >
-        <img
-          className="botAccordionAvatar"
-          src={avatarForTheme(bot.theme)}
-          width={30}
-          height={30}
-          alt=""
-        />
+        <OutlawAvatar outlaw={bot.outlawMode} size="sm">
+          <img
+            className="botAccordionAvatar"
+            src={avatarForTheme(bot.theme)}
+            width={30}
+            height={30}
+            alt=""
+          />
+        </OutlawAvatar>
         <span className="botAccordionText">
-          <b>{bot.name}</b>
+          <b>
+            {bot.name}
+            {bot.outlawMode ? <OutlawPill /> : null}
+          </b>
           <small>{botStatus(bot) || bot.role}</small>
         </span>
         <Icon name="down" size={16} className={cn("botAccordionChev", expanded && "open")} />
@@ -96,10 +102,13 @@ function BotsOverview() {
           style={themeStyle(bot)}
           onClick={() => store.expandBotsBot(bot.id)}
         >
-          <img className="botsPickAvatar" src={avatarForTheme(bot.theme)} alt="" />
+          <OutlawAvatar outlaw={bot.outlawMode} size="md">
+            <img className="botsPickAvatar" src={avatarForTheme(bot.theme)} alt="" />
+          </OutlawAvatar>
           <span className="grow">
             <b>
               {bot.name}
+              {bot.outlawMode ? <OutlawPill /> : null}
               {state.activeBotId === bot.id ? (
                 <span className="botsCurrentChip">Current chat</span>
               ) : null}

@@ -2678,6 +2678,16 @@ export class FakeLiveServer implements LiveTransport {
     return { connector: structuredClone(connector) };
   }
 
+  async setBotOutlawMode(botId: string, enabled: boolean): Promise<{ bot: ApiBot }> {
+    this.record("setBotOutlawMode", botId, enabled);
+    this.requireAuth();
+    const bot = this.bots.find((item) => item.id === botId);
+    if (!bot) throw new LiveApiError(404, "bot_not_found", "bot not found");
+    bot.outlawMode = enabled;
+    bot.updatedAt = Date.now();
+    return { bot: this.withActiveRuns(bot) };
+  }
+
   secretRequests: ApiSecretRequest[] = [];
   secrets: ApiSecretEntry[] = [];
   secretTestedOk: boolean | null = true;

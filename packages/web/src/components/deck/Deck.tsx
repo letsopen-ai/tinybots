@@ -19,6 +19,7 @@ import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { ChromeIcon } from "../Art";
 import type { BotActorMode } from "../../../../../crates/tinybots-node/ui/bot-actor.js";
 import { BotActor } from "../BotActor";
+import { OutlawAvatar, OutlawPill } from "../OutlawAura";
 import { ComposerBox } from "../Composer";
 import { Icon } from "../Icon";
 import { DeckComputers } from "./DeckComputers";
@@ -332,6 +333,7 @@ export function Deck({ bot }: { bot: Bot }) {
           <div className="dkStageText">
             <h1 ref={titleRef} tabIndex={-1} data-long={bot.name.length > 6 ? "true" : undefined}>
               {bot.name}
+              {bot.outlawMode ? <OutlawPill /> : null}
             </h1>
             <p>{bot.role}</p>
             <DeckGlancePills bot={bot} />
@@ -341,7 +343,9 @@ export function Deck({ bot }: { bot: Bot }) {
             <span>{status.text}</span>
           </div>
           <div className="dkActor">
-            <BotActor botId={theme.id} mode={status.mode} />
+            <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
+              <BotActor botId={theme.id} mode={status.mode} />
+            </OutlawAvatar>
           </div>
         </div>
         <div className="dkGrid">

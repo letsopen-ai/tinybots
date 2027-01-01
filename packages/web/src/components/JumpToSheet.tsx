@@ -8,6 +8,7 @@ import { getActiveBot, getActiveSession } from "@/lib/store";
 import { ChromeIcon } from "./Art";
 import { useNow } from "./deck/parts";
 import { Icon } from "./Icon";
+import { OutlawAvatar, OutlawPill } from "./OutlawAura";
 import { Sheet } from "./ui/sheet";
 
 const DRAG_CLOSE_PX = 60;
@@ -79,8 +80,11 @@ export function JumpToSheet({
           return (
             <section key={candidate.id} aria-label={candidate.name}>
               <h3>
-                <img src={avatarForTheme(candidate.theme)} alt="" />
+                <OutlawAvatar outlaw={candidate.outlawMode} size="xs">
+                  <img src={avatarForTheme(candidate.theme)} alt="" />
+                </OutlawAvatar>
                 <span className="mh-title">{candidate.name}</span>
+                {candidate.outlawMode ? <OutlawPill /> : null}
                 {current ? <small>Other chats</small> : null}
               </h3>
               {chats.length === 0 ? (

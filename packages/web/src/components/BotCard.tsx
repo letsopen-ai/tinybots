@@ -10,6 +10,7 @@ import { ChromeIcon } from "./Art";
 import { ArchiveChatButton } from "./ArchiveChatButton";
 import { Icon } from "./Icon";
 import { Stamp } from "./BotBits";
+import { OutlawPill } from "./OutlawAura";
 
 const TOP_CHATS = 3;
 
@@ -64,7 +65,10 @@ export function BotCard({ bot }: { bot: Bot }) {
       >
         <Stamp bot={bot} size={25} />
         <span className="grow">
-          <b>{bot.name}</b>
+          <b>
+            {bot.name}
+            {bot.outlawMode ? <OutlawPill /> : null}
+          </b>
           <small>{bot.role}</small>
         </span>
         {waiting ? <span className="botWaiting">{waiting}</span> : null}

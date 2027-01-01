@@ -67,6 +67,7 @@ export function finalLabel(approval: ApiApproval, pending: boolean): string {
   const step = approval.kind === "step";
   if (pending) return "Waiting for your decision";
   if (approval.status === "approved") {
+    if (approval.autoApprovedByOutlawMode) return "Auto-approved by Outlaw mode";
     if (soul) return "Soul updated";
     if (step) {
       const unused = approval.step?.result === "unused";

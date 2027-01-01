@@ -123,6 +123,8 @@ export interface Bot {
   runMoneyLimitUsd?: number | null;
   /** First-class background Work runtime switch for this bot. */
   workEnabled?: boolean;
+  /** Owner-only Outlaw mode: auto-allows sensitive step and connector approvals without asking. */
+  outlawMode?: boolean;
   delegateToCodex: boolean;
   pin: string | null;
   lastUsed: Record<string, number>;

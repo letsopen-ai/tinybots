@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { Dialog, Modal, ModalOverlay } from "react-aria-components";
 import { MAX_BOT_NAME_CHARS, MAX_BOT_PERSONALITY_CHARS, MAX_MEMORY_CHARS } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
@@ -28,6 +29,7 @@ import { MachineStatus } from "../BotBits";
 import { askingReadTools, ReadTools, ToolNotes } from "../ReadTools";
 import { StepRules } from "../StepRules";
 import { Icon } from "../Icon";
+import { OutlawAvatar, OutlawPill } from "../OutlawAura";
 import { LineupBotPicker } from "../LineupBotPicker";
 import { RoutinesScreen } from "../screens/RoutinesScreens";
 import { DreamStatus } from "./DreamStatus";
@@ -157,13 +159,18 @@ function IdentityPage({ bot }: { bot: Bot }) {
   return (
     <div className="botPage">
       <div className="botPagePreview">
-        <BotActor
-          botId={getBotTheme(bot.theme).id}
-          mode="idle"
-          className="botPagePreviewActor"
-        />
+        <OutlawAvatar outlaw={bot.outlawMode} size="lg" shape="rounded">
+          <BotActor
+            botId={getBotTheme(bot.theme).id}
+            mode="idle"
+            className="botPagePreviewActor"
+          />
+        </OutlawAvatar>
         <div className="grow">
-          <b>{name.trim() || bot.name}</b>
+          <b>
+            {name.trim() || bot.name}
+            {bot.outlawMode ? <OutlawPill /> : null}
+          </b>
           <small>{personality.trim() || "Assistant"}</small>
           <span className="botPageChip">{getBotTheme(bot.theme).label}</span>
         </div>
@@ -547,6 +554,42 @@ function AccessPage({ bot }: { bot: Bot }) {
   const connectors = state.connectors ?? [];
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const promptOpen = usePasskeyPromptOpen();
+  const [outlawConfirmOpen, setOutlawConfirmOpen] = useState(false);
+  const [outlawBusy, setOutlawBusy] = useState(false);
+  const [outlawError, setOutlawError] = useState<string | null>(null);
+  const outlawTitleId = useId();
+
+  async function toggleOutlawMode(): Promise<void> {
+    if (outlawBusy) return;
+    setOutlawError(null);
+    if (bot.outlawMode) {
+      setOutlawBusy(true);
+      try {
+        const failure = await store.setBotOutlawMode(bot.id, false);
+        if (failure) setOutlawError(failure);
+      } finally {
+        setOutlawBusy(false);
+      }
+      return;
+    }
+    setOutlawConfirmOpen(true);
+  }
+
+  async function confirmEnableOutlawMode(): Promise<void> {
+    if (outlawBusy) return;
+    setOutlawBusy(true);
+    setOutlawError(null);
+    try {
+      const failure = await store.setBotOutlawMode(bot.id, true);
+      if (failure) {
+        setOutlawError(failure);
+      } else {
+        setOutlawConfirmOpen(false);
+      }
+    } finally {
+      setOutlawBusy(false);
+    }
+  }
 
   async function toggleConnector(connectorId: string, enabled: boolean): Promise<void> {
     const key = `conn:${connectorId}`;
@@ -764,6 +807,97 @@ function AccessPage({ bot }: { bot: Bot }) {
           Manage connectors
         </Button>
       </div>
+
+      <h3 className="botPageTitle">Outlaw mode</h3>
+      <div className="outlawSettingsRow">
+        <button
+          type="button"
+          className="botPageSwitchRow"
+          role="switch"
+          aria-checked={bot.outlawMode === true}
+          aria-label="Outlaw mode"
+          disabled={outlawBusy}
+          onClick={() => void toggleOutlawMode()}
+        >
+          <span className="grow">
+            <b>
+              Outlaw mode {bot.outlawMode ? <OutlawPill /> : null}
+            </b>
+            <small>
+              {outlawBusy && promptOpen
+                ? "Waiting for your passkey…"
+                : "This bot can do anything without asking you: pay, send, delete, change accounts, and use your computers."}
+            </small>
+          </span>
+          <span className="switch" aria-hidden="true" />
+        </button>
+        {outlawError ? (
+          <p className="botPageError" role="alert">
+            {outlawError}
+          </p>
+        ) : null}
+      </div>
+
+      {outlawConfirmOpen ? (
+        <ModalOverlay
+          isOpen
+          isDismissable={!outlawBusy}
+          onOpenChange={(open) => {
+            if (!open) setOutlawConfirmOpen(false);
+          }}
+          className="modalOverlay"
+        >
+          <Modal className="appModal confirmModal bottomSheet">
+            <Dialog aria-labelledby={outlawTitleId} className="dialog">
+              <div className="confirmBody">
+                <h2 id={outlawTitleId}>Turn on Outlaw mode for {bot.name}?</h2>
+                <p>
+                  While Outlaw mode is on, {bot.name} will skip these approvals and keep acting
+                  without waiting for you:
+                </p>
+                <ul className="outlawConfirmList">
+                  <li>
+                    <b>ask_owner_first</b> steps — paying, sending, deleting, and account changes
+                  </li>
+                  <li>
+                    <b>Connector ask tools</b> — tools normally set to ask before running
+                  </li>
+                  <li>
+                    <b>Computer safety-net checks</b> — recursive deletes and matched screen actions
+                    on paired computers
+                  </li>
+                </ul>
+                <p className="outlawConfirmNote">
+                  Every auto-approved step is still validated and recorded in activity. Not bypassed:
+                  secrets (<code>request_secret</code> still shows its card), passkey checks,
+                  changing this Outlaw mode setting, and your account security.
+                </p>
+                {outlawError ? (
+                  <p className="botPageError" role="alert">
+                    {outlawError}
+                  </p>
+                ) : null}
+                <div className="confirmActions">
+                  <Button
+                    className="pill primary"
+                    isDisabled={outlawBusy}
+                    onPress={() => void confirmEnableOutlawMode()}
+                  >
+                    {outlawBusy && promptOpen ? "Waiting for passkey…" : "Turn on Outlaw mode"}
+                  </Button>
+                  <Button
+                    className="pill"
+                    isDisabled={outlawBusy}
+                    onPress={() => setOutlawConfirmOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            </Dialog>
+          </Modal>
+        </ModalOverlay>
+      ) : null}
     </div>
   );
 }
@@ -941,9 +1075,14 @@ export function BotPage({
     >
       {hideHead ? null : (
         <div className="botsPageHead">
-          <img src={avatarForTheme(bot.theme)} alt="" />
+          <OutlawAvatar outlaw={bot.outlawMode} size="md">
+            <img src={avatarForTheme(bot.theme)} alt="" />
+          </OutlawAvatar>
           <div>
-            <b>{bot.name}</b>
+            <b>
+              {bot.name}
+              {bot.outlawMode ? <OutlawPill /> : null}
+            </b>
             <h3>{label}</h3>
           </div>
         </div>
