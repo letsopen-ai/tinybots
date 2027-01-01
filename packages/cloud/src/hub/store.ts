@@ -20,6 +20,7 @@ import {
   APPROVAL_WINDOW_SESSION,
   APPROVAL_WINDOW_TRUSTED,
   MAX_APPROVAL_WINDOW_MS,
+  MachineSystemStatsSchema,
   SESSION_KINDS,
   STEP_GRANT_TTL_MS,
   STEP_TARGET_MAX_CHARS,
@@ -54,6 +55,7 @@ import {
   type ApiRoutineSchedule,
   type ApprovalWindowChoice,
   type ApprovalWindowMinutes,
+  type MachineSystemStats,
   type Origin,
   type Platform,
   type SessionKind,
@@ -423,6 +425,13 @@ export interface UsageMarkRecord {
 
 export interface MachineAgentUsageRecord extends ApiMachineAgentUsage {
   machineId: string;
+}
+
+export interface MachineReportRecord {
+  machineId: string;
+  agents: AgentUsageId[];
+  stats?: MachineSystemStats;
+  updatedAt: number;
 }
 
 export interface MemoryRecord {
@@ -2839,6 +2848,7 @@ export class HubStore {
       );
       this.sql.exec("DELETE FROM machine_usage_marks WHERE machine_id = ?", machineId);
       this.sql.exec("DELETE FROM machine_agent_usage WHERE machine_id = ?", machineId);
+      this.sql.exec("DELETE FROM machine_reports WHERE machine_id = ?", machineId);
       return this.getMachine(machineId)!;
     });
   }
@@ -3291,6 +3301,126 @@ export class HubStore {
         )
         .toArray()[0]!;
       return rowToMachineAgentUsage(row, now);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Machine reports (installed local agent CLIs + optional TinyStats stats)
+  // -------------------------------------------------------------------------
+
+  getMachineReport(machineId: string): MachineReportRecord | null {
+    const row = this.sql
+      .exec<{
+        machine_id: string;
+        agents_json: string;
+        stats_json: string | null;
+        updated_at: number;
+      }>(
+        `SELECT machine_id, agents_json, stats_json, updated_at
+           FROM machine_reports
+          WHERE machine_id = ?`,
+        machineId,
+      )
+      .toArray()[0];
+    if (!row) return null;
+
+    const agents: AgentUsageId[] = [];
+    const seen = new Set<AgentUsageId>();
+    try {
+      const parsed: unknown = JSON.parse(row.agents_json);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (
+            typeof item === "string" &&
+            AGENT_USAGE_IDS.includes(item as AgentUsageId) &&
+            !seen.has(item as AgentUsageId)
+          ) {
+            seen.add(item as AgentUsageId);
+            agents.push(item as AgentUsageId);
+          }
+        }
+      }
+    } catch {
+      // Defensive fallback to empty agents list on malformed JSON.
+    }
+
+    let stats: MachineSystemStats | undefined;
+    if (row.stats_json !== null) {
+      try {
+        const parsedStats = MachineSystemStatsSchema.safeParse(JSON.parse(row.stats_json));
+        if (parsedStats.success) {
+          stats = parsedStats.data;
+        }
+      } catch {
+        // Ignore malformed stats JSON.
+      }
+    }
+
+    return {
+      machineId: row.machine_id,
+      agents,
+      ...(stats ? { stats } : {}),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  upsertMachineReport(
+    machineId: string,
+    agents: readonly AgentUsageId[],
+    stats: MachineSystemStats | null,
+    now = this.now(),
+  ): boolean {
+    const normalizedAgents: AgentUsageId[] = [];
+    const seen = new Set<AgentUsageId>();
+    for (const agent of agents) {
+      if (AGENT_USAGE_IDS.includes(agent) && !seen.has(agent)) {
+        seen.add(agent);
+        normalizedAgents.push(agent);
+      }
+    }
+    const agentsJson = JSON.stringify(normalizedAgents);
+    let statsJson: string | null = null;
+    if (stats !== null) {
+      const parsed = MachineSystemStatsSchema.safeParse(stats);
+      if (parsed.success) {
+        statsJson = JSON.stringify(parsed.data);
+      }
+    }
+
+    return this.tx(() => {
+      const machine = this.getMachineRow(machineId);
+      if (!machine) {
+        throw new HubError("machine_not_found", `machine ${machineId} does not exist`);
+      }
+      if (machine.state !== "active") {
+        throw new HubError("machine_revoked", `machine ${machine.name} is not active`);
+      }
+      const existing = this.sql
+        .exec<{ agents_json: string; stats_json: string | null }>(
+          `SELECT agents_json, stats_json FROM machine_reports WHERE machine_id = ?`,
+          machineId,
+        )
+        .toArray()[0];
+      if (
+        existing &&
+        existing.agents_json === agentsJson &&
+        existing.stats_json === statsJson
+      ) {
+        return false;
+      }
+      this.sql.exec(
+        `INSERT INTO machine_reports (machine_id, agents_json, stats_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(machine_id) DO UPDATE SET
+           agents_json = excluded.agents_json,
+           stats_json = excluded.stats_json,
+           updated_at = excluded.updated_at`,
+        machineId,
+        agentsJson,
+        statsJson,
+        now,
+      );
+      return true;
     });
   }
 

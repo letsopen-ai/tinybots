@@ -2238,6 +2238,7 @@ async fn agent_usage_respects_hub_features_capability_and_reports_limit_signal()
                 open_calls: None,
                 file_relay: None,
                 agent_acp: None,
+                machine_report: None,
             },
         )
         .await;

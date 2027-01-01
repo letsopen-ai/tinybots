@@ -21,6 +21,7 @@ pub mod fsutil;
 pub mod gate;
 pub mod hub_open;
 pub mod identity;
+pub mod machine_report;
 pub mod notify;
 #[cfg(target_os = "macos")]
 pub mod notify_macos;

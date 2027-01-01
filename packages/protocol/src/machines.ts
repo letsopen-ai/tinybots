@@ -4,6 +4,7 @@ import type {
   AgentUsageReady,
   AgentUsageSource,
   AgentUsageStatus,
+  MachineSystemStats,
   Origin,
   Platform,
   ResultStatus,
@@ -270,6 +271,10 @@ export interface ApiMachine {
   update?: ApiMachineUpdate;
   /** Latest local-agent availability signals observed by this computer (or manual reset). */
   agentUsage?: ApiMachineAgentUsage[];
+  /** Local agent CLIs detected on this computer (absent for older nodes). */
+  agents?: AgentUsageId[];
+  /** System stats reported by TinyStats when installed (absent otherwise). */
+  systemStats?: MachineSystemStats;
   /** True only while the Hub has heard from the authenticated socket recently. */
   online: boolean | null;
   lastSeen: number | null;

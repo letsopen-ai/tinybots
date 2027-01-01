@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::agent_usage::{AgentUsageLink, AgentUsageSession, now_unix_ms};
+use crate::machine_report::MachineReportLink;
 use crate::audit::{AuditLog, AuditRecord, argument_summary, status_label};
 use crate::dedup::{
     CacheLookup, DEFAULT_CALL_ID_TTL, DEFAULT_DEDUP_MAX_BYTES, DEFAULT_DEDUP_MAX_ENTRIES,
@@ -87,6 +88,8 @@ pub struct NodeConfig {
     pub update: Option<Arc<UpdateLink>>,
     /// Privacy-safe local agent availability/limit signals from tinybots' own runs.
     pub agent_usage: Option<Arc<AgentUsageLink>>,
+    /// Local agent CLI inventory and optional TinyStats system stats reporter.
+    pub machine_report: Option<Arc<MachineReportLink>>,
     /// Paired Hub HTTP(S) origin used to validate `file_fetch.upload_url`.
     /// When `None`, derived from `ws_url`.
     pub hub_url: Option<String>,
@@ -129,6 +132,7 @@ impl NodeConfig {
             paused: false,
             update: None,
             agent_usage: None,
+            machine_report: None,
             hub_url: None,
             file_registry: None,
             settings_path: None,
@@ -1200,6 +1204,8 @@ async fn run_single_session(
     let mut hub_takes_file_relay = false;
     // ACP live activity is only sent after the Hub advertises `agent_acp`.
     let mut hub_takes_agent_acp = false;
+    let mut hub_takes_machine_report = false;
+    let mut machine_report_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut acp_sent: HashMap<String, u64> = HashMap::new();
     let mut acp_events_rx = crate::acp::hub::AcpHub::global().subscribe();
     crate::acp::hub::set_hub_accepts_events(false);
@@ -1294,6 +1300,7 @@ async fn run_single_session(
                                 open_calls,
                                 file_relay,
                                 agent_acp,
+                                machine_report,
                             } => {
                                 hub_waits_for_calls = open_calls.is_some();
                                 reconcile_calls(ctx, cache, &out_tx, calls, open_calls.as_deref());
@@ -1327,6 +1334,36 @@ async fn run_single_session(
                                         &ctx.config.machine_id,
                                         &mut acp_sent,
                                     );
+                                }
+                                let next_machine_report = machine_report.unwrap_or(false);
+                                if next_machine_report && !hub_takes_machine_report {
+                                    hub_takes_machine_report = true;
+                                    if let Some(link) = ctx.config.machine_report.clone() {
+                                        let machine_id = ctx.config.machine_id.clone();
+                                        let out_tx_clone = out_tx.clone();
+                                        machine_report_task = Some(tokio::spawn(async move {
+                                            let mut interval =
+                                                tokio::time::interval(link.refresh_interval());
+                                            interval.set_missed_tick_behavior(
+                                                tokio::time::MissedTickBehavior::Delay,
+                                            );
+                                            loop {
+                                                interval.tick().await;
+                                                if out_tx_clone.is_closed() {
+                                                    break;
+                                                }
+                                                let frame = link.build_frame(&machine_id).await;
+                                                if out_tx_clone.send(frame).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }));
+                                    }
+                                } else if !next_machine_report && hub_takes_machine_report {
+                                    hub_takes_machine_report = false;
+                                    if let Some(task) = machine_report_task.take() {
+                                        task.abort();
+                                    }
                                 }
                             }
                             Frame::CallControl { id, action, .. } => {
@@ -1542,6 +1579,9 @@ async fn run_single_session(
         }
     };
 
+    if let Some(task) = machine_report_task.take() {
+        task.abort();
+    }
     if let Some(relay) = &ctx.file_relay {
         relay.cancel_all();
     }

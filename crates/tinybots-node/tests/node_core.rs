@@ -2452,6 +2452,7 @@ async fn a_newer_hub_gets_the_capability_request_progress_and_refused_work() {
             open_calls: None,
             file_relay: None,
             agent_acp: None,
+            machine_report: None,
         },
     )
     .await;
@@ -2526,6 +2527,7 @@ fn hub_waits_for(ids: &[&str]) -> Frame {
         open_calls: Some(ids.iter().map(|id| id.to_string()).collect()),
         file_relay: None,
         agent_acp: None,
+        machine_report: None,
     }
 }
 
@@ -2658,6 +2660,7 @@ async fn a_kept_call_stops_when_the_hub_no_longer_wants_it() {
         open_calls: None,
         file_relay: None,
         agent_acp: None,
+        machine_report: None,
     };
     for second in [hub_waits_for(&[]), older_hub] {
         let node = KeepNode::start(|_| {}).await;
@@ -2716,4 +2719,106 @@ async fn pausing_quitting_or_being_removed_while_offline_stops_a_kept_call() {
         wait_until(|| node.executor.cancelled() == 1).await;
         node.handle.shutdown().await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn machine_report_is_gated_on_hub_features_and_reports_agents_and_stats() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use tinybots_node::executors::ProgramResolver;
+    use tinybots_node::machine_report::MachineReportLink;
+    use tinybots_protocol::AgentUsageId;
+
+    let bin_dir = tempfile::tempdir().expect("bin dir");
+    for name in ["codex", "pi"] {
+        let p = bin_dir.path().join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write agent");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let stats_script = bin_dir.path().join("fake-tinystats");
+    std::fs::write(
+        &stats_script,
+        "#!/bin/sh\n\
+         if [ \"$1\" != \"--diagnose\" ]; then exit 99; fi\n\
+         echo 'TinyStats diagnostics (local only)'\n\
+         echo 'CPU: 22% · 10 cores'\n\
+         echo 'Memory: 16 GiB / 32 GiB · Normal'\n",
+    )
+    .expect("write stats script");
+    std::fs::set_permissions(&stats_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stats");
+
+    let link = Arc::new(
+        MachineReportLink::with_resolver(ProgramResolver::explicit(OsString::from(
+            bin_dir.path().as_os_str(),
+        )))
+        .with_tiny_stats_path(&stats_script)
+        .with_refresh_interval(Duration::from_secs(60)),
+    );
+
+    // 1. Legacy Hub sends HubFeatures without `machine_report: true` -> node never sends it.
+    let legacy = KeepNode::start(|cfg| {
+        cfg.machine_report = Some(Arc::clone(&link));
+    })
+    .await;
+    let mut legacy_ws = legacy.accept().await;
+    send_frame(
+        &mut legacy_ws,
+        &Frame::HubFeatures {
+            remote_update: true,
+            agent_usage: None,
+            open_calls: None,
+            file_relay: None,
+            agent_acp: None,
+            machine_report: None,
+        },
+    )
+    .await;
+    let unexpected = next_frame(&mut legacy_ws, Duration::from_millis(250), true).await;
+    assert!(
+        !matches!(unexpected, Some(Frame::MachineReport { .. })),
+        "legacy Hub must never receive machine_report, got {unexpected:?}"
+    );
+    legacy.handle.shutdown().await;
+
+    // 2. Modern Hub sends `machine_report: Some(true)` -> node probes and sends Frame::MachineReport.
+    let modern = KeepNode::start(|cfg| {
+        cfg.machine_report = Some(Arc::clone(&link));
+    })
+    .await;
+    let mut modern_ws = modern.accept().await;
+    send_frame(
+        &mut modern_ws,
+        &Frame::HubFeatures {
+            remote_update: true,
+            agent_usage: None,
+            open_calls: None,
+            file_relay: None,
+            agent_acp: None,
+            machine_report: Some(true),
+        },
+    )
+    .await;
+    let report = next_frame(&mut modern_ws, Duration::from_secs(3), true)
+        .await
+        .expect("expected machine_report frame");
+    match report {
+        Frame::MachineReport { m, agents, stats } => {
+            assert_eq!(m, "m_self");
+            assert_eq!(agents, vec![AgentUsageId::Codex, AgentUsageId::Pi]);
+            let stats = stats.expect("expected TinyStats summary");
+            assert_eq!(stats.cpu.as_ref().and_then(|c| c.usage_pct), Some(22));
+            assert_eq!(stats.cpu.as_ref().and_then(|c| c.cores), Some(10));
+            assert_eq!(
+                stats
+                    .memory
+                    .as_ref()
+                    .and_then(|mem| mem.pressure.as_deref()),
+                Some("Normal")
+            );
+        }
+        other => panic!("expected MachineReport, got {other:?}"),
+    }
+    modern.handle.shutdown().await;
 }

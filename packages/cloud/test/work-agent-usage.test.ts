@@ -289,6 +289,7 @@ describe("BotDO Work limit_hit recording and automatic same-computer fallback", 
     await runInDurableObject(hub, (_instance, state) => {
       for (const table of [
         "machine_agent_usage",
+        "machine_reports",
         "machine_usage_marks",
         "machine_notes",
         "machine_calls",

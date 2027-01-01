@@ -51,6 +51,7 @@ import type {
   ApiOutputItem,
   ApiQueuedMessage,
   ApiRun,
+  ApiRunningWork,
   ApiSecretRequest,
   ApiToolUse,
   ApiSendMode,
@@ -88,6 +89,7 @@ import {
   MAX_ATTACHMENTS_TOTAL_BYTES,
   MAX_MEMORY_CHARS,
   MAX_MESSAGE_CHARS,
+  WORK_LOCAL_AGENTS,
   attachmentIdsFromInput,
   reuseAttachmentMessageIdFromInput,
 } from "@tinybots/protocol";
@@ -1017,6 +1019,7 @@ export class BotDO extends DurableObject<Env> {
       clearAsyncJob: (callId: string) => this.#clearAsyncJob(callId),
       listAsyncJobs: (runId: string) => this.#listAsyncJobs(runId),
       listAllAsyncJobs: () => this.#listAllAsyncJobs(),
+      listRunningWorksOnMachines: () => this.#listRunningWorksOnMachinesSync(),
       recordFolderWait: (input: {
         callKey: string;
         runId: string;
@@ -13182,6 +13185,83 @@ export class BotDO extends DurableObject<Env> {
       )
       .toArray()
       .map((row) => this.#enrichWorkV2(row));
+  }
+
+  /** Read-only snapshot of running Works associated with a computer (active job machine or target machine). */
+  #listRunningWorksOnMachinesSync(): ApiRunningWork[] {
+    if (this.#erased) return [];
+    const rows = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        title: string;
+        state: string;
+        executor: string;
+        target_machine_id: string | null;
+        current_run_id: string | null;
+        started_at: number | null;
+        job_machine_id: string | null;
+        job_agent_id: string | null;
+        job_cwd: string | null;
+        job_state: string | null;
+        job_started_at: number | null;
+      }>(
+        `SELECT
+           w.id,
+           w.title,
+           w.state,
+           w.executor,
+           w.target_machine_id,
+           w.current_run_id,
+           w.started_at,
+           j.machine_id AS job_machine_id,
+           j.agent_id AS job_agent_id,
+           j.cwd AS job_cwd,
+           j.state AS job_state,
+           j.started_at AS job_started_at
+         FROM bot_work w
+         LEFT JOIN bot_work_jobs j
+           ON j.call_id = (
+             SELECT j2.call_id
+               FROM bot_work_jobs j2
+              WHERE j2.work_id = w.id
+                AND j2.state = 'running'
+                AND j2.ended_at IS NULL
+              ORDER BY j2.started_at DESC, j2.call_id DESC
+              LIMIT 1
+           )
+        WHERE w.state = 'running'
+        ORDER BY COALESCE(j.started_at, w.started_at, w.created_at) ASC, w.id ASC`,
+      )
+      .toArray();
+    const result: ApiRunningWork[] = [];
+    for (const row of rows) {
+      const machineId = row.job_machine_id ?? row.target_machine_id;
+      if (!machineId) continue;
+      const agentId =
+        row.job_agent_id && WORK_LOCAL_AGENTS.includes(row.job_agent_id as WorkLocalAgent)
+          ? (row.job_agent_id as WorkLocalAgent)
+          : undefined;
+      const startedAt = row.job_started_at ?? row.started_at;
+      result.push({
+        machineId,
+        id: row.id,
+        title: row.title,
+        botId: this.botId,
+        state: row.state as WorkState,
+        executor: row.executor as WorkExecutor,
+        ...(row.current_run_id !== null ? { runId: row.current_run_id } : {}),
+        ...(agentId !== undefined ? { agentId } : {}),
+        ...(row.job_cwd !== null ? { cwd: row.job_cwd } : {}),
+        ...(row.job_state !== null ? { jobState: row.job_state as WorkJobState } : {}),
+        ...(startedAt !== null ? { startedAt } : {}),
+      });
+    }
+    return result;
+  }
+
+  /** Live read of this bot's currently running Works assigned to a computer (no writes). */
+  async listRunningWorksOnMachines(): Promise<ApiRunningWork[]> {
+    return this.#listRunningWorksOnMachinesSync();
   }
 
   async getWork(botId: string, workId: string): Promise<ApiWorkV2 | null> {

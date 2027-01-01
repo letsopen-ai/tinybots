@@ -56,6 +56,8 @@ async function resetHub(): Promise<void> {
     for (const table of [
       "machine_calls",
       "machine_usage_marks",
+      "machine_agent_usage",
+      "machine_reports",
       "machine_notes",
       "machine_notes",
       "actions",

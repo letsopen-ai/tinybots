@@ -21,8 +21,10 @@ use serde_json::{Map, Value};
 /// `file_cancel` and `file_error` are control frames only — file bytes never
 /// traverse the WebSocket. `call_event` and `call_control` carry bounded live
 /// progress and narrow control actions (steer, one-shot permission decision,
-/// cancel) for ACP-backed local agent calls.
-pub const FRAME_TYPES: [&str; 21] = [
+/// cancel) for ACP-backed local agent calls. `machine_report` carries the
+/// local agent CLIs installed on the computer plus optional compact system
+/// stats from TinyStats when installed.
+pub const FRAME_TYPES: [&str; 22] = [
     "hello",
     "challenge",
     "auth",
@@ -44,6 +46,7 @@ pub const FRAME_TYPES: [&str; 21] = [
     "file_error",
     "call_event",
     "call_control",
+    "machine_report",
 ];
 
 #[derive(Debug)]
@@ -278,6 +281,102 @@ pub struct AgentUsageEntry {
     pub measured_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MachineStatsSource {
+    #[serde(rename = "tiny-stats")]
+    TinyStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineCpuStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineMemoryStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineGpuStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineNetworkStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSmartDiskStats {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSensorStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batteries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peripherals: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSystemStats {
+    pub source: MachineStatsSource,
+    pub measured_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<MachineCpuStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MachineMemoryStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Vec<MachineGpuStats>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<MachineNetworkStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_disks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart: Option<Vec<MachineSmartDiskStats>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<MachineSensorStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler_ms: Option<f64>,
+}
+
 /// Optional byte range for `file_fetch`: either `start` (with optional
 /// inclusive `end >= start`), or trailing `suffix` (`bytes=-<suffix>`) alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,7 +573,8 @@ pub const NODE_CAP_AGENT_USAGE: &str = "agent-usage";
 pub const NODE_CAP_KEEP_CALLS: &str = "keep-calls";
 pub const NODE_CAP_FILE_RELAY: &str = "file-relay";
 pub const NODE_CAP_AGENT_ACP: &str = "agent-acp";
-pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls,file-relay,agent-acp";
+pub const NODE_CAP_MACHINE_REPORT: &str = "machine-report";
+pub const NODE_CAPS: &str = "bot-avatar,agent-usage,keep-calls,file-relay,agent-acp,machine-report";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
@@ -551,6 +651,9 @@ pub enum Frame {
         /// Only sent to nodes that advertise `agent-acp`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_acp: Option<bool>,
+        /// Only sent to nodes that advertise `machine-report`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_report: Option<bool>,
     },
     /// The `open_calls` this computer is not running and has no result for.
     LostCalls {
@@ -602,6 +705,13 @@ pub enum Frame {
     AgentUsage {
         m: String,
         agents: Vec<AgentUsageEntry>,
+    },
+    /// Node → Hub report of installed local agent CLIs and optional TinyStats system stats.
+    MachineReport {
+        m: String,
+        agents: Vec<AgentUsageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stats: Option<MachineSystemStats>,
     },
     /// Node → Hub live activity event for an active ACP-backed agent call.
     CallEvent {
@@ -796,6 +906,85 @@ impl Frame {
                     {
                         return Err(ProtocolError::Validation(
                             "field 'remaining_pct' must be between 0 and 100".to_string(),
+                        ));
+                    }
+                }
+            }
+            Self::MachineReport { m, agents, stats } => {
+                require_non_empty("m", m)?;
+                if agents.len() > MAX_AGENT_USAGE_ENTRIES {
+                    return Err(ProtocolError::Validation(format!(
+                        "field 'agents' must contain at most {MAX_AGENT_USAGE_ENTRIES} entries"
+                    )));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for &agent_id in agents {
+                    if !seen.insert(agent_id) {
+                        return Err(ProtocolError::Validation(
+                            "field 'agents' must not contain duplicate agent entries".to_string(),
+                        ));
+                    }
+                }
+                if let Some(stats) = stats {
+                    if let Some(cpu) = &stats.cpu
+                        && let Some(pct) = cpu.usage_pct
+                        && pct > 100
+                    {
+                        return Err(ProtocolError::Validation(
+                            "field 'stats.cpu.usage_pct' must be between 0 and 100".to_string(),
+                        ));
+                    }
+                    if let Some(memory) = &stats.memory
+                        && let Some(pressure) = &memory.pressure
+                    {
+                        require_non_empty("stats.memory.pressure", pressure)?;
+                    }
+                    if let Some(gpus) = &stats.gpu {
+                        for gpu in gpus {
+                            if let Some(name) = &gpu.name {
+                                require_non_empty("stats.gpu.name", name)?;
+                            }
+                            if let Some(pct) = gpu.usage_pct
+                                && pct > 100
+                            {
+                                return Err(ProtocolError::Validation(
+                                    "field 'stats.gpu.usage_pct' must be between 0 and 100"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(net) = &stats.network {
+                        if let Some(iface) = &net.interface {
+                            require_non_empty("stats.network.interface", iface)?;
+                        }
+                        if let Some(down) = &net.down {
+                            require_non_empty("stats.network.down", down)?;
+                        }
+                        if let Some(up) = &net.up {
+                            require_non_empty("stats.network.up", up)?;
+                        }
+                    }
+                    if let Some(disks) = &stats.smart {
+                        for disk in disks {
+                            require_non_empty("stats.smart.name", &disk.name)?;
+                            if let Some(status) = &disk.status {
+                                require_non_empty("stats.smart.status", status)?;
+                            }
+                            if let Some(temp) = disk.temperature_c
+                                && !temp.is_finite()
+                            {
+                                return Err(ProtocolError::Validation(
+                                    "field 'stats.smart.temperature_c' must be finite".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(ms) = stats.sampler_ms
+                        && (!ms.is_finite() || ms < 0.0)
+                    {
+                        return Err(ProtocolError::Validation(
+                            "field 'stats.sampler_ms' must be finite and non-negative".to_string(),
                         ));
                     }
                 }
@@ -1065,6 +1254,7 @@ impl Frame {
             Self::FileError { .. } => "file_error",
             Self::CallEvent { .. } => "call_event",
             Self::CallControl { .. } => "call_control",
+            Self::MachineReport { .. } => "machine_report",
         }
     }
 
@@ -1082,7 +1272,8 @@ impl Frame {
             | Self::AgentUsage { m, .. }
             | Self::LostCalls { m, .. }
             | Self::CallEvent { m, .. }
-            | Self::CallControl { m, .. } => Some(m),
+            | Self::CallControl { m, .. }
+            | Self::MachineReport { m, .. } => Some(m),
             Self::Challenge { .. }
             | Self::Auth { .. }
             | Self::Ping { .. }
@@ -1120,6 +1311,7 @@ impl Frame {
                 | Self::LostCalls { .. }
                 | Self::FileError { .. }
                 | Self::CallEvent { .. }
+                | Self::MachineReport { .. }
         )
     }
 

@@ -51,6 +51,7 @@ export const SCHEMA_TABLES = [
   "push_run_notifications",
   "machine_updates",
   "machine_agent_usage",
+  "machine_reports",
   "credential_requests",
   "credential_events",
   "unknown_results",
@@ -1990,6 +1991,21 @@ export function initializeSchema(
       sql.exec(`ALTER TABLE bots ADD COLUMN outlaw_mode INTEGER NOT NULL DEFAULT 0
         CHECK (outlaw_mode IN (0, 1))`);
       recordMigration(42, "bot_outlaw_mode");
+    });
+  }
+
+  // v43: per-machine local agent CLI inventory and optional TinyStats system stats.
+  if (!applied.has(43)) {
+    transaction(() => {
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS machine_reports (
+          machine_id  TEXT PRIMARY KEY REFERENCES machines(id) ON DELETE CASCADE,
+          agents_json TEXT NOT NULL,
+          stats_json  TEXT,
+          updated_at  INTEGER NOT NULL
+        );
+      `);
+      recordMigration(43, "machine_reports");
     });
   }
 
