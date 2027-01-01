@@ -206,19 +206,19 @@ impl TerminalEntry {
     }
 
     async fn kill_graceful(&self) {
-        if self.killed.swap(true, Ordering::SeqCst) || self.is_exited() {
+        if self.killed.swap(true, Ordering::SeqCst) {
             return;
         }
         let Some(pid) = self.pid else {
             return;
         };
+        // Group cleanup is intentionally independent of the direct child's
+        // exit state: a shell may exit while background descendants survive.
         #[cfg(unix)]
         {
             send_unix_group_signal(pid, libc::SIGTERM);
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if !self.is_exited() {
-                send_unix_group_signal(pid, libc::SIGKILL);
-            }
+            send_unix_group_signal(pid, libc::SIGKILL);
         }
         #[cfg(windows)]
         {
@@ -231,7 +231,7 @@ impl TerminalEntry {
     }
 
     fn kill_immediate(&self) {
-        if self.killed.swap(true, Ordering::SeqCst) || self.is_exited() {
+        if self.killed.swap(true, Ordering::SeqCst) {
             return;
         }
         let Some(pid) = self.pid else {
@@ -249,6 +249,20 @@ impl TerminalEntry {
         {
             let _ = pid;
         }
+    }
+
+    /// Kills descendants left in the terminal's process group after its direct
+    /// child exited (for example `sh -c 'sleep 600 &'`).
+    fn cleanup_process_group(&self) {
+        let Some(pid) = self.pid else {
+            return;
+        };
+        #[cfg(unix)]
+        send_unix_group_signal(pid, libc::SIGKILL);
+        #[cfg(windows)]
+        kill_windows_process_tree(pid);
+        #[cfg(all(not(unix), not(windows)))]
+        let _ = pid;
     }
 }
 
@@ -287,6 +301,8 @@ pub struct Bridge {
     term_counter: AtomicU64,
     pending_permissions: Mutex<HashMap<String, oneshot::Sender<PermissionReply>>>,
     terminals: Mutex<HashMap<String, Arc<TerminalEntry>>>,
+    /// Set by shutdown so a terminal spawn that raced teardown is refused/killed.
+    closed: AtomicBool,
 }
 
 impl Bridge {
@@ -298,6 +314,7 @@ impl Bridge {
             term_counter: AtomicU64::new(1),
             pending_permissions: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -404,6 +421,7 @@ impl Bridge {
 
     /// Kill and drop all terminals (call on session end).
     pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let entries: Vec<Arc<TerminalEntry>> = {
             let mut map = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, entry)| entry).collect()
@@ -971,6 +989,11 @@ impl Bridge {
                 );
                 return Err((ERR_DENIED, "commands disabled".to_string()));
             }
+            if let Err(reason) = crate::permissions::commands::validate_command_argument(&command_owned) {
+                let msg = format!("command '{command_owned}' is not valid: {reason}");
+                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(msg.clone()));
+                return Err((ERR_DENIED, msg));
+            }
             if let Some(pattern) =
                 command_matches_deny(&command_owned, &args_check, &settings.commands.deny)
             {
@@ -994,6 +1017,42 @@ impl Bridge {
                 },
                 None => bridge.cfg.session_cwd.clone(),
             };
+            // Reuse the same local protections as run_exec: denied-folder rules,
+            // tinybots data dir, argument paths and command-wrapper targets.
+            let home = bridge.cfg.home_dir.as_deref();
+            let guard = crate::permissions::folders::PathGuard::new(&settings, home, bridge.cfg.config_dir.as_deref());
+            if let Some(reason) = crate::permissions::commands::command_denied_reason(
+                &settings,
+                home,
+                &command_owned,
+                None,
+            ) {
+                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(reason.clone()));
+                return Err((ERR_DENIED, reason));
+            }
+            for argument in &args_check {
+                if argument.contains('\0') {
+                    let msg = "argument contains a NUL byte".to_string();
+                    bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(msg.clone()));
+                    return Err((ERR_DENIED, msg));
+                }
+                if let Err(reason) = guard.check_argument_path(home, &resolved_cwd, argument) {
+                    bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(reason.clone()));
+                    return Err((ERR_DENIED, reason));
+                }
+            }
+            if let Some(reason) = crate::permissions::commands::wrapper_denied_reason(
+                &settings,
+                &guard,
+                home,
+                &resolved_cwd,
+                &command_owned,
+                None,
+                &args_check,
+            ) {
+                bridge.record_audit("acp_terminal", "deny", "denied", summary, Some(reason.clone()));
+                return Err((ERR_DENIED, reason));
+            }
             Ok(resolved_cwd)
         })
         .await;
@@ -1010,6 +1069,10 @@ impl Bridge {
             }
         };
 
+        if self.closed.load(Ordering::SeqCst) {
+            responder.send_error(id, ERR_DENIED, "session is closing".to_string());
+            return;
+        }
         let mut cmd = Command::new(command);
         cmd.args(&args)
             .current_dir(&cwd)
@@ -1017,7 +1080,7 @@ impl Bridge {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
-    cmd.kill_on_drop(true);
+        cmd.kill_on_drop(true);
         for (name, value) in envs {
             cmd.env(name, value);
         }
@@ -1055,12 +1118,21 @@ impl Bridge {
                     signal: Some("error".to_string()),
                 },
             };
+            // The direct child may have spawned background descendants in the
+            // same process group; clean them up before reporting exit.
+            wait_entry.cleanup_process_group();
             wait_entry.set_exit_status(status);
         });
 
         let term_id = format!("term_{}", self.term_counter.fetch_add(1, Ordering::Relaxed));
         {
             let mut map = self.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::SeqCst) {
+                drop(map);
+                entry.kill_immediate();
+                responder.send_error(id, ERR_DENIED, "session is closing".to_string());
+                return;
+            }
             map.insert(term_id.clone(), entry);
         }
 
