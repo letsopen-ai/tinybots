@@ -196,11 +196,29 @@ impl Drop for ChildGuard {
         if self.disarmed.load(Ordering::Acquire) {
             return;
         }
+        let Some(pid) = self.pid else {
+            return;
+        };
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
-            send_unix_group_signal(pid, libc::SIGKILL);
-        }
+        send_unix_group_signal(pid, libc::SIGKILL);
+        #[cfg(windows)]
+        kill_windows_process_tree(pid);
+        #[cfg(all(not(unix), not(windows)))]
+        let _ = pid;
     }
+}
+
+/// Terminates the ACP child and its descendants on Windows. Drop/abort paths
+/// cannot await async teardown, so this synchronous kill is the last resort.
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: u32) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(unix)]
@@ -308,6 +326,7 @@ impl Transport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
 
         if let Some(env_path) = &launch.env_path {
             cmd.env("PATH", env_path);
@@ -670,11 +689,24 @@ fn format_error_with_stderr(message: String, stderr_tail: &str) -> String {
 /// owned by this future rather than only in the normal teardown path.
 struct TerminalKillGuard {
     bridge: Arc<Bridge>,
+    handle: crate::acp::hub::CallHandle,
 }
 
 impl Drop for TerminalKillGuard {
     fn drop(&mut self) {
         self.bridge.shutdown();
+        // The cancellation reaper aborts this future after 100 ms, which can be
+        // before the graceful teardown emits a terminal status. Finalize the
+        // activity card and close the hub call here so it never stays
+        // "Cancelling…" or blocks hub ring pruning.
+        if !self.handle.is_finished() {
+            self.handle.emit(CallEventPayload::Status {
+                state: CallActivityState::Cancelled,
+                stop_reason: None,
+                message: Some("agent call was stopped".to_string()),
+            });
+            self.handle.finish();
+        }
     }
 }
 
@@ -720,7 +752,7 @@ pub async fn run_acp_call(
         },
         handle.clone(),
     );
-    let _terminal_guard = TerminalKillGuard { bridge: Arc::clone(&bridge) };
+    let _terminal_guard = TerminalKillGuard { bridge: Arc::clone(&bridge), handle: handle.clone() };
 
     let mut transport = match Transport::spawn(&launch, Arc::clone(&bridge)) {
         Ok(t) => t,

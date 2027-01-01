@@ -232,6 +232,15 @@ impl CallHandle {
         stored
     }
 
+    /// True once `finish()` has marked this call ended.
+    pub fn is_finished(&self) -> bool {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .calls
+            .get(&self.call_id)
+            .is_some_and(|call| call.finished_at.is_some())
+    }
+
     /// Marks the call as finished so its events remain replayable until the
     /// retention window expires and further control actions are rejected.
     pub fn finish(&self) {

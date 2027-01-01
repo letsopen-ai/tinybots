@@ -1440,6 +1440,9 @@ export function createLiveStore(
     return open;
   }
 
+  /** Raw live activity events received since load, used to merge over a raced snapshot. */
+  const agentActivityEvents = new Map<string, import("@tinybots/protocol").AgentActivityEvent[]>();
+
   function applyHistoryToDraft(
     draft: AppState,
     botId: string,
@@ -1879,11 +1882,14 @@ export function createLiveStore(
           const previous =
             session.agentActivities?.[event.callId] ??
             newAgentActivity(event.callId, event.machineId);
-          const next = applyAgentActivityEvent(
-            previous,
-            { seq: event.seq, ts: event.ts, event: event.event },
-            event.machineId,
-          );
+          const entry = { seq: event.seq, ts: event.ts, event: event.event };
+          const log = agentActivityEvents.get(event.callId) ?? [];
+          if (!log.some((item) => item.seq === entry.seq)) {
+            log.push(entry);
+            if (log.length > 4096) log.shift();
+            agentActivityEvents.set(event.callId, log);
+          }
+          const next = applyAgentActivityEvent(previous, entry, event.machineId);
           session.agentActivities = {
             ...(session.agentActivities ?? {}),
             [event.callId]: next,
@@ -2890,13 +2896,17 @@ export function createLiveStore(
             (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
           );
           if (!target || target.archivedAt != null) continue;
-          const restored = reduceAgentActivitySnapshot(snapshot);
-          const current = target.agentActivities?.[snapshot.callId];
-          // Live events that raced the snapshot win when they are newer.
-          if (current && current.seq > restored.seq) continue;
+          // Start from the durable snapshot, then re-apply only live events that
+          // raced the request and are newer than the snapshot's last sequence.
+          let merged = reduceAgentActivitySnapshot(snapshot);
+          for (const entry of agentActivityEvents.get(snapshot.callId) ?? []) {
+            if (entry.seq > merged.seq) {
+              merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
+            }
+          }
           target.agentActivities = {
             ...(target.agentActivities ?? {}),
-            [snapshot.callId]: restored,
+            [snapshot.callId]: merged,
           };
         }
       });
