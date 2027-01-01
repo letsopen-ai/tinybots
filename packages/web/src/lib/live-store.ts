@@ -2885,7 +2885,11 @@ export function createLiveStore(
             (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
         for (const snapshot of activityResult?.activity ?? []) {
-          const target = ensureSession(draft, botId, snapshot.sessionId);
+          // Never resurrect an archived/deleted chat from an activity snapshot.
+          const target = draft.sessions.find(
+            (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
+          );
+          if (!target || target.archivedAt != null) continue;
           const restored = reduceAgentActivitySnapshot(snapshot);
           const current = target.agentActivities?.[snapshot.callId];
           // Live events that raced the snapshot win when they are newer.

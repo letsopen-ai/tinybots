@@ -216,7 +216,11 @@ impl TerminalEntry {
                 send_unix_group_signal(pid, libc::SIGKILL);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            kill_windows_process_tree(pid);
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = pid;
         }
@@ -233,11 +237,28 @@ impl TerminalEntry {
         {
             send_unix_group_signal(pid, libc::SIGKILL);
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            kill_windows_process_tree(pid);
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             let _ = pid;
         }
     }
+}
+
+/// Terminates the child and its descendants on Windows (no process-group signal
+/// API is used by this bridge). `taskkill /T /F` is always present on Windows.
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: u32) {
+    use std::process::{Command, Stdio};
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 #[cfg(unix)]
@@ -542,14 +563,17 @@ impl Bridge {
 
                 let (outcome, option_id) = match wait {
                     Ok(Ok(PermissionReply::Allow)) => {
-                        if self.live_settings_async().await.is_some() {
-                            if let Some(opt_id) = select_allow_once(&options) {
-                                (PermissionOutcome::Allowed, Some(opt_id.to_string()))
-                            } else {
-                                (PermissionOutcome::Cancelled, None)
+                        // Re-check the live local policy: a cloud Allow can never
+                        // override a machine that has since switched to `deny`.
+                        match self.live_settings_async().await {
+                            Some(current) if ask_allow_still_permitted(&current) => {
+                                if let Some(opt_id) = select_allow_once(&options) {
+                                    (PermissionOutcome::Allowed, Some(opt_id.to_string()))
+                                } else {
+                                    (PermissionOutcome::Cancelled, None)
+                                }
                             }
-                        } else {
-                            (PermissionOutcome::Cancelled, None)
+                            _ => (PermissionOutcome::Cancelled, None),
                         }
                     }
                     Ok(Ok(PermissionReply::Deny)) => {
@@ -959,6 +983,7 @@ impl Bridge {
             .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
+    cmd.kill_on_drop(true);
         for (name, value) in envs {
             cmd.env(name, value);
         }
@@ -1162,6 +1187,12 @@ fn approval_mode(settings: &Settings) -> ApprovalMode {
 
 fn approval_timeout_min(settings: &Settings) -> u32 {
     settings.agents.approval_timeout_min.max(1)
+}
+
+/// A cloud Allow decision is only honoured while the live machine policy still
+/// permits asking; switching to `deny` while a request is pending revokes it.
+fn ask_allow_still_permitted(settings: &Settings) -> bool {
+    approval_mode(settings) != ApprovalMode::Deny
 }
 
 fn now_epoch_ms() -> u64 {
@@ -1430,6 +1461,16 @@ fn parse_env_list(val: Option<&Value>) -> Result<Vec<(String, String)>, String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ask_allow_is_revoked_when_live_approval_is_deny() {
+        use super::*;
+        let mut settings = Settings::default();
+        settings.agents.approval = crate::permissions::settings::AgentApprovalSetting::Ask;
+        assert!(ask_allow_still_permitted(&settings));
+        settings.agents.approval = crate::permissions::settings::AgentApprovalSetting::Deny;
+        assert!(!ask_allow_still_permitted(&settings));
+    }
+
     use super::*;
 
     fn opt(id: &str, kind: &str) -> PermissionOption {

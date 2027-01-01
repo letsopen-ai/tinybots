@@ -1104,7 +1104,11 @@ pub async fn run_acp_call(
                             }
                         }
                         if coalescer.has_pending() {
-                            flush_deadline = Some(Instant::now() + DELTA_FLUSH_INTERVAL);
+                            // Periodic flush: keep the first deadline so continuous
+                            // small chunks still reach the card every 150 ms.
+                            if flush_deadline.is_none() {
+                                flush_deadline = Some(Instant::now() + DELTA_FLUSH_INTERVAL);
+                            }
                         } else {
                             flush_deadline = None;
                         }
