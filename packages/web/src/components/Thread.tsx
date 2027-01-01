@@ -396,9 +396,9 @@ export function Thread() {
   const lastFocusApprovalRef = useRef<string | null>(null);
   const queuedCount = session.queuedMessages?.length ?? 0;
   const lastQueuedCountRef = useRef(0);
-  const originWorks = bot.workEnabled
-    ? selectWorksV2(state, bot.id).all.filter((work) => work.originSessionId === session.id)
-    : [];
+  const originWorks = selectWorksV2(state, bot.id).all.filter(
+    (work) => work.originSessionId === session.id,
+  );
   const workCount = originWorks.length;
   const lastWorkCountRef = useRef(0);
   const pendingApprovalId =

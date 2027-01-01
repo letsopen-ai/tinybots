@@ -905,7 +905,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
   const store = useAppStore();
   const [tokenLimit, setTokenLimit] = useState("");
   const [moneyLimit, setMoneyLimit] = useState("");
-  const [workBusy, setWorkBusy] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -920,15 +919,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
   useEffect(() => {
     if (hasCostCap) store.loadUsage();
   }, [store, hasCostCap]);
-
-  async function toggleWorkEnabled(): Promise<void> {
-    if (workBusy) return;
-    setWorkBusy(true);
-    setError("");
-    const failure = await store.setWorkEnabled(bot.id, !(bot.workEnabled === true));
-    setWorkBusy(false);
-    if (failure) setError(failure);
-  }
 
   const savedKey = `${bot.id}:${bot.runTokenLimit ?? ""}:${bot.runMoneyLimitUsd ?? ""}`;
   useEffect(() => {
@@ -1016,21 +1006,6 @@ function LimitsPage({ bot }: { bot: Bot }) {
           or set price. Set a price in Usage &amp; budget.
         </p>
       ) : null}
-      <button
-        type="button"
-        className="botPageSwitchRow"
-        role="switch"
-        aria-checked={bot.workEnabled === true}
-        aria-label="Background Work"
-        disabled={workBusy}
-        onClick={() => void toggleWorkEnabled()}
-      >
-        <span className="grow">
-          <b>Background Work</b>
-          <small>Run multi-step tasks in separate Work threads while chat stays responsive.</small>
-        </span>
-        <span className="switch" aria-hidden="true" />
-      </button>
       {error ? (
         <p className="botPageError" role="alert">
           {error}

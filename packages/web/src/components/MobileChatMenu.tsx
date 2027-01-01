@@ -30,8 +30,8 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
   }, [store, bot.id, outputs.loaded]);
 
   useEffect(() => {
-    if (bot.workEnabled && !works.loaded) void store.loadWorks(bot.id);
-  }, [store, bot.id, bot.workEnabled, works.loaded]);
+    if (!works.loaded) void store.loadWorks(bot.id);
+  }, [store, bot.id, works.loaded]);
 
   async function archive() {
     setArchiving(true);

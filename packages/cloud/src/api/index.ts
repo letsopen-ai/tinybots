@@ -396,13 +396,11 @@ function botSafetyFields(body: Record<string, unknown>): {
   runTokenLimit?: number | null;
   runMoneyLimitUsd?: number | null;
   routineCaps?: boolean;
-  workEnabled?: boolean;
 } {
   const out: {
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
     routineCaps?: boolean;
-    workEnabled?: boolean;
   } = {};
   if (Object.hasOwn(body, "runTokenLimit")) {
     if (body.runTokenLimit === null) out.runTokenLimit = null;
@@ -420,10 +418,6 @@ function botSafetyFields(body: Record<string, unknown>): {
   if (Object.hasOwn(body, "routineCaps")) {
     if (typeof body.routineCaps === "boolean") out.routineCaps = body.routineCaps;
     else throw new HubError("invalid_setting", "routineCaps must be a boolean");
-  }
-  if (Object.hasOwn(body, "workEnabled")) {
-    if (typeof body.workEnabled === "boolean") out.workEnabled = body.workEnabled;
-    else throw new HubError("invalid_setting", "workEnabled must be a boolean");
   }
   if (Object.hasOwn(body, "outlawMode")) {
     throw new HubError(

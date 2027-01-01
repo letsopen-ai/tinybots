@@ -35,7 +35,7 @@ export type DeckSection = DeckList | "scheduled" | "works" | "outputs";
 /** What this device has loaded for one bot's Deck. */
 export interface DeckData {
   work: ApiWorkItem[];
-  /** First-class `bot_work` records for bots with `workEnabled = true`. */
+  /** First-class `bot_work` records for this bot (Work is always on). */
   works: ApiWorkV2[];
   /** Lazy-loaded Work thread guidance messages keyed by work id. */
   workMessages: Record<string, ApiWorkMessage[]>;

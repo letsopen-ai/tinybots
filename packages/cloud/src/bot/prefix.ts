@@ -167,7 +167,6 @@ export interface PrefixBoundaryInput {
     autoMemory: boolean;
     computerMode?: "auto" | "none";
     pinnedMachineId: string | null;
-    workEnabled?: boolean;
     outlawMode?: boolean;
   };
   machines: readonly PrefixBoundaryMachine[];
@@ -188,7 +187,7 @@ export function computeBoundaryFingerprint(input: PrefixBoundaryInput): string {
       autoMemory: input.bot.autoMemory,
       computerMode: input.bot.computerMode ?? "auto",
       pinnedMachineId: input.bot.pinnedMachineId ?? null,
-      ...(input.bot.workEnabled ? { workEnabled: true, workBoundaryVersion: 1 } : {}),
+      workBoundaryVersion: 1,
       ...(input.bot.outlawMode ? { outlawMode: true } : {}),
     },
     machines: [...input.machines]

@@ -402,7 +402,6 @@ function mapApiBot(
     computerMode: bot.computerMode ?? "auto",
     runTokenLimit: bot.runTokenLimit ?? null,
     runMoneyLimitUsd: bot.runMoneyLimitUsd ?? null,
-    workEnabled: bot.workEnabled === true,
     outlawMode: bot.outlawMode === true,
     delegateToCodex: false,
     pin: bot.pinnedMachineId,
@@ -1271,9 +1270,7 @@ export function createLiveStore(
           }
         }
         for (const botId of workBots) {
-          if (state.bots.find((candidate) => candidate.id === botId)?.workEnabled) {
-            void deck.loadWorks(botId);
-          }
+          void deck.loadWorks(botId);
         }
       }
       if (!destroyed && hasTrackedActiveState()) scheduleRunReconcile();
@@ -1692,8 +1689,7 @@ export function createLiveStore(
       if (
         event.type === "run.tool" &&
         event.toolName === "start_work" &&
-        event.status === "finished" &&
-        state.bots.find((candidate) => candidate.id === botId)?.workEnabled
+        event.status === "finished"
       ) {
         void deck.loadWorks(botId);
       }
@@ -2142,7 +2138,7 @@ export function createLiveStore(
               // Retry a boot Works read that already failed before the stream
               // finished opening, without queueing a duplicate on a normal boot.
               for (const bot of state.bots) {
-                if (bot.workEnabled && state.decks?.[bot.id]?.failed.works) {
+                if (state.decks?.[bot.id]?.failed.works) {
                   void deck.loadWorks(bot.id, true);
                 }
               }
@@ -2167,7 +2163,7 @@ export function createLiveStore(
    */
   function reconcileAfterReconnect(): void {
     if (destroyed) return;
-    for (const bot of state.bots) if (bot.workEnabled) void deck.loadWorks(bot.id);
+    for (const bot of state.bots) void deck.loadWorks(bot.id);
     const targets = new Map<string, string>();
     for (const [botId, sessionId] of Object.entries(state.openSessionByBot)) {
       const session = state.sessions.find(
@@ -2959,7 +2955,7 @@ export function createLiveStore(
       emitChange();
       deck.reloadAll();
       for (const bot of nextState.bots) {
-        if (bot.workEnabled) void deck.loadWorks(bot.id);
+        void deck.loadWorks(bot.id);
       }
 
       await loadMemories(activeBotId);
@@ -3000,7 +2996,7 @@ export function createLiveStore(
       }
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       const works = state.decks?.[botId];
-      if (targetBot?.workEnabled && (!works?.loaded.works || works.failed.works)) {
+      if (targetBot && (!works?.loaded.works || works.failed.works)) {
         // A retry only joins a read already running (e.g. the reconnect refresh);
         // that read is fresh enough and another queued read would be redundant.
         void deck.loadWorks(botId, works?.loaded.works === true);
@@ -5191,30 +5187,6 @@ export function createLiveStore(
       void updateBotPatch(botId, { autoMemory: enabled });
     },
 
-    async setWorkEnabled(botId, enabled) {
-      const previous = state.bots.find((candidate) => candidate.id === botId)?.workEnabled === true;
-      setState((draft) => {
-        const bot = draft.bots.find((candidate) => candidate.id === botId);
-        if (bot) bot.workEnabled = enabled;
-      });
-      try {
-        const { bot: updated } = await transport.updateBot(botId, { workEnabled: enabled });
-        setState((draft) => {
-          const bot = draft.bots.find((candidate) => candidate.id === botId);
-          if (bot) bot.workEnabled = updated.workEnabled === true;
-        });
-        if (enabled) void deck.loadWorks(botId);
-        return null;
-      } catch (error) {
-        setState((draft) => {
-          const bot = draft.bots.find((candidate) => candidate.id === botId);
-          if (bot) bot.workEnabled = previous;
-        });
-        if (handleAuthError(error)) return "Sign in again to update Background Work.";
-        return error instanceof Error ? error.message : "Could not update Background Work.";
-      }
-    },
-
     async setBotOutlawMode(botId, enabled) {
       const current = state.bots.find((candidate) => candidate.id === botId);
       const alreadyOn = current?.outlawMode === true;
@@ -5513,7 +5485,6 @@ export function createLiveStore(
     },
 
     loadWorks(botId) {
-      if (!state.bots.find((bot) => bot.id === botId)?.workEnabled) return Promise.resolve();
       return deck.loadWorks(botId);
     },
 

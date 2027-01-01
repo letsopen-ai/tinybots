@@ -115,7 +115,6 @@ async function setup(name: string): Promise<Setup> {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: true,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const raw = env.BOT.get(env.BOT.idFromName(botId));

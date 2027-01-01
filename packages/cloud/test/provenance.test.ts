@@ -114,7 +114,7 @@ function inBot<T>(s: Setup, fn: (bot: BotDO, state: DurableObjectState) => T | P
   return runInDurableObject(s.raw as never, async (bot: BotDO, state) => fn(bot, state));
 }
 
-async function setupBot(name: string, workEnabled = false): Promise<Setup> {
+async function setupBot(name: string): Promise<Setup> {
   const hub = hubStub("hub");
   const botId = `bot_prov_${name}`;
   const sessionId = `sess_prov_${name}`;
@@ -130,7 +130,6 @@ async function setupBot(name: string, workEnabled = false): Promise<Setup> {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const s = { hub, botId, sessionId, raw: env.BOT.get(env.BOT.idFromName(botId)) };
@@ -304,7 +303,7 @@ describe("provenance in a running bot", () => {
   });
 
   it("P8 refuses every write from a turn that a finished Work started", async () => {
-    const s = await setupBot("work", true);
+    const s = await setupBot("work");
     const plan = await tryEveryWrite(s);
     await inBot(s, (bot) => bot.setHoldTool(null, true));
     await script(s, [

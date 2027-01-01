@@ -12,7 +12,7 @@ import {
 } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
 import { useResolvedScheme } from "@/lib/appearance";
-import { selectInboxCount, selectWork, selectWorksV2, workActionText } from "@/lib/deck";
+import { selectInboxCount, selectWorksV2 } from "@/lib/deck";
 import { getBotComputers } from "@/lib/store";
 import { deckAccent, getBotTheme } from "@/lib/theme";
 import { MOBILE_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
@@ -39,68 +39,37 @@ export function deckStatus(
 ): { text: string; working: boolean; mode: BotActorMode } {
   const count = selectInboxCount(state, bot.id);
   const offline = isOffline(state);
-
-  if (bot.workEnabled) {
-    const { active, finished, loaded } = selectWorksV2(state, bot.id);
-    const running = active.filter((item) => item.state === "running" && !item.stalled);
-    const needsYou = active.filter((item) => item.state === "needs_you" || item.stalled);
-    const paused = active.filter((item) => item.state === "paused");
-    const queued = active.filter((item) => item.state === "queued");
-    const waitingCount = Math.max(count, needsYou.length);
-    const text = offline
-      ? state.online === false
-        ? "You’re offline"
-        : "Reconnecting…"
-      : running.length > 1
-        ? `Working on ${running.length} tasks`
-        : running.length === 1
-          ? `Working on ${running[0]!.title}`
-          : waitingCount > 0
-            ? waitingCount === 1
-              ? "One thing needs you"
-              : `${waitingCount} things need you`
-            : paused.length > 0
-              ? "Paused"
-              : queued.length > 0
-                ? queued.length === 1
-                  ? `Queued: ${queued[0]!.title}`
-                  : `${queued.length} tasks queued`
-                : loaded && finished.length === 0
-                  ? "Ready when you are"
-                  : loaded
-                    ? `${finished.length} completed · Ready`
-                    : "Ready";
-    const working = running.length > 0 && !offline;
-    const waiting = !offline && !working && (waitingCount > 0 || active.length > 0);
-    const mode: BotActorMode = working ? "working" : waiting ? "waiting" : "idle";
-    return { text, working, mode };
-  }
-
-  const { active, finished, loaded } = selectWork(state, bot.id);
-  const running = active.filter((item) => item.state === "running" || item.state === "stopping");
+  const { active, finished, loaded } = selectWorksV2(state, bot.id);
+  const running = active.filter((item) => item.state === "running" && !item.stalled);
+  const needsYou = active.filter((item) => item.state === "needs_you" || item.stalled);
+  const paused = active.filter((item) => item.state === "paused");
+  const queued = active.filter((item) => item.state === "queued");
+  const waitingCount = Math.max(count, needsYou.length);
   const text = offline
     ? state.online === false
       ? "You’re offline"
       : "Reconnecting…"
     : running.length > 1
-      ? `Working in ${running.length} chats`
+      ? `Working on ${running.length} tasks`
       : running.length === 1
-        ? `Working on ${running[0]!.sessionTitle}`
-        : count > 0
-          ? count === 1
+        ? `Working on ${running[0]!.title}`
+        : waitingCount > 0
+          ? waitingCount === 1
             ? "One thing needs you"
-            : `${count} things need you`
-          : active.length > 0
-            ? active[0]!.state === "paused"
-              ? "Paused"
-              : (workActionText(active[0]!) ?? "Waiting")
-            : loaded && finished.length === 0
-              ? "Ready when you are"
-              : loaded
-                ? "All caught up"
-                : "Ready";
+            : `${waitingCount} things need you`
+          : paused.length > 0
+            ? "Paused"
+            : queued.length > 0
+              ? queued.length === 1
+                ? `Queued: ${queued[0]!.title}`
+                : `${queued.length} tasks queued`
+              : loaded && finished.length === 0
+                ? "Ready when you are"
+                : loaded
+                  ? `${finished.length} completed · Ready`
+                  : "Ready";
   const working = running.length > 0 && !offline;
-  const waiting = !offline && !working && (count > 0 || active.length > 0);
+  const waiting = !offline && !working && (waitingCount > 0 || active.length > 0);
   const mode: BotActorMode = working ? "working" : waiting ? "waiting" : "idle";
   return { text, working, mode };
 }

@@ -104,7 +104,6 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): P
 async function setupBot(
   name: string,
   options: {
-    workEnabled?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
   } = {},
@@ -124,7 +123,6 @@ async function setupBot(
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: options.workEnabled ?? true,
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -152,23 +150,21 @@ async function sendChat(
   });
 }
 
-describe("Hub migration v31 and per-bot work_enabled switch", () => {
-  it("hides kind='work' sessions from listSessions and defaults workEnabled to true", async () => {
-    const hub = hubStub("hub-work-v31");
-    const bot = await hub.createBot({ id: "bot_v31_default", name: "DefaultBot" });
-    expect(bot.workEnabled).toBe(true);
-    const without = await hub.createBot({ id: "bot_v31_off", name: "Off", workEnabled: false });
-    expect(without.workEnabled).toBe(false);
+describe("Hub Work schema (v31/v44) and always-on Work API", () => {
+  it("hides kind='work' sessions from listSessions and omits workEnabled from BotRecord", async () => {
+    const hub = hubStub("hub-work-v44");
+    const bot = await hub.createBot({ id: "bot_v44_default", name: "DefaultBot" });
+    expect("workEnabled" in bot).toBe(false);
 
     const chat = await hub.createSession({
-      id: "sess_v31_chat",
+      id: "sess_v44_chat",
       botId: bot.id,
       title: "Main chat",
     });
     expect(chat.kind).toBe("chat");
 
     const workThread = await hub.createSession({
-      id: "sess_v31_work",
+      id: "sess_v44_work",
       botId: bot.id,
       title: "Hidden work thread",
       kind: "work",
@@ -179,66 +175,64 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
     expect((await hub.getSession(workThread.id))?.kind).toBe("work");
     const listed = await hub.listSessions(bot.id);
     expect(listed.map((s) => s.id)).toEqual([chat.id]);
-
-    // Toggling workEnabled works cleanly on HubStore.
-    const enabled = await hub.updateBot(bot.id, { workEnabled: true });
-    expect(enabled.workEnabled).toBe(true);
-    const disabled = await hub.updateBot(bot.id, { workEnabled: false });
-    expect(disabled.workEnabled).toBe(false);
   });
 
-  it("turns Work on for a bot made over the API, unless it says no", async () => {
-    const make = async (extra: object) => {
-      const response = await api("/api/bots", {
-        method: "POST",
-        body: JSON.stringify({ name: "New bot", ...extra }),
-      });
-      expect(response.status).toBe(201);
-      return (await json<{ bot: ApiBot }>(response)).bot;
-    };
-    expect((await make({})).workEnabled).toBe(true);
-    expect((await make({ workEnabled: false })).workEnabled).toBe(false);
-  });
+  it("omits workEnabled on POST/GET/PATCH /api/bots, ignores legacy workEnabled payloads, and hides kind='work' sessions", async () => {
+    const makeRes = await api("/api/bots", {
+      method: "POST",
+      body: JSON.stringify({ name: "Legacy client bot", workEnabled: false }),
+    });
+    expect(makeRes.status).toBe(201);
+    const created = (await json<{ bot: ApiBot }>(makeRes)).bot;
+    expect("workEnabled" in created).toBe(false);
 
-  it("exposes workEnabled via HTTP API and hides kind='work' sessions from GET sessions", async () => {
-    const s = await setupBot("api-switch", { workEnabled: false });
+    const s = await setupBot("api-always-on");
     const getRes = await api(`/api/bots/${s.botId}`);
     expect(getRes.status).toBe(200);
     const { bot } = await json<{ bot: ApiBot }>(getRes);
-    expect(bot.workEnabled).toBe(false);
+    expect("workEnabled" in bot).toBe(false);
 
-    const badPatch = await api(`/api/bots/${s.botId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ workEnabled: "yes" }),
-    });
-    expect(badPatch.status).toBe(400);
+    // Old clients PATCHing {workEnabled: false} or {workEnabled: "yes"} are ignored as no-ops.
+    for (const payload of [{ workEnabled: false }, { workEnabled: "yes" }]) {
+      const patchRes = await api(`/api/bots/${s.botId}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = await json<{ bot: ApiBot }>(patchRes);
+      expect("workEnabled" in patched.bot).toBe(false);
+    }
 
-    const patchRes = await api(`/api/bots/${s.botId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ workEnabled: true }),
+    // Work tools are still available after legacy PATCH {workEnabled: false}.
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Still works", brief: "Work stays enabled", when_done: "card" },
+        id: "call_legacy_patch_sw",
+      },
+      { kind: "echoLastToolResult" },
+      { kind: "text", text: "Worker done." },
+    ]);
+    const sent = await sendChat(s, "Start a background task");
+    expect(sent.accepted).toBe(true);
+    await waitUntil(async () => {
+      const works = await s.stub.listWorks(s.botId);
+      return works.length === 1 && works[0]!.state === "done";
     });
-    expect(patchRes.status).toBe(200);
-    const patched = await json<{ bot: ApiBot }>(patchRes);
-    expect(patched.bot.workEnabled).toBe(true);
 
     // Hidden work session does not show up in GET /api/bots/:botId/sessions.
-    await s.hub.createSession({
-      id: "sess_api_hidden_work",
-      botId: s.botId,
-      title: "Background work",
-      kind: "work",
-    });
     const sessionsRes = await api(`/api/bots/${s.botId}/sessions`);
     expect(sessionsRes.status).toBe(200);
     const { sessions } = await json<{ sessions: ApiSession[] }>(sessionsRes);
     expect(sessions.map((item) => item.id)).toEqual([s.sessionId]);
   });
 
-  it("upgrades cleanly from v30 to v31 and enforces CHECK constraints", async () => {
+  it("upgrades cleanly from v30 through v44, drops bots.work_enabled, preserves bots, and enforces session kind CHECK", async () => {
     const hub = hubStub("hub-v30-upgrade");
     await runInDurableObject(hub as never, (_instance, state) => {
       const sql = state.storage.sql;
-      expect(getSchemaVersion(sql)).toBe(43);
+      expect(getSchemaVersion(sql)).toBe(44);
 
       // Simulate pre-v31 tables without sessions.kind and bots.work_enabled.
       sql.exec(`
@@ -261,35 +255,74 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
         VALUES ('bot_pre31', 'Legacy', 'mint-deep', 'auto', 'Calm', 'Soul', 1, 1, 'auto', 1, 10, 10);
         INSERT INTO sessions (id, bot_id, title, last_opened_at, created_at, updated_at)
         VALUES ('sess_pre31', 'bot_pre31', 'Old Chat', 10, 10, 10);
-        DELETE FROM schema_migrations WHERE version IN (31, 42);
+        DELETE FROM schema_migrations WHERE version IN (31, 42, 44);
       `);
 
       const upgraded = initializeSchema(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
-      expect(upgraded.appliedVersions).toEqual([31, 42]);
-      expect(upgraded.version).toBe(43);
+      expect(upgraded.appliedVersions).toEqual([31, 42, 44]);
+      expect(upgraded.version).toBe(44);
+
+      const botColumns = sql
+        .exec<{ name: string }>("PRAGMA table_info(bots)")
+        .toArray()
+        .map((row) => row.name);
+      expect(botColumns).not.toContain("work_enabled");
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
-      expect(store.getBot("bot_pre31")?.workEnabled).toBe(false);
+      const legacyBot = store.getBot("bot_pre31");
+      expect(legacyBot).toMatchObject({ id: "bot_pre31", name: "Legacy" });
+      expect("workEnabled" in legacyBot!).toBe(false);
       expect(store.getSession("sess_pre31")?.kind).toBe("chat");
 
-      // Invalid kind or work_enabled violates SQLite CHECK constraints.
+      // Invalid session kind still violates SQLite CHECK constraint.
       expect(() =>
         sql.exec(
           `INSERT INTO sessions (id, bot_id, title, kind, last_opened_at, created_at, updated_at)
            VALUES ('sess_bad', 'bot_pre31', 'Bad', 'invalid', 1, 1, 1)`,
         ),
       ).toThrow();
-      expect(() =>
-        sql.exec("UPDATE bots SET work_enabled = 2 WHERE id = 'bot_pre31'"),
-      ).toThrow();
     });
   });
 
-  it("keeps boundary fingerprint identical when workEnabled is false and changes when enabled", () => {
+  it("drops work_enabled on v43 -> v44 upgrade while keeping bots that had work_enabled=0 and 1 intact", async () => {
+    const hub = hubStub("hub-v43-to-v44");
+    await runInDurableObject(hub as never, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`
+        ALTER TABLE bots ADD COLUMN work_enabled INTEGER NOT NULL DEFAULT 0 CHECK (work_enabled IN (0, 1));
+        INSERT INTO bots (id, name, theme_color, avatar, personality, soul, soul_version,
+          auto_memory, computer_mode, routine_caps, work_enabled, outlaw_mode, created_at, updated_at)
+        VALUES
+          ('bot_old_off', 'OldOff', 'mint-deep', 'auto', 'Calm', 'Soul', 1, 1, 'auto', 1, 0, 0, 10, 10),
+          ('bot_old_on', 'OldOn', 'apricot', 'auto', 'Calm', 'Soul', 1, 1, 'auto', 1, 1, 0, 10, 10);
+        DELETE FROM schema_migrations WHERE version = 44;
+      `);
+
+      const upgraded = initializeSchema(sql, {
+        transactionSync: (fn) => state.storage.transactionSync(fn),
+      });
+      expect(upgraded.appliedVersions).toEqual([44]);
+      expect(upgraded.version).toBe(44);
+      const cols = sql
+        .exec<{ name: string }>("PRAGMA table_info(bots)")
+        .toArray()
+        .map((r) => r.name);
+      expect(cols).not.toContain("work_enabled");
+
+      const store = new HubStore(sql, {
+        transactionSync: (fn) => state.storage.transactionSync(fn),
+      });
+      expect(store.getBot("bot_old_off")?.name).toBe("OldOff");
+      expect(store.getBot("bot_old_on")?.name).toBe("OldOn");
+      expect("workEnabled" in store.getBot("bot_old_off")!).toBe(false);
+    });
+  });
+
+  it("produces a stable boundary fingerprint with always-on Work semantics", () => {
     const base: PrefixBoundaryInput = {
       bot: {
         name: "Sunny",
@@ -302,60 +335,18 @@ describe("Hub migration v31 and per-bot work_enabled switch", () => {
       machines: [],
       connectors: [],
     };
-    const fpOmitted = computeBoundaryFingerprint(base);
-    const fpFalse = computeBoundaryFingerprint({
+    const fp1 = computeBoundaryFingerprint(base);
+    const fp2 = computeBoundaryFingerprint({ ...base, bot: { ...base.bot } });
+    const fpRenamed = computeBoundaryFingerprint({
       ...base,
-      bot: { ...base.bot, workEnabled: false },
+      bot: { ...base.bot, name: "Luna" },
     });
-    const fpTrue = computeBoundaryFingerprint({
-      ...base,
-      bot: { ...base.bot, workEnabled: true },
-    });
-    expect(fpFalse).toBe(fpOmitted);
-    expect(fpTrue).not.toBe(fpOmitted);
+    expect(fp1).toBe(fp2);
+    expect(fpRenamed).not.toBe(fp1);
   });
 });
 
-describe("work_enabled = false zero-regression", () => {
-  it("does not expose Work tools and keeps legacy run-based work.changed when workEnabled is false", async () => {
-    const s = await setupBot("disabled-reg", { workEnabled: false });
-    await s.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        name: "start_work",
-        args: { title: "Should fail", brief: "Not enabled" },
-        id: "call_disabled_1",
-      },
-      { kind: "echoLastToolResult" },
-    ]);
-    const res = await sendChat(s, "Try starting a work");
-    expect(res.accepted).toBe(true);
-    if (!res.accepted || res.queued) return;
-
-    await waitUntil(async () => {
-      const events = await s.stub.listEvents(s.botId);
-      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
-    });
-
-    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
-    const assistant = history.messages.find((m) => m.role === "assistant");
-    expect(assistant?.text).toMatch(/not available|not enabled/i);
-    expect(await s.stub.listWorks(s.botId)).toEqual([]);
-
-    // Legacy run-based work.changed still emitted without workId/work.
-    const events = await s.stub.listEvents(s.botId);
-    const workChanged = events.filter((e) => e.type === "work.changed");
-    expect(workChanged.length).toBeGreaterThan(0);
-    for (const evt of workChanged) {
-      if (evt.type === "work.changed") {
-        expect(evt.workId).toBeUndefined();
-        expect(evt.work).toBeUndefined();
-      }
-    }
-  });
-});
-
-describe("Work runtime foundation (work_enabled = true)", () => {
+describe("Work runtime foundation", () => {
   it("closes on the last sibling after exhaustion, leaving two independent Works alive", async () => {
     const s = await setupBot("paired-budget");
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });

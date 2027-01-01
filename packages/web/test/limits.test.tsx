@@ -82,9 +82,10 @@ describe("per-bot limits and retry state", () => {
       }),
     );
     const sheet = dialog("Bots");
-    // Limits are off unless the owner sets one; the old routine switch is gone.
+    // Limits are off unless the owner sets one; the old routine and Background Work switches are gone.
     expect(within(sheet).queryByText(/per routine run/)).toBeNull();
     expect(within(sheet).queryByRole("switch", { name: "Default caps for routines" })).toBeNull();
+    expect(within(sheet).queryByRole("switch", { name: "Background Work" })).toBeNull();
     expect(within(sheet).getByLabelText("Per-run token cap").getAttribute("placeholder")).toBe(
       "No cap",
     );

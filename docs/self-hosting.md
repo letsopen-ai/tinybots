@@ -626,7 +626,7 @@ Limits and behaviour:
   when a newer run is due already is the older one skipped.
 - If the bot is busy, the routine tries again after 30 seconds and then every
   5 minutes, until its next planned run. A one-off keeps trying.
-- With background Work on, a routine runs again while up to two earlier runs
+- A routine runs again while up to two earlier runs
   wait for you. With three waiting, the next one is skipped.
 - Every skipped run sends a notification with the reason, when **Routine and
   long-chat alerts** are on.

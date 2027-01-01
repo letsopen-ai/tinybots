@@ -116,8 +116,6 @@ async function setupBot(name: string, options: { connected?: boolean } = {}) {
     ...(options.connected === false
       ? {}
       : { modelConnectionId: "ai_gateway", modelId: "fake-model" }),
-    // These tests are about routines that run as a plain chat turn, so Work is off.
-    workEnabled: false,
   });
   const raw = env.BOT.get(env.BOT.idFromName(botId));
   const stub = raw as unknown as BotRpc;
@@ -1775,69 +1773,61 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect((await s.hub.listRoutines(s.botId)).length).toBe(1);
   });
 
-  for (const workEnabled of [false, true]) {
-    it(`lets a routine run pause or cancel only its own routine (Work ${workEnabled ? "on" : "off"})`, async () => {
-      const s = await setupBot(`self-edit-${workEnabled}`);
-      await s.hub.updateBot(s.botId, { workEnabled });
-      await s.hub.setTestNow(T0);
-      const own = await createRoutine(s.hub, s.botId, { id: `rt_own_${workEnabled}`, name: "Own" });
-      const other = await createRoutine(s.hub, s.botId, {
-        id: `rt_other_${workEnabled}`,
-        name: "Other",
-        schedule: { kind: "daily", time: "20:00" },
-      });
-      const call = (id: string, name: string, args: unknown) => ({ kind: "toolCall", id, name, args });
-      await s.stub.scriptTurns([
-        // With Work on, a run does not even have the tool to create one.
-        ...(workEnabled
-          ? []
-          : [
-              call("x_create", "routine_create", {
-                name: "Child",
-                prompt: "Another.",
-                schedule: { kind: "daily", time: "09:00" },
-              }),
-            ]),
-        call("x_other_pause", "routine_update", { id: other.id, enabled: false }),
-        call("x_other_delete", "routine_delete", { id: other.id }),
-        call("x_rename", "routine_update", { id: own.id, enabled: false, name: "New" }),
-        call("x_resume", "routine_update", { id: own.id, enabled: true }),
-        call("ok_pause", "routine_update", { id: own.id, enabled: false }),
-        { kind: "text", text: "Goal reached." },
-      ]);
-      await s.hub.setTestNow(Date.parse("2026-12-18T08:00:00Z"));
-      await fireAlarm(s.hub);
-      await waitForRoutineOutcome(s.hub, own.id, "finished");
-      const status = async () =>
-        Object.fromEntries(
-          (await s.stub.getToolCalls(s.botId)).map((row) => [row.call_id, row.status]),
-        );
-      expect(await status()).toEqual({
-        ...(workEnabled ? {} : { x_create: "error" }),
-        x_other_pause: "error",
-        x_other_delete: "error",
-        x_rename: "error",
-        x_resume: "error",
-        ok_pause: "finished",
-      });
-      expect(await s.hub.getRoutine(own.id)).toMatchObject({
-        name: "Own",
-        enabled: false,
-        nextRunAt: null,
-      });
-      expect(await s.hub.getRoutine(other.id)).toMatchObject({ enabled: true });
-
-      await s.stub.scriptTurns([
-        call("ok_delete", "routine_delete", { id: own.id }),
-        { kind: "text", text: "Cancelled." },
-      ]);
-      await s.hub.setTestNow(Date.parse("2026-12-18T09:00:00Z"));
-      expect((await s.hub.runRoutineNow(own.id)).started).toBe(true);
-      await waitUntil(async () => (await s.hub.getRoutine(own.id))?.cancelledAt !== null);
-      expect((await status()).ok_delete).toBe("finished");
-      expect((await s.hub.listRoutines(s.botId)).map((item) => item.id)).toEqual([other.id]);
+  it("lets a routine run pause or cancel only its own routine", async () => {
+    const s = await setupBot("self-edit");
+    await s.hub.setTestNow(T0);
+    const own = await createRoutine(s.hub, s.botId, { id: "rt_own", name: "Own" });
+    const other = await createRoutine(s.hub, s.botId, {
+      id: "rt_other",
+      name: "Other",
+      schedule: { kind: "daily", time: "20:00" },
     });
-  }
+    const call = (id: string, name: string, args: unknown) => ({ kind: "toolCall", id, name, args });
+    await s.stub.scriptTurns([
+      call("x_create", "routine_create", {
+        name: "Child",
+        prompt: "Another.",
+        schedule: { kind: "daily", time: "09:00" },
+      }),
+      call("x_other_pause", "routine_update", { id: other.id, enabled: false }),
+      call("x_other_delete", "routine_delete", { id: other.id }),
+      call("x_rename", "routine_update", { id: own.id, enabled: false, name: "New" }),
+      call("x_resume", "routine_update", { id: own.id, enabled: true }),
+      call("ok_pause", "routine_update", { id: own.id, enabled: false }),
+      { kind: "text", text: "Goal reached." },
+    ]);
+    await s.hub.setTestNow(Date.parse("2026-12-18T08:00:00Z"));
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, own.id, "finished");
+    const status = async () =>
+      Object.fromEntries(
+        (await s.stub.getToolCalls(s.botId)).map((row) => [row.call_id, row.status]),
+      );
+    expect(await status()).toEqual({
+      x_create: "error",
+      x_other_pause: "error",
+      x_other_delete: "error",
+      x_rename: "error",
+      x_resume: "error",
+      ok_pause: "finished",
+    });
+    expect(await s.hub.getRoutine(own.id)).toMatchObject({
+      name: "Own",
+      enabled: false,
+      nextRunAt: null,
+    });
+    expect(await s.hub.getRoutine(other.id)).toMatchObject({ enabled: true });
+
+    await s.stub.scriptTurns([
+      call("ok_delete", "routine_delete", { id: own.id }),
+      { kind: "text", text: "Cancelled." },
+    ]);
+    await s.hub.setTestNow(Date.parse("2026-12-18T09:00:00Z"));
+    expect((await s.hub.runRoutineNow(own.id)).started).toBe(true);
+    await waitUntil(async () => (await s.hub.getRoutine(own.id))?.cancelledAt !== null);
+    expect((await status()).ok_delete).toBe("finished");
+    expect((await s.hub.listRoutines(s.botId)).map((item) => item.id)).toEqual([other.id]);
+  });
 
   it("purges routine occurrences and tool calls older than 30 days on Hub startup", async () => {
     const stub = hubStub("store-routine-purge");

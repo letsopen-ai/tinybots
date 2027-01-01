@@ -74,9 +74,8 @@ export interface FrozenBrokerPrefix {
   /** Screen tools reachable only through cua_help/cua_observe/cua_act. */
   deferred?: string[];
   /**
-   * True when built for a main-chat turn with `workEnabled = true`
-   * (heavy `agent_*` and mutating screen-control tools filtered out).
-   * Omitted when false so `workEnabled = false` prefixes stay byte-identical.
+   * True when built for a main-chat turn (heavy `agent_*` and mutating
+   * screen-control tools filtered out). Omitted for background Work threads.
    */
   mainChatBoundary?: boolean;
 }
@@ -95,7 +94,7 @@ export function toModelToolName(descriptor: ToolDescriptor): string {
 }
 
 /**
- * True for heavy computer tools removed from main chat when `workEnabled = true`:
+ * True for heavy computer tools removed from main chat:
  * - All local agent CLIs (`kind === "agent"` or non-screen `agent_*` tools)
  * - All mutating screen-control tools (`kind === "screen" && !readonly`)
  * Read-only screen look/capture tools, `fs_*`, and `run` remain available.

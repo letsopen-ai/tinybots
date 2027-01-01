@@ -183,7 +183,6 @@ export interface AppActions {
   setTheme(botId: string, theme: ThemeId): void;
   selectModel(botId: string, connectionId: CloudConnectionId): boolean;
   setAutoMemory(botId: string, enabled: boolean): void;
-  setWorkEnabled(botId: string, enabled: boolean): Promise<string | null>;
   setBotOutlawMode(botId: string, enabled: boolean): Promise<string | null>;
   updateBotLimits(
     botId: string,
@@ -1485,14 +1484,6 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const bot = draft.bots.find((candidate) => candidate.id === botId);
         if (bot) bot.autoMemory = enabled;
       });
-    },
-
-    setWorkEnabled(botId, enabled) {
-      setState((draft) => {
-        const bot = draft.bots.find((candidate) => candidate.id === botId);
-        if (bot) bot.workEnabled = enabled;
-      });
-      return Promise.resolve(null);
     },
 
     setBotOutlawMode(botId, enabled) {

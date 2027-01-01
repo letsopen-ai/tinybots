@@ -173,7 +173,6 @@ async function waitUntil(predicate: () => Promise<boolean>, timeoutMs = 8000): P
 async function setupBot(
   name: string,
   options: {
-    workEnabled?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
   } = {},
@@ -193,7 +192,6 @@ async function setupBot(
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: options.workEnabled ?? true,
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -210,7 +208,6 @@ async function setupBot(
 async function setupCustomOpenAiBot(
   name: string,
   options: {
-    workEnabled?: boolean;
     runTokenLimit?: number | null;
     runMoneyLimitUsd?: number | null;
   } = {},
@@ -233,7 +230,6 @@ async function setupCustomOpenAiBot(
     name: `CustomBot ${name}`,
     modelConnectionId: "custom_openai",
     modelId: "conn-model",
-    workEnabled: options.workEnabled ?? true,
     ...(options.runTokenLimit !== undefined ? { runTokenLimit: options.runTokenLimit } : {}),
     ...(options.runMoneyLimitUsd !== undefined
       ? { runMoneyLimitUsd: options.runMoneyLimitUsd }
@@ -2095,7 +2091,7 @@ describe("Background for the next local agent on a Work", () => {
     expect(task).not.toContain(first.name);
   });
 
-  it("B3 adds nothing for a first agent, the same agent after success, or a normal chat", async () => {
+  it("B3 adds nothing for a first agent or the same agent after success", async () => {
     const s = await setupBot("handoff-none");
     const { node } = await pairAndConnectNode("MacBook", [AGENT_CODEX], (frame, n) =>
       n.ok(frame.id, answer("Finished it.")),
@@ -2108,17 +2104,9 @@ describe("Background for the next local agent on a Work", () => {
     ]);
     await sendChat(s, "Do two steps using Codex");
     await waitUntil(async () => (await s.stub.listWorks(s.botId))[0]?.state === "done");
-    const chat = await setupBot("handoff-chat", { workEnabled: false });
-    await chat.stub.scriptTurns([
-      agentCall("codex", "call_b3_c", { task: "From chat", cwd: "/repo" }),
-      { kind: "text", text: "All done." },
-    ]);
-    await sendChat(chat, "Use Codex");
-    await waitUntil(async () => node.calls().length === 3);
     expect(node.calls().map((frame) => argsOf(frame).task)).toEqual([
       "Step one",
       "Step two",
-      "From chat",
     ]);
   });
 
@@ -2177,14 +2165,13 @@ describe("Background for the next local agent on a Work", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 6. Cross-bot isolation + work_enabled = false zero regression
+// 6. Cross-bot isolation + main-chat ask_owner guard
 // ---------------------------------------------------------------------------
 
-describe("Cross-bot isolation and work_enabled = false zero regression", () => {
-  it("isolates send_to_work / sendToWork across bots and hides steering/ask_owner tools when workEnabled is false", async () => {
-    const botA = await setupBot("iso-a", { workEnabled: true });
-    const botB = await setupBot("iso-b", { workEnabled: true });
-    const botOff = await setupBot("disabled", { workEnabled: false });
+describe("Cross-bot isolation and main-chat ask_owner guard", () => {
+  it("isolates send_to_work / sendToWork across bots and hides ask_owner from main chat", async () => {
+    const botA = await setupBot("iso-a");
+    const botB = await setupBot("iso-b");
 
     // Start a Work on Bot A
     await botA.stub.scriptTurns([
@@ -2228,43 +2215,22 @@ describe("Cross-bot isolation and work_enabled = false zero regression", () => {
         .at(-1)?.text ?? "";
     expect(botBReply).toContain("not found");
 
-    // Bot with work_enabled = false: neither send_to_work nor ask_owner is exposed, and RPC rejects
-    const offRpc = await botOff.stub.sendToWork(botOff.botId, workA.id, "Hello", "next_step", "owner");
-    expect(offRpc.ok).toBe(false);
-    expect(offRpc.error).toContain("not enabled");
-
-    await botOff.stub.scriptTurns([
+    // ask_owner is never exposed on main chat
+    await botB.stub.scriptTurns([
       {
         kind: "toolCall",
-        id: "call_off_stw",
-        name: "send_to_work",
-        args: { work_id: workA.id, message: "No work" },
-      },
-      { kind: "echoLastToolResult" },
-    ]);
-    await sendChat(botOff, "Try send_to_work while disabled");
-    await waitUntil(async () => (await botOff.stub.getActiveRuns(botOff.botId)).length === 0);
-    const offReply1 =
-      (await botOff.stub.getHistory(botOff.botId, { id: botOff.sessionId, title: "Chat" })).messages
-        .filter((m) => m.role === "assistant")
-        .at(-1)?.text ?? "";
-    expect(offReply1).toContain("not available");
-
-    await botOff.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        id: "call_off_ao",
+        id: "call_main_ao",
         name: "ask_owner",
-        args: { question: "No ask_owner" },
+        args: { question: "No ask_owner on main chat" },
       },
       { kind: "echoLastToolResult" },
     ]);
-    await sendChat(botOff, "Try ask_owner while disabled");
-    await waitUntil(async () => (await botOff.stub.getActiveRuns(botOff.botId)).length === 0);
-    const offReply2 =
-      (await botOff.stub.getHistory(botOff.botId, { id: botOff.sessionId, title: "Chat" })).messages
+    await sendChat(botB, "Try ask_owner in main chat");
+    await waitUntil(async () => (await botB.stub.getActiveRuns(botB.botId)).length === 0);
+    const mainChatReply =
+      (await botB.stub.getHistory(botB.botId, { id: botB.sessionId, title: "Chat" })).messages
         .filter((m) => m.role === "assistant")
         .at(-1)?.text ?? "";
-    expect(offReply2).toContain("not available");
+    expect(mainChatReply).toContain("not available");
   });
 });

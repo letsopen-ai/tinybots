@@ -127,7 +127,6 @@ describe("mobile chat header", () => {
   it("loads only missing lists once per opening", async () => {
     const { store, user } = setup((store) => {
       const state = store.getState();
-      state.bots.find((bot) => bot.id === "sunny")!.workEnabled = true;
       const deck = state.decks!.sunny!;
       deck.loaded.outputs = false;
       deck.loaded.works = false;

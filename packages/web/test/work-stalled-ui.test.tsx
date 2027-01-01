@@ -76,7 +76,6 @@ async function open(works: ApiWorkV2[], where: "deck" | "chat") {
     autoMemory: true,
     computerMode: "auto",
     pinnedMachineId: null,
-    workEnabled: true,
     createdAt: 1,
     updatedAt: 1,
   });

@@ -58,7 +58,6 @@ async function setup(name: string) {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: true,
   });
   await hub.createSession({ id: sessionId, botId, title: "Chat" });
   const raw = env.BOT.get(env.BOT.idFromName(botId));
@@ -316,7 +315,6 @@ describe("switching the agent of a Work", () => {
     const cases: [string, () => Promise<unknown>, () => Promise<unknown>][] = [
       [noAccess, machine("state = 'revoked'"), machine("state = 'active'")],
       [noAccess, bot("computer_mode = 'none'"), bot("computer_mode = 'auto'")],
-      [noAccess, bot("work_enabled = 0"), bot("work_enabled = 1")],
       ["mac-access is paused.", machine("paused = 1"), machine("paused = 0")],
       ["mac-access is offline.", () => s.online(false), () => s.online(true)],
     ];

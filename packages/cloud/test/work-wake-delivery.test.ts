@@ -106,7 +106,6 @@ async function setupBot(name: string): Promise<Setup> {
     name: `Bot ${name}`,
     modelConnectionId: "ai_gateway",
     modelId: "fake-model",
-    workEnabled: true,
   });
   await hub.createSession({ id: sessionId, botId, title: `Chat ${name}` });
   const stub = env.BOT.get(env.BOT.idFromName(botId)) as unknown as BotRpc;
@@ -416,48 +415,6 @@ describe("Work wake delivery", () => {
     await waitUntil(async () => {
       const notes = await workNotes(s.botId);
       return notes.length === 1 && notes[0]!.needs_wake === 0 && notes[0]!.delivered_at === null;
-    });
-    await sleep(150);
-    const notes = await workNotes(s.botId);
-    expect(notes[0]!.needs_wake).toBe(0);
-    expect(notes[0]!.delivered_at).toBeNull();
-    const texts = await assistantTexts(s.botId, s.sessionId);
-    expect(texts.filter((text) => text === "Should never wake.")).toHaveLength(0);
-  });
-
-  it("T5 clears needs_wake with no wake when Work was turned off before delivery", async () => {
-    const s = await setupBot("wake-disabled");
-    await s.stub.setHoldTool(null, true);
-    await s.stub.scriptTurns([
-      {
-        kind: "toolCall",
-        name: "start_work",
-        args: { title: "Disabled task", brief: "Work is disabled before finish", when_done: "continue" },
-        id: "t5_start",
-      },
-      { kind: "echoLastToolResult", suffix: " started" },
-      { kind: "toolCall", name: "current_time", args: {}, id: "t5_work_hold" },
-      { kind: "text", text: "Work finished after disable." },
-      { kind: "text", text: "Should never wake." },
-    ]);
-
-    const sent = await sendChat(s, "Start task before disabling work");
-    expect(sent.accepted).toBe(true);
-    if (!sent.accepted || sent.queued) return;
-    await waitUntil(async () => {
-      const parked = await parkedTools(s.botId);
-      return (
-        (await runStatus(s.botId, sent.run.id)) === "done" &&
-        parked.some((tool) => tool.call_id === "t5_work_hold")
-      );
-    });
-    const tool = (await parkedTools(s.botId)).find((item) => item.call_id === "t5_work_hold")!;
-    await s.hub.updateBot(s.botId, { workEnabled: false });
-    await s.stub.releaseHeldTool(tool.run_id);
-
-    await waitUntil(async () => {
-      const notes = await workNotes(s.botId);
-      return notes.length === 1 && notes[0]!.needs_wake === 0;
     });
     await sleep(150);
     const notes = await workNotes(s.botId);
