@@ -259,7 +259,7 @@ function Donut({ labels, series, unit, title }: ChartProps) {
 
 export function ReplyChart(props: ChartProps) {
   const [asTable, setAsTable] = useState(false);
-  const [preview, setPreview] = useState(false);
+  const [preview, setPreview] = useState<HTMLButtonElement | null>(null);
   const { kind, title, labels, series, unit } = props;
   const columns = kind === "donut" ? series.slice(0, 1) : series;
   const tableTitle = title?.trim() || "Chart data";
@@ -302,7 +302,7 @@ export function ReplyChart(props: ChartProps) {
           aria-pressed={asTable}
           onClick={() => {
             setAsTable(!asTable);
-            setPreview(false);
+            setPreview(null);
           }}
         >
           Table
@@ -314,10 +314,14 @@ export function ReplyChart(props: ChartProps) {
             <div className="replyTableScroll" tabIndex={0}>
               {table}
             </div>
-            <TablePreviewButton label={tableTitle} onPress={() => setPreview(true)} />
+            <TablePreviewButton label={tableTitle} onPress={setPreview} />
           </div>
           {preview ? (
-            <TableFullscreenPreview title={tableTitle} onClose={() => setPreview(false)}>
+            <TableFullscreenPreview
+              title={tableTitle}
+              returnFocus={preview}
+              onClose={() => setPreview(null)}
+            >
               {table}
             </TableFullscreenPreview>
           ) : null}

@@ -6,16 +6,19 @@ export function TableFullscreenPreview({
   title,
   onClose,
   children,
+  returnFocus,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  /** The button that opened the preview. Safari does not focus buttons on click. */
+  returnFocus?: HTMLElement | null;
 }) {
   const titleId = useId();
   const heading = title.trim() || "Table";
   const closeRef = useRef<HTMLButtonElement>(null);
-  const [previousFocus] = useState<HTMLElement | null>(() =>
-    typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null,
+  const [previousFocus] = useState<HTMLElement | null>(
+    () => returnFocus ?? (typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null),
   );
 
   useEffect(() => {
@@ -61,7 +64,7 @@ export function TablePreviewButton({
   onPress,
   label,
 }: {
-  onPress: () => void;
+  onPress: (trigger: HTMLButtonElement) => void;
   label?: string;
 }) {
   return (
@@ -71,7 +74,7 @@ export function TablePreviewButton({
       aria-label={label ? `Fullscreen table preview: ${label}` : "Fullscreen table preview"}
       aria-haspopup="dialog"
       title="Fullscreen preview"
-      onClick={onPress}
+      onClick={(event) => onPress(event.currentTarget)}
     >
       <Icon name="expand" size={16} />
     </button>

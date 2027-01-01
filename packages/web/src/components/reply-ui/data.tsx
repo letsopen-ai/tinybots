@@ -75,7 +75,7 @@ function compareCells(a: string | number, b: string | number): number {
 export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"Table">) {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<{ column: number; descending: boolean } | null>(null);
-  const [preview, setPreview] = useState(false);
+  const [preview, setPreview] = useState<HTMLButtonElement | null>(null);
   const needle = query.trim().toLowerCase();
   let shown = needle
     ? rows.filter((row) => row.some((cell) => String(cell).toLowerCase().includes(needle)))
@@ -151,11 +151,15 @@ export function ReplyTable({ columns, rows, caption, searchable }: ReplyProps<"T
         <div className="replyTableScroll" tabIndex={0}>
           {table}
         </div>
-        <TablePreviewButton label={title} onPress={() => setPreview(true)} />
+        <TablePreviewButton label={title} onPress={setPreview} />
       </div>
       {needle && shown.length === 0 ? <p className="replyEmpty">No matching rows.</p> : null}
       {preview ? (
-        <TableFullscreenPreview title={title} onClose={() => setPreview(false)}>
+        <TableFullscreenPreview
+          title={title}
+          returnFocus={preview}
+          onClose={() => setPreview(null)}
+        >
           {table}
           {needle && shown.length === 0 ? (
             <p className="replyEmpty tablePreviewEmpty">No matching rows.</p>

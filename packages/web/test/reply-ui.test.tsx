@@ -129,6 +129,19 @@ describe("Chart", () => {
   });
 });
 
+describe("preview focus return", () => {
+  it("returns focus to the expand button even when the click did not focus it", async () => {
+    renderFixture("table_root");
+    const trigger = screen.getByRole("button", { name: "Fullscreen table preview: Hosting plans" });
+    expect(document.activeElement).not.toBe(trigger);
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close table preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(trigger);
+  });
+});
+
 describe("blank table titles", () => {
   it("falls back to a readable name for a whitespace caption and chart title", async () => {
     const user = userEvent.setup();
