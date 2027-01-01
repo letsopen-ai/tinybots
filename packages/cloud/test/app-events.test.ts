@@ -25,6 +25,8 @@ interface BotRpc {
   failAppWatchForTests(fail: boolean): void;
   failAppWatchTimesForTests(count: number): void;
   failHubPublishForTests(count: number): void;
+  hangHubPublishForTests(count: number): void;
+  setHubPublishTimeoutForTests(ms: number | null): void;
   setHubRetryDelayForTests(ms: number | null): void;
   sendMessage(input: {
     botId: string;
@@ -1113,6 +1115,56 @@ describe("single app event stream", () => {
         event.type === "session.message" && event.message.role === "assistant",
     );
     expect(assistant.map((event) => event.message.text)).toEqual(["Recovered after give-up."]);
+  });
+
+  it("recovers the outbox when a publish RPC never settles", async () => {
+    const bot = await setupBot("outbox-hang", "Recovered after a hung publish.");
+    const stream = await openAppStream({ [bot.botId]: 0 });
+    await stream.waitReady();
+    await runInDurableObject(rawBotStub(bot.botId) as never, async (instance) => {
+      const instanceBot = instance as unknown as BotDO;
+      instanceBot.setHubRetryDelayForTests(10);
+      instanceBot.setHubPublishTimeoutForTests(25);
+      // The first publish RPC never resolves; only the timeout can free the flush.
+      instanceBot.hangHubPublishForTests(1);
+    });
+
+    const sent = await send(bot, "Trigger hung publish");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted) return;
+    await waitUntil(
+      async () =>
+        stream
+          .botEvents()
+          .some(
+            (event) =>
+              event.type === "run.finished" &&
+              event.status === "done" &&
+              event.runId === sent.run.id,
+          ),
+      5000,
+    );
+    const finished = stream
+      .botEvents()
+      .find(
+        (event): event is Extract<ApiEvent, { type: "run.finished" }> =>
+          event.type === "run.finished" && event.runId === sent.run.id,
+      );
+    expect(finished?.text).toBe("Recovered after a hung publish.");
+    // The durable outbox cursor advances past every persisted event.
+    await waitUntil(async () =>
+      runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        const cursor = Number(
+          (state.storage.sql
+            .exec<{ v: string }>("SELECT v FROM bot_kv WHERE k = 'hub_forward_seq'")
+            .toArray()[0]?.v ?? "0"),
+        );
+        const maxSeq = state.storage.sql
+          .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM bot_events")
+          .toArray()[0]?.seq;
+        return typeof maxSeq === "number" && cursor >= maxSeq;
+      }),
+    );
   });
 
   it("resumes an unforwarded outbox after a Bot DO restart without a new event", async () => {

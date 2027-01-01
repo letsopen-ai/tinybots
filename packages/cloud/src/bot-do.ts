@@ -363,6 +363,13 @@ export const MAX_QUEUED_MESSAGES_PER_SESSION = 100;
 export const MAX_QUEUED_BYTES_PER_SESSION = 1_000_000;
 /** Longest wait for a run to stop before its chat is deleted. */
 const DELETE_STOP_WAIT_MS = 15_000;
+/**
+ * Upper bound for one Bot -> Hub publish RPC. A hung RPC must not keep the
+ * in-memory #hubFlush promise set forever: while it is set every later
+ * #scheduleHubFlush is a no-op and live events stop reaching the app stream
+ * even though rows keep landing in bot_events.
+ */
+const HUB_PUBLISH_TIMEOUT_MS = 15_000;
 export const LONG_CHAT_NOTIFY_MS = 30_000;
 const VIEWER_TTL_MS = 60_000;
 const WORK_WAKE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -3031,6 +3038,52 @@ export class BotDO extends DurableObject<Env> {
     else this.#setKv("test_hub_publish_fail", String(Math.floor(count)));
   }
 
+  /** Makes the next N publish RPCs hang forever, to exercise the timeout. */
+  hangHubPublishForTests(count: number): void {
+    if (count <= 0) this.#deleteKv("test_hub_publish_hang");
+    else this.#setKv("test_hub_publish_hang", String(Math.floor(count)));
+  }
+
+  setHubPublishTimeoutForTests(ms: number | null): void {
+    if (ms === null) this.#deleteKv("test_hub_publish_timeout_ms");
+    else this.#setKv("test_hub_publish_timeout_ms", String(Math.max(1, Math.floor(ms))));
+  }
+
+  #hubPublishTimeoutMs(): number {
+    const raw = this.#getKv("test_hub_publish_timeout_ms");
+    const value = raw ? Number(raw) : NaN;
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : HUB_PUBLISH_TIMEOUT_MS;
+  }
+
+  /** One outbox batch to the Hub, bounded so a stuck RPC cannot wedge the flush. */
+  #publishToHub(
+    hub: { publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void> },
+    events: ApiEvent[],
+  ): Promise<void> {
+    const hangRemaining = Number(this.#getKv("test_hub_publish_hang") ?? "0");
+    let publish: Promise<void>;
+    if (Number.isFinite(hangRemaining) && hangRemaining > 0) {
+      this.#setKv("test_hub_publish_hang", String(Math.floor(hangRemaining) - 1));
+      publish = new Promise<void>(() => {});
+    } else {
+      publish = hub.publishBotEvents({ botId: this.botId, events });
+    }
+    const timeoutMs = this.#hubPublishTimeoutMs();
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("hub publish timed out")), timeoutMs);
+      publish.then(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
   failWorkWakeLookupForTests(count: number): void {
     if (count <= 0) this.#deleteKv("test_work_wake_lookup_fail");
     else this.#setKv("test_work_wake_lookup_fail", String(Math.floor(count)));
@@ -3138,7 +3191,7 @@ export class BotDO extends DurableObject<Env> {
           this.#setKv("test_hub_publish_fail", String(Math.floor(failRemaining) - 1));
           throw new Error("forced hub publish failure");
         }
-        await hub.publishBotEvents({ botId: this.botId, events: batch });
+        await this.#publishToHub(hub, batch);
         attempts = 0;
         const lastSent = batch[batch.length - 1]!.seq;
         this.#hubPendingEvents = this.#hubPendingEvents.filter((event) => event.seq > lastSent);
