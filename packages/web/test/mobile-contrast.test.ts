@@ -90,7 +90,7 @@ describe("mobile avatar backdrop", () => {
     return alias ? resolved(map, alias[1]!) : hex(map, name);
   }
 
-  it.each([".mh-avatar", ".mh-chats img"])("%s uses the neutral tile", (selector) => {
+  it.each([".mh-avatar", ".mh-chats img", ".mScopeTab img"])("%s uses the neutral tile", (selector) => {
     const rule = new RegExp(`\\n\\s*${selector.replaceAll(".", "\\.")} \\{([^}]*)\\}`).exec(css)?.[1];
     expect(rule).toContain("background: var(--mh-avatar-tile);");
   });
