@@ -74,6 +74,15 @@ describe("mobile visual viewport tracking", () => {
     });
     expect(style.getPropertyValue("--mobile-vh")).toBe("500px");
     expect(style.getPropertyValue("--mobile-vv-top")).toBe("319px");
+
+    // Closing the keyboard restores the full viewport and resets the pan offset.
+    act(() => {
+      viewport.height = 844;
+      viewport.offsetTop = 0;
+      viewport.dispatch("resize");
+    });
+    expect(style.getPropertyValue("--mobile-vh")).toBe("844px");
+    expect(style.getPropertyValue("--mobile-vv-top")).toBe("0px");
   });
 
   it("clamps a negative offset and clears the properties and listeners on unmount", () => {
@@ -84,8 +93,15 @@ describe("mobile visual viewport tracking", () => {
     const style = document.documentElement.style;
 
     act(() => {
-      viewport.offsetTop = -12;
+      viewport.offsetTop = 220;
       viewport.dispatch("resize");
+    });
+    expect(style.getPropertyValue("--mobile-vv-top")).toBe("220px");
+
+    // Overscroll can briefly report a negative offset; never shift above the top.
+    act(() => {
+      viewport.offsetTop = -12;
+      viewport.dispatch("scroll");
     });
     expect(style.getPropertyValue("--mobile-vv-top")).toBe("0px");
 
@@ -94,5 +110,15 @@ describe("mobile visual viewport tracking", () => {
     expect(style.getPropertyValue("--mobile-vv-top")).toBe("");
     expect(viewport.removeEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
     expect(viewport.removeEventListener).toHaveBeenCalledWith("scroll", expect.any(Function));
+
+    // Even if a late event is dispatched, removed listeners must not republish.
+    act(() => {
+      viewport.height = 500;
+      viewport.offsetTop = 180;
+      viewport.dispatch("resize");
+      viewport.dispatch("scroll");
+    });
+    expect(style.getPropertyValue("--mobile-vh")).toBe("");
+    expect(style.getPropertyValue("--mobile-vv-top")).toBe("");
   });
 });
