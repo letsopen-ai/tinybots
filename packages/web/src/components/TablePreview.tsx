@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { Dialog, Modal, ModalOverlay } from "react-aria-components";
 import { Icon } from "./Icon";
 
@@ -17,19 +17,33 @@ export function TableFullscreenPreview({
   const titleId = useId();
   const heading = title.trim() || "Table";
   const closeRef = useRef<HTMLButtonElement>(null);
-  const [previousFocus] = useState<HTMLElement | null>(
-    () => returnFocus ?? (typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null),
-  );
+  const restoreTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    if (restoreTimer.current !== null) {
+      clearTimeout(restoreTimer.current);
+      restoreTimer.current = null;
+    }
+    const target = returnFocus ?? (document.activeElement as HTMLElement | null);
     closeRef.current?.focus();
-    return () => previousFocus?.focus?.();
-  }, [previousFocus]);
+    return () => {
+      if (!target) return;
+      // React Aria releases the inert background in its own cleanup. Focus on
+      // the next task so browsers do not ignore the call while it is still inert.
+      restoreTimer.current = setTimeout(() => {
+        restoreTimer.current = null;
+        if (target.isConnected) target.focus();
+      }, 0);
+    };
+  }, []);
 
   return (
     <ModalOverlay
       isOpen
       isDismissable
+      // React Aria restores focus only after the background is no longer inert;
+      // return to the button that opened the preview even when it was not focused.
+      restoreFocus={(details) => returnFocus ?? details.defaultTarget}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}

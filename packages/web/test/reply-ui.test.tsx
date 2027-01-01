@@ -57,13 +57,13 @@ describe("Table", () => {
 
     await user.click(within(dialog).getByRole("button", { name: "Close table preview" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.activeElement).toBe(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
 
     await user.click(trigger);
     await screen.findByRole("dialog", { name: "Hosting plans" });
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.activeElement).toBe(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
 
     // Mirror active sort and search filter in the fullscreen preview.
     const inlineTable = screen.getByRole("table", { name: "Hosting plans" });
@@ -138,7 +138,7 @@ describe("preview focus return", () => {
     const dialog = await screen.findByRole("dialog", { name: "Hosting plans" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Close table preview" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.activeElement).toBe(trigger);
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
   });
 });
 

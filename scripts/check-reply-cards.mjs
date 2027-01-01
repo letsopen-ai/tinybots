@@ -257,6 +257,53 @@ async function main() {
       }
     }
 
+    // The fullscreen table preview must return focus to the button that opened
+    // it, even on a pointer click that did not focus the button (Safari) and
+    // with another control focused beforehand. React Aria releases its inert
+    // background after cleanup, so the restoration happens on the next task.
+    await page.setViewport(900, 1000, false);
+    await page.goto(`${baseUrl}/cards-harness.html?card=table_root&scheme=light&demo=1`);
+    await page.waitFor("window.__cardsReady === true", { label: "focus check harness" });
+    await page.waitFor(
+      "!!document.querySelector('.replyTableSearch') && !!document.querySelector('.tablePreviewButton')",
+      { label: "focus check controls" },
+    );
+    await sleep(120);
+    const focusCheck = await page.evaluate(`(async () => {
+      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const search = document.querySelector('.replyTableSearch');
+      const trigger = document.querySelector('.tablePreviewButton');
+      search.focus();
+      const before = document.activeElement === search;
+      trigger.click();
+      await wait(250);
+      const tablePreview = document.querySelector('.tablePreview');
+      const opened = Boolean(tablePreview);
+      const named = Boolean(tablePreview?.getAttribute('aria-labelledby') && document.getElementById(tablePreview.getAttribute('aria-labelledby'))?.textContent?.trim());
+      const close = document.querySelector('.tablePreviewClose');
+      const focusedCloseOnOpen = document.activeElement === close;
+      close?.click();
+      await wait(250);
+      const closed = !document.querySelector('.tablePreview');
+      return {
+        before,
+        opened,
+        named,
+        focusedCloseOnOpen,
+        closed,
+        returnedToTrigger: document.activeElement === trigger,
+        activeClass: document.activeElement?.className ?? null,
+      };
+    })()`);
+    assert(
+      focusCheck.before && focusCheck.opened && focusCheck.named && focusCheck.closed && focusCheck.focusedCloseOnOpen,
+      `table preview focus check could not open/close the preview: ${JSON.stringify(focusCheck)}`,
+    );
+    assert(
+      focusCheck.returnedToTrigger,
+      `table preview should return focus to its trigger: ${JSON.stringify(focusCheck)}`,
+    );
+
     // Verify light and dark actually produce different theme colors.
     for (const [fixture, suffix] of FIXTURES.flatMap((id) => VIEWPORTS.map((v) => [id, v.suffix]))) {
       const light = snapshots[`${fixture}-light${suffix}`];
