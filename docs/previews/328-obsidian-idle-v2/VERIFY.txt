@@ -1,0 +1,34 @@
+WEBP obsidian-outlaw-idle.webp bytes 117568 sha256 208c8cfeb3cc36305fa8b5f5f3e776cd8ed885cae7639d556c4f3bafa4eaf3ea
+  canvas (512, 512) ANMF frames 10 durations [1320, 40, 40, 80, 40, 40, 40, 40, 40, 2320] sum 4000 loop 0 alpha True webpinfo_ok True
+  Pillow: format WEBP size (512, 512) mode RGBA is_animated True n_frames 10 info {'loop': 0, 'background': (255, 255, 255, 255)}
+  RGBA frames alpha>0 px: [195815, 195815, 195815, 195815, 195815, 195815, 195815, 195815, 195815, 195815]
+  frame0 alpha: min/max 0 255 transparent pixels 66329 opaque 184940
+GIF obsidian-outlaw-idle.gif bytes 1845443 sha256 b72d9c25a6433de351cfafb5b0383d4379a544f52a30d981f2afe1fe7b709fbb
+  format GIF size (512, 512) mode RGB is_animated True n_frames 10 loop 0 durations [1320, 40, 40, 80, 40, 40, 40, 40, 40, 2320] sum 4000 transparency None
+
+Decoded WebP frames on #1d2228: per-frame motion vs rest frame 0 and previous
+  f00 dur=1320ms  vs_rest MAD= 0.0000 px>8=     0 bbox=None | vs_prev MAD= 0.0000 px>8=     0 | alpha>0=195815 >128=190863 mean=0.7271
+  f01 dur=  40ms  vs_rest MAD= 2.5380 px>8=  6025 bbox=[138, 245, 374, 283] | vs_prev MAD= 2.5380 px>8=  6025 | alpha>0=195815 >128=190863 mean=0.7271
+  f02 dur=  40ms  vs_rest MAD= 3.1942 px>8=  9582 bbox=[138, 245, 374, 306] | vs_prev MAD= 0.9129 px>8=  5179 | alpha>0=195815 >128=190863 mean=0.7271
+  f03 dur=  80ms  vs_rest MAD= 3.2573 px>8= 10490 bbox=[138, 245, 374, 311] | vs_prev MAD= 0.4250 px>8=  2669 | alpha>0=195815 >128=190863 mean=0.7271
+  f04 dur=  40ms  vs_rest MAD= 3.1824 px>8=  9221 bbox=[138, 245, 374, 303] | vs_prev MAD= 0.4772 px>8=  3050 | alpha>0=195815 >128=190863 mean=0.7271
+  f05 dur=  40ms  vs_rest MAD= 2.9833 px>8=  7228 bbox=[138, 245, 374, 298] | vs_prev MAD= 0.5487 px>8=  3833 | alpha>0=195815 >128=190863 mean=0.7271
+  f06 dur=  40ms  vs_rest MAD= 1.9444 px>8=  4678 bbox=[138, 245, 374, 298] | vs_prev MAD= 1.2607 px>8=  3989 | alpha>0=195815 >128=190863 mean=0.7271
+  f07 dur=  40ms  vs_rest MAD= 0.9535 px>8=  2577 bbox=[139, 245, 373, 298] | vs_prev MAD= 1.1612 px>8=  3219 | alpha>0=195815 >128=190863 mean=0.7271
+  f08 dur=  40ms  vs_rest MAD= 0.3487 px>8=  1325 bbox=[139, 245, 373, 298] | vs_prev MAD= 0.6439 px>8=  2157 | alpha>0=195815 >128=190863 mean=0.7271
+  f09 dur=2320ms  vs_rest MAD= 0.0800 px>8=    12 bbox=[145, 253, 369, 298] | vs_prev MAD= 0.2839 px>8=  1307 | alpha>0=195815 >128=190863 mean=0.7271
+
+Decoded GIF frames on #1d2228: per-frame motion vs rest frame 0
+  f00 dur=1320ms  vs_rest MAD= 0.0000 px>8=     0  value range 0..244
+  f01 dur=  40ms  vs_rest MAD= 4.0695 px>8= 31974  value range 0..238
+  f02 dur=  40ms  vs_rest MAD= 4.6974 px>8= 34452  value range 0..238
+  f03 dur=  80ms  vs_rest MAD= 4.7303 px>8= 34011  value range 0..238
+  f04 dur=  40ms  vs_rest MAD= 4.6853 px>8= 34787  value range 0..238
+  f05 dur=  40ms  vs_rest MAD= 4.4409 px>8= 33040  value range 0..238
+  f06 dur=  40ms  vs_rest MAD= 3.2791 px>8= 25114  value range 0..238
+  f07 dur=  40ms  vs_rest MAD= 1.8133 px>8= 15000  value range 0..241
+  f08 dur=  40ms  vs_rest MAD= 1.0714 px>8= 10398  value range 0..243
+  f09 dur=2320ms  vs_rest MAD= 0.0000 px>8=     0  value range 0..244
+
+Timing: loop 4000 ms; rest time 3640 ms = 91.0 %
+Blink motion frames: 8 entries between rest lead/tail; closed hold 80 ms
