@@ -31,6 +31,8 @@ const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROCESS_TERM_GRACE: Duration = Duration::from_secs(2);
+/// Error given to requests that can no longer be answered.
+const AGENT_STDOUT_CLOSED: &str = "agent process closed stdout";
 const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 const MAX_ERROR_MESSAGE_CHARS: usize = 512;
@@ -293,7 +295,7 @@ impl RpcClient {
         rx.await.unwrap_or_else(|_| {
             Err(RpcError {
                 code: -32000,
-                message: "agent process closed stdout".to_string(),
+                message: AGENT_STDOUT_CLOSED.to_string(),
             })
         })
     }
@@ -429,7 +431,7 @@ impl Transport {
                 }
             }
 
-            fail_all_pending(&pending_reader, "agent process closed stdout");
+            fail_all_pending(&pending_reader, AGENT_STDOUT_CLOSED);
             let _ = events_tx.send(SupervisorEvent::Closed);
         });
 
@@ -1049,7 +1051,8 @@ pub async fn run_acp_call(
                             stop_reason: Some(stop.clone()),
                             message: None,
                         });
-                        break (can_close, AcpOutcome {
+                        // An agent that closed stdout cannot answer session/close.
+                        break (can_close && events_open, AcpOutcome {
                             stop_reason: Some(stop),
                             final_answer: normalizer.take_final_answer(),
                             used_tokens: normalizer.used_tokens(),
@@ -1077,7 +1080,12 @@ pub async fn run_acp_call(
                             });
                         }
                         let closed = err.message.contains("closed stdout") || err.message.contains("exited");
-                        let msg = format_error_with_stderr(err.message, &transport.stderr_summary());
+                        let message = if err.message == AGENT_STDOUT_CLOSED {
+                            "agent process exited".to_string()
+                        } else {
+                            err.message
+                        };
+                        let msg = format_error_with_stderr(message, &transport.stderr_summary());
                         handle.emit(CallEventPayload::Status {
                             state: CallActivityState::Failed,
                             stop_reason: None,
@@ -1181,26 +1189,14 @@ pub async fn run_acp_call(
                         }
                     }
                     Some(SupervisorEvent::Closed) | None => {
+                        // The prompt result travels through its own channel, so this
+                        // close can be seen before a result the agent sent just ahead
+                        // of exiting. Keep looping: the prompt branch decides the
+                        // outcome. Failing what is still pending (never a request that
+                        // was already answered) also covers a prompt registered after
+                        // the reader stopped, so the call cannot hang until timeout.
                         events_open = false;
-                        if !cancelling {
-                            flush_coalescer(&mut coalescer, &handle);
-                            let msg = format_error_with_stderr(
-                                "agent process exited".to_string(),
-                                &transport.stderr_summary(),
-                            );
-                            handle.emit(CallEventPayload::Status {
-                                state: CallActivityState::Failed,
-                                stop_reason: None,
-                                message: Some(msg.clone()),
-                            });
-                            break (false, AcpOutcome {
-                                stop_reason: None,
-                                final_answer: normalizer.take_final_answer(),
-                                used_tokens: normalizer.used_tokens(),
-                                error: Some((AcpErrorKind::ProcessExited, msg)),
-                                started: true,
-                            });
-                        }
+                        fail_all_pending(&transport.rpc.pending, AGENT_STDOUT_CLOSED);
                     }
                 }
             }
@@ -1456,6 +1452,22 @@ def handle_prompt(req_id, session_id):
         })
         import os as _os
         _os._exit(2)
+    elif mode == "exit_after_result":
+        # One write, then exit: the result and EOF reach the client together.
+        frames = [
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": session_id, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "m1",
+                    "content": {"type": "text", "text": "all done"},
+                }},
+            },
+            {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}},
+        ]
+        os.write(1, "".join(json.dumps(f) + "\n" for f in frames).encode())
+        os._exit(0)
     elif mode == "fs_ops":
         target = os.path.join(work_dir, "written.txt")
         outside = os.path.join(work_dir, "..", "outside.txt")
@@ -1570,6 +1582,8 @@ for line in sys.stdin:
         })
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-1"}})
+        if mode == "close_before_prompt":
+            os.close(1)
     elif method == "session/prompt":
         sid = params.get("sessionId", "sess-1")
         t = threading.Thread(target=handle_prompt, args=(rid, sid), daemon=True)
@@ -2084,6 +2098,90 @@ for line in sys.stdin:
                     }
                 )
         }));
+    }
+
+    #[tokio::test]
+    async fn prompt_result_followed_by_exit_is_completed() {
+        // The result and the close race through separate channels and `select!`
+        // picks a ready branch at random, so one run could pass by luck.
+        const RUNS: usize = 16;
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runs = (0..RUNS).map(|index| {
+            let launch = base_launch(
+                &script,
+                &["--mode", "exit_after_result"],
+                dir.path().to_path_buf(),
+            );
+            let cfg = base_cfg(
+                &format!("call-exit-{index}"),
+                dir.path().to_path_buf(),
+                AgentApprovalSetting::Auto,
+            );
+            async move {
+                let hub = Arc::new(AcpHub::new());
+                let outcome = run_acp_call(Arc::clone(&hub), launch, cfg, CancelToken::new()).await;
+                let states: Vec<CallActivityState> = hub
+                    .replay()
+                    .into_iter()
+                    .filter_map(|e| match e.event {
+                        CallEventPayload::Status { state, .. } => Some(state),
+                        _ => None,
+                    })
+                    .collect();
+                (outcome, states)
+            }
+        });
+        let results = futures_util::future::join_all(runs).await;
+        let _ = std::fs::remove_file(&script);
+
+        for (outcome, states) in results {
+            assert!(
+                outcome.error.is_none(),
+                "unexpected error: {:?}",
+                outcome.error
+            );
+            assert_eq!(outcome.final_answer, "all done");
+            assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+            assert!(matches!(states.last(), Some(CallActivityState::Completed)));
+            assert!(
+                !states
+                    .iter()
+                    .any(|s| matches!(s, CallActivityState::Failed))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stdout_closed_before_prompt_fails_without_waiting_for_timeout() {
+        let script = write_fake_script();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(AcpHub::new());
+        let launch = base_launch(
+            &script,
+            &["--mode", "close_before_prompt"],
+            dir.path().to_path_buf(),
+        );
+        let mut cfg = base_cfg(
+            "call-closed",
+            dir.path().to_path_buf(),
+            AgentApprovalSetting::Auto,
+        );
+        cfg.timeout = Duration::from_secs(600);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_acp_call(hub, launch, cfg, CancelToken::new()),
+        )
+        .await
+        .expect("call must not wait for the prompt timeout");
+        let _ = std::fs::remove_file(&script);
+
+        assert!(outcome.started);
+        assert_eq!(
+            outcome.error.as_ref().map(|(k, _)| *k),
+            Some(AcpErrorKind::ProcessExited)
+        );
     }
 
     #[tokio::test]
