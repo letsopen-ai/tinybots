@@ -122,16 +122,10 @@ impl Normalizer {
             }
         }
 
-        let text = cap_bytes_char_boundary(raw_text, MAX_CALL_EVENT_TEXT_CHARS).to_string();
-        if text.is_empty() {
-            return Vec::new();
-        }
-
-        if is_thought {
-            vec![CallEventPayload::ThoughtDelta { block_id, text }]
-        } else {
-            vec![CallEventPayload::MessageDelta { block_id, text }]
-        }
+        // Never drop the tail of an oversized chunk: split it into bounded
+        // deltas so the full generated text reaches the activity stream.
+        let kind = if is_thought { KIND_THOUGHT } else { KIND_MESSAGE };
+        emit_chunked_deltas(kind, &block_id, raw_text)
     }
 
     fn handle_tool_call(
@@ -564,6 +558,57 @@ mod tests {
         );
         assert!(e4.is_empty());
         assert_eq!(norm.take_final_answer(), "world");
+    }
+
+    #[test]
+    fn oversized_message_and_thought_chunks_are_split_not_truncated() {
+        let big = "éa".repeat(12_000); // 36,000 bytes with 2-byte characters.
+        let mut norm = Normalizer::new();
+        let events = norm.handle_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m-big",
+                "content": { "type": "text", "text": big }
+            }
+        }));
+        assert!(events.len() >= 3);
+        let mut joined = String::new();
+        for event in &events {
+            match event {
+                CallEventPayload::MessageDelta { block_id, text } => {
+                    assert_eq!(block_id, "m-big");
+                    assert!(!text.is_empty());
+                    assert!(text.len() <= MAX_CALL_EVENT_TEXT_CHARS);
+                    joined.push_str(text);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(joined, big);
+        assert_eq!(norm.take_final_answer(), big);
+
+        let mut thought_norm = Normalizer::new();
+        let thought_events = thought_norm.handle_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": big }
+            }
+        }));
+        assert!(thought_events.len() >= 3);
+        let mut thought_joined = String::new();
+        for event in &thought_events {
+            match event {
+                CallEventPayload::ThoughtDelta { block_id, text } => {
+                    assert_eq!(block_id, "thought-1");
+                    assert!(!text.is_empty());
+                    assert!(text.len() <= MAX_CALL_EVENT_TEXT_CHARS);
+                    thought_joined.push_str(text);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(thought_joined, big);
+        assert_eq!(thought_norm.take_final_answer(), "");
     }
 
     #[test]
