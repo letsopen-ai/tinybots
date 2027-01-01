@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2](https://github.com/letsopen-ai/tinybots/compare/v0.4.1...v0.4.2) (2027-01-01)
+
+### Bug Fixes
+
+* **release:** refresh third-party notices when preparing a release ([#297](https://github.com/letsopen-ai/tinybots/issues/297)) ([39e14fd](https://github.com/letsopen-ai/tinybots/commit/39e14fd2452afd4dc48ea1526aa77e97b8022215))
+
 ## [0.4.1](https://github.com/letsopen-ai/tinybots/compare/v0.4.0...v0.4.1) (2026-12-31)
 
 ### Bug Fixes
