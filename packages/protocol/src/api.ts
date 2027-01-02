@@ -721,7 +721,11 @@ export interface ApiAppStreamReady {
  * replay/reset decision is complete. `latestSeq` is the bot's persistent
  * event high watermark (never the max surviving row). It is null only when a
  * reset was required but no authoritative value could be read
- * (`catch_up_unavailable`); the Hub then leaves its cursor unpinned.
+ * (`catch_up_unavailable` or unrecoverable `pending_overflow`); the Hub then
+ * leaves its cursor unpinned and, for `catch_up_unavailable`, retains an
+ * unavailable-but-retryable state until a bounded recovery probe or client
+ * re-sync reads an authoritative `latestSeq` and emits a follow-up
+ * `caught_up` reset (`catch_up_recovered`).
  */
 export interface ApiAppStreamCaughtUp {
   type: "caught_up";

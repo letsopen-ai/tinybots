@@ -422,9 +422,11 @@ afterEach(async () => {
   await runInDurableObject(hubStub(), (instance) => {
     const hub = instance as unknown as {
       setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
       setAppWatchRpcDelayForTests(ms: number | null): void;
     };
     hub.setAppRetryDelayForTests(null);
+    hub.setAppRecoveryDelayForTests(null);
     hub.setAppWatchRpcDelayForTests(null);
   });
 });
@@ -2038,16 +2040,19 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
   });
 
   it("F358-1: v2 overflow during failing retries drops the gapped buffer on exhaustion and falls back to pending_overflow when bounded passes cannot catch up", async () => {
-    // Part A: retries exhaust after buffer overflow -> catch_up_unavailable, gapped buffer dropped.
+    // Part A: retries exhaust after buffer overflow -> catch_up_unavailable, gapped buffer dropped,
+    // bot stays in retryable unavailable state (no blind delivery), and recovers once BotDO is back.
     const bot = await setupBot("v2-overflow-exhaust", "unused");
     await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
       (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
     });
     const hub = hubStub() as unknown as {
       setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
       publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
     };
     await hub.setAppRetryDelayForTests(20);
+    await hub.setAppRecoveryDelayForTests(40);
     try {
       const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
       const overflowBatch: ApiEvent[] = Array.from({ length: 1_050 }, (_, idx) => ({
@@ -2061,7 +2066,11 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
       })) as ApiEvent[];
       await hub.publishBotEvents({ botId: bot.botId, events: overflowBatch });
 
-      const caught = await waitForCaughtUp(stream, bot.botId);
+      const caught = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_unavailable",
+      );
       expect(caught).toEqual({
         type: "caught_up",
         botId: bot.botId,
@@ -2072,7 +2081,8 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
       // Incomplete gapped buffer was dropped rather than flushed across the gap.
       expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
 
-      // Subsequent live event after exhaustion is still delivered cleanly.
+      // While BotDO is still unavailable, a subsequent live event is buffered
+      // (not blindly delivered or used to advance the Hub cursor).
       const nextLive = {
         seq: 1_051,
         botId: bot.botId,
@@ -2083,11 +2093,32 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
         text: "alive",
       } as ApiEvent;
       await hub.publishBotEvents({ botId: bot.botId, events: [nextLive] });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+      // Once BotDO becomes healthy again, the scheduled recovery probe emits an
+      // authoritative reset frame and then flushes buffered events > latestSeq.
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(0);
+      });
+      const recovered = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_recovered",
+      );
+      expect(recovered).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: 0,
+        resetRequired: true,
+        reason: "catch_up_recovered",
+      });
       await waitUntil(async () =>
         stream.botEvents().some((event) => event.botId === bot.botId && event.seq === 1_051),
       );
     } finally {
       await hub.setAppRetryDelayForTests(null);
+      await hub.setAppRecoveryDelayForTests(null);
     }
 
     // Part B: droppedSeq stays above latestSeq across all bounded overflow passes -> pending_overflow reset.
@@ -2135,6 +2166,239 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
       await runInDurableObject(rawBotStub(bot2.botId) as never, (instance) => {
         (instance as unknown as BotDO).setAppWatchDelayForTests(null);
       });
+    }
+  });
+
+  it("F358-2: v2 exhausted catch-up stays retryable without blindly advancing cursor, then recovers authoritatively via backoff probe when BotDO returns", async () => {
+    const bot = await setupBot("v2-retryable-recover", "Initial reply");
+    const first = await send(bot, "Initial message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const persistedHigh = Math.max(
+      ...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq),
+    );
+
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
+      publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
+    };
+    await hub.setAppRetryDelayForTests(15);
+    await hub.setAppRecoveryDelayForTests(40);
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      await stream.waitReady();
+
+      const unavailable = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_unavailable",
+      );
+      expect(unavailable).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: null,
+        resetRequired: true,
+        reason: "catch_up_unavailable",
+      });
+
+      // While BotDO is still failing, publishing a live event must NOT be
+      // delivered unguarded or blindly advance the Hub cursor.
+      const staleLive = {
+        seq: persistedHigh,
+        botId: bot.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot.sessionId,
+        runId: "run_stale_live",
+        text: "should-be-dropped-at-reset",
+      } as ApiEvent;
+      const newerLive = {
+        seq: persistedHigh + 1,
+        botId: bot.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot.sessionId,
+        runId: "run_newer_live",
+        text: "should-flush-after-reset",
+      } as ApiEvent;
+      await hub.publishBotEvents({ botId: bot.botId, events: [staleLive, newerLive] });
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+      // BotDO becomes available again: the bounded recovery probe succeeds and
+      // emits an authoritative reset with `latestSeq: persistedHigh`.
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(0);
+      });
+      const recovered = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_recovered",
+      );
+      expect(recovered).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: persistedHigh,
+        resetRequired: true,
+        reason: "catch_up_recovered",
+      });
+
+      // Buffered event <= persistedHigh was pruned; buffered event > persistedHigh
+      // was flushed right after the authoritative caught_up reset frame.
+      await waitUntil(async () =>
+        stream
+          .botEvents()
+          .some((event) => event.botId === bot.botId && event.seq === persistedHigh + 1),
+      );
+      const deliveredBeforeNewTurn = stream
+        .botEvents()
+        .filter((event) => event.botId === bot.botId);
+      expect(deliveredBeforeNewTurn.map((event) => event.seq)).toEqual([persistedHigh + 1]);
+
+      // Subsequent real live turns from BotDO also stream normally (app_watch
+      // was re-enabled atomically by the recovery watchEventsAfter(null) call).
+      await scriptBot(bot, [{ kind: "text", text: "Recovered live reply" }]);
+      const second = await send(bot, "After recovery");
+      expect(second.accepted).toBe(true);
+      if (!second.accepted) return;
+      await waitUntil(async () =>
+        stream
+          .botEvents()
+          .some(
+            (event) =>
+              event.type === "session.message" &&
+              event.message.text === "Recovered live reply",
+          ),
+      );
+      assertOrderedPerBot(stream.botEvents().filter((event) => event.botId === bot.botId));
+
+      // No duplicate catch_up_unavailable frames were spammed during recovery failures.
+      const unavailableFrames = stream.messages.filter(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          (message as Partial<CaughtUpFrame>).type === "caught_up" &&
+          (message as Partial<CaughtUpFrame>).botId === bot.botId &&
+          (message as Partial<CaughtUpFrame>).reason === "catch_up_unavailable",
+      );
+      expect(unavailableFrames).toHaveLength(1);
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+      await hub.setAppRecoveryDelayForTests(null);
+    }
+  });
+
+  it("F358-2: client v2 re-sync on the same socket immediately retries an unavailable bot and recovers authoritatively", async () => {
+    const bot = await setupBot("v2-resync-recover", "Initial reply");
+    const first = await send(bot, "First message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const persistedHigh = Math.max(
+      ...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq),
+    );
+
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
+    };
+    await hub.setAppRetryDelayForTests(15);
+    // Keep background recovery delay long so recovery is proven to come from explicit re-sync.
+    await hub.setAppRecoveryDelayForTests(60_000);
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      await stream.waitReady();
+      const unavailable = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_unavailable",
+      );
+      expect(unavailable.latestSeq).toBeNull();
+
+      // BotDO comes back; client sends a v2 sync on the same socket.
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(0);
+      });
+      stream.send({ type: "sync", v: 2, cursors: {} });
+
+      const recovered = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_recovered",
+      );
+      expect(recovered).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: persistedHigh,
+        resetRequired: true,
+        reason: "catch_up_recovered",
+      });
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+      await hub.setAppRecoveryDelayForTests(null);
+    }
+  });
+
+  it("F358-2: bounded recovery probes stop to allow hibernation, and Hub DO wake closes sockets with unavailable bots", async () => {
+    const bot = await setupBot("v2-hibernate-unavailable", "unused");
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
+    };
+    await hub.setAppRetryDelayForTests(5);
+    await hub.setAppRecoveryDelayForTests(2);
+    const remaining = async () =>
+      runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        const row = state.storage.sql
+          .exec<{ v: string }>("SELECT v FROM bot_kv WHERE k = ?", "test_app_watch_fail")
+          .toArray()[0];
+        return Number(row?.v ?? "0");
+      });
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
+        stream.socket.addEventListener("close", (event) => {
+          resolve({ code: event.code, reason: event.reason });
+        });
+      });
+      await stream.waitReady();
+      await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_unavailable",
+      );
+
+      // Wait for all 5 bounded recovery probes to run and stop (1 initial + 3 fast + 5 recovery = 9 calls).
+      await waitUntil(async () => (await remaining()) === 90);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(await remaining()).toBe(90);
+
+      // With no runaway timer left, evicting the Hub DO succeeds cleanly; on
+      // wake closeUnsyncedAppSockets must close the socket (1012, sync_lost)
+      // rather than adopting it with an unrecovered gap.
+      await evictDurableObject(hubStub() as never);
+      await hubStub().listBots();
+      const outcome = await Promise.race([
+        closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("unavailable-bot app socket stayed open")), 1500),
+        ),
+      ]);
+      expect(outcome).toMatchObject({ code: 1012, reason: "sync_lost" });
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+      await hub.setAppRecoveryDelayForTests(null);
     }
   });
 });

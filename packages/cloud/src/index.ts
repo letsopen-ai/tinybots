@@ -61,13 +61,37 @@ function isAuthPath(pathname: string): boolean {
 
 const SQL_PROBE_SEGMENT = /\.sql(?:ite\d?)?(?:$|\.)/;
 const LEGACY_SERVER_SCRIPT_SEGMENT = /\.(?:asp|aspx|jsp|jspx|cgi)(?:$|\.)/;
+const MULTI_ENCODED_DOT_PREFIX = /^%(?:25)*2e/;
+const MAX_PATHNAME_DECODE_PASSES = 5;
+
+function decodeRepeatedly(value: string): string {
+  let current = value;
+  for (let i = 0; i < MAX_PATHNAME_DECODE_PASSES; i += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      break;
+    }
+    if (next === current) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
 
 function decodePathname(pathname: string): string {
-  try {
-    return decodeURIComponent(pathname);
-  } catch {
-    return pathname;
+  const decoded = decodeRepeatedly(pathname);
+  // If an unrelated malformed percent sequence (e.g. `/%E0%A4%A/%252eenv`)
+  // aborted whole-path decoding, still decode valid individual segments.
+  if (decoded === pathname && pathname.includes("%")) {
+    return pathname
+      .split("/")
+      .map((segment) => decodeRepeatedly(segment))
+      .join("/");
   }
+  return decoded;
 }
 
 /**
@@ -86,8 +110,13 @@ export function isScannerProbePath(pathname: string): boolean {
   for (let i = 0; i < segments.length; i += 1) {
     const segment = segments[i]!;
     // Hidden dotfiles/dot-directories at any depth (e.g. /.env, /.git/config,
-    // /.aws/credentials), except the RFC 8615 root /.well-known/ namespace.
-    if (segment.startsWith(".") && !(i === 0 && segment === ".well-known")) {
+    // /.aws/credentials), including deeply multi-encoded leading `%2e` segments
+    // that still remain after the bounded decode passes, except the RFC 8615
+    // root /.well-known/ namespace.
+    if (
+      (segment.startsWith(".") || MULTI_ENCODED_DOT_PREFIX.test(segment)) &&
+      !(i === 0 && segment === ".well-known")
+    ) {
       return true;
     }
     // WordPress, backup, and CGI scanner paths.

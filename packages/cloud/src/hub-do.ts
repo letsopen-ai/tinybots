@@ -324,6 +324,13 @@ interface AppWsAttachment {
   connectionId: string;
   /** True once the connection's initial snapshot + catch-up was sent. */
   synced: boolean;
+  /**
+   * v2: true while at least one bot on this socket is in the explicit
+   * unavailable-but-retryable state. If the Hub DO hibernates and drops
+   * in-memory recovery timers, `closeUnsyncedAppSockets()` closes the socket
+   * on wake so the client reconnects for an authoritative catch-up.
+   */
+  hasUnavailableBots?: boolean;
 }
 
 interface AppSocketState {
@@ -346,10 +353,19 @@ interface AppSocketState {
    * wake via `closeUnsyncedAppSockets`).
    */
   pendingDroppedSeq: Map<string, number>;
+  /**
+   * v2 only: bots whose fast catch-up retries exhausted while the Bot DO was
+   * unavailable. Kept in `pendingBots` with no pinned cursor (never blindly
+   * advanced) and probed on bounded long backoff, on a subsequent client
+   * `sync`, or when a live event arrives after backoff timers stop.
+   */
+  unavailableBots: Set<string>;
   catchUps: Set<string>;
-  /** Scheduled retries for failed catch-ups, one per bot on this socket. */
+  /** Scheduled retries/recovery probes for failed catch-ups, one per bot. */
   retryTimers: Map<string, ReturnType<typeof setTimeout>>;
   retryAttempts: Map<string, number>;
+  /** Post-exhaustion long-backoff recovery probe count per bot (v2). */
+  recoveryAttempts: Map<string, number>;
   /**
    * State rebuilt after Hub hibernation. The bot outbox is ordered and
    * gapless, so events are relayed directly and the client filters repeats.
@@ -360,10 +376,18 @@ interface AppSocketState {
 const APP_CATCHUP_TIMEOUT_MS = 2_000;
 const APP_CATCHUP_CONCURRENCY = 8;
 const APP_PENDING_PER_BOT_LIMIT = 1_000;
-/** v2: automatic retries for one bot's failed/timed-out catch-up. */
+/** v2: automatic fast retries for one bot's failed/timed-out catch-up. */
 const APP_CATCHUP_MAX_RETRIES = 3;
 /** v2: extra bounded catch-up passes to recover from pending-buffer overflow. */
 const APP_CATCHUP_MAX_OVERFLOW_PASSES = 3;
+/**
+ * v2: bounded long-backoff recovery probes after fast retries exhaust while a
+ * Bot DO is unavailable, so recovery emits an authoritative reset once the Bot
+ * DO returns without tight-looping or blindly advancing Hub cursors.
+ */
+const APP_CATCHUP_RECOVERY_BASE_MS = 5_000;
+const APP_CATCHUP_RECOVERY_MAX_MS = 60_000;
+const APP_CATCHUP_RECOVERY_MAX_ATTEMPTS = 5;
 
 interface PendingCall {
   callId: string;
@@ -475,6 +499,7 @@ export class HubDO extends DurableObject<Env> {
   private testNowOverride: number | null = null;
   private failNextApprovalReads = 0;
   private appRetryBaseMs = 200;
+  private appRecoveryBaseMs = APP_CATCHUP_RECOVERY_BASE_MS;
   private appWatchRpcDelayMs = 0;
   private machineDeadlineGraceMs = DEADLINE_GRACE_MS;
   private readonly pendingCalls = new Map<string, PendingCall>();
@@ -3864,6 +3889,7 @@ export class HubDO extends DurableObject<Env> {
         deviceId: raw.deviceId,
         connectionId: raw.connectionId,
         synced: raw.synced === true,
+        ...(raw.hasUnavailableBots === true ? { hasUnavailableBots: true } : {}),
       };
     }
     return null;
@@ -5379,6 +5405,11 @@ export class HubDO extends DurableObject<Env> {
     this.appRetryBaseMs = ms === null ? 200 : Math.max(1, Math.floor(ms));
   }
 
+  setAppRecoveryDelayForTests(ms: number | null): void {
+    this.appRecoveryBaseMs =
+      ms === null ? APP_CATCHUP_RECOVERY_BASE_MS : Math.max(1, Math.floor(ms));
+  }
+
   setSessionPendingDelayForTests(ms: number | null): void {
     this.sessionPendingDelayMs = ms === null ? 0 : Math.max(0, Math.floor(ms));
   }
@@ -5409,11 +5440,14 @@ export class HubDO extends DurableObject<Env> {
     for (const bot of bots) this.reconcileBotWatch(bot.id);
   }
 
-  /** Existing hibernated sockets without a completed sync must reconnect. */
+  /**
+   * Existing hibernated sockets without a completed sync (or with bots still
+   * waiting in unavailable-but-retryable recovery) must reconnect.
+   */
   private closeUnsyncedAppSockets(): void {
     for (const ws of this.ctx.getWebSockets("app")) {
       const att = this.getAppAttachment(ws);
-      if (!att || att.synced) continue;
+      if (!att || (att.synced && !att.hasUnavailableBots)) continue;
       this.dropAppState(ws, att);
       try {
         ws.close(1012, "sync_lost");
@@ -5456,9 +5490,11 @@ export class HubDO extends DurableObject<Env> {
         pendingBots: new Set(),
         pending: new Map(),
         pendingDroppedSeq: new Map(),
+        unavailableBots: new Set(),
         catchUps: new Set(),
         retryTimers: new Map(),
         retryAttempts: new Map(),
+        recoveryAttempts: new Map(),
         adopted: att.synced,
       };
       this.appStates.set(att.connectionId, state);
@@ -5573,6 +5609,25 @@ export class HubDO extends DurableObject<Env> {
     this.sendJson(state.ws, frame);
   }
 
+  private syncUnavailableAttachment(state: AppSocketState): void {
+    if (state.closed) return;
+    try {
+      const att = this.getAppAttachment(state.ws);
+      if (!att) return;
+      const hasUnavailableBots = state.unavailableBots.size > 0;
+      if (Boolean(att.hasUnavailableBots) === hasUnavailableBots) return;
+      this.setAppAttachment(state.ws, {
+        kind: "app",
+        deviceId: att.deviceId,
+        connectionId: att.connectionId,
+        synced: att.synced,
+        ...(hasUnavailableBots ? { hasUnavailableBots: true } : {}),
+      });
+    } catch {
+      // Socket may already be closed.
+    }
+  }
+
   private clearBotRetry(state: AppSocketState, botId: string): void {
     const timer = state.retryTimers.get(botId);
     if (timer !== undefined) {
@@ -5580,12 +5635,14 @@ export class HubDO extends DurableObject<Env> {
       state.retryTimers.delete(botId);
     }
     state.retryAttempts.delete(botId);
+    state.recoveryAttempts.delete(botId);
   }
 
   private clearAllRetries(state: AppSocketState): void {
     for (const timer of state.retryTimers.values()) clearTimeout(timer);
     state.retryTimers.clear();
     state.retryAttempts.clear();
+    state.recoveryAttempts.clear();
   }
 
   private startBotCatchUp(state: AppSocketState, botId: string): void {
@@ -5611,6 +5668,31 @@ export class HubDO extends DurableObject<Env> {
       state.retryTimers.delete(botId);
       if (state.closed) return;
       if (this.store.getBot(botId) === null) {
+        this.ctx.waitUntil(this.setBotWatch(botId, false));
+        return;
+      }
+      this.startBotCatchUp(state, botId);
+    }, delay);
+    state.retryTimers.set(botId, timer);
+  }
+
+  private scheduleBotRecovery(state: AppSocketState, botId: string): void {
+    if (state.closed || state.retryTimers.has(botId) || !state.unavailableBots.has(botId)) return;
+    const attempt = (state.recoveryAttempts.get(botId) ?? 0) + 1;
+    if (attempt > APP_CATCHUP_RECOVERY_MAX_ATTEMPTS) return;
+    state.recoveryAttempts.set(botId, attempt);
+    const base = Math.max(1, this.appRecoveryBaseMs);
+    const delay = Math.min(APP_CATCHUP_RECOVERY_MAX_MS, base * 2 ** Math.min(attempt - 1, 6));
+    const timer = setTimeout(() => {
+      state.retryTimers.delete(botId);
+      if (state.closed || !state.unavailableBots.has(botId)) return;
+      if (this.store.getBot(botId) === null) {
+        state.unavailableBots.delete(botId);
+        state.pendingBots.delete(botId);
+        state.pending.delete(botId);
+        state.pendingDroppedSeq.delete(botId);
+        state.recoveryAttempts.delete(botId);
+        this.syncUnavailableAttachment(state);
         this.ctx.waitUntil(this.setBotWatch(botId, false));
         return;
       }
@@ -5668,9 +5750,13 @@ export class HubDO extends DurableObject<Env> {
         return;
       }
 
-      let nextAfter: number | null = explicit === undefined ? null : explicit;
-      let sawReset = false;
-      let resetReason: string | undefined;
+      const recoveringUnavailable = state.unavailableBots.has(botId);
+      let nextAfter: number | null =
+        recoveringUnavailable || explicit === undefined ? null : explicit;
+      let sawReset = recoveringUnavailable;
+      let resetReason: string | undefined = recoveringUnavailable
+        ? "catch_up_recovered"
+        : undefined;
       let finalResult: ApiWatchEventsResult | null = null;
       for (let pass = 0; pass <= APP_CATCHUP_MAX_OVERFLOW_PASSES; pass += 1) {
         let result: ApiWatchEventsResult | null = null;
@@ -5723,8 +5809,14 @@ export class HubDO extends DurableObject<Env> {
         state.pendingDroppedSeq.delete(botId);
         state.cursors.delete(botId);
         state.pendingBots.delete(botId);
+        if (state.unavailableBots.delete(botId)) {
+          this.syncUnavailableAttachment(state);
+        }
         this.sendCaughtUp(state, botId, null, true, "pending_overflow");
         return;
+      }
+      if (state.unavailableBots.delete(botId)) {
+        this.syncUnavailableAttachment(state);
       }
       state.pendingDroppedSeq.delete(botId);
       if (sawReset) {
@@ -5775,12 +5867,24 @@ export class HubDO extends DurableObject<Env> {
         state.pendingBots.delete(botId);
         state.pending.delete(botId);
         state.pendingDroppedSeq.delete(botId);
+        state.recoveryAttempts.delete(botId);
+        if (state.unavailableBots.delete(botId)) {
+          this.syncUnavailableAttachment(state);
+        }
         this.ctx.waitUntil(this.setBotWatch(botId, false));
       } else if (!state.closed && !succeeded) {
-        // Keep pendingBots and the live buffer intact; the retry replays the
-        // missed rows and then flushes buffered events in order.
-        if (state.v2) this.retryOrExhaustCatchUp(state, botId);
-        else this.scheduleBotRetry(state, botId);
+        // Keep pendingBots and the live buffer intact; retries replay missed
+        // rows or (once unavailable) probe on bounded backoff until the Bot DO
+        // returns with an authoritative latestSeq.
+        if (state.v2) {
+          if (state.unavailableBots.has(botId)) {
+            this.scheduleBotRecovery(state, botId);
+          } else {
+            this.retryOrExhaustCatchUp(state, botId);
+          }
+        } else {
+          this.scheduleBotRetry(state, botId);
+        }
       } else if (
         !state.closed &&
         succeeded &&
@@ -5794,7 +5898,7 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
-  /** v2 bounded retries; after APP_CATCHUP_MAX_RETRIES failures reset without a value. */
+  /** v2 bounded fast retries; after APP_CATCHUP_MAX_RETRIES failures enter retryable unavailable state. */
   private retryOrExhaustCatchUp(state: AppSocketState, botId: string): void {
     const used = state.retryAttempts.get(botId) ?? 0;
     if (used >= APP_CATCHUP_MAX_RETRIES) {
@@ -5805,19 +5909,23 @@ export class HubDO extends DurableObject<Env> {
   }
 
   private exhaustCatchUpV2(state: AppSocketState, botId: string): void {
-    // No authoritative latestSeq is available. Do NOT advance or lower the
-    // numeric cursor blindly: clear it so the bot restarts as tail-only from
-    // the next live event, which is an observed authoritative seq. If the
-    // pending buffer overflowed during retries, drop the incomplete buffer
-    // rather than flushing across a gap; otherwise buffered live events are
-    // real rows and continue in order.
+    // No authoritative latestSeq is available. Do NOT blindly advance or lower
+    // the numeric cursor, and do NOT release `pendingBots` to resume blindly
+    // on the next live event. Keep the bot in an explicit unavailable-but-
+    // retryable state: drop any already-overflowed buffer, keep buffering
+    // subsequent live events (bounded by APP_PENDING_PER_BOT_LIMIT), notify
+    // the client with `catch_up_unavailable` (`latestSeq: null`), and schedule
+    // bounded long-backoff recovery probes so recovery emits an authoritative
+    // reset (`catch_up_recovered`) once the Bot DO is reachable again.
     this.clearBotRetry(state, botId);
     state.cursors.delete(botId);
-    state.pendingBots.delete(botId);
+    state.pendingBots.add(botId);
     const overflowed = state.pendingDroppedSeq.delete(botId);
     if (overflowed) state.pending.delete(botId);
+    state.unavailableBots.add(botId);
+    this.syncUnavailableAttachment(state);
     this.sendCaughtUp(state, botId, null, true, "catch_up_unavailable");
-    if (!overflowed) this.flushBufferedV2(state, botId);
+    this.scheduleBotRecovery(state, botId);
   }
 
   private async runAppSync(state: AppSocketState, botIds: string[]): Promise<void> {
@@ -5836,7 +5944,16 @@ export class HubDO extends DurableObject<Env> {
     if (state.closed) return;
     this.sendJson(state.ws, { type: "ready", at: this.now() });
     const att = this.getAppAttachment(state.ws);
-    if (att) this.setAppAttachment(state.ws, { ...att, synced: true });
+    if (att) {
+      const hasUnavailableBots = state.unavailableBots.size > 0;
+      this.setAppAttachment(state.ws, {
+        kind: "app",
+        deviceId: att.deviceId,
+        connectionId: att.connectionId,
+        synced: true,
+        ...(hasUnavailableBots ? { hasUnavailableBots: true } : {}),
+      });
+    }
   }
 
   private handleAppMessage(ws: WebSocket, message: string): void {
@@ -5873,7 +5990,26 @@ export class HubDO extends DurableObject<Env> {
       }
       return;
     }
-    if (state.syncStarted) return;
+    if (state.syncStarted) {
+      // v2: a subsequent `sync` on the same socket immediately retries any
+      // bots currently held in the unavailable-but-retryable recovery state.
+      if (state.v2 && (parsed as { v?: unknown }).v === 2 && state.unavailableBots.size > 0) {
+        for (const botId of [...state.unavailableBots]) {
+          if (this.store.getBot(botId) === null) {
+            state.unavailableBots.delete(botId);
+            state.pendingBots.delete(botId);
+            state.pending.delete(botId);
+            state.pendingDroppedSeq.delete(botId);
+            this.clearBotRetry(state, botId);
+            this.syncUnavailableAttachment(state);
+            continue;
+          }
+          this.clearBotRetry(state, botId);
+          this.startBotCatchUp(state, botId);
+        }
+      }
+      return;
+    }
     const rawCursors = (parsed as { cursors?: unknown }).cursors;
     const cursors: Record<string, unknown> =
       rawCursors && typeof rawCursors === "object" && !Array.isArray(rawCursors)
@@ -5924,7 +6060,12 @@ export class HubDO extends DurableObject<Env> {
       this.clearAllRetries(state);
       this.appStates.delete(att.connectionId);
     }
-    this.setAppAttachment(ws, { ...att, synced: false });
+    this.setAppAttachment(ws, {
+      kind: "app",
+      deviceId: att.deviceId,
+      connectionId: att.connectionId,
+      synced: false,
+    });
   }
 
   private closeAppSocket(ws: WebSocket, code: number, reason: string): void {
@@ -5979,6 +6120,17 @@ export class HubDO extends DurableObject<Env> {
       }
       if (state.pendingBots.has(event.botId)) {
         this.bufferBotEvent(state, event);
+        if (
+          state.v2 &&
+          state.unavailableBots.has(event.botId) &&
+          !state.catchUps.has(event.botId) &&
+          !state.retryTimers.has(event.botId)
+        ) {
+          // Backoff probes already stopped; a live event from this bot signals
+          // it may be healthy again, so kick off a fresh authoritative probe.
+          state.recoveryAttempts.delete(event.botId);
+          this.startBotCatchUp(state, event.botId);
+        }
         continue;
       }
       this.deliverBotEventToState(state, event);
