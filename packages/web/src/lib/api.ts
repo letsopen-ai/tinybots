@@ -158,7 +158,14 @@ export interface MemoryItem {
 export interface MemoryReceipt {
   id: string;
   memoryId: string;
+  /** The visible message this receipt belongs to. Empty while only a run id is known. */
   afterMessageId: string;
+  /** The run that saved, replaced or forgot the memory, when it happened in a chat turn. */
+  runId?: string;
+  /** A memory change made outside the chat (for example in Settings), shown once at the end. */
+  standalone?: boolean;
+  /** Arrived while this chat was open; it may trail briefly until its message is on screen. */
+  live?: true;
   createdAt: number;
   action?: "saved" | "replaced" | "forgotten" | "restored";
   memoryText?: string;
