@@ -1673,7 +1673,7 @@ export function createLiveStore(
   }
 
   function isPageVisible(): boolean {
-    return typeof document === "undefined" || document.visibilityState === "visible";
+    return typeof document === "undefined" || document.visibilityState !== "hidden";
   }
 
   function runWatchdogEnabled(): boolean {
@@ -1773,6 +1773,18 @@ export function createLiveStore(
     if (document.visibilityState === "hidden") {
       clearRunWatchdog();
       return;
+    }
+    // Refresh any active sessions kept stale by a reset while the page was hidden.
+    if (!destroyed && state.auth === "ready" && !cacheReadOnlyView()) {
+      for (const session of state.sessions) {
+        if (
+          !closedChats.has(session.id) &&
+          staleAfterReset.has(session.id) &&
+          hasActiveState(session)
+        ) {
+          void loadHistory(session.botId, session.id, { reason: "reset" });
+        }
+      }
     }
     // Back in the foreground with something still shown as running: at most
     // one immediate confirmation, then return to the normal interval.
@@ -2658,8 +2670,9 @@ export function createLiveStore(
   /**
    * v2 per-bot control frame. A normal frame just settles the catch-up
    * bookkeeping. A reset frame synchronously lowers/clears the client cursor
-   * and every session boundary for that bot, marks loaded chats stale, and
-   * fetches each currently open chat once per reset generation.
+   * and every session boundary for that bot, invalidates in-flight history
+   * reads for the bot, marks loaded/active chats stale, and fetches open chats
+   * (plus visible active chats) once per reset generation.
    */
   function handleCaughtUp(frame: ApiAppStreamCaughtUp): void {
     if (destroyed) return;
@@ -2675,19 +2688,6 @@ export function createLiveStore(
       // Normal completion: clear any pending/reset marker for this bot.
       return;
     }
-    earlyEventsByBot.delete(botId);
-    const botSessions = state.sessions.filter((session) => session.botId === botId);
-    for (const session of botSessions) {
-      includedSeqBySession.delete(session.id);
-      lastEventSeqBySession.delete(session.id);
-      coveredSeqBySession.delete(session.id);
-      cacheDirtySessions.delete(session.id);
-      if (session.loaded !== false) staleAfterReset.add(session.id);
-    }
-    // Invalidate the old cache generation before deleting this bot's histories;
-    // newer snapshots are written with the next generation, never seq-compared
-    // against the old one.
-    void invalidateBotHistories(botId);
     const key = `${hasLatest ? Math.floor(frame.latestSeq!) : "null"}:${frame.reason ?? "reset"}`;
     const nowMs = Date.now();
     const previous = lastResetFrameByBot.get(botId);
@@ -2696,22 +2696,52 @@ export function createLiveStore(
       previous.key === key &&
       (resetRefreshInFlightByBot.has(botId) || nowMs - previous.at < RESET_DUPLICATE_WINDOW_MS)
     ) {
-      // Duplicate frame for the same reset generation: cursors/seq were
-      // already synchronized above, but do not trigger another full read.
+      // Duplicate frame for the same reset generation: cursors were already
+      // synchronized above; do not bump generation/requestIds or trigger
+      // another full read.
       return;
     }
+    earlyEventsByBot.delete(botId);
     const generation = (resetGenerationByBot.get(botId) ?? 0) + 1;
     resetGenerationByBot.set(botId, generation);
     lastResetFrameByBot.set(botId, { key, at: nowMs });
+    const botSessions = state.sessions.filter((session) => session.botId === botId);
+    for (const session of botSessions) {
+      includedSeqBySession.delete(session.id);
+      lastEventSeqBySession.delete(session.id);
+      coveredSeqBySession.delete(session.id);
+      cacheDirtySessions.delete(session.id);
+      // Invalidate every in-flight history read for this bot (open, watchdog,
+      // older reset) so a late pre-reset snapshot can never raise
+      // includedSeqBySession or overwrite post-reset state.
+      historyRequestIdBySession.set(
+        session.id,
+        (historyRequestIdBySession.get(session.id) ?? 0) + 1,
+      );
+      if (session.loaded !== false || hasActiveState(session)) {
+        staleAfterReset.add(session.id);
+      }
+    }
+    // Invalidate the old cache generation before deleting this bot's histories;
+    // newer snapshots are written with the next generation, never seq-compared
+    // against the old one.
+    void invalidateBotHistories(botId);
     const targets: string[] = [];
     const openIds = new Set(Object.values(state.openSessionByBot));
     const activeOpen = state.openSessionByBot[state.activeBotId];
     if (activeOpen) openIds.add(activeOpen);
+    const pageVisible = isPageVisible();
     for (const session of botSessions) {
-      // Immediate only for chats currently open in a bot (and the active
-      // chat); everything else keeps its stale marker and refreshes on open.
-      if (!openIds.has(session.id)) continue;
-      if (session.loaded === false && !staleAfterReset.has(session.id)) continue;
+      if (closedChats.has(session.id)) continue;
+      // Immediate refresh for:
+      // 1) All open chats of this bot (including those still loading /
+      //    loaded === false, so an invalidated open read is replaced).
+      // 2) Non-open chats with tracked active runtime state while the page is
+      //    visible; when hidden, skip immediate refresh and keep them stale
+      //    until returning to visible or opened.
+      const isOpen = openIds.has(session.id);
+      const isVisibleActive = pageVisible && hasActiveState(session);
+      if (!isOpen && !isVisibleActive) continue;
       targets.push(session.id);
     }
     resetRefreshInFlightByBot.set(botId, generation);
@@ -3536,6 +3566,8 @@ export function createLiveStore(
       includedSeqBySession.clear();
       lastEventSeqBySession.clear();
       staleAfterReset.clear();
+      resetRefreshInFlightByBot.clear();
+      lastResetFrameByBot.clear();
       watchdogWorksVersionByBot.clear();
       // The bot detail lists every active run, so chats that are not open
       // still know their own run is working. Open histories then confirm it.
@@ -3699,17 +3731,20 @@ export function createLiveStore(
     options: { resetGeneration?: number; reason?: "watchdog" | "reset" | "open" | "reconnect" } = {},
   ): Promise<void> {
     if (cacheReadOnlyView()) return;
+    const resetGenAtStart = options.resetGeneration ?? (resetGenerationByBot.get(botId) ?? 0);
+    const authGenAtStart = authoritativeGeneration;
     const requestId = (historyRequestIdBySession.get(sessionId) ?? 0) + 1;
     historyRequestIdBySession.set(sessionId, requestId);
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
       const history = await transport.getHistory(botId, sessionId);
-      if (closedChats.has(sessionId)) return;
-      // A newer read for this session superseded this one (open, reset, watchdog).
-      if (historyRequestIdBySession.get(sessionId) !== requestId) return;
+      if (destroyed || closedChats.has(sessionId)) return;
+      // Discard if superseded by a newer read for this session, a bot reset
+      // generation bump, or a full refresh.
       if (
-        options.resetGeneration !== undefined &&
-        resetGenerationByBot.get(botId) !== options.resetGeneration
+        historyRequestIdBySession.get(sessionId) !== requestId ||
+        (resetGenerationByBot.get(botId) ?? 0) !== resetGenAtStart ||
+        authoritativeGeneration !== authGenAtStart
       ) {
         return;
       }
@@ -3730,7 +3765,15 @@ export function createLiveStore(
         void deck.loadWorks(botId, works?.loaded.works === true);
       }
     } catch (error) {
+      if (destroyed) return;
       if (handleAuthError(error)) return;
+      if (
+        historyRequestIdBySession.get(sessionId) !== requestId ||
+        (resetGenerationByBot.get(botId) ?? 0) !== resetGenAtStart ||
+        authoritativeGeneration !== authGenAtStart
+      ) {
+        return;
+      }
       updateToast(error instanceof Error ? error.message : "Could not load this chat.");
     }
   }

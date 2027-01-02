@@ -2014,4 +2014,398 @@ describe("P0-1 lightweight pulling", () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(count(server, "getHistory", "sess_2")).toBe(beforeNull);
   });
+
+  it("F361-2: discards late pre-reset open history for an unloaded session, refetches it, and applies post-reset low-seq events", async () => {
+    const { server } = serverWithBot();
+    const second = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Unloaded chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    server.sessions.get("bot_1")!.push(second);
+    server.messages.set("sess_2", []);
+    const store = await liveStore(server);
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.loaded).toBe(false);
+
+    const origGetHistory = server.getHistory.bind(server);
+    let releasePreReset!: () => void;
+    let releasePostReset!: () => void;
+    let sess2Calls = 0;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      if (sessionId !== "sess_2") return origGetHistory(botId, sessionId);
+      sess2Calls += 1;
+      const callNum = sess2Calls;
+      if (callNum === 1) {
+        await new Promise<void>((resolve) => {
+          releasePreReset = resolve;
+        });
+        return {
+          session: second,
+          messages: [
+            {
+              id: "msg_pre_reset_old",
+              sessionId: "sess_2",
+              role: "assistant",
+              text: "Stale pre-reset snapshot",
+              createdAt: 1,
+            },
+          ],
+          memoryReceipts: [],
+          activeRun: null,
+          lastSeq: 200,
+          snapshotSeq: 200,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        releasePostReset = resolve;
+      });
+      return {
+        session: second,
+        messages: [
+          {
+            id: "msg_post_reset_auth",
+            sessionId: "sess_2",
+            role: "assistant",
+            text: "Authoritative post-reset snapshot",
+            createdAt: 2,
+          },
+        ],
+        memoryReceipts: [],
+        activeRun: null,
+        lastSeq: 10,
+        snapshotSeq: 10,
+      };
+    };
+
+    // 1. User opens unloaded sess_2 -> history call #1 is in flight (loaded === false).
+    store.selectSession("sess_2");
+    await waitFor(() => sess2Calls === 1);
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.loaded).toBe(false);
+
+    // 2. Server sends caught_up reset (cursor_ahead rollback to latestSeq 10).
+    // Even though sess_2 has loaded === false, it is open and must be refetched.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => sess2Calls === 2);
+
+    // 3. Late pre-reset response (#1, lastSeq: 200) resolves first -> MUST be discarded.
+    releasePreReset();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const afterLateOld = store.getState().sessions.find((s) => s.id === "sess_2")!;
+    expect(afterLateOld.messages.some((m) => m.id === "msg_pre_reset_old")).toBe(false);
+
+    // 4. Authoritative post-reset response (#2, lastSeq: 10) resolves -> applied.
+    releasePostReset();
+    await waitFor(
+      () =>
+        store
+          .getState()
+          .sessions.find((s) => s.id === "sess_2")
+          ?.messages.some((m) => m.id === "msg_post_reset_auth") === true,
+    );
+    expect(
+      store
+        .getState()
+        .sessions.find((s) => s.id === "sess_2")
+        ?.messages.map((m) => m.id),
+    ).toEqual(["msg_post_reset_auth"]);
+
+    // 5. Post-reset low-seq live event (seq 11 < old 200) MUST NOT be suppressed.
+    server.deliverEvent("bot_1", {
+      seq: 11,
+      botId: "bot_1",
+      at: 3,
+      type: "session.message",
+      sessionId: "sess_2",
+      message: {
+        id: "msg_post_reset_live",
+        sessionId: "sess_2",
+        role: "assistant",
+        text: "Low-seq post-reset live reply",
+        createdAt: 3,
+      },
+    });
+    await waitFor(
+      () =>
+        store
+          .getState()
+          .sessions.find((s) => s.id === "sess_2")
+          ?.messages.some((m) => m.id === "msg_post_reset_live") === true,
+    );
+    expect(
+      store
+        .getState()
+        .sessions.find((s) => s.id === "sess_2")
+        ?.messages.map((m) => m.id),
+    ).toEqual(["msg_post_reset_auth", "msg_post_reset_live"]);
+  });
+
+  it("F361-2: discards in-flight watchdog history across reset and applies cursor_ahead rollback + post-reset low-seq events", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const store = createAppStore({
+      transport: server,
+      storage: memoryStorage(),
+      runWatchdogIntervalMs: 12,
+    });
+    stores.push(store);
+    await waitFor(() => store.getState().auth === "ready");
+
+    // Start a run so watchdog triggers a mismatch reload on sess_1.
+    store.sendMessage("Run task", session.id);
+    await waitFor(() => Boolean(store.getState().sessions[0]?.run));
+
+    const origGetHistory = server.getHistory.bind(server);
+    let releaseWatchdog!: () => void;
+    let releaseReset!: () => void;
+    let intercepted = 0;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      if (sessionId !== session.id) return origGetHistory(botId, sessionId);
+      intercepted += 1;
+      const num = intercepted;
+      if (num === 1) {
+        await new Promise<void>((resolve) => {
+          releaseWatchdog = resolve;
+        });
+        return {
+          session,
+          messages: [
+            {
+              id: "msg_watchdog_stale",
+              sessionId: session.id,
+              role: "assistant",
+              text: "Stale watchdog snapshot",
+              createdAt: 1,
+            },
+          ],
+          memoryReceipts: [],
+          activeRun: null,
+          lastSeq: 500,
+          snapshotSeq: 500,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        releaseReset = resolve;
+      });
+      return {
+        session,
+        messages: [
+          {
+            id: "msg_reset_auth",
+            sessionId: session.id,
+            role: "assistant",
+            text: "Authoritative rolled-back history",
+            createdAt: 2,
+          },
+        ],
+        memoryReceipts: [],
+        activeRun: null,
+        lastSeq: 15,
+        snapshotSeq: 15,
+      };
+    };
+
+    // Trigger watchdog mismatch -> starts in-flight watchdog history (#1).
+    server.activeRuns.delete(session.id);
+    server.runStatesSnapshot = {
+      at: 2,
+      bots: [{ botId: "bot_1", activeRuns: [], worksVersion: "1:aa" }],
+    };
+    await waitFor(() => intercepted === 1);
+
+    // Server rolls back (cursor_ahead to latestSeq 15) while watchdog read is in flight.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 15,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => intercepted === 2);
+
+    // Late watchdog response (#1, lastSeq: 500) resolves -> discarded; does not
+    // clear stale or raise includedSeq to 500.
+    releaseWatchdog();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(
+      store.getState().sessions[0]?.messages.some((m) => m.id === "msg_watchdog_stale"),
+    ).toBe(false);
+
+    // Reset response (#2, lastSeq: 15) resolves -> applied and clears stale.
+    releaseReset();
+    await waitFor(
+      () =>
+        store.getState().sessions[0]?.messages.some((m) => m.id === "msg_reset_auth") === true,
+    );
+    expect(store.getState().sessions[0]?.run).toBeNull();
+
+    // Selecting the session again does not re-fetch (staleAfterReset was cleared).
+    const callsAfterReset = intercepted;
+    store.selectSession(session.id);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(intercepted).toBe(callsAfterReset);
+
+    // New post-reset low-seq event (seq 16 < old 500) applies cleanly.
+    server.deliverEvent("bot_1", {
+      seq: 16,
+      botId: "bot_1",
+      at: 3,
+      type: "session.message",
+      sessionId: session.id,
+      message: {
+        id: "msg_after_rollback",
+        sessionId: session.id,
+        role: "assistant",
+        text: "Applied after rollback",
+        createdAt: 3,
+      },
+    });
+    await waitFor(
+      () =>
+        store.getState().sessions[0]?.messages.some((m) => m.id === "msg_after_rollback") ===
+        true,
+    );
+  });
+
+  it("F361-3: reset refreshes visible non-open active sessions immediately and defers them while hidden until visible or opened", async () => {
+    const visibility = visibilityControl("visible");
+    try {
+      const { server } = serverWithBot();
+      server.config.autoReply = false;
+      const activeBg = {
+        id: "sess_bg_active",
+        botId: "bot_1",
+        title: "Background active",
+        lastOpenedAt: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const idleBg = {
+        id: "sess_bg_idle",
+        botId: "bot_1",
+        title: "Background idle",
+        lastOpenedAt: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      server.sessions.get("bot_1")!.push(activeBg, idleBg);
+      server.messages.set("sess_bg_active", []);
+      server.messages.set("sess_bg_idle", []);
+
+      const store = await liveStore(server);
+      // Load both background chats once, then keep sess_1 open.
+      store.selectSession("sess_bg_active");
+      await waitFor(
+        () => store.getState().sessions.find((s) => s.id === "sess_bg_active")?.loaded === true,
+      );
+      store.selectSession("sess_bg_idle");
+      await waitFor(
+        () => store.getState().sessions.find((s) => s.id === "sess_bg_idle")?.loaded === true,
+      );
+      store.selectSession("sess_1");
+
+      // Mark sess_bg_active as having active runtime state while sess_1 stays open.
+      const startedAt1 = Date.now();
+      server.emit("bot_1", {
+        type: "run.started",
+        sessionId: "sess_bg_active",
+        run: {
+          id: "run_bg_1",
+          botId: "bot_1",
+          sessionId: "sess_bg_active",
+          sessionTitle: "Background active",
+          sourceSessionId: "sess_bg_active",
+          sourceSessionTitle: "Background active",
+          status: "running",
+          startedAt: startedAt1,
+          updatedAt: startedAt1,
+        },
+      });
+      await waitFor(
+        () => store.getState().sessions.find((s) => s.id === "sess_bg_active")?.run !== null,
+      );
+
+      // 1. Page is VISIBLE: reset refreshes sess_1 (open) AND sess_bg_active
+      // (non-open with active state), while skipping sess_bg_idle.
+      const beforeOpen = count(server, "getHistory", "sess_1");
+      const beforeBgActive = count(server, "getHistory", "sess_bg_active");
+      const beforeBgIdle = count(server, "getHistory", "sess_bg_idle");
+
+      server.simulateCaughtUp({
+        type: "caught_up",
+        botId: "bot_1",
+        latestSeq: 20,
+        resetRequired: true,
+        reason: "replay_limit_events",
+      });
+      await waitFor(
+        () =>
+          count(server, "getHistory", "sess_1") === beforeOpen + 1 &&
+          count(server, "getHistory", "sess_bg_active") === beforeBgActive + 1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(count(server, "getHistory", "sess_bg_idle")).toBe(beforeBgIdle);
+
+      // Re-arm active state on sess_bg_active (seq 21 > latestSeq 20) and switch page to HIDDEN.
+      const startedAt2 = Date.now();
+      server.deliverEvent("bot_1", {
+        seq: 21,
+        botId: "bot_1",
+        at: startedAt2,
+        type: "run.started",
+        sessionId: "sess_bg_active",
+        run: {
+          id: "run_bg_2",
+          botId: "bot_1",
+          sessionId: "sess_bg_active",
+          sessionTitle: "Background active",
+          sourceSessionId: "sess_bg_active",
+          sourceSessionTitle: "Background active",
+          status: "running",
+          startedAt: startedAt2,
+          updatedAt: startedAt2,
+        },
+      });
+      await waitFor(
+        () =>
+          store.getState().sessions.find((s) => s.id === "sess_bg_active")?.run?.id ===
+          "run_bg_2",
+      );
+
+      visibility.set("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      const beforeHiddenOpen = count(server, "getHistory", "sess_1");
+      const beforeHiddenBgActive = count(server, "getHistory", "sess_bg_active");
+
+      // 2. Page is HIDDEN: reset skips immediate refresh for non-open active
+      // sess_bg_active and keeps it stale.
+      server.simulateCaughtUp({
+        type: "caught_up",
+        botId: "bot_1",
+        latestSeq: 30,
+        resetRequired: true,
+        reason: "cursor_ahead",
+      });
+      await waitFor(() => count(server, "getHistory", "sess_1") === beforeHiddenOpen + 1);
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(count(server, "getHistory", "sess_bg_active")).toBe(beforeHiddenBgActive);
+
+      // 3. Page returns to VISIBLE: stale active sess_bg_active refreshes.
+      visibility.set("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(
+        () => count(server, "getHistory", "sess_bg_active") === beforeHiddenBgActive + 1,
+      );
+    } finally {
+      visibility.restore();
+    }
+  });
 });

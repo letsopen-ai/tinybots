@@ -386,18 +386,21 @@ describe("LiveClient app event stream", () => {
     visibility.restore();
   });
 
-  it("bfcache pageshow forces a rebuild while online during reconnect rebuilds a non-open socket", () => {
+  it("bfcache pageshow forces a rebuild, coalesces in-flight bursts, and online during backoff rebuilds immediately", () => {
     vi.useFakeTimers();
     FakeSocket.instances = [];
     globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
     const reasons: string[] = [];
+    const statuses: string[] = [];
     const client = new LiveClient({ baseUrl: "https://hub.example.test" });
     const close = client.connectStream(
       () => ({}),
       {
         onEvent() {},
         onAppEvent() {},
-        onStatus() {},
+        onStatus(status) {
+          statuses.push(status);
+        },
         onReconnect(reason) {
           reasons.push(reason);
         },
@@ -412,12 +415,127 @@ describe("LiveClient app event stream", () => {
     expect(FakeSocket.instances).toHaveLength(2);
     expect(reasons).toEqual(["boot", "pageshow"]);
 
-    // New socket is still CONNECTING (not OPEN). `online` must force a
-    // replacement immediately instead of waiting for the backoff timer.
+    // While the bfcache recovery socket is still CONNECTING, an immediate
+    // online/pageshow burst coalesces onto it instead of spawning more sockets.
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(bfcache);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "pageshow"]);
+
+    // Once that socket closes and enters backoff, online rebuilds immediately
+    // without waiting for the backoff timer.
+    FakeSocket.instances[1]!.serverClose();
+    expect(statuses.at(-1)).toBe("closed");
     window.dispatchEvent(new Event("online"));
     expect(FakeSocket.instances).toHaveLength(3);
     expect(reasons).toEqual(["boot", "pageshow", "online"]);
     close();
+  });
+
+  it("F361-1: coalesces visibilitychange + pageshow + online burst while socket is CLOSED (readyState 3)", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("visible");
+    const reasons: string[] = [];
+    const statuses: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus(status) {
+          statuses.push(status);
+        },
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "ready", at: 1 });
+    // Simulate a closed socket (readyState 3, waiting on reconnect backoff).
+    first.serverClose();
+    expect(first.readyState).toBe(3);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // Fire all three recovery events in the same tick.
+    visibility.set("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+
+    // Exactly one new WebSocket is constructed for the entire burst.
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "visibility"]);
+
+    // Opening the single recovery socket sends sync + at most one short probe,
+    // and receiving ready restores OPEN/ready without spawning another socket.
+    const second = FakeSocket.instances[1]!;
+    second.open();
+    expect(second.sent.filter((frame) => frame === '{"t":"ping"}')).toHaveLength(1);
+    second.message({ type: "ready", at: 2 });
+    expect(statuses.at(-1)).toBe("open");
+    vi.advanceTimersByTime(5_000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    close();
+    visibility.restore();
+  });
+
+  it("F361-1: coalesces visibilitychange + pageshow + online burst while socket is CONNECTING (readyState 0) and while reconnect is in flight", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("visible");
+    const reasons: string[] = [];
+    const statuses: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus(status) {
+          statuses.push(status);
+        },
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    const bootSocket = FakeSocket.instances[0]!;
+    expect(bootSocket.readyState).toBe(0);
+
+    // Burst while initial socket is CONNECTING (0): first recovery event
+    // forces one replacement; remaining events in the burst coalesce.
+    visibility.set("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "visibility"]);
+
+    // Another burst while that recovery reconnect is still in flight (CONNECTING):
+    // zero additional sockets are created.
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "visibility"]);
+
+    // When the in-flight socket opens, one pending probe runs; if it gets no
+    // response within 2.5s it times out, or if ready/pong arrives it settles cleanly.
+    const second = FakeSocket.instances[1]!;
+    second.open();
+    expect(second.sent.filter((frame) => frame === '{"t":"ping"}')).toHaveLength(1);
+    second.message({ type: "ready", at: 2 });
+    expect(statuses.at(-1)).toBe("open");
+    vi.advanceTimersByTime(5_000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    close();
+    visibility.restore();
   });
 
   it("delivers v2 caught_up frames in order to the handler", () => {

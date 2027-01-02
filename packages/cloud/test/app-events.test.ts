@@ -1780,4 +1780,361 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
       await hub.setAppRetryDelayForTests(null);
     }
   });
+
+  it("F358-1: v2 pending buffer overflow during slow catch-up triggers authoritative reset instead of silently losing dropped events", async () => {
+    const bot = await setupBot("v2-overflow-reset", "Initial reply.");
+    const first = await send(bot, "Initial");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const initialHigh = Math.max(
+      ...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq),
+    );
+
+    const hub = hubStub() as unknown as {
+      publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
+    };
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as BotDO).setAppWatchDelayForTests(220);
+    });
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      // Wait until pass 1 has taken its SQLite snapshot at initialHigh and is delayed.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Persist 1,050 new events in BotDO and publish them live while the bot
+      // is still in pendingBots, overflowing APP_PENDING_PER_BOT_LIMIT (1,000)
+      // so the oldest 50 live events (initialHigh+1..initialHigh+50) are evicted.
+      const overflowCount = 1_050;
+      const burstEvents: ApiEvent[] = [];
+      await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        const now = Date.now();
+        for (let i = 0; i < overflowCount; i += 1) {
+          const payload = {
+            type: "run.delta",
+            sessionId: bot.sessionId,
+            runId: "run_burst",
+            text: `b${i}`,
+            at: now,
+          };
+          state.storage.sql.exec(
+            "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+            "run.delta",
+            JSON.stringify(payload),
+            now,
+          );
+        }
+      });
+      for (let i = 1; i <= overflowCount; i += 1) {
+        burstEvents.push({
+          seq: initialHigh + i,
+          botId: bot.botId,
+          at: Date.now(),
+          type: "run.delta",
+          sessionId: bot.sessionId,
+          runId: "run_burst",
+          text: `b${i - 1}`,
+        } as ApiEvent);
+      }
+      await hub.publishBotEvents({ botId: bot.botId, events: burstEvents });
+
+      const caught = await waitForCaughtUp(stream, bot.botId);
+      const expectedLatest = initialHigh + overflowCount;
+      expect(caught).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: expectedLatest,
+        resetRequired: true,
+        reason: "replay_limit_events",
+      });
+      // None of the gapped burst events (<= expectedLatest) should have been
+      // silently flushed as if contiguous.
+      expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+      // Subsequent post-reset events (> expectedLatest) still deliver in order.
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as BotDO).setAppWatchDelayForTests(null);
+      });
+      await scriptBot(bot, [{ kind: "text", text: "Post-overflow reply." }]);
+      const after = await send(bot, "After overflow");
+      expect(after.accepted).toBe(true);
+      if (!after.accepted) return;
+      await waitUntil(async () =>
+        stream
+          .botEvents()
+          .some(
+            (event) =>
+              event.type === "run.finished" &&
+              event.runId === after.run.id &&
+              event.status === "done",
+          ),
+      );
+      const delivered = stream.botEvents().filter((event) => event.botId === bot.botId);
+      expect(delivered.every((event) => event.seq > expectedLatest)).toBe(true);
+      assertOrderedPerBot(delivered);
+    } finally {
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as BotDO).setAppWatchDelayForTests(null);
+      });
+    }
+  });
+
+  it("F358-1: v2 pending buffer overflow re-catches up and delivers evicted durable events in order when surviving rows fit within the cap", async () => {
+    const bot = await setupBot("v2-overflow-recatchup", "First reply.");
+    const first = await send(bot, "First");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const initialHigh = Math.max(
+      ...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq),
+    );
+
+    const hub = hubStub() as unknown as {
+      publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
+    };
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as BotDO).setAppWatchDelayForTests(220);
+    });
+    try {
+      const stream = await openAppStream({ [bot.botId]: initialHigh }, { v: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      // Persist 5 durable session.message events right after initialHigh (which
+      // WILL be evicted from the 1,000-entry pending buffer), followed by 1,045
+      // ephemeral delta rows that are deleted (pruned) in SQLite, leaving only
+      // the 5 durable rows surviving while high watermark reaches initialHigh+1050.
+      const durableCount = 5;
+      const ephemeralCount = 1_045;
+      const totalBurst = durableCount + ephemeralCount;
+      const burstEvents: ApiEvent[] = [];
+      const now = Date.now();
+      await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        for (let i = 1; i <= durableCount; i += 1) {
+          const payload = {
+            type: "session.message",
+            sessionId: bot.sessionId,
+            at: now,
+            message: {
+              id: `msg_durable_${i}`,
+              sessionId: bot.sessionId,
+              role: "assistant",
+              text: `Durable ${i}`,
+              createdAt: now + i,
+            },
+          };
+          state.storage.sql.exec(
+            "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+            "session.message",
+            JSON.stringify(payload),
+            now,
+          );
+        }
+        for (let i = 1; i <= ephemeralCount; i += 1) {
+          const payload = {
+            type: "run.delta",
+            sessionId: bot.sessionId,
+            runId: "run_ephemeral",
+            text: `d${i}`,
+            at: now,
+          };
+          state.storage.sql.exec(
+            "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+            "run.delta",
+            JSON.stringify(payload),
+            now,
+          );
+        }
+        state.storage.sql.exec(
+          "DELETE FROM bot_events WHERE seq > ?",
+          initialHigh + durableCount,
+        );
+      });
+      for (let i = 1; i <= durableCount; i += 1) {
+        burstEvents.push({
+          seq: initialHigh + i,
+          botId: bot.botId,
+          at: now,
+          type: "session.message",
+          sessionId: bot.sessionId,
+          message: {
+            id: `msg_durable_${i}`,
+            sessionId: bot.sessionId,
+            role: "assistant",
+            text: `Durable ${i}`,
+            createdAt: now + i,
+          },
+        } as ApiEvent);
+      }
+      for (let i = durableCount + 1; i <= totalBurst; i += 1) {
+        burstEvents.push({
+          seq: initialHigh + i,
+          botId: bot.botId,
+          at: now,
+          type: "run.delta",
+          sessionId: bot.sessionId,
+          runId: "run_ephemeral",
+          text: `d${i}`,
+        } as ApiEvent);
+      }
+      await hub.publishBotEvents({ botId: bot.botId, events: burstEvents });
+
+      const caught = await waitForCaughtUp(stream, bot.botId);
+      const expectedLatest = initialHigh + totalBurst;
+      expect(caught).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: expectedLatest,
+        resetRequired: false,
+      });
+
+      // Every evicted durable event (initialHigh+1..initialHigh+5) was recovered
+      // by the second catch-up pass in exact order with no duplicates.
+      const delivered = stream.botEvents().filter((event) => event.botId === bot.botId);
+      assertOrderedPerBot(delivered);
+      const durableIds = delivered
+        .filter(
+          (event): event is Extract<ApiEvent, { type: "session.message" }> =>
+            event.type === "session.message",
+        )
+        .map((event) => event.message.id);
+      expect(durableIds).toEqual([
+        "msg_durable_1",
+        "msg_durable_2",
+        "msg_durable_3",
+        "msg_durable_4",
+        "msg_durable_5",
+      ]);
+
+      // Subsequent live events > expectedLatest still arrive cleanly.
+      const postEvent = {
+        seq: expectedLatest + 1,
+        botId: bot.botId,
+        at: Date.now(),
+        type: "session.message",
+        sessionId: bot.sessionId,
+        message: {
+          id: "msg_after_burst",
+          sessionId: bot.sessionId,
+          role: "assistant",
+          text: "After burst",
+          createdAt: Date.now(),
+        },
+      } as ApiEvent;
+      await hub.publishBotEvents({ botId: bot.botId, events: [postEvent] });
+      await waitUntil(async () =>
+        stream
+          .botEvents()
+          .some(
+            (event) =>
+              event.type === "session.message" && event.message.id === "msg_after_burst",
+          ),
+      );
+      assertOrderedPerBot(stream.botEvents().filter((event) => event.botId === bot.botId));
+    } finally {
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as BotDO).setAppWatchDelayForTests(null);
+      });
+    }
+  });
+
+  it("F358-1: v2 overflow during failing retries drops the gapped buffer on exhaustion and falls back to pending_overflow when bounded passes cannot catch up", async () => {
+    // Part A: retries exhaust after buffer overflow -> catch_up_unavailable, gapped buffer dropped.
+    const bot = await setupBot("v2-overflow-exhaust", "unused");
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+      publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
+    };
+    await hub.setAppRetryDelayForTests(20);
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      const overflowBatch: ApiEvent[] = Array.from({ length: 1_050 }, (_, idx) => ({
+        seq: idx + 1,
+        botId: bot.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot.sessionId,
+        runId: "run_fail_burst",
+        text: `f${idx}`,
+      })) as ApiEvent[];
+      await hub.publishBotEvents({ botId: bot.botId, events: overflowBatch });
+
+      const caught = await waitForCaughtUp(stream, bot.botId);
+      expect(caught).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: null,
+        resetRequired: true,
+        reason: "catch_up_unavailable",
+      });
+      // Incomplete gapped buffer was dropped rather than flushed across the gap.
+      expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+      // Subsequent live event after exhaustion is still delivered cleanly.
+      const nextLive = {
+        seq: 1_051,
+        botId: bot.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot.sessionId,
+        runId: "run_post_exhaust",
+        text: "alive",
+      } as ApiEvent;
+      await hub.publishBotEvents({ botId: bot.botId, events: [nextLive] });
+      await waitUntil(async () =>
+        stream.botEvents().some((event) => event.botId === bot.botId && event.seq === 1_051),
+      );
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+    }
+
+    // Part B: droppedSeq stays above latestSeq across all bounded overflow passes -> pending_overflow reset.
+    const bot2 = await setupBot("v2-overflow-bounded", "unused");
+    await runInDurableObject(rawBotStub(bot2.botId) as never, (instance) => {
+      (instance as unknown as BotDO).setAppWatchDelayForTests(60);
+    });
+    try {
+      const stream2 = await openAppStream({ [bot2.botId]: 0 }, { v: 2 });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const syntheticBurst: ApiEvent[] = Array.from({ length: 1_050 }, (_, idx) => ({
+        seq: idx + 1,
+        botId: bot2.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot2.sessionId,
+        runId: "run_synth",
+        text: `s${idx}`,
+      })) as ApiEvent[];
+      await hub.publishBotEvents({ botId: bot2.botId, events: syntheticBurst });
+
+      const caught2 = await waitForCaughtUp(stream2, bot2.botId);
+      expect(caught2).toEqual({
+        type: "caught_up",
+        botId: bot2.botId,
+        latestSeq: null,
+        resetRequired: true,
+        reason: "pending_overflow",
+      });
+      expect(stream2.botEvents().filter((event) => event.botId === bot2.botId)).toEqual([]);
+      const liveAfter = {
+        seq: 1_051,
+        botId: bot2.botId,
+        at: Date.now(),
+        type: "run.delta",
+        sessionId: bot2.sessionId,
+        runId: "run_synth_after",
+        text: "after",
+      } as ApiEvent;
+      await hub.publishBotEvents({ botId: bot2.botId, events: [liveAfter] });
+      await waitUntil(async () =>
+        stream2.botEvents().some((event) => event.botId === bot2.botId && event.seq === 1_051),
+      );
+    } finally {
+      await runInDurableObject(rawBotStub(bot2.botId) as never, (instance) => {
+        (instance as unknown as BotDO).setAppWatchDelayForTests(null);
+      });
+    }
+  });
 });
