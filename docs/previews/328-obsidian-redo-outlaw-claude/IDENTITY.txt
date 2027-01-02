@@ -1,0 +1,5 @@
+idle-v2   rest master vs approved v2 rest (512): identical 100.00% of character px; cap/ears/brow (y<200) changed px 0; alpha changed px 0; change bbox None
+working   rest master vs approved v2 rest (512): identical  67.63% of character px; cap/ears/brow (y<200) changed px 0; alpha changed px 0; change bbox (32, 207, 476, 511)
+searching rest master vs approved v2 rest (512): identical  82.91% of character px; cap/ears/brow (y<200) changed px 1037; alpha changed px 41; change bbox (227, 181, 484, 511)
+waiting   rest master vs approved v2 rest (512): identical  89.43% of character px; cap/ears/brow (y<200) changed px 0; alpha changed px 0; change bbox (137, 207, 467, 511)
+done      rest master vs approved v2 rest (512): identical  96.09% of character px; cap/ears/brow (y<200) changed px 0; alpha changed px 0; change bbox (199, 416, 330, 511)
