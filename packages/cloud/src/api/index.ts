@@ -617,6 +617,18 @@ async function getSessionOrThrow(hub: HubStub, botId: string, sessionId: string)
   return session;
 }
 
+async function getBotAndSessionOrThrow(
+  hub: HubStub,
+  botId: string,
+  sessionId: string,
+): Promise<{ bot: BotRecord; session: SessionRecord }> {
+  const resolved = await hub.getBotAndSession(botId, sessionId);
+  if (!resolved.ok) {
+    throw new HubError(resolved.code, resolved.error);
+  }
+  return { bot: resolved.bot, session: resolved.session };
+}
+
 async function updateConnection(
   request: Request,
   env: Env,
@@ -1722,8 +1734,7 @@ export async function handleApi(
     if (parts[1] === "bots" && parts[3] === "sessions" && parts.length === 5) {
       const botId = parts[2]!;
       const sessionId = parts[4]!;
-      await getBotOrThrow(hub, botId);
-      await getSessionOrThrow(hub, botId, sessionId);
+      await getBotAndSessionOrThrow(hub, botId, sessionId);
       const stub = botStub(env, botId);
       if (method === "PATCH" || method === "PUT") {
         const body = await readJson<Record<string, unknown>>(request);
@@ -1748,8 +1759,7 @@ export async function handleApi(
     if (parts[1] === "bots" && parts[3] === "sessions" && parts.length >= 6) {
       const botId = parts[2]!;
       const sessionId = parts[4]!;
-      await getBotOrThrow(hub, botId);
-      const session = await getSessionOrThrow(hub, botId, sessionId);
+      const { session } = await getBotAndSessionOrThrow(hub, botId, sessionId);
       const stub = botStub(env, botId);
 
       if (parts.length === 6 && (parts[5] === "archive" || parts[5] === "unarchive")) {

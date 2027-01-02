@@ -465,6 +465,8 @@ export interface ApiHistory {
   approvals?: ApiApproval[];
   /** Trusted secret requests for this session, surviving reloads. */
   secretRequests?: ApiSecretRequest[];
+  /** True when the Hub could not read one of the pending lists; approvals/secretRequests may be incomplete. */
+  pendingPartial?: boolean;
   /** Messages queued behind an active run in this session, in FIFO order. */
   queuedMessages?: ApiQueuedMessage[];
 }
