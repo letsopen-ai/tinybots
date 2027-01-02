@@ -9,25 +9,29 @@ function png(name = "image.png", bytes: number[] = [1, 2, 3]): File {
   return fileOf(bytes, name, "image/png");
 }
 
+function item(file: File, type = file.type) {
+  return { kind: "file", type, getAsFile: () => file };
+}
+
 describe("clipboardImageFiles", () => {
-  it("returns nothing for missing, empty or text-only clipboard data", () => {
-    expect(clipboardImageFiles(null)).toEqual([]);
-    expect(clipboardImageFiles(undefined)).toEqual([]);
-    expect(clipboardImageFiles({})).toEqual([]);
-    expect(clipboardImageFiles({ files: [], items: [] })).toEqual([]);
+  it("returns nothing for missing, empty or text-only clipboard data", async () => {
+    expect(await clipboardImageFiles(null)).toEqual([]);
+    expect(await clipboardImageFiles(undefined)).toEqual([]);
+    expect(await clipboardImageFiles({})).toEqual([]);
+    expect(await clipboardImageFiles({ files: [], items: [] })).toEqual([]);
     expect(
-      clipboardImageFiles({
+      await clipboardImageFiles({
         files: [],
         items: [{ kind: "string", type: "text/plain", getAsFile: () => png() }],
       }),
     ).toEqual([]);
   });
 
-  it("reads images from items when files is empty, ignoring string items", () => {
+  it("reads images from items when files is empty, ignoring string items", async () => {
     const photo = png("items.png");
     const getAsFile = vi.fn(() => photo);
     const stringGetAsFile = vi.fn(() => png("should-not-be-read.png"));
-    const result = clipboardImageFiles({
+    const result = await clipboardImageFiles({
       files: [],
       items: [
         { kind: "string", type: "text/plain", getAsFile: stringGetAsFile },
@@ -40,21 +44,21 @@ describe("clipboardImageFiles", () => {
     expect(stringGetAsFile).not.toHaveBeenCalled();
   });
 
-  it("falls back to clipboardData.files when items are missing or empty", () => {
+  it("falls back to clipboardData.files when items are missing or empty", async () => {
     const photo = png("files.png");
-    expect(clipboardImageFiles({ files: [photo] })).toEqual([photo]);
-    expect(clipboardImageFiles({ files: [photo], items: [] })).toEqual([photo]);
-    const result = clipboardImageFiles({ files: [photo] });
+    expect(await clipboardImageFiles({ files: [photo] })).toEqual([photo]);
+    expect(await clipboardImageFiles({ files: [photo], items: [] })).toEqual([photo]);
+    const result = await clipboardImageFiles({ files: [photo] });
     expect(result[0]).toBe(photo);
   });
 
-  it("keeps only image files, in clipboard order", () => {
+  it("keeps only image files, in clipboard order", async () => {
     const pdf = fileOf([1], "report.pdf", "application/pdf");
     const notes = fileOf([2], "notes.txt", "text/plain");
     const unknown = fileOf([3], "archive.bin", "");
     const first = png("first.png");
     const second = fileOf([4, 5], "second.webp", "image/webp");
-    const result = clipboardImageFiles({
+    const result = await clipboardImageFiles({
       files: [pdf, first, notes, unknown, second],
     });
     expect(result.map((file) => file.name)).toEqual(["first.png", "second.webp"]);
@@ -62,19 +66,19 @@ describe("clipboardImageFiles", () => {
     expect(result[1]).toBe(second);
   });
 
-  it("keeps multiple images from one source even when their metadata matches", () => {
+  it("keeps multiple images from one source even when their metadata matches", async () => {
     const one = png("shot.png", [1, 2]);
     const two = png("shot.png", [1, 2]);
-    const result = clipboardImageFiles({ files: [one, two] });
+    const result = await clipboardImageFiles({ files: [one, two] });
     expect(result).toHaveLength(2);
     expect(result[0]).toBe(one);
     expect(result[1]).toBe(two);
   });
 
-  it("includes an image only once when items and files both describe it", () => {
+  it("includes an image only once when items and files both describe the same bytes", async () => {
     const sameObject = png("same.png");
     expect(
-      clipboardImageFiles({
+      await clipboardImageFiles({
         items: [{ kind: "file", type: "image/png", getAsFile: () => sameObject }],
         files: [sameObject],
       }),
@@ -83,17 +87,30 @@ describe("clipboardImageFiles", () => {
     // Some browsers hand back a fresh File wrapper for the same clipboard item.
     const fromItems = png("equivalent.png", [7, 8, 9]);
     const fromFiles = png("equivalent.png", [7, 8, 9]);
-    const equivalent = clipboardImageFiles({
+    const equivalent = await clipboardImageFiles({
       items: [{ kind: "file", type: "image/png", getAsFile: () => fromItems }],
       files: [fromFiles],
     });
-    expect(equivalent).toEqual([fromItems]);
+    expect(equivalent).toHaveLength(1);
+    expect(equivalent[0]).toBe(fromFiles);
   });
 
-  it("keeps every files image when items only exposes one of two same-looking images", () => {
+  it("keeps distinct images that share a name, MIME type and size but have different bytes", async () => {
+    const fromItems = png("same.png", [1, 2, 3]);
+    const fromFiles = png("same.png", [1, 2, 4]);
+    const result = await clipboardImageFiles({
+      items: [item(fromItems)],
+      files: [fromFiles],
+    });
+    expect(result).toHaveLength(2);
+    expect(result[0]).toBe(fromFiles);
+    expect(result[1]).toBe(fromItems);
+  });
+
+  it("keeps every files image when items only exposes one of two same-looking images", async () => {
     const first = png("shot.png", [1, 2]);
-    const second = png("shot.png", [1, 2]);
-    const firstReadable = clipboardImageFiles({
+    const second = png("shot.png", [3, 4]);
+    const firstReadable = await clipboardImageFiles({
       items: [{ kind: "file", type: "image/png", getAsFile: () => first }],
       files: [first, second],
     });
@@ -104,8 +121,8 @@ describe("clipboardImageFiles", () => {
     // Items can expose only the second image while files still holds both, in
     // clipboard order; neither may be dropped or swapped.
     const a = png("same.png", [4, 5]);
-    const b = png("same.png", [4, 5]);
-    const secondReadable = clipboardImageFiles({
+    const b = png("same.png", [6, 7]);
+    const secondReadable = await clipboardImageFiles({
       items: [{ kind: "file", type: "image/png", getAsFile: () => b }],
       files: [a, b],
     });
@@ -116,7 +133,7 @@ describe("clipboardImageFiles", () => {
     // An image only readable through getAsFile() is appended, not lost.
     const listed = png("listed.png", [6]);
     const itemsOnly = png("items-only.png", [7, 8]);
-    const mixed = clipboardImageFiles({
+    const mixed = await clipboardImageFiles({
       items: [
         { kind: "file", type: "image/png", getAsFile: () => listed },
         { kind: "file", type: "image/png", getAsFile: () => itemsOnly },
@@ -126,10 +143,10 @@ describe("clipboardImageFiles", () => {
     expect(mixed).toEqual([listed, itemsOnly]);
   });
 
-  it("preserves images when an unreadable item slot hides which file is listed", () => {
+  it("preserves images when an unreadable item slot hides which file is listed", async () => {
     const a = png("same.png", [1, 2]);
-    const b = png("same.png", [1, 2]);
-    const result = clipboardImageFiles({
+    const b = png("same.png", [3, 4]);
+    const result = await clipboardImageFiles({
       items: [
         { kind: "file", type: "image/png", getAsFile: () => null },
         { kind: "file", type: "image/png", getAsFile: () => b },
@@ -141,7 +158,7 @@ describe("clipboardImageFiles", () => {
     expect(result[1]).toBe(b);
 
     // If files has both images, the readable item matches its own file only.
-    const listed = clipboardImageFiles({
+    const listed = await clipboardImageFiles({
       items: [
         { kind: "file", type: "image/png", getAsFile: () => null },
         { kind: "file", type: "image/png", getAsFile: () => b },
@@ -151,32 +168,72 @@ describe("clipboardImageFiles", () => {
     expect(listed).toEqual([a, b]);
   });
 
-  it("uses the complete item order when items cover every listed file", () => {
-    const a = png("same.png", [3, 4]);
+  it("keeps every distinct image in a partial overlap of items and files", async () => {
+    const a = png("same.png", [1, 2]);
     const b = png("same.png", [3, 4]);
-    const items = [
-      { kind: "file", type: "image/png", getAsFile: () => a },
-      { kind: "file", type: "image/png", getAsFile: () => b },
-    ];
-    const partialFiles = clipboardImageFiles({ items, files: [b] });
+    const c = png("third.png", [5, 6]);
+    const result = await clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => a },
+        { kind: "file", type: "image/png", getAsFile: () => c },
+      ],
+      files: [c, b],
+    });
+    expect(result).toEqual([a, c, b]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(c);
+    expect(result[2]).toBe(b);
+
+    // A fresh wrapper for the shared image is matched by bytes, not metadata
+    // alone, so A and B remain distinct while C stays deduplicated.
+    const cWrapper = png("third.png", [5, 6]);
+    const wrapped = await clipboardImageFiles({
+      items: [item(a), item(c)],
+      files: [cWrapper, b],
+    });
+    expect(wrapped).toEqual([a, cWrapper, b]);
+  });
+
+  it("uses a fresh wrapper for the same bytes instead of duplicating it in a partial batch", async () => {
+    const a = png("other.png", [9]);
+    const b = png("same.png", [7, 8]);
+    const bWrapper = png("same.png", [7, 8]);
+    const result = await clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        item(b),
+      ],
+      files: [a, bWrapper],
+    });
+    expect(result).toEqual([a, bWrapper]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(bWrapper);
+  });
+
+  it("uses the complete item order when items cover every listed file", async () => {
+    const a = png("same.png", [3, 4]);
+    const b = png("same.png", [5, 6]);
+    const items = [item(a), item(b)];
+    const partialFiles = await clipboardImageFiles({ items, files: [b] });
     expect(partialFiles).toEqual([a, b]);
     expect(partialFiles[0]).toBe(a);
     expect(partialFiles[1]).toBe(b);
 
-    // A fresh File wrapper for the same listed file still dedupes via metadata.
-    const wrappedFiles = clipboardImageFiles({
+    // A fresh File wrapper for B matches B's bytes, not the same-looking A.
+    const bWrapper = png("same.png", [5, 6]);
+    const wrappedFiles = await clipboardImageFiles({
       items,
-      files: [png("same.png", [3, 4])],
+      files: [bWrapper],
     });
-    expect(wrappedFiles).toEqual([a, b]);
+    expect(wrappedFiles).toEqual([a, bWrapper]);
   });
 
-  it("does not treat inherited object keys as image extensions", () => {
+  it("does not treat inherited object keys as image extensions", async () => {
     for (const name of ["sample.constructor", "sample.toString", "sample.__proto__"]) {
       const file = fileOf([1, 2, 3], name, "");
-      expect(clipboardImageFiles({ files: [file] })).toEqual([]);
+      expect(await clipboardImageFiles({ files: [file] })).toEqual([]);
       const octet = fileOf([1, 2, 3], name, "application/octet-stream");
-      expect(clipboardImageFiles({ files: [octet] })).toEqual([]);
+      expect(await clipboardImageFiles({ files: [octet] })).toEqual([]);
     }
   });
 
@@ -184,7 +241,7 @@ describe("clipboardImageFiles", () => {
     const pngBytes = Uint8Array.from([10, 20, 30]);
     const jpegBytes = Uint8Array.from([40, 50]);
     const webpBytes = Uint8Array.from([60, 70, 80, 90]);
-    const result = clipboardImageFiles({
+    const result = await clipboardImageFiles({
       items: [
         { kind: "file", type: "image/png", getAsFile: () => fileOf(pngBytes, "", "image/png") },
         { kind: "file", type: "image/jpeg", getAsFile: () => fileOf(jpegBytes, "   ", "image/jpeg") },
@@ -202,8 +259,8 @@ describe("clipboardImageFiles", () => {
     expect(new Uint8Array(await result[1]!.arrayBuffer())).toEqual(jpegBytes);
   });
 
-  it("uses the item MIME hint when the File has no type, without renaming named files", () => {
-    const hintOnly = clipboardImageFiles({
+  it("uses the item MIME hint when the File has no type, without renaming named files", async () => {
+    const hintOnly = await clipboardImageFiles({
       items: [
         {
           kind: "file",
@@ -215,7 +272,7 @@ describe("clipboardImageFiles", () => {
     expect(hintOnly).toHaveLength(1);
     expect(hintOnly[0]).toMatchObject({ name: "pasted-image-1.png", type: "image/png", size: 3 });
 
-    const named = clipboardImageFiles({
+    const named = await clipboardImageFiles({
       items: [
         {
           kind: "file",
@@ -228,10 +285,10 @@ describe("clipboardImageFiles", () => {
     expect(named[0]).toMatchObject({ name: "blob", type: "image/png", size: 3 });
   });
 
-  it("infers image MIME from the file name when the clipboard omits it", () => {
+  it("infers image MIME from the file name when the clipboard omits it", async () => {
     const webp = fileOf([1, 2, 3], "photo.webp", "");
     const bitmap = fileOf([4, 5], "scan.bmp", "");
-    const result = clipboardImageFiles({ files: [webp, bitmap] });
+    const result = await clipboardImageFiles({ files: [webp, bitmap] });
     expect(result.map((file) => [file.name, file.type])).toEqual([
       ["photo.webp", "image/webp"],
       ["scan.bmp", "image/bmp"],
@@ -239,26 +296,26 @@ describe("clipboardImageFiles", () => {
 
     // Generic octet-stream wrappers of an image file still count as images.
     const octet = fileOf([6, 7, 8], "screenshot.png", "application/octet-stream");
-    const [normalized] = clipboardImageFiles({ files: [octet] });
+    const [normalized] = await clipboardImageFiles({ files: [octet] });
     expect(normalized).toMatchObject({ name: "screenshot.png", type: "image/png", size: 3 });
   });
 
-  it("passes unsupported image types through so the attachment validator can report them", () => {
+  it("passes unsupported image types through so the attachment validator can report them", async () => {
     const svg = fileOf([1], "diagram.svg", "image/svg+xml");
     const bitmap = fileOf([2, 3], "scan.bmp", "");
     const unnamed = fileOf([4, 5, 6], "", "image/bmp");
-    const result = clipboardImageFiles({ files: [svg, bitmap], items: undefined });
+    const result = await clipboardImageFiles({ files: [svg, bitmap], items: undefined });
     expect(result.map((file) => [file.name, file.type])).toEqual([
       ["diagram.svg", "image/svg+xml"],
       ["scan.bmp", "image/bmp"],
     ]);
-    const [named] = clipboardImageFiles({
+    const [named] = await clipboardImageFiles({
       items: [{ kind: "file", type: "image/bmp", getAsFile: () => unnamed }],
     });
     expect(named).toMatchObject({ name: "pasted-image-1.bmp", type: "image/bmp", size: 3 });
   });
 
-  it("ignores null, missing or throwing getAsFile results and still reads files", () => {
+  it("ignores null, missing or throwing getAsFile results and still reads files", async () => {
     const photo = png("fallback.png");
     const throwing = {
       kind: "file",
@@ -267,7 +324,7 @@ describe("clipboardImageFiles", () => {
         throw new Error("clipboard unavailable");
       }),
     };
-    const result = clipboardImageFiles({
+    const result = await clipboardImageFiles({
       items: [
         { kind: "file", type: "image/png" },
         { kind: "file", type: "image/png", getAsFile: () => null },
@@ -278,7 +335,9 @@ describe("clipboardImageFiles", () => {
     expect(result).toEqual([photo]);
     expect(throwing.getAsFile).toHaveBeenCalledTimes(1);
     expect(
-      clipboardImageFiles({ items: [{ kind: "file", type: "image/png", getAsFile: () => null }] }),
+      await clipboardImageFiles({
+        items: [{ kind: "file", type: "image/png", getAsFile: () => null }],
+      }),
     ).toEqual([]);
   });
 });

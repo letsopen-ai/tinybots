@@ -119,8 +119,12 @@ export function ComposerBox({
     // the event: text in a mixed text+image clipboard still pastes normally.
     pasteProps.onPaste(event);
     if (disabled || !allowAttachments || !onAddFiles) return;
-    const images = clipboardImageFiles(event.clipboardData);
-    if (images.length > 0) onAddFiles(images);
+    const addFiles = onAddFiles;
+    void clipboardImageFiles(event.clipboardData)
+      .then((images) => {
+        if (images.length > 0) addFiles(images);
+      })
+      .catch(() => undefined);
   }
 
   return (

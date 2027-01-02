@@ -6,11 +6,13 @@
  * fill `files`. Items may also have empty names (or a generic `blob` name),
  * so unnamed images get a stable `pasted-image-N.<ext>` fallback name.
  *
- * `files` and `items` can each be partial: one API may omit images the other
- * still has, or a file item's getAsFile() may return null. The merger below
- * only treats matching metadata as the same image when the item list is
- * complete; when one list covers the other it keeps that list's clipboard
- * order, and otherwise appends unmatched images so nothing is silently lost.
+ * Either list can be partial: one API may omit images the other still has, or
+ * a file item's getAsFile() may return null. Overlapping entries are matched
+ * in clipboard order; object identity is preferred, and for fresh File
+ * wrappers with identical metadata the bytes themselves are compared before
+ * treating them as the same image. That avoids dropping distinct screenshots
+ * that merely happen to share a name and size. Unmatched images from both
+ * sides are kept.
  *
  * Nothing here validates size/type; the caller passes the result to the
  * normal attachment picker flow so unsupported or oversized images get the
@@ -118,11 +120,6 @@ function isImageCandidate(file: File, hintType: string): boolean {
   return imageMimeFromName(file.name ?? "") !== undefined;
 }
 
-function couldBeImageHint(hintType: string): boolean {
-  const hinted = normalizedMime(hintType);
-  return !hinted || hinted === OCTET_STREAM || hinted.startsWith("image/");
-}
-
 function effectiveImageMime(file: File, hintType: string): string {
   const declared = normalizedMime(file.type);
   if (declared && declared !== OCTET_STREAM) return declared;
@@ -151,58 +148,120 @@ interface ClipboardFileEntry {
   hintType: string;
 }
 
-interface EntryMatches {
-  /** target index -> matching source entry. */
-  matched: Map<number, ClipboardFileEntry>;
-  /** Source indexes consumed by a match. */
-  usedSource: Set<number>;
+interface MatchedClipboardPair {
+  targetIndex: number;
+  sourceIndex: number;
+  source: ClipboardFileEntry;
+}
+
+async function readFileBytes(file: File): Promise<Uint8Array | null> {
+  try {
+    if (typeof file.arrayBuffer === "function") {
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    if (typeof FileReader !== "undefined") {
+      const buffer = await new Promise<ArrayBuffer | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsArrayBuffer(file);
+      });
+      return buffer ? new Uint8Array(buffer) : null;
+    }
+  } catch {
+    // An unreadable clipboard file cannot be proven to be a duplicate.
+  }
+  return null;
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
 }
 
 /**
- * Pairs target entries with distinct source entries. Object identity is always
- * safe and wins first; metadata fingerprints are only used when the caller
- * knows both lists are complete representations of the clipboard images.
+ * Pairs entries from the two lists in clipboard order (an order-preserving
+ * maximum matching). Object identity is preferred over content equality so
+ * that an exact wrapper match wins when identical images are present twice.
  */
 function matchClipboardEntries(
   target: readonly ClipboardFileEntry[],
   source: readonly ClipboardFileEntry[],
-  allowFingerprint: boolean,
-): EntryMatches {
-  const matched = new Map<number, ClipboardFileEntry>();
-  const usedSource = new Set<number>();
-  target.forEach((entry, targetIndex) => {
-    const sourceIndex = source.findIndex(
-      (candidate, index) => !usedSource.has(index) && candidate.file === entry.file,
-    );
-    if (sourceIndex === -1) return;
-    usedSource.add(sourceIndex);
-    matched.set(targetIndex, source[sourceIndex]!);
-  });
-  if (allowFingerprint) {
-    target.forEach((entry, targetIndex) => {
-      if (matched.has(targetIndex)) return;
-      const key = fingerprint(entry.file, entry.hintType);
-      const sourceIndex = source.findIndex(
-        (candidate, index) =>
-          !usedSource.has(index) && fingerprint(candidate.file, candidate.hintType) === key,
+  equivalent: readonly (readonly boolean[])[],
+): MatchedClipboardPair[] {
+  const targetCount = target.length;
+  const sourceCount = source.length;
+  // One identity match outweighs every possible content match.
+  const identityWeight = Math.min(targetCount, sourceCount) + 1;
+  const weightAt = (targetIndex: number, sourceIndex: number): number => {
+    if (target[targetIndex]!.file === source[sourceIndex]!.file) return identityWeight;
+    return equivalent[targetIndex]?.[sourceIndex] ? 1 : 0;
+  };
+  const scores: number[][] = Array.from({ length: targetCount + 1 }, () =>
+    new Array<number>(sourceCount + 1).fill(0),
+  );
+  for (let targetIndex = targetCount - 1; targetIndex >= 0; targetIndex -= 1) {
+    for (let sourceIndex = sourceCount - 1; sourceIndex >= 0; sourceIndex -= 1) {
+      let best = Math.max(
+        scores[targetIndex + 1]![sourceIndex]!,
+        scores[targetIndex]![sourceIndex + 1]!,
       );
-      if (sourceIndex === -1) return;
-      usedSource.add(sourceIndex);
-      matched.set(targetIndex, source[sourceIndex]!);
-    });
+      const weight = weightAt(targetIndex, sourceIndex);
+      if (weight > 0) {
+        best = Math.max(best, weight + scores[targetIndex + 1]![sourceIndex + 1]!);
+      }
+      scores[targetIndex]![sourceIndex] = best;
+    }
   }
-  return { matched, usedSource };
+  const pairs: MatchedClipboardPair[] = [];
+  let targetIndex = 0;
+  let sourceIndex = 0;
+  while (targetIndex < targetCount && sourceIndex < sourceCount) {
+    const weight = weightAt(targetIndex, sourceIndex);
+    if (
+      weight > 0 &&
+      scores[targetIndex]![sourceIndex] === weight + scores[targetIndex + 1]![sourceIndex + 1]!
+    ) {
+      pairs.push({ targetIndex, sourceIndex, source: source[sourceIndex]! });
+      targetIndex += 1;
+      sourceIndex += 1;
+    } else if (scores[targetIndex]![sourceIndex] === scores[targetIndex + 1]![sourceIndex]) {
+      targetIndex += 1;
+    } else {
+      sourceIndex += 1;
+    }
+  }
+  return pairs;
 }
 
-function withMatchedHint(
-  entry: ClipboardFileEntry,
-  matched: ClipboardFileEntry | undefined,
-): ClipboardFileEntry {
-  if (!matched) return entry;
-  return {
-    file: entry.file,
-    hintType: matched.hintType || matched.file.type || entry.hintType,
-  };
+/** Order-preserving union of the two lists with each matched pair collapsed once. */
+function mergeClipboardEntries(
+  target: readonly ClipboardFileEntry[],
+  source: readonly ClipboardFileEntry[],
+  pairs: readonly MatchedClipboardPair[],
+): ClipboardFileEntry[] {
+  const merged: ClipboardFileEntry[] = [];
+  let targetIndex = 0;
+  let sourceIndex = 0;
+  for (const pair of pairs) {
+    while (targetIndex < pair.targetIndex) merged.push(target[targetIndex++]!);
+    while (sourceIndex < pair.sourceIndex) merged.push(source[sourceIndex++]!);
+    const entry = target[pair.targetIndex]!;
+    const matched = pair.source;
+    merged.push({
+      file: entry.file,
+      hintType: matched.hintType || matched.file.type || entry.hintType,
+    });
+    targetIndex = pair.targetIndex + 1;
+    sourceIndex = pair.sourceIndex + 1;
+  }
+  while (targetIndex < target.length) merged.push(target[targetIndex++]!);
+  while (sourceIndex < source.length) merged.push(source[sourceIndex++]!);
+  return merged;
 }
 
 /**
@@ -210,13 +269,12 @@ function withMatchedHint(
  * `attachFiles`. Non-image files and plain-text items are ignored. An image
  * exposed through both `items` and `files` is included only once.
  */
-export function clipboardImageFiles(
+export async function clipboardImageFiles(
   clipboardData: ClipboardImageData | null | undefined,
-): File[] {
+): Promise<File[]> {
   if (!clipboardData) return [];
 
   const itemEntries: ClipboardFileEntry[] = [];
-  let unreadableImageItems = 0;
   for (const item of listFrom(clipboardData.items)) {
     if (!item || item.kind !== "file") continue;
     const hintType = typeof item.type === "string" ? item.type : "";
@@ -226,13 +284,9 @@ export function clipboardImageFiles(
     } catch {
       file = null;
     }
-    if (!file) {
-      if (couldBeImageHint(hintType)) unreadableImageItems += 1;
-      continue;
-    }
+    if (!file) continue;
     if (isImageCandidate(file, hintType)) itemEntries.push({ file, hintType });
   }
-  const itemsPartial = unreadableImageItems > 0;
 
   const fileEntries: ClipboardFileEntry[] = [];
   for (const file of listFrom(clipboardData.files)) {
@@ -245,42 +299,34 @@ export function clipboardImageFiles(
     selected = itemEntries;
   } else if (itemEntries.length === 0) {
     selected = fileEntries;
-  } else if (itemsPartial) {
-    // An unreadable item position means we cannot tell whether a
-    // metadata-matching entry is the same image or a different one. Only
-    // object identity dedupes; files keep their order and unmatched item
-    // images are appended rather than dropped.
-    const filesWithHints = matchClipboardEntries(fileEntries, itemEntries, false);
-    selected = fileEntries.map((entry, index) =>
-      withMatchedHint(entry, filesWithHints.matched.get(index)),
-    );
-    itemEntries.forEach((entry, index) => {
-      if (!filesWithHints.usedSource.has(index)) selected.push(entry);
-    });
   } else {
-    const filesWithHints = matchClipboardEntries(fileEntries, itemEntries, true);
-    const itemsCoverFiles =
-      itemEntries.length >= fileEntries.length && filesWithHints.matched.size === fileEntries.length;
-    if (itemsCoverFiles) {
-      // The complete item list covers every listed file: keep its order.
-      selected = itemEntries;
-    } else if (
-      fileEntries.length >= itemEntries.length &&
-      filesWithHints.usedSource.size === itemEntries.length
-    ) {
-      // Files cover every readable item: keep file order, borrowing item hints.
-      selected = fileEntries.map((entry, index) =>
-        withMatchedHint(entry, filesWithHints.matched.get(index)),
-      );
-    } else {
-      // Partial lists with entries on both sides: union, files first.
-      selected = fileEntries.map((entry, index) =>
-        withMatchedHint(entry, filesWithHints.matched.get(index)),
-      );
-      itemEntries.forEach((entry, index) => {
-        if (!filesWithHints.usedSource.has(index)) selected.push(entry);
-      });
-    }
+    const bytesCache = new Map<File, Promise<Uint8Array | null>>();
+    const bytesFor = (file: File): Promise<Uint8Array | null> => {
+      let bytes = bytesCache.get(file);
+      if (!bytes) {
+        bytes = readFileBytes(file);
+        bytesCache.set(file, bytes);
+      }
+      return bytes;
+    };
+    const equivalent = await Promise.all(
+      fileEntries.map(async (fileEntry) => {
+        const fileKey = fingerprint(fileEntry.file, fileEntry.hintType);
+        return Promise.all(
+          itemEntries.map(async (itemEntry) => {
+            if (fileEntry.file === itemEntry.file) return true;
+            if (fileKey !== fingerprint(itemEntry.file, itemEntry.hintType)) return false;
+            const [left, right] = await Promise.all([
+              bytesFor(fileEntry.file),
+              bytesFor(itemEntry.file),
+            ]);
+            return left !== null && right !== null && bytesEqual(left, right);
+          }),
+        );
+      }),
+    );
+    const pairs = matchClipboardEntries(fileEntries, itemEntries, equivalent);
+    selected = mergeClipboardEntries(fileEntries, itemEntries, pairs);
   }
 
   const results: File[] = [];
