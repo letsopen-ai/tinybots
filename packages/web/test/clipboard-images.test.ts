@@ -229,6 +229,26 @@ describe("clipboardImageFiles", () => {
     expect(result[2]).toBe(c);
   });
 
+  it("ignores unreadable non-image items when placing file entries in order", async () => {
+    const a = png("same.png", [1, 2]);
+    const b = png("same.png", [3, 4]);
+    const c = png("third.png", [5, 6]);
+    const pdf = fileOf([9], "report.pdf", "application/pdf");
+    const result = await clipboardImageFiles({
+      items: [
+        { kind: "file", type: "application/pdf", getAsFile: () => null },
+        item(a),
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        item(c),
+      ],
+      files: [pdf, b, c],
+    });
+    expect(result).toEqual([a, b, c]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(b);
+    expect(result[2]).toBe(c);
+  });
+
   it("does not read oversized wrappers just to compare them", async () => {
     const itemFile = png("huge.png", [1, 2]);
     const fileFile = png("huge.png", [1, 2]);
@@ -249,7 +269,7 @@ describe("clipboardImageFiles", () => {
     expect(fileRead).not.toHaveBeenCalled();
   });
 
-  it("bounds total byte comparison work for large multi-image clips", async () => {
+  it("dedupes every valid large image within the bounded byte comparison budget", async () => {
     const names = ["one.png", "two.png", "three.png"];
     const spies = new Map<string, ReturnType<typeof vi.fn>>();
     const make = (name: string, side: string) => {
@@ -267,16 +287,40 @@ describe("clipboardImageFiles", () => {
       items: itemFiles.map((file) => item(file)),
       files: fileFiles,
     });
-    // The first two pairs fit the 24 MiB budget and dedupe; the third is kept.
-    expect(result).toHaveLength(4);
-    expect(result).toContain(itemFiles[2]);
-    expect(result).toContain(fileFiles[2]);
-    for (const name of ["one.png", "two.png"]) {
+    expect(result).toEqual(fileFiles);
+    for (const name of names) {
       expect(spies.get(`item:${name}`)).toHaveBeenCalledTimes(1);
       expect(spies.get(`file:${name}`)).toHaveBeenCalledTimes(1);
     }
-    expect(spies.get("item:three.png")).not.toHaveBeenCalled();
-    expect(spies.get("file:three.png")).not.toHaveBeenCalled();
+  });
+
+  it("bounds comparison work for huge lists of identical images", async () => {
+    const reads: ReturnType<typeof vi.fn>[] = [];
+    const make = () => {
+      const file = png("shot.png", [1, 2, 3]);
+      const read = vi.fn(async () => new Uint8Array([1, 2, 3]).buffer as ArrayBuffer);
+      reads.push(read);
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      return file;
+    };
+    const itemFiles = Array.from({ length: 100 }, make);
+    const fileFiles = Array.from({ length: 100 }, make);
+
+    const result = await clipboardImageFiles({
+      items: itemFiles.map((file) => item(file)),
+      files: fileFiles,
+    });
+    // Only the first six per side (the per-message limit) are reconciled; the
+    // rest are passed through untouched for the normal count validation.
+    const totalReads = reads.reduce((sum, read) => sum + read.mock.calls.length, 0);
+    expect(totalReads).toBe(12);
+    for (const read of [...reads.slice(0, 6), ...reads.slice(100, 106)]) {
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+    for (const read of [...reads.slice(6, 100), ...reads.slice(106)]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+    expect(result).toHaveLength(6 + 94 + 94);
   });
 
   it("uses the complete item order when items cover every listed file", async () => {

@@ -1,4 +1,4 @@
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_TOTAL_BYTES } from "@tinybots/protocol";
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE } from "@tinybots/protocol";
 
 /**
  * Extracts image files from a paste event's clipboard data.
@@ -124,6 +124,11 @@ function isImageCandidate(file: File, hintType: string): boolean {
   return imageMimeFromName(file.name ?? "") !== undefined;
 }
 
+function couldBeImageHint(hintType: string): boolean {
+  const hinted = normalizedMime(hintType);
+  return !hinted || hinted === OCTET_STREAM || hinted.startsWith("image/");
+}
+
 function effectiveImageMime(file: File, hintType: string): string {
   const declared = normalizedMime(file.type);
   if (declared && declared !== OCTET_STREAM) return declared;
@@ -158,8 +163,14 @@ interface MatchedClipboardPair {
   source: ClipboardFileEntry;
 }
 
-/** Upper bound on bytes read just to prove two clipboard wrappers are equal. */
-const MAX_COMPARISON_BYTES = MAX_ATTACHMENTS_TOTAL_BYTES;
+/** Only the first six images can ever be accepted into one message. */
+const MAX_RECONCILED_IMAGES = MAX_ATTACHMENTS_PER_MESSAGE;
+/**
+ * At most six images per side, each up to MAX_ATTACHMENT_BYTES, are read to
+ * prove wrappers equal. This also caps the equivalence matrix at 6 x 6 pairs
+ * before any attachment validation runs.
+ */
+const MAX_COMPARISON_BYTES = 2 * MAX_RECONCILED_IMAGES * MAX_ATTACHMENT_BYTES;
 
 async function readFileBytes(file: File): Promise<Uint8Array | null> {
   try {
@@ -310,9 +321,11 @@ export async function clipboardImageFiles(
       file = null;
     }
     if (!file) {
-      // Keep the position so a file still present in clipboardData.files from
-      // this unreadable slot stays in clipboard order during the merge.
-      itemSlots.push(null);
+      // Keep image positions so a file still present in clipboardData.files
+      // from this unreadable slot stays in clipboard order. Unreadable items
+      // that declare themselves non-images (e.g. a PDF) must not take a slot
+      // that a later image in files should fill.
+      if (couldBeImageHint(hintType)) itemSlots.push(null);
       continue;
     }
     if (isImageCandidate(file, hintType)) itemSlots.push({ file, hintType });
@@ -352,11 +365,13 @@ export async function clipboardImageFiles(
       bytesCache.set(file, bytes);
       return bytes;
     };
+    const reconcileFiles = fileEntries.slice(0, MAX_RECONCILED_IMAGES);
+    const reconcileItems = itemEntries.slice(0, MAX_RECONCILED_IMAGES);
     const equivalent = await Promise.all(
-      fileEntries.map(async (fileEntry) => {
+      reconcileFiles.map(async (fileEntry) => {
         const fileKey = fingerprint(fileEntry.file, fileEntry.hintType);
         return Promise.all(
-          itemEntries.map(async (itemEntry) => {
+          reconcileItems.map(async (itemEntry) => {
             if (fileEntry.file === itemEntry.file) return true;
             if (fileKey !== fingerprint(itemEntry.file, itemEntry.hintType)) return false;
             const leftPromise = bytesFor(fileEntry.file);
@@ -368,7 +383,7 @@ export async function clipboardImageFiles(
         );
       }),
     );
-    const pairs = matchClipboardEntries(fileEntries, itemEntries, equivalent);
+    const pairs = matchClipboardEntries(reconcileFiles, reconcileItems, equivalent);
     selected = mergeClipboardEntries(fileEntries, itemSlots, itemSlotForEntry, pairs);
   }
 

@@ -467,6 +467,60 @@ describe("pasting clipboard images into the chat composer", () => {
     ]);
   });
 
+  it("keeps a pending paste guarded and ordered across a composer remount", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    const gate = deferred<void>();
+    const { itemFile, listedFile, itemRead } = slowWrappers("before-deck.png", gate.promise);
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [listedFile],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(itemRead).toHaveBeenCalledTimes(1);
+
+    // Opening the Deck unmounts the chat composer while the read is pending.
+    act(() => store!.openDeck("bot_1"));
+    act(() => store!.closeDeck());
+    const inputAgain = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+    await user.type(inputAgain, "After remount");
+    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.keyDown(inputAgain, { key: "Enter" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(sends(server)).toHaveLength(0);
+
+    // A second paste after remount stays behind the first one too.
+    const second = pngFile("after-remount.png");
+    fireEvent.paste(inputAgain, { clipboardData: clipboardData({ files: [second] }) });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+
+    gate.resolve();
+    const tray = await screen.findByLabelText("Pending attachments");
+    await waitFor(() =>
+      expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+        "before-deck.png",
+        "after-remount.png",
+      ]),
+    );
+    await waitFor(() => expect(within(tray).getAllByText(/Ready/)).toHaveLength(2));
+    expect(
+      (screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
   it("attaches a pasted image on the mobile layout as well", async () => {
     const { server, input } = await setup({ mobile: true });
     stubAttachmentsFetch();

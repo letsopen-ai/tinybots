@@ -1,4 +1,12 @@
-import { type ClipboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ClipboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Button as AriaButton,
   Menu,
@@ -10,6 +18,7 @@ import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
 import { clipboardImageFiles } from "@/lib/clipboard-images";
+import { enqueueClipboardPaste, pendingClipboardPastes, subscribePasteQueue } from "@/lib/paste-queue";
 import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import {
   FILE_ACCEPT,
@@ -69,30 +78,22 @@ export function ComposerBox({
   const videoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
-  const mountedRef = useRef(true);
-  const pasteQueuesRef = useRef(new Map<string, Promise<void>>());
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
-  const [pendingPastes, setPendingPastes] = useState<ReadonlyMap<string, number>>(
-    () => new Map(),
-  );
   const restoreAttachFocusRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
   const readyAttachments = hasReadyAttachments(attachments);
   const attachmentsBlocked = attachments.length > 0 && !readyAttachments;
-  const pasteScope = pasteSessionId ?? "";
-  const pastePending = (pendingPastes.get(pasteScope) ?? 0) > 0;
+  const pasteScope = pasteSessionId ?? "__composer__";
+  const pastePending = useSyncExternalStore(
+    subscribePasteQueue,
+    () => pendingClipboardPastes(pasteScope) > 0,
+    () => false,
+  );
   const sendDisabled = disabled || attachmentsBlocked || pastePending;
   const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
   const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (attachMenuOpen || !restoreAttachFocusRef.current) return;
@@ -131,30 +132,14 @@ export function ComposerBox({
     void input;
   }
 
-  function updatePendingPastes(scope: string, delta: number): void {
-    if (!mountedRef.current) return;
-    setPendingPastes((current) => {
-      const nextCount = (current.get(scope) ?? 0) + delta;
-      if (nextCount <= 0 && !current.has(scope)) return current;
-      const next = new Map(current);
-      if (nextCount > 0) next.set(scope, nextCount);
-      else next.delete(scope);
-      return next;
-    });
-  }
-
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
     // Keep the existing text paste-length accounting first. We never cancel
     // the event: text in a mixed text+image clipboard still pastes normally.
     pasteProps.onPaste(event);
     if (disabled || !allowAttachments || !onAddFiles) return;
     const addFiles = onAddFiles;
-    const scope = pasteScope;
-    updatePendingPastes(scope, 1);
     const extraction = clipboardImageFiles(event.clipboardData);
-    const queues = pasteQueuesRef.current;
-    const previous = queues.get(scope) ?? Promise.resolve();
-    const run = previous.then(async () => {
+    enqueueClipboardPaste(pasteScope, async () => {
       try {
         const images = await extraction;
         if (images.length > 0) addFiles(images);
@@ -162,12 +147,6 @@ export function ComposerBox({
         // A failed clipboard read leaves text pasting untouched.
       }
     });
-    let queued: Promise<void> = Promise.resolve();
-    queued = run.finally(() => {
-      if (queues.get(scope) === queued) queues.delete(scope);
-      updatePendingPastes(scope, -1);
-    });
-    queues.set(scope, queued);
   }
 
   return (
