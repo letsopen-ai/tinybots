@@ -453,6 +453,12 @@ export interface ApiHistory {
   activeRun: ApiRun | null;
   /** Highest event sequence stored for this bot; reconnect with `?after=`. */
   lastSeq: number;
+  /**
+   * Same persistent high watermark as `lastSeq`: every event with seq <=
+   * snapshotSeq is already reflected in `messages`/`activeRun`. Optional for
+   * older servers.
+   */
+  snapshotSeq?: number;
   /** Trusted memory change receipts for this session, surviving reloads. */
   memoryReceipts: ApiMemoryReceipt[];
   /** Changes the bot made to its own soul in this chat, oldest first. */
@@ -687,14 +693,50 @@ export const API_EVENT_STREAM_PONG = '{"t":"pong"}';
 /** Client to server handshake on `/api/events`. */
 export interface ApiAppStreamSync {
   type: "sync";
-  /** Last applied sequence per bot; omitted bots resume from 0. */
+  /**
+   * Explicit protocol capability. Omitted or any value other than 2 keeps
+   * the legacy v1 semantics (missing cursors mean replay from 0).
+   * v2: `cursors` declares which event sequence was already applied per bot;
+   * a bot without a numeric cursor starts live from the current high
+   * watermark without replaying old rows.
+   */
+  v?: 2;
+  /**
+   * Last applied sequence per bot. In v1 omitted bots resume from 0; in v2
+   * omitted bots start from the bot's current persistent high watermark.
+   */
   cursors: Record<string, number>;
 }
+
+export const API_APP_STREAM_SYNC_V2 = 2 as const;
 
 /** Server marker that every bot's catch-up for this connection was attempted. */
 export interface ApiAppStreamReady {
   type: "ready";
   at: number;
+}
+
+/**
+ * Ordered per-bot control frame sent on a v2 stream once that bot's initial
+ * replay/reset decision is complete. `latestSeq` is the bot's persistent
+ * event high watermark (never the max surviving row). It is null only when a
+ * reset was required but no authoritative value could be read
+ * (`catch_up_unavailable`); the Hub then leaves its cursor unpinned.
+ */
+export interface ApiAppStreamCaughtUp {
+  type: "caught_up";
+  botId: string;
+  latestSeq: number | null;
+  resetRequired: boolean;
+  reason?: string;
+}
+
+/** Structured BotDO catch-up result shared with the Hub. */
+export interface ApiWatchEventsResult {
+  events: ApiEvent[];
+  latestSeq: number;
+  resetRequired: boolean;
+  reason?: string;
 }
 
 export const API_EVENT_TYPES = [
