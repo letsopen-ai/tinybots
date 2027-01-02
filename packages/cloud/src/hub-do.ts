@@ -6188,10 +6188,11 @@ export class HubDO extends DurableObject<Env> {
     if (waitingTimer !== undefined) {
       clearTimeout(waitingTimer);
       state.retryTimers.delete(botId);
-    } else {
-      // Backoff probes already stopped; start a fresh bounded recovery cycle.
-      state.recoveryAttempts.delete(botId);
     }
+    // Every live-triggered probe starts a fresh bounded recovery cycle so
+    // failing live probes never exhaust the scheduled backoff budget if
+    // live events subsequently stop.
+    state.recoveryAttempts.delete(botId);
     state.lastLiveRecoveryProbeAt.set(botId, now);
     this.startBotCatchUp(state, botId);
   }

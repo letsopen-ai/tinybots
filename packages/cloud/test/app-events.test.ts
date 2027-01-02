@@ -2582,4 +2582,117 @@ describe("P0-1 catch-up, high watermark and v2 sync", () => {
       await hub.setAppLiveRecoveryDebounceForTests(null);
     }
   });
+
+  it("N371-9: scheduled backoff probe still recovers after 5 failed live-event-triggered probes once live events stop", async () => {
+    const bot = await setupBot("v2-live-probes-keep-backoff", "Initial reply");
+    const first = await send(bot, "Seed message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const persistedHigh = Math.max(
+      ...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq),
+    );
+
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+      setAppRecoveryDelayForTests(ms: number | null): void;
+      setAppLiveRecoveryDebounceForTests(ms: number | null): void;
+      publishBotEvents(input: { botId: string; events: ApiEvent[] }): Promise<void>;
+    };
+    await hub.setAppRetryDelayForTests(10);
+    await hub.setAppRecoveryDelayForTests(400);
+    await hub.setAppLiveRecoveryDebounceForTests(0);
+    const remaining = async () =>
+      runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        const row = state.storage.sql
+          .exec<{ v: string }>("SELECT v FROM bot_kv WHERE k = ?", "test_app_watch_fail")
+          .toArray()[0];
+        return Number(row?.v ?? "0");
+      });
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      await stream.waitReady();
+      await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_unavailable",
+      );
+      // 1 initial + 3 fast retries = 4 failures so far (95 remaining).
+      const afterExhaust = await remaining();
+      expect(afterExhaust).toBe(95);
+
+      // Trigger 5 live-event probes while BotDO is still failing. Each probe
+      // must start a fresh bounded recovery cycle instead of exhausting the
+      // 5-attempt scheduled backoff budget.
+      for (let i = 1; i <= 5; i += 1) {
+        const before = await remaining();
+        await hub.publishBotEvents({
+          botId: bot.botId,
+          events: [
+            {
+              seq: persistedHigh + i,
+              botId: bot.botId,
+              at: Date.now(),
+              type: "run.delta",
+              sessionId: bot.sessionId,
+              runId: "run_live_fail",
+              text: `live-${i}`,
+            } as ApiEvent,
+          ],
+        });
+        await waitUntil(async () => (await remaining()) === before - 1);
+        // Allow catchUpBot's finally block to clear catchUps and schedule the
+        // next 400ms backoff timer before the next live event arrives.
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(await remaining()).toBe(afterExhaust - 5);
+      expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+      // Stop sending live events and let BotDO recover. A scheduled backoff
+      // probe must still run and recover authoritatively without further events.
+      await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+        (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(0);
+      });
+      const recovered = await waitForCaughtUp(
+        stream,
+        bot.botId,
+        (frame) => frame.reason === "catch_up_recovered",
+        2_000,
+      );
+      expect(recovered).toEqual({
+        type: "caught_up",
+        botId: bot.botId,
+        latestSeq: persistedHigh,
+        resetRequired: true,
+        reason: "catch_up_recovered",
+      });
+      await waitUntil(
+        async () =>
+          stream
+            .botEvents()
+            .filter((event) => event.botId === bot.botId)
+            .map((event) => event.seq).length === 5,
+        1_500,
+      );
+      expect(
+        stream
+          .botEvents()
+          .filter((event) => event.botId === bot.botId)
+          .map((event) => event.seq),
+      ).toEqual([
+        persistedHigh + 1,
+        persistedHigh + 2,
+        persistedHigh + 3,
+        persistedHigh + 4,
+        persistedHigh + 5,
+      ]);
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+      await hub.setAppRecoveryDelayForTests(null);
+      await hub.setAppLiveRecoveryDebounceForTests(null);
+    }
+  });
 });
