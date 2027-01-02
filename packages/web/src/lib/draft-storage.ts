@@ -14,16 +14,21 @@
 export const DRAFT_LEGACY_KEY = "tinybot.drafts.v1";
 export const CACHE_DRAFTS_GENERATION_PREFIX = "tinybot.drafts.v2.";
 export const CACHE_DRAFTS_INDEX_KEY = "tinybot.drafts.v2.index";
+export const DRAFT_LOCK_CLAIM_PREFIX = "tinybot.drafts.lock.";
 export const DRAFTS_FORMAT_VERSION = 2;
 
 // Cap below 1e21 so String(epoch) always uses decimal digits (never scientific
 // notation) and round-trips through generation key parsing.
 const MAX_DRAFT_EPOCH_EXCLUSIVE = 1e21;
 const DRAFT_CLEAR_LOCK_NAME = "tinybot.drafts.clear";
+const DRAFT_LOCK_STALE_MS = 10_000;
+const DRAFT_LOCK_POLL_MS = 5;
 
+const LOCK_QUEUE_PROP_SYMBOL = Symbol.for("tinybot.draftStorage.lockQueue");
 const LOCK_QUEUES_SYMBOL = Symbol.for("tinybot.draftStorage.lockQueues");
 const NULL_STORAGE_KEY_SYMBOL = Symbol.for("tinybot.draftStorage.nullStorageKey");
-const NON_ENUM_TABLE_SYMBOL = Symbol.for("tinybot.draftStorage.nonEnumerableGenerations");
+
+let lockClaimCounter = 0;
 
 export type DraftStorage = Pick<Storage, "getItem" | "setItem" | "removeItem"> &
   Partial<Pick<Storage, "key" | "length">>;
@@ -53,14 +58,65 @@ function getNullStorageKey(): object {
   return key;
 }
 
-function getNonEnumerableTable(): WeakMap<object, Set<number>> {
-  const g = globalThis as Record<symbol, unknown>;
-  let table = g[NON_ENUM_TABLE_SYMBOL] as WeakMap<object, Set<number>> | undefined;
-  if (!table) {
-    table = new WeakMap<object, Set<number>>();
-    g[NON_ENUM_TABLE_SYMBOL] = table;
+function isPromiseLike(value: unknown): value is Promise<void> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function readStorageLockTail(
+  storage: DraftStorage | null | undefined,
+): Promise<void> | undefined {
+  if (storage) {
+    try {
+      const attached = (storage as unknown as Record<symbol, unknown>)[
+        LOCK_QUEUE_PROP_SYMBOL
+      ];
+      if (isPromiseLike(attached)) return attached;
+    } catch {
+      // Fall back to globalThis WeakMap.
+    }
   }
-  return table;
+  const queues = getLockQueues();
+  const key: object = storage ?? getNullStorageKey();
+  return queues.get(key);
+}
+
+function writeStorageLockTail(
+  storage: DraftStorage | null | undefined,
+  tail: Promise<void> | undefined,
+): void {
+  if (storage) {
+    try {
+      const target = storage as unknown as Record<symbol, unknown>;
+      if (tail === undefined) {
+        if (Object.prototype.hasOwnProperty.call(target, LOCK_QUEUE_PROP_SYMBOL)) {
+          delete target[LOCK_QUEUE_PROP_SYMBOL];
+        }
+      } else {
+        Object.defineProperty(target, LOCK_QUEUE_PROP_SYMBOL, {
+          value: tail,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+        if (target[LOCK_QUEUE_PROP_SYMBOL] === tail) {
+          return;
+        }
+      }
+    } catch {
+      // Non-extensible or host object rejecting symbol properties; fall back to globalThis WeakMap.
+    }
+  }
+  const queues = getLockQueues();
+  const key: object = storage ?? getNullStorageKey();
+  if (tail === undefined) {
+    queues.delete(key);
+  } else {
+    queues.set(key, tail);
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -221,37 +277,177 @@ function readNonEnumerableIndex(storage: DraftStorage): number[] {
   }
 }
 
-function collectNonEnumerableEpochs(storage: DraftStorage): Set<number> {
-  const epochs = new Set<number>(readNonEnumerableIndex(storage));
-  const tracked = getNonEnumerableTable().get(storage);
-  if (tracked) {
-    for (const epoch of tracked) {
-      epochs.add(epoch);
+function generateLockClaimId(): string {
+  lockClaimCounter += 1;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${crypto.randomUUID()}-${lockClaimCounter}`;
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${lockClaimCounter}`;
+}
+
+interface BakeryClaim {
+  key: string;
+  choosing: boolean;
+  n: number;
+  at: number;
+}
+
+function parseBakeryClaim(key: string, raw: string): BakeryClaim | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isPlainRecord(parsed)) return null;
+    if (
+      typeof parsed.choosing === "boolean" &&
+      typeof parsed.n === "number" &&
+      Number.isInteger(parsed.n) &&
+      parsed.n >= 0 &&
+      typeof parsed.at === "number" &&
+      Number.isFinite(parsed.at)
+    ) {
+      return { key, choosing: parsed.choosing, n: parsed.n, at: parsed.at };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function readBakeryClaims(
+  storage: DraftStorage & Pick<Storage, "key" | "length">,
+  now: number,
+): BakeryClaim[] {
+  const claims: BakeryClaim[] = [];
+  for (const key of snapshotStorageKeys(storage)) {
+    if (!key.startsWith(DRAFT_LOCK_CLAIM_PREFIX)) continue;
+    const raw = safeGetItem(storage, key);
+    if (raw === null) continue;
+    const parsed = parseBakeryClaim(key, raw);
+    if (!parsed) continue;
+    if (now - parsed.at > DRAFT_LOCK_STALE_MS) {
+      safeRemoveItem(storage, key);
+      continue;
+    }
+    claims.push(parsed);
+  }
+  return claims;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function withStorageBakeryLock<T>(
+  storage: DraftStorage & Pick<Storage, "key" | "length">,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const myKey = `${DRAFT_LOCK_CLAIM_PREFIX}${generateLockClaimId()}`;
+  let myTicket = 0;
+  let myAt = Date.now();
+  let claimPublished = false;
+
+  const publishTicket = (): boolean => {
+    myAt = Date.now();
+    try {
+      storage.setItem(myKey, JSON.stringify({ choosing: true, n: 0, at: myAt }));
+    } catch {
+      return false;
+    }
+    claimPublished = true;
+    let maxN = 0;
+    for (const claim of readBakeryClaims(storage, myAt)) {
+      if (claim.key !== myKey && claim.n > maxN) {
+        maxN = claim.n;
+      }
+    }
+    myTicket = maxN + 1;
+    myAt = Date.now();
+    try {
+      storage.setItem(
+        myKey,
+        JSON.stringify({ choosing: false, n: myTicket, at: myAt }),
+      );
+    } catch {
+      safeRemoveItem(storage, myKey);
+      claimPublished = false;
+      return false;
+    }
+    if (safeGetItem(storage, myKey) === null) {
+      // Storage silently dropped the write; avoid spinning forever.
+      claimPublished = false;
+      return false;
+    }
+    return true;
+  };
+
+  if (!publishTicket()) {
+    // Storage cannot accept new lock claim keys (e.g. quota full or read-only);
+    // run directly so beginDraftClear's quota recovery / error path executes.
+    return await fn();
+  }
+
+  try {
+    while (true) {
+      const now = Date.now();
+      const claims = readBakeryClaims(storage, now);
+      if (!claims.some((claim) => claim.key === myKey)) {
+        // Our claim expired or was evicted while this tab was frozen; re-enter
+        // the doorway so we never enter the critical section with a stale ticket.
+        if (!publishTicket()) {
+          break;
+        }
+        continue;
+      }
+      const blocked = claims.some(
+        (other) =>
+          other.key !== myKey &&
+          (other.choosing ||
+            (other.n > 0 &&
+              (other.n < myTicket ||
+                (other.n === myTicket && other.key < myKey)))),
+      );
+      if (!blocked) break;
+      if (now - myAt >= DRAFT_LOCK_STALE_MS / 2) {
+        myAt = now;
+        try {
+          storage.setItem(
+            myKey,
+            JSON.stringify({ choosing: false, n: myTicket, at: myAt }),
+          );
+        } catch {
+          break;
+        }
+      }
+      await delayMs(DRAFT_LOCK_POLL_MS);
+    }
+
+    return await fn();
+  } finally {
+    if (claimPublished) {
+      safeRemoveItem(storage, myKey);
     }
   }
-  return epochs;
 }
 
 async function withInProcessLock<T>(
   storage: DraftStorage | null | undefined,
   fn: () => Promise<T> | T,
 ): Promise<T> {
-  const queues = getLockQueues();
-  const key: object = storage ?? getNullStorageKey();
-  const previous = queues.get(key) ?? Promise.resolve();
+  const previous = readStorageLockTail(storage) ?? Promise.resolve();
   let release!: () => void;
   const current = new Promise<void>((resolve) => {
     release = resolve;
   });
   const tail = previous.then(() => current);
-  queues.set(key, tail);
+  writeStorageLockTail(storage, tail);
   await previous;
   try {
     return await fn();
   } finally {
     release();
-    if (queues.get(key) === tail) {
-      queues.delete(key);
+    if (readStorageLockTail(storage) === tail) {
+      writeStorageLockTail(storage, undefined);
     }
   }
 }
@@ -286,7 +482,12 @@ async function withDraftClearLock<T>(
       // Web Locks unavailable (e.g. opaque origin / sandboxed context); fall back.
     }
   }
-  return withInProcessLock(storage, fn);
+  return withInProcessLock(storage, () => {
+    if (storage && isEnumerableStorage(storage)) {
+      return withStorageBakeryLock(storage, fn);
+    }
+    return fn();
+  });
 }
 
 export function browserDraftStorage(): DraftStorage | null {
@@ -313,7 +514,7 @@ export function hasStoredDraftGenerations(
       }
     }
   } else {
-    for (const epoch of collectNonEnumerableEpochs(storage)) {
+    for (const epoch of readNonEnumerableIndex(storage)) {
       const raw = safeGetItem(storage, generationKey(epoch));
       if (raw !== null && parseV2Envelope(raw, epoch) !== null) {
         return true;
@@ -350,7 +551,7 @@ export function readDraftsSnapshot(
       }
     }
   } else {
-    for (const epoch of collectNonEnumerableEpochs(storage)) {
+    for (const epoch of readNonEnumerableIndex(storage)) {
       if (best && epoch <= best.epoch) continue;
       const raw = safeGetItem(storage, generationKey(epoch));
       if (raw === null) continue;
@@ -381,17 +582,19 @@ export function writeDraftsSnapshot(
     drafts: cleanDrafts,
   });
 
-  // Write the generation-isolated key first without any read-before-write guard.
-  try {
-    storage.setItem(generationKey(epoch), serialized);
-  } catch {
-    // Storage can be full or blocked in private browsing; keep drafts in memory.
-    return false;
-  }
-
-  safeRemoveItem(storage, DRAFT_LEGACY_KEY);
+  const genKey = generationKey(epoch);
 
   if (isEnumerableStorage(storage)) {
+    // Write the generation-isolated key first without any read-before-write guard.
+    try {
+      storage.setItem(genKey, serialized);
+    } catch {
+      // Storage can be full or blocked in private browsing; keep drafts in memory.
+      return false;
+    }
+
+    safeRemoveItem(storage, DRAFT_LEGACY_KEY);
+
     const keys = snapshotStorageKeys(storage);
     for (const key of keys) {
       const keyEpoch = parseGenerationKeyEpoch(key);
@@ -399,36 +602,50 @@ export function writeDraftsSnapshot(
         safeRemoveItem(storage, key);
       }
     }
-  } else {
-    const nonEnumTable = getNonEnumerableTable();
-    let tracked = nonEnumTable.get(storage);
-    if (!tracked) {
-      tracked = new Set<number>();
-      nonEnumTable.set(storage, tracked);
-    }
-    const knownEpochs = new Set<number>([
-      ...readNonEnumerableIndex(storage),
-      ...tracked,
-      epoch,
-    ]);
-    const retainedEpochs: number[] = [];
-    for (const existingEpoch of knownEpochs) {
-      if (existingEpoch < epoch) {
-        tracked.delete(existingEpoch);
-        safeRemoveItem(storage, generationKey(existingEpoch));
-      } else {
-        retainedEpochs.push(existingEpoch);
-      }
-    }
-    tracked.add(epoch);
-    retainedEpochs.sort((a, b) => a - b);
-    try {
-      storage.setItem(CACHE_DRAFTS_INDEX_KEY, JSON.stringify(retainedEpochs));
-    } catch {
-      // Best-effort index persistence; in-process tracking still retains epoch.
-    }
+    return true;
   }
 
+  // Non-enumerable storage: persisted index is the sole source of truth for
+  // discoverability across wrappers. Capture prior value so an index write
+  // failure rolls back the generation key instead of leaving an invisible draft.
+  const priorRaw = safeGetItem(storage, genKey);
+  try {
+    storage.setItem(genKey, serialized);
+  } catch {
+    return false;
+  }
+
+  const existingIndex = readNonEnumerableIndex(storage);
+  const retainedSet = new Set<number>([epoch]);
+  const lowerEpochs: number[] = [];
+  for (const existingEpoch of existingIndex) {
+    if (existingEpoch < epoch) {
+      lowerEpochs.push(existingEpoch);
+    } else {
+      retainedSet.add(existingEpoch);
+    }
+  }
+  const retainedEpochs = Array.from(retainedSet).sort((a, b) => a - b);
+
+  try {
+    storage.setItem(CACHE_DRAFTS_INDEX_KEY, JSON.stringify(retainedEpochs));
+  } catch {
+    if (priorRaw === null) {
+      safeRemoveItem(storage, genKey);
+    } else {
+      try {
+        storage.setItem(genKey, priorRaw);
+      } catch {
+        safeRemoveItem(storage, genKey);
+      }
+    }
+    return false;
+  }
+
+  safeRemoveItem(storage, DRAFT_LEGACY_KEY);
+  for (const lowerEpoch of lowerEpochs) {
+    safeRemoveItem(storage, generationKey(lowerEpoch));
+  }
   return true;
 }
 
@@ -469,16 +686,17 @@ export async function beginDraftClear(
       return nextEpoch;
     }
 
-    const remaining = readDraftsSnapshot(storage);
-    if (remaining && remaining.epoch >= nextEpoch) {
-      // A concurrent newer-generation writer landed after the fallback; keep it.
-      return nextEpoch;
-    }
-    if (remaining && Object.keys(remaining.drafts).length > 0) {
-      throw new Error("Failed to clear stored drafts from browser storage.");
-    }
-    return nextEpoch;
+    // Require a durable generation marker before reporting a protected clear;
+    // otherwise a paused lower-generation writer could later resurrect text.
+    throw new Error("Failed to commit durable draft clear marker to browser storage.");
   });
+}
+
+export function clearLegacyDraftsStorage(
+  storage: DraftStorage | null | undefined,
+): void {
+  if (!storage) return;
+  safeRemoveItem(storage, DRAFT_LEGACY_KEY);
 }
 
 export function clearAllDraftsStorage(storage: DraftStorage | null | undefined): void {
@@ -492,11 +710,9 @@ export function clearAllDraftsStorage(storage: DraftStorage | null | undefined):
       }
     }
   } else {
-    const tracked = getNonEnumerableTable().get(storage);
-    for (const epoch of collectNonEnumerableEpochs(storage)) {
+    for (const epoch of readNonEnumerableIndex(storage)) {
       safeRemoveItem(storage, generationKey(epoch));
     }
     safeRemoveItem(storage, CACHE_DRAFTS_INDEX_KEY);
-    tracked?.clear();
   }
 }

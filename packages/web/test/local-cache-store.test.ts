@@ -29,6 +29,8 @@ import {
   CACHE_DRAFTS_GENERATION_PREFIX,
   CACHE_DRAFTS_INDEX_KEY,
   clearAllDraftsStorage,
+  clearLegacyDraftsStorage,
+  DRAFT_LOCK_CLAIM_PREFIX,
   hasStoredDraftGenerations,
   isValidDraftsEpoch,
   nextDraftEpoch,
@@ -1394,14 +1396,34 @@ describe("local cache in the live store", () => {
     });
   });
 
-  it("issue #374: frozen tab processing an older includeDrafts broadcast late clears its own stale draft without deleting another tab's newer post-clear draft", async () => {
+  it("issue #374: frozen tab processing an older includeDrafts broadcast late clears its own stale draft without deleting another tab's newer post-clear draft, and subsequent edits preserve other chats' drafts", async () => {
     await withControllableBroadcastChannel(async () => {
       let tabC: AppStore | null = null;
       let resetFreshCache: (() => void) | null = null;
       try {
-        const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-        const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-        const serverC = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const secondSession = {
+          id: "sess_2",
+          botId: "bot_1",
+          title: "Chat 2",
+          lastOpenedAt: 2,
+          createdAt: 1,
+          updatedAt: 2,
+        };
+        const withSecondSession = (s: FakeLiveServer) => {
+          s.sessions.get("bot_1")!.push({ ...secondSession });
+          s.messages.set("sess_2", []);
+          return s;
+        };
+
+        const serverA = withSecondSession(
+          cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] }),
+        );
+        const serverB = withSecondSession(
+          cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] }),
+        );
+        const serverC = withSecondSession(
+          cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] }),
+        );
 
         const tabA = await seedCache(serverA);
         const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
@@ -1459,18 +1481,43 @@ describe("local cache in the live store", () => {
           drafts: { sess_1: "Tab B brand-new post-clear draft" },
         });
 
-        // Clean up Tab C and simulate a full reload to verify B's draft persists.
+        // Round 3 finding 1: Tab C edits a DIFFERENT chat (sess_2) at the same generation
+        // while keeping a post-clear deckDraft. It must merge into storage instead of erasing B's sess_1 draft.
+        tabC.setDeckDraft("bot_1", "Tab C post-clear deck draft");
+        tabC.setDraft("sess_2", "Tab C post-clear sess_2 draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: clearEpoch,
+          drafts: {
+            sess_1: "Tab B brand-new post-clear draft",
+            sess_2: "Tab C post-clear sess_2 draft",
+          },
+        });
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B brand-new post-clear draft",
+        );
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe(
+          "Tab C post-clear sess_2 draft",
+        );
+        expect(tabC.getState().deckDrafts?.bot_1).toBe("Tab C post-clear deck draft");
+
+        // Clean up Tab C and simulate a full reload to verify BOTH B's and C's drafts persist.
         tabC.destroy();
         tabC = null;
         resetFreshCache();
         resetFreshCache = null;
 
         reloadPage();
-        const reloadedServer = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const reloadedServer = withSecondSession(
+          cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] }),
+        );
         const reloaded = track(createAppStore({ transport: reloadedServer, storage: localStorage }));
         await waitFor(() => reloaded.getState().auth === "ready");
         expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
           "Tab B brand-new post-clear draft",
+        );
+        expect(reloaded.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe(
+          "Tab C post-clear sess_2 draft",
         );
       } finally {
         tabC?.destroy();
@@ -2111,6 +2158,55 @@ describe("local cache in the live store", () => {
     expect(wrapper2.getItem(CACHE_DRAFTS_INDEX_KEY)).toBeNull();
     expect(data.size).toBe(0);
 
+    // Round 3 finding 6: when index persistence fails on a non-enumerable adapter,
+    // writeDraftsSnapshot rolls back the generation key and returns false so no
+    // invisible/unindexed draft is ever left behind for fresh wrappers.
+    const indexFailData = new Map<string, string>();
+    const makeReadWrapper = (): DraftStorage => ({
+      getItem: (key: string) => indexFailData.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        indexFailData.set(key, value);
+      },
+      removeItem: (key: string) => {
+        indexFailData.delete(key);
+      },
+    });
+    const failingIndexWrapper: DraftStorage = {
+      getItem: (key: string) => indexFailData.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (key === CACHE_DRAFTS_INDEX_KEY) {
+          throw new Error("QuotaExceededError on index");
+        }
+        indexFailData.set(key, value);
+      },
+      removeItem: (key: string) => {
+        indexFailData.delete(key);
+      },
+    };
+    expect(
+      writeDraftsSnapshot(failingIndexWrapper, { epoch: 1, drafts: { sess_1: "must rollback" } }),
+    ).toBe(false);
+    expect(readDraftsSnapshot(failingIndexWrapper)).toBeNull();
+    expect(readDraftsSnapshot(makeReadWrapper())).toBeNull();
+    expect(hasStoredDraftGenerations(makeReadWrapper())).toBe(false);
+    expect(indexFailData.size).toBe(0);
+
+    // If an existing gen-1 draft already exists, a failed index update rolls back to the prior value.
+    const okWrapper = makeReadWrapper();
+    expect(writeDraftsSnapshot(okWrapper, { epoch: 1, drafts: { sess_1: "prior valid draft" } })).toBe(true);
+    expect(
+      writeDraftsSnapshot(failingIndexWrapper, { epoch: 1, drafts: { sess_1: "failed overwrite" } }),
+    ).toBe(false);
+    expect(readDraftsSnapshot(makeReadWrapper())).toEqual({
+      epoch: 1,
+      drafts: { sess_1: "prior valid draft" },
+    });
+
+    // Clear with failing index rejects (cannot persist durable marker) and leaves no hidden old text.
+    await expect(beginDraftClear(failingIndexWrapper, 1)).rejects.toThrow();
+    expect(readDraftsSnapshot(makeReadWrapper())).toBeNull();
+    expect(indexFailData.size).toBe(0);
+
     // Real enumerable localStorage never persists the non-enumerable index key.
     expect(writeDraftsSnapshot(localStorage, { epoch: 2, drafts: { sess_1: "enum" } })).toBe(true);
     expect(localStorage.getItem(CACHE_DRAFTS_INDEX_KEY)).toBeNull();
@@ -2306,13 +2402,14 @@ describe("local cache in the live store", () => {
       JSON.stringify({ v: 2, epoch: 0, drafts: { sess_1: "gen0 secret draft" } }),
     );
 
-    // Direct beginDraftClear: cannot write new gen-1 key, falls back to clearing all old keys.
-    expect(await beginDraftClear(rejectNewKeysStorage, 0)).toBe(1);
+    // Direct beginDraftClear: cannot write durable gen-1 marker even after wiping old keys -> must reject
+    // (old drafts are still removed as best-effort, but clear does not report durable success).
+    await expect(beginDraftClear(rejectNewKeysStorage, 0)).rejects.toThrow();
     expect(readDraftsSnapshot(rejectNewKeysStorage)).toBeNull();
     expect(backing1.size).toBe(0);
 
     // Same quota double exercised through real store.clearLocalCache({ includeDrafts: true }):
-    // uses store's own draftStorage and leaves global localStorage untouched.
+    // rejects because no durable marker can be committed, removes old keys, and leaves global localStorage untouched.
     backing1.set(
       `${CACHE_DRAFTS_GENERATION_PREFIX}0`,
       JSON.stringify({ v: 2, epoch: 0, drafts: { sess_1: "store quota draft" } }),
@@ -2322,9 +2419,9 @@ describe("local cache in the live store", () => {
     await waitFor(() => quotaStore.getState().auth === "ready");
     expect(quotaStore.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("store quota draft");
 
-    await quotaStore.clearLocalCache({ includeDrafts: true });
-    expect(quotaStore.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+    await expect(quotaStore.clearLocalCache({ includeDrafts: true })).rejects.toThrow();
     expect(readDraftsSnapshot(rejectNewKeysStorage)).toBeNull();
+    expect(backing1.size).toBe(0);
     expect(generationKeysInStorage()).toEqual([]); // no ghost markers in global localStorage
 
     // 2) Retry-succeeds case: quota rejects new keys only while old drafts occupy space;
@@ -2561,5 +2658,362 @@ describe("local cache in the live store", () => {
       legacyPeerChannel.close();
       peerChannel.close();
     });
+  });
+
+  it("issue #374 regression (round 3, finding 2): sending or queueing stale text in a missed-broadcast tab preserves another tab's newer draft for the same chat", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let tabC: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        const serverA = cachedServer({ title: "Send", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverB = cachedServer({ title: "Send", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverC = cachedServer({ title: "Send", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+
+        const channelsBeforeC = ControllableBroadcastChannel.created.length;
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        tabC = freshStoreMod.createAppStore({ transport: serverC, storage: localStorage });
+        await waitFor(() => tabC!.getState().auth === "ready");
+
+        const channelC = ControllableBroadcastChannel.created[channelsBeforeC]!;
+        channelC.paused = true;
+
+        // Tab C holds a pre-clear draft at gen 0.
+        tabC.setDraft("sess_1", "Tab C stale pre-clear draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 0,
+          drafts: { sess_1: "Tab C stale pre-clear draft" },
+        });
+
+        // Tab A clears drafts to gen 1 (missed by Tab C) and Tab B writes a new gen-1 draft for sess_1.
+        await tabA.clearLocalCache({ includeDrafts: true });
+        tabB.setDraft("sess_1", "Tab B newer gen-1 draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B newer gen-1 draft" },
+        });
+
+        // Path A: Tab C sends its stale text via normal send -> B's gen-1 draft survives untouched.
+        tabC.sendMessage("Tab C stale pre-clear draft", "sess_1");
+        await waitFor(() => serverC.calls.some((call) => call.method === "sendMessage"));
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B newer gen-1 draft" },
+        });
+
+        // Reload confirms B's gen-1 draft persisted and C's stale text was not resurrected.
+        const reloadedAfterSend = track(
+          createAppStore({ transport: cachedServer({ title: "Reload send", messages: [] }), storage: localStorage }),
+        );
+        await waitFor(() => reloadedAfterSend.getState().auth === "ready");
+        expect(reloadedAfterSend.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B newer gen-1 draft",
+        );
+
+        // Path B: Repeat for mode: "queue" on another missed-broadcast tab.
+        tabC.destroy();
+        tabC = null;
+        resetFreshCache();
+        resetFreshCache = null;
+
+        const serverC2 = cachedServer({ title: "Queue", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const channelsBeforeC2 = ControllableBroadcastChannel.created.length;
+        vi.resetModules();
+        const freshStoreMod2 = await import("../src/lib/store");
+        const freshCacheMod2 = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod2.resetLocalCacheForTests;
+        tabC = freshStoreMod2.createAppStore({ transport: serverC2, storage: localStorage });
+        await waitFor(() => tabC!.getState().auth === "ready");
+        const channelC2 = ControllableBroadcastChannel.created[channelsBeforeC2]!;
+        channelC2.paused = true;
+
+        // Tab C2 is at gen 1 with its own draft; Tab A clears to gen 2; Tab B writes a gen-2 draft.
+        tabC.setDraft("sess_1", "Tab C2 stale gen-1 draft");
+        await tabA.clearLocalCache({ includeDrafts: true });
+        tabB.setDraft("sess_1", "Tab B newer gen-2 draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 2,
+          drafts: { sess_1: "Tab B newer gen-2 draft" },
+        });
+
+        tabC.sendMessage("Tab C2 stale gen-1 draft", "sess_1", "queue");
+        await waitFor(() => serverC2.calls.some((call) => call.method === "sendMessage"));
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 2,
+          drafts: { sess_1: "Tab B newer gen-2 draft" },
+        });
+
+        const reloadedAfterQueue = track(
+          createAppStore({ transport: cachedServer({ title: "Reload queue", messages: [] }), storage: localStorage }),
+        );
+        await waitFor(() => reloadedAfterQueue.getState().auth === "ready");
+        expect(reloadedAfterQueue.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B newer gen-2 draft",
+        );
+
+        // Path C: Same-generation different-draft send preserves Tab B's newer same-chat draft
+        // and syncs Tab C's composer to it, while Tab B's normal send clears its matching draft.
+        channelC2.deliverAll();
+        tabC.setDraft("sess_1", "Tab C2 gen-2 draft");
+        tabB.setDraft("sess_1", "Tab B overwritten gen-2 draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 2,
+          drafts: { sess_1: "Tab B overwritten gen-2 draft" },
+        });
+
+        const callsBeforeSameGen = serverC2.calls.filter((call) => call.method === "sendMessage").length;
+        tabC.sendMessage("Tab C2 gen-2 draft", "sess_1");
+        await waitFor(
+          () => serverC2.calls.filter((call) => call.method === "sendMessage").length > callsBeforeSameGen,
+        );
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 2,
+          drafts: { sess_1: "Tab B overwritten gen-2 draft" },
+        });
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B overwritten gen-2 draft",
+        );
+
+        // Normal single-tab send of the matching draft still clears persisted storage cleanly.
+        tabB.sendMessage("Tab B overwritten gen-2 draft", "sess_1");
+        await waitFor(() => serverB.calls.some((call) => call.method === "sendMessage"));
+        expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 2, drafts: {} });
+      } finally {
+        tabC?.destroy();
+        resetFreshCache?.();
+      }
+    });
+  });
+
+  it("issue #374 regression (round 3, finding 3): legacy frame cleanup removes only DRAFT_LEGACY_KEY and never deletes concurrently inserted versioned generations", async () => {
+    await withControllableBroadcastChannel(async () => {
+      // 1) Direct unit test for clearLegacyDraftsStorage.
+      const unitBacking = new Map<string, string>([
+        [CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "legacy" })],
+        [
+          `${CACHE_DRAFTS_GENERATION_PREFIX}1`,
+          JSON.stringify({ v: 2, epoch: 1, drafts: { sess_1: "gen1 keep" } }),
+        ],
+        [CACHE_DRAFTS_INDEX_KEY, JSON.stringify([1])],
+      ]);
+      const unitStorage: DraftStorage = {
+        get length() {
+          return unitBacking.size;
+        },
+        key: (index: number) => Array.from(unitBacking.keys())[index] ?? null,
+        getItem: (key: string) => unitBacking.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          unitBacking.set(key, value);
+        },
+        removeItem: (key: string) => {
+          unitBacking.delete(key);
+        },
+      };
+      clearLegacyDraftsStorage(unitStorage);
+      expect(unitBacking.has(CACHE_DRAFTS_KEY)).toBe(false);
+      expect(unitBacking.has(`${CACHE_DRAFTS_GENERATION_PREFIX}1`)).toBe(true);
+      expect(unitBacking.has(CACHE_DRAFTS_INDEX_KEY)).toBe(true);
+      expect(readDraftsSnapshot(unitStorage)).toEqual({
+        epoch: 1,
+        drafts: { sess_1: "gen1 keep" },
+      });
+
+      // 2) Simulated TOCTOU race in handleCacheControl: during hasStoredDraftGenerations's check
+      // (reading DRAFT_LEGACY_KEY right before returning false), another tab writes gen-1 draft.
+      // Legacy cleanup must remove only DRAFT_LEGACY_KEY and preserve gen-1 intact.
+      const raceBacking = new Map<string, string>([
+        [CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "old legacy plain draft" })],
+      ]);
+      let injectOnLegacyCheck = false;
+      let injected = false;
+      const raceStorage: DraftStorage = {
+        get length() {
+          return raceBacking.size;
+        },
+        key: (index: number) => Array.from(raceBacking.keys())[index] ?? null,
+        getItem: (key: string) => {
+          const val = raceBacking.get(key) ?? null;
+          if (injectOnLegacyCheck && key === CACHE_DRAFTS_KEY && !injected) {
+            injected = true;
+            raceBacking.set(
+              `${CACHE_DRAFTS_GENERATION_PREFIX}1`,
+              JSON.stringify({ v: 2, epoch: 1, drafts: { sess_1: "concurrent gen1 draft" } }),
+            );
+          }
+          return val;
+        },
+        setItem: (key: string, value: string) => {
+          raceBacking.set(key, value);
+        },
+        removeItem: (key: string) => {
+          raceBacking.delete(key);
+        },
+      };
+
+      const raceTab = track(
+        createAppStore({
+          transport: cachedServer({ title: "Legacy Race", messages: [] }),
+          storage: raceStorage,
+        }),
+      );
+      await waitFor(() => raceTab.getState().auth === "ready");
+      expect(raceTab.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+        "old legacy plain draft",
+      );
+
+      injectOnLegacyCheck = true;
+      const peerChannel = new BroadcastChannel("tinybots-cache");
+      peerChannel.postMessage({
+        type: "cleared",
+        reason: "user_clear",
+        includeDrafts: true,
+        epoch: 77,
+      });
+      peerChannel.close();
+
+      expect(injected).toBe(true);
+      expect(raceBacking.has(CACHE_DRAFTS_KEY)).toBe(false);
+      expect(raceTab.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      expect(readDraftsSnapshot(raceStorage)).toEqual({
+        epoch: 1,
+        drafts: { sess_1: "concurrent gen1 draft" },
+      });
+    });
+  });
+
+  it("issue #374 regression (round 3, finding 4): Bakery storage mutex serializes concurrent clears across distinct enumerable wrappers when Web Locks are unavailable", async () => {
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
+    try {
+      Object.defineProperty(navigator, "locks", {
+        configurable: true,
+        value: undefined,
+      });
+
+      const makeBackingAndWrappers = () => {
+        const backing = new Map<string, string>();
+        const makeEnumerableWrapper = (): DraftStorage => ({
+          get length() {
+            return backing.size;
+          },
+          key: (index: number) => Array.from(backing.keys())[index] ?? null,
+          getItem: (key: string) => backing.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            backing.set(key, value);
+          },
+          removeItem: (key: string) => {
+            backing.delete(key);
+          },
+        });
+        return { backing, w1: makeEnumerableWrapper(), w2: makeEnumerableWrapper() };
+      };
+
+      // 1) Direct concurrent beginDraftClear across two distinct wrappers (separate realms/tabs).
+      {
+        const { backing, w1, w2 } = makeBackingAndWrappers();
+        const [e1, e2] = await Promise.all([beginDraftClear(w1), beginDraftClear(w2)]);
+        expect([e1, e2].sort((a, b) => a - b)).toEqual([1, 2]);
+        expect(readDraftsSnapshot(w1)).toEqual({ epoch: 2, drafts: {} });
+        expect(Array.from(backing.keys()).filter((k) => k.startsWith(DRAFT_LOCK_CLAIM_PREFIX))).toEqual([]);
+      }
+
+      // 2) True Bakery contention: both wrappers publish claims simultaneously behind a holder,
+      // then serialize cleanly to distinct monotonic generations with zero leftover claims.
+      {
+        const { backing, w1, w2 } = makeBackingAndWrappers();
+        const holderKey = `${DRAFT_LOCK_CLAIM_PREFIX}000-holder`;
+        backing.set(holderKey, JSON.stringify({ choosing: false, n: 1, at: Date.now() }));
+
+        const p1 = beginDraftClear(w1);
+        const p2 = beginDraftClear(w2);
+
+        await waitFor(() => {
+          const activeClaims = Array.from(backing.entries()).filter(
+            ([k, v]) => k.startsWith(DRAFT_LOCK_CLAIM_PREFIX) && k !== holderKey && JSON.parse(v).choosing === false,
+          );
+          return activeClaims.length === 2;
+        });
+
+        backing.delete(holderKey);
+        const [e1, e2] = await Promise.all([p1, p2]);
+        expect([e1, e2].sort((a, b) => a - b)).toEqual([1, 2]);
+        expect(readDraftsSnapshot(w1)).toEqual({ epoch: 2, drafts: {} });
+        expect(Array.from(backing.keys()).filter((k) => k.startsWith(DRAFT_LOCK_CLAIM_PREFIX))).toEqual([]);
+      }
+
+      // 3) Controlled paused-second-clear scenario: Tab C's clear blocks in Bakery while Tab A commits gen 1
+      // and Tab B saves a gen-1 draft; when released, Tab C reads gen 1 and allocates gen 2 (never gen 1).
+      {
+        const { backing, w1, w2 } = makeBackingAndWrappers();
+        const tabAHolderKey = `${DRAFT_LOCK_CLAIM_PREFIX}000-tabA`;
+        backing.set(tabAHolderKey, JSON.stringify({ choosing: false, n: 1, at: Date.now() }));
+
+        const clearCPromise = beginDraftClear(w2);
+        await waitFor(() =>
+          Array.from(backing.entries()).some(
+            ([k, v]) =>
+              k.startsWith(DRAFT_LOCK_CLAIM_PREFIX) && k !== tabAHolderKey && JSON.parse(v).choosing === false,
+          ),
+        );
+
+        // Tab A finishes gen 1 tombstone and Tab B writes a new gen-1 draft before releasing lock.
+        expect(writeDraftsSnapshot(w1, { epoch: 1, drafts: {} })).toBe(true);
+        expect(writeDraftsSnapshot(w1, { epoch: 1, drafts: { sess_1: "Tab B gen-1 draft" } })).toBe(true);
+        backing.delete(tabAHolderKey);
+
+        const epochC = await clearCPromise;
+        expect(epochC).toBe(2);
+        expect(readDraftsSnapshot(w1)).toEqual({ epoch: 2, drafts: {} });
+        expect(Array.from(backing.keys()).filter((k) => k.startsWith(DRAFT_LOCK_CLAIM_PREFIX))).toEqual([]);
+      }
+
+      // 4) Stale lock claims (> 10s old) are evicted automatically so clears never hang.
+      {
+        const { backing, w1 } = makeBackingAndWrappers();
+        const staleKey = `${DRAFT_LOCK_CLAIM_PREFIX}000-crashed-tab`;
+        backing.set(staleKey, JSON.stringify({ choosing: true, n: 0, at: Date.now() - 20_000 }));
+        expect(await beginDraftClear(w1)).toBe(1);
+        expect(backing.has(staleKey)).toBe(false);
+        expect(Array.from(backing.keys()).filter((k) => k.startsWith(DRAFT_LOCK_CLAIM_PREFIX))).toEqual([]);
+      }
+
+      // 5) Non-extensible (frozen) non-enumerable storage still serializes safely via WeakMap fallback.
+      {
+        const backing = new Map<string, string>();
+        const frozenStorage: DraftStorage = Object.freeze({
+          getItem: (key: string) => backing.get(key) ?? null,
+          setItem: (key: string, value: string) => {
+            backing.set(key, value);
+          },
+          removeItem: (key: string) => {
+            backing.delete(key);
+          },
+        });
+        const [e1, e2] = await Promise.all([
+          beginDraftClear(frozenStorage),
+          beginDraftClear(frozenStorage),
+        ]);
+        expect([e1, e2].sort((a, b) => a - b)).toEqual([1, 2]);
+        expect(readDraftsSnapshot(frozenStorage)).toEqual({ epoch: 2, drafts: {} });
+      }
+    } finally {
+      if (originalLocks) Object.defineProperty(navigator, "locks", originalLocks);
+      else delete (navigator as { locks?: unknown }).locks;
+    }
   });
 });

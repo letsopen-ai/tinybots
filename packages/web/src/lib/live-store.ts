@@ -113,7 +113,7 @@ import {
 } from "./local-cache";
 import {
   browserDraftStorage,
-  clearAllDraftsStorage,
+  clearLegacyDraftsStorage,
   hasStoredDraftGenerations,
   isValidDraftsEpoch,
   readDraftsSnapshot,
@@ -1152,13 +1152,25 @@ export function createLiveStore(
     writeDraftsSnapshot(storage, { epoch: draftsEpoch, drafts });
   }
 
-  function reconcileDraftsFromStorage(): boolean {
-    const stored = readDraftsSnapshot(storage);
-    if (!stored || stored.epoch <= draftsEpoch) return false;
-    draftsEpoch = stored.epoch;
-    drafts = { ...stored.drafts };
+  function draftsMapsEqual(
+    a: Record<string, string>,
+    b: Record<string, string>,
+    ignoreSessionId?: string,
+  ): boolean {
+    for (const [key, value] of Object.entries(a)) {
+      if (key === ignoreSessionId) continue;
+      if (b[key] !== value) return false;
+    }
+    for (const [key, value] of Object.entries(b)) {
+      if (key === ignoreSessionId) continue;
+      if (a[key] !== value) return false;
+    }
+    return true;
+  }
+
+  function syncDraftsToState(options: { clearDeckDrafts?: boolean } = {}): void {
     setState((draft) => {
-      delete draft.deckDrafts;
+      if (options.clearDeckDrafts) delete draft.deckDrafts;
       for (const session of draft.sessions) {
         session.draft = drafts[session.id] ?? "";
       }
@@ -1166,6 +1178,14 @@ export function createLiveStore(
         session.draft = drafts[session.id] ?? "";
       }
     });
+  }
+
+  function reconcileDraftsFromStorage(): boolean {
+    const stored = readDraftsSnapshot(storage);
+    if (!stored || stored.epoch <= draftsEpoch) return false;
+    draftsEpoch = stored.epoch;
+    drafts = { ...stored.drafts };
+    syncDraftsToState({ clearDeckDrafts: true });
     return true;
   }
 
@@ -1173,15 +1193,83 @@ export function createLiveStore(
     return drafts[sessionId] ?? "";
   }
 
-  function setDraftValue(sessionId: string, value: string): void {
-    reconcileDraftsFromStorage();
-    if (value) drafts = { ...drafts, [sessionId]: value };
-    else {
+  function setDraftValue(sessionId: string, value: string): boolean {
+    const stored = readDraftsSnapshot(storage);
+    const prevDrafts = drafts;
+    const adoptedNewerGeneration = Boolean(stored && stored.epoch > draftsEpoch);
+    const mergedSameGeneration = Boolean(stored && stored.epoch === draftsEpoch);
+
+    if (adoptedNewerGeneration && stored) {
+      draftsEpoch = stored.epoch;
+    }
+
+    const base =
+      adoptedNewerGeneration || mergedSameGeneration
+        ? { ...stored!.drafts }
+        : { ...drafts };
+    if (value) base[sessionId] = value;
+    else delete base[sessionId];
+    drafts = base;
+    writeDrafts();
+
+    if (adoptedNewerGeneration) {
+      syncDraftsToState({ clearDeckDrafts: true });
+      return true;
+    }
+    if (mergedSameGeneration && !draftsMapsEqual(prevDrafts, drafts, sessionId)) {
+      syncDraftsToState();
+      return true;
+    }
+    return false;
+  }
+
+  function clearSubmittedDraft(
+    sessionId: string,
+    submittedDraft: string,
+    submittedEpoch: number,
+  ): void {
+    const stored = readDraftsSnapshot(storage);
+    if (stored && stored.epoch > submittedEpoch) {
+      // A newer generation exists (missed clear broadcast). Leave storage and
+      // draftsEpoch untouched; only drop the submitted local copy.
+      if (submittedDraft && drafts[sessionId] === submittedDraft) {
+        const next = { ...drafts };
+        delete next[sessionId];
+        drafts = next;
+      }
+      return;
+    }
+
+    if (stored && stored.epoch === submittedEpoch) {
+      const prevDrafts = drafts;
+      const base = { ...stored.drafts };
+      if (submittedDraft && base[sessionId] === submittedDraft) {
+        delete base[sessionId];
+        drafts = base;
+        writeDraftsSnapshot(storage, { epoch: submittedEpoch, drafts: base });
+        if (!draftsMapsEqual(prevDrafts, base, sessionId)) {
+          syncDraftsToState();
+        }
+      } else {
+        // Another tab wrote a newer draft for this chat in the same generation,
+        // or no matching draft was persisted. Preserve stored base without
+        // overwriting storage and sync composer/other sessions from it.
+        drafts = base;
+        if (base[sessionId] || !draftsMapsEqual(prevDrafts, base, sessionId)) {
+          syncDraftsToState();
+        }
+      }
+      return;
+    }
+
+    if (submittedDraft && drafts[sessionId] === submittedDraft) {
       const next = { ...drafts };
       delete next[sessionId];
       drafts = next;
     }
-    writeDrafts();
+    if (stored) {
+      writeDraftsSnapshot(storage, { epoch: submittedEpoch, drafts });
+    }
   }
 
   let state: AppState = {
@@ -1249,16 +1337,9 @@ export function createLiveStore(
     };
   }
 
-  function clearAllDraftsInMemory(options: { removeStorage?: boolean } = {}): void {
+  function clearAllDraftsInMemory(): void {
     drafts = {};
-    if (options.removeStorage) {
-      clearAllDraftsStorage(storage);
-    }
-    setState((draft) => {
-      delete draft.deckDrafts;
-      for (const session of draft.sessions) session.draft = "";
-      for (const session of draft.archivedSessions) session.draft = "";
-    });
+    syncDraftsToState({ clearDeckDrafts: true });
   }
 
   function previewMessage(message: CachedMessage): Message {
@@ -1598,9 +1679,10 @@ export function createLiveStore(
         }
       } else if (draftsEpoch === 0 && !hasStoredDraftGenerations(storage)) {
         // Legacy peer frame without a valid draftsEpoch: only clear legacy
-        // plain-map drafts (never delete versioned generation storage or newer
+        // plain-map storage (never delete versioned generation keys or newer
         // in-memory generations).
-        clearAllDraftsInMemory({ removeStorage: true });
+        clearLegacyDraftsStorage(storage);
+        clearAllDraftsInMemory();
       }
     }
     if (message.type === "scope-changed" && message.reason !== "miss") {
@@ -5554,6 +5636,8 @@ export function createLiveStore(
     const text = rawText.trim();
     if (!text && !attachments?.length) return;
     if (state.auth === "signin") return;
+    const submittedDraft = drafts[sessionId] ?? "";
+    const submittedEpoch = draftsEpoch;
     const clientId = clientIdOverride ?? randomId();
     const createdAt = now();
     const optimistic: ApiQueuedMessage = {
@@ -5586,7 +5670,7 @@ export function createLiveStore(
         URL.revokeObjectURL(item.previewUrl);
       }
     }
-    setDraftValue(sessionId, "");
+    clearSubmittedDraft(sessionId, submittedDraft, submittedEpoch);
     try {
       const result = await transport.sendMessage(botId, sessionId, {
         text,
@@ -5650,6 +5734,8 @@ export function createLiveStore(
     if (!text && attachments.length === 0) return;
     if (state.auth === "signin") return;
     if (pendingSends.has(sessionId)) return;
+    const submittedDraft = retry ? "" : (drafts[sessionId] ?? "");
+    const submittedEpoch = draftsEpoch;
     const clientId = retry?.id ?? clientIdOverride ?? randomId();
     const pending: PendingSend = {
       clientId,
@@ -5692,7 +5778,7 @@ export function createLiveStore(
       }
     });
     if (!retry) {
-      setDraftValue(sessionId, "");
+      clearSubmittedDraft(sessionId, submittedDraft, submittedEpoch);
       for (const item of clearedPending) {
         if (item.previewUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
           URL.revokeObjectURL(item.previewUrl);
@@ -5968,11 +6054,13 @@ export function createLiveStore(
     },
 
     setDraft(sessionId, draftText) {
-      setDraftValue(sessionId, draftText);
-      setState((draft) => {
-        const session = draft.sessions.find((candidate) => candidate.id === sessionId);
-        if (session) session.draft = draftText;
-      });
+      const synced = setDraftValue(sessionId, draftText);
+      if (!synced) {
+        setState((draft) => {
+          const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+          if (session) session.draft = draftText;
+        });
+      }
     },
 
     toggleSessions(botId) {
