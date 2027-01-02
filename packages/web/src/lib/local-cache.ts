@@ -21,6 +21,11 @@ import {
   mergeHistoryWindow,
   type CachedHistoryWindow,
 } from "./history-window";
+import {
+  beginDraftClear,
+  browserDraftStorage,
+  DRAFT_LEGACY_KEY,
+} from "./draft-storage";
 
 export const CACHE_DB_NAME = "tinybots-cache-v1";
 const CACHE_DB_VERSION = 1;
@@ -45,7 +50,6 @@ const SCOPE_COOKIE = "tinybots_cache_scope";
 const EPOCH_KEY = "tinybots.cache.epoch";
 const ENABLED_KEY = "tinybots.cache.enabled";
 const CHANNEL_NAME = "tinybots-cache";
-const DRAFTS_KEY = "tinybot.drafts.v1";
 const MB = 1024 * 1024;
 
 /** Whitelisted bot display fields. Never a full Bot record. */
@@ -185,8 +189,8 @@ export interface LocalCacheStatus {
 }
 
 export type CacheControlMessage =
-  | { type: "cleared"; reason: string; includeDrafts?: boolean; epoch?: number }
-  | { type: "suspended"; reason: string; includeDrafts?: boolean; epoch?: number }
+  | { type: "cleared"; reason: string; includeDrafts?: boolean; epoch?: number; draftsEpoch?: number }
+  | { type: "suspended"; reason: string; includeDrafts?: boolean; epoch?: number; draftsEpoch?: number }
   | { type: "scope-changed"; reason: string };
 
 export interface CacheRefreshBot extends CachedBot {}
@@ -1620,18 +1624,18 @@ async function clearAllStores(): Promise<void> {
 /** Explicit/local purge: suspend this page, bump epoch, clear cookie, broadcast, then clear stores. */
 export async function purgeLocalCache(
   reason: string,
-  options: { includeDrafts?: boolean } = {},
+  options: { includeDrafts?: boolean; minDraftEpoch?: number } = {},
 ): Promise<void> {
   const includeDrafts = options.includeDrafts === true;
-  if (includeDrafts) {
-    localRemove(DRAFTS_KEY);
-  }
+  const draftsEpoch = includeDrafts
+    ? beginDraftClear(browserDraftStorage(), options.minDraftEpoch)
+    : undefined;
   suspendLocalCache(reason);
   const epoch = bumpCacheEpoch();
   clearCacheScopeHint();
   botHistoryEpoch.clear();
   const suspendedMessage: CacheControlMessage = includeDrafts
-    ? { type: "suspended", reason, includeDrafts: true, epoch }
+    ? { type: "suspended", reason, includeDrafts: true, epoch, draftsEpoch }
     : { type: "suspended", reason, epoch };
   announce(suspendedMessage);
   notifyLocal(suspendedMessage);
@@ -1642,7 +1646,7 @@ export async function purgeLocalCache(
       await clearAllStores();
     });
     const clearedMessage: CacheControlMessage = includeDrafts
-      ? { type: "cleared", reason, includeDrafts: true, epoch }
+      ? { type: "cleared", reason, includeDrafts: true, epoch, draftsEpoch }
       : { type: "cleared", reason, epoch };
     announce(clearedMessage);
     notifyLocal(clearedMessage);
@@ -1668,11 +1672,16 @@ export async function discardUntrustedCache(reason: string): Promise<void> {
 }
 
 /** Manual clear from settings: optionally also remove unsent drafts. Preserves memory chat on the caller side. */
-export async function clearLocalCacheData(options: { includeDrafts?: boolean } = {}): Promise<void> {
-  await purgeLocalCache("user_clear", { includeDrafts: options.includeDrafts === true });
+export async function clearLocalCacheData(
+  options: { includeDrafts?: boolean; minDraftEpoch?: number } = {},
+): Promise<void> {
+  await purgeLocalCache("user_clear", {
+    includeDrafts: options.includeDrafts === true,
+    ...(options.minDraftEpoch !== undefined ? { minDraftEpoch: options.minDraftEpoch } : {}),
+  });
 }
 
-export const CACHE_DRAFTS_KEY = DRAFTS_KEY;
+export const CACHE_DRAFTS_KEY = DRAFT_LEGACY_KEY;
 
 // ---------------------------------------------------------------------------
 // Status

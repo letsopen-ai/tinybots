@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ApiMessage } from "@tinybots/protocol";
 import { FakeIndexedDB } from "./fake-indexeddb";
+import { readDraftsSnapshot } from "../src/lib/draft-storage";
 import {
   CACHE_DB_NAME,
   CACHE_DRAFTS_KEY,
@@ -556,6 +557,7 @@ describe("local cache storage", () => {
     localStorage.setItem(draftsKey, JSON.stringify({ s1: "draft" }));
     await clear({ includeDrafts: true });
     expect(localStorage.getItem(draftsKey)).toBeNull();
+    expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: 1, drafts: {} });
     expect(localStorage.getItem("tinybots.lastBotAvatar")).toBe("sun");
   });
 

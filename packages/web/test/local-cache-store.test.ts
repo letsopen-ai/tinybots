@@ -24,6 +24,13 @@ import {
   writeCachedHistory,
   projectCachedMessage,
 } from "../src/lib/local-cache";
+import {
+  beginDraftClear,
+  CACHE_DRAFTS_GENERATION_PREFIX,
+  clearAllDraftsStorage,
+  readDraftsSnapshot,
+  writeDraftsSnapshot,
+} from "../src/lib/draft-storage";
 
 const SCOPE = "dev_scope_cache";
 const stores: AppStore[] = [];
@@ -69,7 +76,58 @@ function reloadPage(): void {
   resetLocalCacheForTests();
 }
 
+function setGeneration(epoch: number, drafts: Record<string, string>): void {
+  localStorage.setItem(
+    `${CACHE_DRAFTS_GENERATION_PREFIX}${epoch}`,
+    JSON.stringify({ v: 2, epoch, drafts }),
+  );
+}
+
+function generationKeysInStorage(): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key && key.startsWith(CACHE_DRAFTS_GENERATION_PREFIX)) keys.push(key);
+  }
+  return keys.sort();
+}
+
 function storedDraftsEnvelope(): { v?: number; epoch?: number; drafts: Record<string, string> } | null {
+  let best: { v: number; epoch: number; drafts: Record<string, string> } | null = null;
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (!key || !key.startsWith(CACHE_DRAFTS_GENERATION_PREFIX)) continue;
+    const suffix = key.slice(CACHE_DRAFTS_GENERATION_PREFIX.length);
+    if (!/^(?:0|[1-9]\d*)$/.test(suffix)) continue;
+    const keyEpoch = Number(suffix);
+    if (!Number.isSafeInteger(keyEpoch) || keyEpoch < 0) continue;
+    const raw = localStorage.getItem(key);
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        parsed.v === 2 &&
+        parsed.epoch === keyEpoch &&
+        parsed.drafts &&
+        typeof parsed.drafts === "object" &&
+        !Array.isArray(parsed.drafts)
+      ) {
+        if (!best || keyEpoch > best.epoch) {
+          best = {
+            v: 2,
+            epoch: keyEpoch,
+            drafts: parsed.drafts as Record<string, string>,
+          };
+        }
+      }
+    } catch {
+      // Ignore malformed generation keys.
+    }
+  }
+  if (best) return best;
   const raw = localStorage.getItem(CACHE_DRAFTS_KEY);
   if (raw === null) return null;
   const parsed = JSON.parse(raw) as Record<string, unknown>;
@@ -85,6 +143,25 @@ function storedDraftsEnvelope(): { v?: number; epoch?: number; drafts: Record<st
 
 function storedDrafts(): Record<string, string> {
   return storedDraftsEnvelope()?.drafts ?? {};
+}
+
+async function withControllableBroadcastChannel<T>(fn: () => Promise<T>): Promise<T> {
+  const originalBC = Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel");
+  ControllableBroadcastChannel.reset();
+  resetLocalCacheForTests();
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    configurable: true,
+    writable: true,
+    value: ControllableBroadcastChannel,
+  });
+  try {
+    return await fn();
+  } finally {
+    ControllableBroadcastChannel.reset();
+    if (originalBC) Object.defineProperty(globalThis, "BroadcastChannel", originalBC);
+    else delete (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
+    resetLocalCacheForTests();
+  }
 }
 
 class ControllableBroadcastChannel {
@@ -320,7 +397,8 @@ describe("local cache in the live store", () => {
     expect(store.getState().cacheSuspended).toBe(true);
     expect(store.getState().sessions[0]!.messages.map((message) => message.text)).toEqual(["Still on screen"]);
     expect(store.getState().sessions[0]!.draft).toBe("unsent draft");
-    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toContain("unsent draft");
+    expect(storedDrafts()).toEqual({ sess_1: "unsent draft" });
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
     expect(server.calls.length).toBe(callsBefore); // no server request / logout
     expect(readCacheScopeHint()).toBeNull();
     expect((await getLocalCacheStatus()).histories).toBe(0);
@@ -341,8 +419,8 @@ describe("local cache in the live store", () => {
     reloadPage();
     localStorage.setItem(CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "unsent draft" }));
     await track(createAppStore({ transport: server, storage: localStorage })).clearLocalCache({ includeDrafts: true });
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: getCacheEpoch(), drafts: {} });
-    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).not.toContain("unsent draft");
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 1, drafts: {} });
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
   });
 
   it("writes only canonical confirmed messages: delta and optimistic sends never land, session.message debounces and run.finished flushes", async () => {
@@ -666,7 +744,8 @@ describe("local cache in the live store", () => {
     // Tab A clears cache WITH includeDrafts: true.
     await tabA.clearLocalCache({ includeDrafts: true });
 
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: getCacheEpoch(), drafts: {} });
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 1, drafts: {} });
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
     expect(tabA.getState().sessions.every((s) => s.draft === "")).toBe(true);
     expect(tabB.getState().sessions.every((s) => s.draft === "")).toBe(true);
     expect(tabB.getState().deckDrafts).toBeUndefined();
@@ -708,7 +787,6 @@ describe("local cache in the live store", () => {
 
     // A BroadcastChannel cleared message with includeDrafts: true from another tab wipes drafts too.
     const peerChannel = new BroadcastChannel("tinybots-cache");
-    localStorage.removeItem(CACHE_DRAFTS_KEY);
     peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true });
     await waitFor(
       () =>
@@ -716,6 +794,7 @@ describe("local cache in the live store", () => {
         tabB.getState().deckDrafts === undefined,
     );
     expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+    expect(generationKeysInStorage()).toEqual([]);
     peerChannel.close();
     tabB.setDraft("sess_1", "After peer broadcast");
     expect(storedDrafts()).toEqual({
@@ -1247,155 +1326,143 @@ describe("local cache in the live store", () => {
   });
 
   it("N371-6: receiving cross-tab includeDrafts clear also removes stale localStorage map while keeping epoch dedupe", async () => {
-    const server = cachedServer({
-      title: "Draft race",
-      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
-    });
-    const tabB = await seedCache(server);
-    tabB.setDraft("sess_1", "Stale draft written right before broadcast");
-    expect(storedDrafts()).toEqual({
-      sess_1: "Stale draft written right before broadcast",
-    });
+    await withControllableBroadcastChannel(async () => {
+      const server = cachedServer({
+        title: "Draft race",
+        messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+      });
+      const tabB = await seedCache(server);
+      tabB.setDraft("sess_1", "Stale draft written right before broadcast");
+      expect(storedDrafts()).toEqual({
+        sess_1: "Stale draft written right before broadcast",
+      });
 
-    // Simulate Tab A having cleared storage earlier, then Tab B's pre-broadcast
-    // write putting the old map back in localStorage right before Tab B receives
-    // Tab A's BroadcastChannel frame.
-    const peerChannel = new BroadcastChannel("tinybots-cache");
-    peerChannel.postMessage({
-      type: "suspended",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: 77,
-    });
+      // Simulate Tab A having cleared storage earlier, then Tab B's pre-broadcast
+      // write putting the old map back in localStorage right before Tab B receives
+      // Tab A's BroadcastChannel frame.
+      const peerChannel = new BroadcastChannel("tinybots-cache");
+      peerChannel.postMessage({
+        type: "suspended",
+        reason: "user_clear",
+        includeDrafts: true,
+        epoch: 77,
+      });
 
-    await waitFor(
-      () =>
-        tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
-        storedDraftsEnvelope()?.epoch === 77 &&
-        Object.keys(storedDrafts()).length === 0,
-    );
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 77, drafts: {} });
+      expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 77, drafts: {} });
+      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+      expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}77`]);
 
-    // User types a brand-new draft in Tab B after the suspended frame; repeated
-    // same-epoch suspended/cleared frames must NOT wipe it.
-    tabB.setDraft("sess_1", "Fresh draft after clear");
-    peerChannel.postMessage({
-      type: "suspended",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: 77,
-    });
-    peerChannel.postMessage({
-      type: "cleared",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: 77,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
-      "Fresh draft after clear",
-    );
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: 77,
-      drafts: { sess_1: "Fresh draft after clear" },
-    });
-    peerChannel.close();
-  });
-
-  it("issue #374: frozen tab processing an older includeDrafts broadcast late clears its own stale draft without deleting another tab's newer post-clear draft", async () => {
-    const originalBC = Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel");
-    ControllableBroadcastChannel.reset();
-    resetLocalCacheForTests();
-    Object.defineProperty(globalThis, "BroadcastChannel", {
-      configurable: true,
-      writable: true,
-      value: ControllableBroadcastChannel,
-    });
-
-    let tabC: AppStore | null = null;
-    let resetFreshCache: (() => void) | null = null;
-    try {
-      const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-      const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-      const serverC = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-
-      const tabA = await seedCache(serverA);
-      const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
-      await waitFor(() => tabB.getState().auth === "ready");
-      const channelsBeforeC = ControllableBroadcastChannel.created.length;
-
-      // Create Tab C from a fresh module instance so it has its own BroadcastChannel
-      // and does not receive the in-process notifyLocal fan-out from Tab A.
-      vi.resetModules();
-      const freshStoreMod = await import("../src/lib/store");
-      const freshCacheMod = await import("../src/lib/local-cache");
-      resetFreshCache = freshCacheMod.resetLocalCacheForTests;
-      tabC = freshStoreMod.createAppStore({ transport: serverC, storage: localStorage });
-      await waitFor(() => tabC!.getState().auth === "ready");
-
-      const channelC = ControllableBroadcastChannel.created[channelsBeforeC];
-      expect(channelC).toBeDefined();
-      // Freeze Tab C's channel before Tab A clears drafts.
-      channelC!.paused = true;
-
-      tabC.setDraft("sess_1", "Tab C pre-clear stale draft");
-      tabC.setDeckDraft("bot_1", "Tab C pre-clear deck draft");
-      expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
-        "Tab C pre-clear stale draft",
-      );
-
-      // Tab A clears cache with includeDrafts: true (A and B advance to epoch E;
-      // C queues the BroadcastChannel frames while frozen).
-      await tabA.clearLocalCache({ includeDrafts: true });
-      const clearEpoch = getCacheEpoch();
-      expect(clearEpoch).toBeGreaterThan(0);
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-      expect(channelC!.inbox.length).toBeGreaterThanOrEqual(2);
-      expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
-        "Tab C pre-clear stale draft",
-      );
-
-      // Tab B types a brand-new post-clear draft at epoch E.
-      tabB.setDraft("sess_1", "Tab B brand-new post-clear draft");
-      expect(storedDrafts()).toEqual({ sess_1: "Tab B brand-new post-clear draft" });
-
-      // Frozen Tab C unfreezes and processes A's older includeDrafts frames late.
-      channelC!.deliverAll();
-
-      // C's own stale in-memory drafts are cleared, while B's newer draft survives in storage.
-      expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
-      expect(tabC.getState().deckDrafts).toBeUndefined();
+      // User types a brand-new draft in Tab B after the suspended frame; repeated
+      // same-epoch suspended/cleared frames must NOT wipe it.
+      tabB.setDraft("sess_1", "Fresh draft after clear");
+      peerChannel.postMessage({
+        type: "suspended",
+        reason: "user_clear",
+        includeDrafts: true,
+        epoch: 77,
+      });
+      peerChannel.postMessage({
+        type: "cleared",
+        reason: "user_clear",
+        includeDrafts: true,
+        epoch: 77,
+      });
       expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
-        "Tab B brand-new post-clear draft",
+        "Fresh draft after clear",
       );
       expect(storedDraftsEnvelope()).toEqual({
         v: 2,
-        epoch: clearEpoch,
-        drafts: { sess_1: "Tab B brand-new post-clear draft" },
+        epoch: 77,
+        drafts: { sess_1: "Fresh draft after clear" },
       });
+      peerChannel.close();
+    });
+  });
 
-      // Clean up Tab C and simulate a full reload to verify B's draft persists.
-      tabC.destroy();
-      tabC = null;
-      resetFreshCache();
-      resetFreshCache = null;
+  it("issue #374: frozen tab processing an older includeDrafts broadcast late clears its own stale draft without deleting another tab's newer post-clear draft", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let tabC: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverC = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
 
-      reloadPage();
-      const reloadedServer = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-      const reloaded = track(createAppStore({ transport: reloadedServer, storage: localStorage }));
-      await waitFor(() => reloaded.getState().auth === "ready");
-      expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
-        "Tab B brand-new post-clear draft",
-      );
-    } finally {
-      tabC?.destroy();
-      resetFreshCache?.();
-      ControllableBroadcastChannel.reset();
-      if (originalBC) Object.defineProperty(globalThis, "BroadcastChannel", originalBC);
-      else delete (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
-      resetLocalCacheForTests();
-    }
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+        const channelsBeforeC = ControllableBroadcastChannel.created.length;
+
+        // Create Tab C from a fresh module instance so it has its own BroadcastChannel
+        // and does not receive the in-process notifyLocal fan-out from Tab A.
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        tabC = freshStoreMod.createAppStore({ transport: serverC, storage: localStorage });
+        await waitFor(() => tabC!.getState().auth === "ready");
+
+        const channelC = ControllableBroadcastChannel.created[channelsBeforeC];
+        expect(channelC).toBeDefined();
+        // Freeze Tab C's channel before Tab A clears drafts.
+        channelC!.paused = true;
+
+        tabC.setDraft("sess_1", "Tab C pre-clear stale draft");
+        tabC.setDeckDraft("bot_1", "Tab C pre-clear deck draft");
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab C pre-clear stale draft",
+        );
+
+        // Tab A clears cache with includeDrafts: true (A and B advance to draft epoch 1;
+        // C queues the BroadcastChannel frames while frozen).
+        await tabA.clearLocalCache({ includeDrafts: true });
+        const clearEpoch = storedDraftsEnvelope()?.epoch;
+        expect(clearEpoch).toBe(1);
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 1, drafts: {} });
+        expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+        expect(channelC!.inbox.length).toBeGreaterThanOrEqual(2);
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab C pre-clear stale draft",
+        );
+
+        // Tab B types a brand-new post-clear draft at draft epoch 1.
+        tabB.setDraft("sess_1", "Tab B brand-new post-clear draft");
+        expect(storedDrafts()).toEqual({ sess_1: "Tab B brand-new post-clear draft" });
+
+        // Frozen Tab C unfreezes and processes A's older includeDrafts frames late.
+        channelC!.deliverAll();
+
+        // C's own stale in-memory drafts are cleared, while B's newer draft survives in storage.
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(tabC.getState().deckDrafts).toBeUndefined();
+        expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B brand-new post-clear draft",
+        );
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: clearEpoch,
+          drafts: { sess_1: "Tab B brand-new post-clear draft" },
+        });
+
+        // Clean up Tab C and simulate a full reload to verify B's draft persists.
+        tabC.destroy();
+        tabC = null;
+        resetFreshCache();
+        resetFreshCache = null;
+
+        reloadPage();
+        const reloadedServer = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const reloaded = track(createAppStore({ transport: reloadedServer, storage: localStorage }));
+        await waitFor(() => reloaded.getState().auth === "ready");
+        expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B brand-new post-clear draft",
+        );
+      } finally {
+        tabC?.destroy();
+        resetFreshCache?.();
+      }
+    });
   });
 
   it("issue #374: a second legitimate includeDrafts clear at a newer epoch deletes drafts typed after the first clear across tabs", async () => {
@@ -1408,7 +1475,8 @@ describe("local cache in the live store", () => {
 
     tabA.setDraft("sess_1", "Draft before first clear");
     await tabA.clearLocalCache({ includeDrafts: true });
-    const firstClearEpoch = getCacheEpoch();
+    const firstClearEpoch = storedDraftsEnvelope()?.epoch;
+    expect(firstClearEpoch).toBe(1);
     expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: firstClearEpoch, drafts: {} });
     expect(tabA.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
     expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
@@ -1422,11 +1490,12 @@ describe("local cache in the live store", () => {
       drafts: { sess_1: "Draft after first clear" },
     });
 
-    // Second legitimate clear advances epoch and wipes both memory and storage.
+    // Second legitimate clear advances draft epoch to first + 1 and wipes memory + storage.
     await tabA.clearLocalCache({ includeDrafts: true });
-    const secondClearEpoch = getCacheEpoch();
-    expect(secondClearEpoch).toBeGreaterThan(firstClearEpoch);
+    const secondClearEpoch = storedDraftsEnvelope()?.epoch;
+    expect(secondClearEpoch).toBe(firstClearEpoch! + 1);
     expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: secondClearEpoch, drafts: {} });
+    expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}${secondClearEpoch}`]);
     expect(tabA.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
     expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
     expect(tabB.getState().deckDrafts).toBeUndefined();
@@ -1441,306 +1510,548 @@ describe("local cache in the live store", () => {
   });
 
   it("issue #374: delayed lower-epoch broadcast does not clear memory or storage and same-epoch frames stay idempotent", async () => {
-    const server = cachedServer({ title: "Out of order", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-    const tabB = await seedCache(server);
-    tabB.setDraft("sess_1", "Initial draft");
+    await withControllableBroadcastChannel(async () => {
+      const server = cachedServer({ title: "Out of order", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+      const tabB = await seedCache(server);
+      tabB.setDraft("sess_1", "Initial draft");
 
-    const peerChannel = new BroadcastChannel("tinybots-cache");
-    // Advance Tab B to epoch 50 via a clear, then type a fresh draft at epoch 50.
-    peerChannel.postMessage({
-      type: "suspended",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: 50,
+      const peerChannel = new BroadcastChannel("tinybots-cache");
+      // Advance Tab B to epoch 50 via a clear, then type a fresh draft at epoch 50.
+      peerChannel.postMessage({
+        type: "suspended",
+        reason: "user_clear",
+        includeDrafts: true,
+        draftsEpoch: 50,
+        epoch: 50,
+      });
+      expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 50, drafts: {} });
+
+      tabB.setDraft("sess_1", "Epoch 50 draft");
+      tabB.setDeckDraft("bot_1", "Epoch 50 deck draft");
+
+      // Delayed broadcasts with lower epochs (10, 49) and repeated epoch 50 frames
+      // are delivered deterministically and must preserve everything.
+      peerChannel.postMessage({ type: "suspended", reason: "user_clear", includeDrafts: true, draftsEpoch: 10, epoch: 10 });
+      peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 49, epoch: 49 });
+      peerChannel.postMessage({ type: "suspended", reason: "user_clear", includeDrafts: true, draftsEpoch: 50, epoch: 50 });
+      peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 50, epoch: 50 });
+
+      expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Epoch 50 draft");
+      expect(tabB.getState().deckDrafts?.bot_1).toBe("Epoch 50 deck draft");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: 50,
+        drafts: { sess_1: "Epoch 50 draft" },
+      });
+
+      // If this generation's entry vanished, a late older frame must not
+      // lower the stored marker below the generation this tab already knows.
+      localStorage.removeItem(`${CACHE_DRAFTS_GENERATION_PREFIX}50`);
+      peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 40, epoch: 40 });
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 50, drafts: {} });
+      expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Epoch 50 draft");
+      // The same-generation draft can still be re-persisted over its tombstone.
+      tabB.setDraft("sess_1", "Epoch 50 draft restored");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: 50,
+        drafts: { sess_1: "Epoch 50 draft restored" },
+      });
+      peerChannel.close();
     });
-    await waitFor(
-      () =>
-        tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
-        storedDraftsEnvelope()?.epoch === 50 &&
-        Object.keys(storedDrafts()).length === 0,
-    );
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 50, drafts: {} });
-
-    tabB.setDraft("sess_1", "Epoch 50 draft");
-    tabB.setDeckDraft("bot_1", "Epoch 50 deck draft");
-
-    // Delayed broadcasts with lower epochs (10, 49) and repeated epoch 50 frames must preserve everything.
-    peerChannel.postMessage({ type: "suspended", reason: "user_clear", includeDrafts: true, epoch: 10 });
-    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, epoch: 49 });
-    peerChannel.postMessage({ type: "suspended", reason: "user_clear", includeDrafts: true, epoch: 50 });
-    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, epoch: 50 });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-
-    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Epoch 50 draft");
-    expect(tabB.getState().deckDrafts?.bot_1).toBe("Epoch 50 deck draft");
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: 50,
-      drafts: { sess_1: "Epoch 50 draft" },
-    });
-    peerChannel.close();
   });
 
   it("issue #374: reload/back-compat reads legacy plain-map drafts, upgrades to v2 on edit, handles malformed shapes safely, and respects v2 epochs across reload", async () => {
-    // 1) Legacy plain-map format loads intact, stays epoch 0 until cleared, upgrades to v2 on edit, and is deleted by includeDrafts clear.
-    localStorage.setItem(CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "legacy draft", nonString: 123 }));
-    const server1 = cachedServer({ title: "Legacy", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-    const store1 = track(createAppStore({ transport: server1, storage: localStorage }));
-    await waitFor(() => store1.getState().auth === "ready");
-    expect(store1.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("legacy draft");
+    await withControllableBroadcastChannel(async () => {
+      // 1) Legacy plain-map format loads intact, stays epoch 0 until cleared, upgrades to v2 generation key on edit (removing legacy base), and is cleared by includeDrafts clear.
+      localStorage.setItem(CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "legacy draft", nonString: 123 }));
+      const server1 = cachedServer({ title: "Legacy", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+      const store1 = track(createAppStore({ transport: server1, storage: localStorage }));
+      await waitFor(() => store1.getState().auth === "ready");
+      expect(store1.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("legacy draft");
 
-    store1.setDraft("sess_1", "legacy draft edited");
+      store1.setDraft("sess_1", "legacy draft edited");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: 0,
+        drafts: { sess_1: "legacy draft edited" },
+      });
+      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+      expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}0`]);
+
+      await store1.clearLocalCache({ includeDrafts: true });
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 1, drafts: {} });
+      expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}1`]);
+      expect(store1.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+      // 1b) Legacy base holding an old single-key v2 envelope migrates seamlessly.
+      reloadPage();
+      localStorage.clear();
+      localStorage.setItem(
+        CACHE_DRAFTS_KEY,
+        JSON.stringify({ v: 2, epoch: 7, drafts: { sess_1: "migrated base v2 draft" } }),
+      );
+      const migrateStore = track(
+        createAppStore({ transport: cachedServer({ title: "Migrate", messages: [] }), storage: localStorage }),
+      );
+      await waitFor(() => migrateStore.getState().auth === "ready");
+      expect(migrateStore.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+        "migrated base v2 draft",
+      );
+      migrateStore.setDraft("sess_1", "migrated and edited");
+      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: 7,
+        drafts: { sess_1: "migrated and edited" },
+      });
+
+      // 2) v2 generation stored drafts survive reload; late duplicate frame at stored epoch preserves them; clear at stored+1 writes tombstone.
+      reloadPage();
+      localStorage.clear();
+      setGeneration(42, { sess_1: "persisted v2 draft" });
+      const server2 = cachedServer({ title: "Reload v2", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+      const store2 = track(createAppStore({ transport: server2, storage: localStorage }));
+      await waitFor(() => store2.getState().auth === "ready");
+      expect(store2.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("persisted v2 draft");
+
+      const peerChannel = new BroadcastChannel("tinybots-cache");
+      peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 42, epoch: 42 });
+      expect(store2.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("persisted v2 draft");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: 42,
+        drafts: { sess_1: "persisted v2 draft" },
+      });
+
+      peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 43, epoch: 43 });
+      expect(store2.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 43, drafts: {} });
+      expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}43`]);
+      peerChannel.close();
+
+      // 3) Malformed / unknown shapes never crash or turn metadata into fake drafts.
+      const malformedValues = [
+        "{not valid json",
+        JSON.stringify([1, 2, 3]),
+        JSON.stringify({ v: 3, epoch: 5, drafts: { sess_1: "future" }, meta: "must not leak" }),
+        JSON.stringify({ v: 2, epoch: -1, drafts: { sess_1: "bad epoch" }, note: "must not leak" }),
+        JSON.stringify({ v: 2, epoch: 5, drafts: "not an object", note: "must not leak" }),
+        JSON.stringify({ epoch: 5, drafts: { sess_1: "missing v" }, extra: "must not leak" }),
+      ];
+      for (const raw of malformedValues) {
+        reloadPage();
+        localStorage.clear();
+        localStorage.setItem(CACHE_DRAFTS_KEY, raw);
+        localStorage.setItem(`${CACHE_DRAFTS_GENERATION_PREFIX}99`, raw);
+        localStorage.setItem(
+          `${CACHE_DRAFTS_GENERATION_PREFIX}50`,
+          JSON.stringify({ v: 2, epoch: 51, drafts: { sess_1: "mismatched epoch" } }),
+        );
+        const malformedServer = cachedServer({ title: "Malformed", messages: [] });
+        const malformedStore = track(createAppStore({ transport: malformedServer, storage: localStorage }));
+        await waitFor(() => malformedStore.getState().auth === "ready");
+        expect(malformedStore.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        // Typing creates a clean v2 map with only the new draft, no leaked metadata keys.
+        malformedStore.setDraft("sess_1", "clean draft");
+        expect(storedDrafts()).toEqual({ sess_1: "clean draft" });
+      }
+    });
+  });
+
+  it("issue #374: large/max-safe-integer epoch comparisons and generation-isolated writes prevent stale tabs from overwriting newer storage", async () => {
+    await withControllableBroadcastChannel(async () => {
+      const largeEpoch = Number.MAX_SAFE_INTEGER - 1; // 9_007_199_254_740_990
+      setGeneration(largeEpoch, { sess_1: "high-epoch draft" });
+      const server = cachedServer({ title: "Large epoch", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+      const store = track(createAppStore({ transport: server, storage: localStorage }));
+      await waitFor(() => store.getState().auth === "ready");
+      expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("high-epoch draft");
+
+      const peerChannel = new BroadcastChannel("tinybots-cache");
+      // Lower epoch => preserved (delivered synchronously).
+      peerChannel.postMessage({
+        type: "cleared",
+        reason: "user_clear",
+        includeDrafts: true,
+        draftsEpoch: largeEpoch - 1,
+        epoch: 1,
+      });
+      // Equal epoch => preserved (delivered synchronously).
+      peerChannel.postMessage({
+        type: "cleared",
+        reason: "user_clear",
+        includeDrafts: true,
+        draftsEpoch: largeEpoch,
+        epoch: 2,
+      });
+      expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("high-epoch draft");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: largeEpoch,
+        drafts: { sess_1: "high-epoch draft" },
+      });
+
+      // Higher epoch (Number.MAX_SAFE_INTEGER) => tombstone written + memory cleared + older key cleaned up.
+      peerChannel.postMessage({
+        type: "cleared",
+        reason: "user_clear",
+        includeDrafts: true,
+        draftsEpoch: Number.MAX_SAFE_INTEGER,
+        epoch: 3,
+      });
+      expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: Number.MAX_SAFE_INTEGER, drafts: {} });
+      expect(generationKeysInStorage()).toEqual([
+        `${CACHE_DRAFTS_GENERATION_PREFIX}${Number.MAX_SAFE_INTEGER}`,
+      ]);
+      peerChannel.close();
+
+      // Generation isolation: a stale-generation tab writing or erasing cannot overwrite or delete a newer-epoch generation.
+      reloadPage();
+      localStorage.clear();
+      setGeneration(5, { sess_1: "stale tab draft" });
+      const staleServer = cachedServer({ title: "Stale writer", messages: [] });
+      const staleTab = track(createAppStore({ transport: staleServer, storage: localStorage }));
+      await waitFor(() => staleTab.getState().auth === "ready");
+
+      // Another tab advances storage to a newer generation (9_000_000_000_000).
+      const newerEpoch = 9_000_000_000_000;
+      setGeneration(newerEpoch, { sess_1: "newer tab draft" });
+
+      // Stale tab edits its draft -> only writes its own generation-5 key, newer generation stays intact.
+      staleTab.setDraft("sess_1", "stale overwrite attempt");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: newerEpoch,
+        drafts: { sess_1: "newer tab draft" },
+      });
+
+      // Stale tab empties its draft -> newer generation still intact.
+      staleTab.setDraft("sess_1", "");
+      expect(storedDraftsEnvelope()).toEqual({
+        v: 2,
+        epoch: newerEpoch,
+        drafts: { sess_1: "newer tab draft" },
+      });
+    });
+  });
+
+  it("issue #374: generation tombstone isolates stale-tab writes before broadcast delivery, allows same-epoch writes, and persists on erasing the last draft", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let staleTab: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverStale = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+        const channelsBeforeStale = ControllableBroadcastChannel.created.length;
+
+        // Create a stale-generation tab in a separate module instance with a paused BroadcastChannel.
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        staleTab = freshStoreMod.createAppStore({ transport: serverStale, storage: localStorage });
+        await waitFor(() => staleTab!.getState().auth === "ready");
+
+        const staleChannel = ControllableBroadcastChannel.created[channelsBeforeStale];
+        expect(staleChannel).toBeDefined();
+        staleChannel!.paused = true;
+
+        staleTab.setDraft("sess_1", "Stale pre-clear draft");
+        expect(storedDrafts()).toEqual({ sess_1: "Stale pre-clear draft" });
+
+        // Tab A clears drafts: tombstone `{ v: 2, epoch: 1, drafts: {} }` lands in generation 1.
+        await tabA.clearLocalCache({ includeDrafts: true });
+        const clearEpoch = storedDraftsEnvelope()?.epoch;
+        expect(clearEpoch).toBe(1);
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+        expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: clearEpoch, drafts: {} });
+
+        // Stale tab types AFTER clear but BEFORE receiving the broadcast -> writes only to gen 0; gen 1 tombstone still wins.
+        staleTab.setDraft("sess_1", "Stale post-clear write attempt");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+        expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: clearEpoch, drafts: {} });
+
+        // Even erasing in the stale tab must not remove or downgrade the gen 1 tombstone.
+        staleTab.setDraft("sess_1", "");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+        staleTab.setDraft("sess_1", "Stale draft before broadcast");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+
+        // When stale tab later processes the clear broadcast, its memory clears and logical storage remains clean.
+        staleChannel!.deliverAll();
+        expect(staleTab.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+
+        // A draft typed at the tombstone's own epoch (Tab B at clearEpoch) overwrites generation 1 and cleans up gen 0.
+        tabB.setDraft("sess_1", "Same-epoch post-clear draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: clearEpoch,
+          drafts: { sess_1: "Same-epoch post-clear draft" },
+        });
+        expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}${clearEpoch}`]);
+
+        // Erasing the last draft writes an empty tombstone at clearEpoch (NOT null),
+        // so an older-generation tab still cannot resurrect cleared drafts.
+        tabB.setDraft("sess_1", "");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+        expect(localStorage.getItem(`${CACHE_DRAFTS_GENERATION_PREFIX}${clearEpoch}`)).not.toBeNull();
+
+        // Verify a lower-epoch tab loaded earlier cannot resurrect cleared drafts over the post-erase tombstone.
+        staleTab.destroy();
+        staleTab = null;
+        resetFreshCache();
+        resetFreshCache = null;
+
+        const savedTombstone = localStorage.getItem(`${CACHE_DRAFTS_GENERATION_PREFIX}${clearEpoch}`)!;
+        localStorage.removeItem(`${CACHE_DRAFTS_GENERATION_PREFIX}${clearEpoch}`);
+        setGeneration(0, { sess_1: "epoch-0 draft" });
+        const oldServer = cachedServer({ title: "Old tab", messages: [] });
+        const oldTab = track(createAppStore({ transport: oldServer, storage: localStorage }));
+        await waitFor(() => oldTab.getState().auth === "ready");
+        // Restore the higher-epoch tombstone written by Tab B's erase.
+        localStorage.setItem(`${CACHE_DRAFTS_GENERATION_PREFIX}${clearEpoch}`, savedTombstone);
+        oldTab.setDraft("sess_1", "Resurrected after erase");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
+
+        // Reload confirms cleared drafts never reappear.
+        reloadPage();
+        const reloaded = track(
+          createAppStore({ transport: cachedServer({ title: "Chat", messages: [] }), storage: localStorage }),
+        );
+        await waitFor(() => reloaded.getState().auth === "ready");
+        expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      } finally {
+        staleTab?.destroy();
+        resetFreshCache?.();
+      }
+    });
+  });
+
+  it("issue #374 regression (finding 1): cache-only clear (includeDrafts: false) does not advance draft generation or disable draft saving in open tabs", async () => {
+    const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+
+    // Tab A opens while cache epoch is low and draft storage is empty (draft generation 0).
+    const tabA = await seedCache(serverA);
+    const cacheEpochBefore = getCacheEpoch();
+
+    // Cache-only clear advances global cache epoch without touching drafts.
+    await tabA.clearLocalCache({ includeDrafts: false });
+    expect(getCacheEpoch()).toBeGreaterThan(cacheEpochBefore);
+
+    // Tab B opens fresh after the cache-only clear, types a draft, then erases it.
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+    tabB.setDraft("sess_1", "Temporary draft in Tab B");
+    tabB.setDraft("sess_1", "");
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: {} });
+
+    // Tab A's subsequent edit must still persist even though global cache epoch > draft generation.
+    expect(getCacheEpoch()).toBeGreaterThan(storedDraftsEnvelope()!.epoch!);
+    tabA.setDraft("sess_1", "Tab A draft survives cache-only clear");
     expect(storedDraftsEnvelope()).toEqual({
       v: 2,
       epoch: 0,
-      drafts: { sess_1: "legacy draft edited" },
+      drafts: { sess_1: "Tab A draft survives cache-only clear" },
     });
 
-    await store1.clearLocalCache({ includeDrafts: true });
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: getCacheEpoch(), drafts: {} });
-    expect(store1.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
-
-    // 2) v2 stored drafts survive reload; late duplicate frame at stored epoch preserves them; clear at stored+1 writes tombstone.
+    // Reloading confirms Tab A's draft persisted cleanly.
     reloadPage();
-    localStorage.setItem(
-      CACHE_DRAFTS_KEY,
-      JSON.stringify({ v: 2, epoch: 42, drafts: { sess_1: "persisted v2 draft" } }),
+    const reloaded = track(
+      createAppStore({ transport: cachedServer({ title: "Chat", messages: [] }), storage: localStorage }),
     );
-    const server2 = cachedServer({ title: "Reload v2", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-    const store2 = track(createAppStore({ transport: server2, storage: localStorage }));
-    await waitFor(() => store2.getState().auth === "ready");
-    expect(store2.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("persisted v2 draft");
-
-    const peerChannel = new BroadcastChannel("tinybots-cache");
-    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, epoch: 42 });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(store2.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("persisted v2 draft");
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: 42,
-      drafts: { sess_1: "persisted v2 draft" },
-    });
-
-    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, epoch: 43 });
-    await waitFor(
-      () =>
-        store2.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
-        storedDraftsEnvelope()?.epoch === 43 &&
-        Object.keys(storedDrafts()).length === 0,
+    await waitFor(() => reloaded.getState().auth === "ready");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+      "Tab A draft survives cache-only clear",
     );
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 43, drafts: {} });
-    peerChannel.close();
-
-    // 3) Malformed / unknown shapes never crash or turn metadata into fake drafts.
-    const malformedValues = [
-      "{not valid json",
-      JSON.stringify([1, 2, 3]),
-      JSON.stringify({ v: 3, epoch: 5, drafts: { sess_1: "future" }, meta: "must not leak" }),
-      JSON.stringify({ v: 2, epoch: -1, drafts: { sess_1: "bad epoch" }, note: "must not leak" }),
-      JSON.stringify({ v: 2, epoch: 5, drafts: "not an object", note: "must not leak" }),
-      JSON.stringify({ epoch: 5, drafts: { sess_1: "missing v" }, extra: "must not leak" }),
-    ];
-    for (const raw of malformedValues) {
-      reloadPage();
-      localStorage.setItem(CACHE_DRAFTS_KEY, raw);
-      const malformedServer = cachedServer({ title: "Malformed", messages: [] });
-      const malformedStore = track(createAppStore({ transport: malformedServer, storage: localStorage }));
-      await waitFor(() => malformedStore.getState().auth === "ready");
-      expect(malformedStore.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
-      // Typing creates a clean v2 map with only the new draft, no leaked metadata keys.
-      malformedStore.setDraft("sess_1", "clean draft");
-      expect(storedDrafts()).toEqual({ sess_1: "clean draft" });
-    }
   });
 
-  it("issue #374: large/max-safe-integer epoch comparisons and stale-tab write guard prevent overwriting or deleting newer storage", async () => {
-    const largeEpoch = Number.MAX_SAFE_INTEGER - 1; // 9_007_199_254_740_990
-    localStorage.setItem(
-      CACHE_DRAFTS_KEY,
-      JSON.stringify({ v: 2, epoch: largeEpoch, drafts: { sess_1: "high-epoch draft" } }),
-    );
-    const server = cachedServer({ title: "Large epoch", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-    const store = track(createAppStore({ transport: server, storage: localStorage }));
-    await waitFor(() => store.getState().auth === "ready");
-    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("high-epoch draft");
+  it("issue #374 regression (finding 2): stale-generation writer interleaving after clear + post-clear draft cannot overwrite newer generation", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let staleTabC: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverC = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
 
-    const peerChannel = new BroadcastChannel("tinybots-cache");
-    // Lower epoch => preserved.
-    peerChannel.postMessage({
-      type: "cleared",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: largeEpoch - 1,
-    });
-    // Equal epoch => preserved.
-    peerChannel.postMessage({
-      type: "cleared",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: largeEpoch,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("high-epoch draft");
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: largeEpoch,
-      drafts: { sess_1: "high-epoch draft" },
-    });
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+        const channelsBeforeC = ControllableBroadcastChannel.created.length;
 
-    // Higher epoch (Number.MAX_SAFE_INTEGER) => tombstone written + memory cleared.
-    peerChannel.postMessage({
-      type: "cleared",
-      reason: "user_clear",
-      includeDrafts: true,
-      epoch: Number.MAX_SAFE_INTEGER,
-    });
-    await waitFor(
-      () =>
-        store.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
-        storedDraftsEnvelope()?.epoch === Number.MAX_SAFE_INTEGER &&
-        Object.keys(storedDrafts()).length === 0,
-    );
-    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: Number.MAX_SAFE_INTEGER, drafts: {} });
-    peerChannel.close();
+        // Fresh-module Tab C starts at draft generation 0 with a paused channel.
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        staleTabC = freshStoreMod.createAppStore({ transport: serverC, storage: localStorage });
+        await waitFor(() => staleTabC!.getState().auth === "ready");
 
-    // Write guard: a stale-generation tab must not overwrite or remove a newer-epoch stored map.
-    reloadPage();
-    localStorage.setItem(
-      CACHE_DRAFTS_KEY,
-      JSON.stringify({ v: 2, epoch: 5, drafts: { sess_1: "stale tab draft" } }),
-    );
-    const staleServer = cachedServer({ title: "Stale writer", messages: [] });
-    const staleTab = track(createAppStore({ transport: staleServer, storage: localStorage }));
-    await waitFor(() => staleTab.getState().auth === "ready");
+        const channelC = ControllableBroadcastChannel.created[channelsBeforeC]!;
+        channelC.paused = true;
+        staleTabC.setDraft("sess_1", "Pre-clear draft in C");
 
-    // Another tab advances storage to a newer epoch (9_000_000_000_000).
-    const newerEpoch = 9_000_000_000_000;
-    localStorage.setItem(
-      CACHE_DRAFTS_KEY,
-      JSON.stringify({ v: 2, epoch: newerEpoch, drafts: { sess_1: "newer tab draft" } }),
-    );
+        // Tab A clears drafts (generation 1) and Tab B writes a new post-clear draft (generation 1).
+        await tabA.clearLocalCache({ includeDrafts: true });
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 1, drafts: {} });
+        tabB.setDraft("sess_1", "Tab B post-clear draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B post-clear draft" },
+        });
 
-    // Stale tab edits its draft -> write skipped, newer storage intact.
-    staleTab.setDraft("sess_1", "stale overwrite attempt");
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: newerEpoch,
-      drafts: { sess_1: "newer tab draft" },
-    });
+        // Stale Tab C completes a pending write at generation 0 AFTER both clear and B's write.
+        staleTabC.setDraft("sess_1", "Stale C late write");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B post-clear draft" },
+        });
+        expect(readDraftsSnapshot(localStorage)).toEqual({
+          epoch: 1,
+          drafts: { sess_1: "Tab B post-clear draft" },
+        });
 
-    // Stale tab empties its draft -> write skipped, newer storage still intact.
-    staleTab.setDraft("sess_1", "");
-    expect(storedDraftsEnvelope()).toEqual({
-      v: 2,
-      epoch: newerEpoch,
-      drafts: { sess_1: "newer tab draft" },
+        // Even a reload before C receives the clear broadcast still reads B's generation-1 draft.
+        const reloadedMidFlight = track(
+          createAppStore({ transport: cachedServer({ title: "Chat", messages: [] }), storage: localStorage }),
+        );
+        await waitFor(() => reloadedMidFlight.getState().auth === "ready");
+        expect(reloadedMidFlight.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B post-clear draft",
+        );
+
+        // Delivering the clear clears C's stale memory without harming B's stored draft.
+        channelC.deliverAll();
+        expect(staleTabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B post-clear draft" },
+        });
+
+        // A subsequent generation-1 write cleans up C's leftover generation-0 key.
+        tabB.setDraft("sess_1", "Tab B post-clear draft v2");
+        expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}1`]);
+      } finally {
+        staleTabC?.destroy();
+        resetFreshCache?.();
+      }
     });
   });
 
-  it("issue #374: in-key epoch tombstone blocks stale-tab writes before broadcast delivery, allows same-epoch writes, and persists on erasing the last draft", async () => {
-    const originalBC = Object.getOwnPropertyDescriptor(globalThis, "BroadcastChannel");
-    ControllableBroadcastChannel.reset();
-    resetLocalCacheForTests();
-    Object.defineProperty(globalThis, "BroadcastChannel", {
-      configurable: true,
-      writable: true,
-      value: ControllableBroadcastChannel,
+  it("issue #374 regression (finding 3): real clearLocalCache({ includeDrafts: true }) allocates strictly higher draft epoch even when stored generation is ahead of cache counter", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let stalePeer: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        // Stored draft generation is 42 while global cache epoch is still low (0).
+        setGeneration(42, { sess_1: "ahead draft" });
+        expect(getCacheEpoch()).toBeLessThan(42);
+
+        const serverA = cachedServer({ title: "Ahead", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverB = cachedServer({ title: "Ahead", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+        const serverPeer = cachedServer({ title: "Ahead", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+        expect(tabA.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("ahead draft");
+        expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("ahead draft");
+
+        const channelsBeforePeer = ControllableBroadcastChannel.created.length;
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        stalePeer = freshStoreMod.createAppStore({ transport: serverPeer, storage: localStorage });
+        await waitFor(() => stalePeer!.getState().auth === "ready");
+        expect(stalePeer.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("ahead draft");
+
+        const peerChannel = ControllableBroadcastChannel.created[channelsBeforePeer]!;
+        peerChannel.paused = true;
+
+        // Real clear must allocate draft generation 43 (> 42) regardless of low cache epoch.
+        await tabA.clearLocalCache({ includeDrafts: true });
+        expect(getCacheEpoch()).toBeLessThan(43);
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 43, drafts: {} });
+        expect(generationKeysInStorage()).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}43`]);
+        expect(tabA.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+        // Stale peer still at epoch 42 cannot restore the draft over generation 43.
+        stalePeer.setDraft("sess_1", "Stale epoch-42 restore attempt");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 43, drafts: {} });
+
+        // Deliver clear frames -> stale peer clears memory cleanly.
+        peerChannel.deliverAll();
+        expect(stalePeer.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+        // Reload confirms cleared draft stays cleared.
+        stalePeer.destroy();
+        stalePeer = null;
+        resetFreshCache();
+        resetFreshCache = null;
+
+        reloadPage();
+        const reloaded = track(
+          createAppStore({ transport: cachedServer({ title: "Ahead", messages: [] }), storage: localStorage }),
+        );
+        await waitFor(() => reloaded.getState().auth === "ready");
+        expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+      } finally {
+        stalePeer?.destroy();
+        resetFreshCache?.();
+      }
     });
+  });
 
-    let staleTab: AppStore | null = null;
-    let resetFreshCache: (() => void) | null = null;
-    try {
-      const serverA = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-      const serverB = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
-      const serverStale = cachedServer({ title: "Chat", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+  it("issue #374: draft-storage supports non-enumerable custom storages and null storage safely", () => {
+    const data = new Map<string, string>();
+    const nonEnumStorage = {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        data.set(key, value);
+      },
+      removeItem: (key: string) => {
+        data.delete(key);
+      },
+    };
 
-      const tabA = await seedCache(serverA);
-      const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
-      await waitFor(() => tabB.getState().auth === "ready");
-      const channelsBeforeStale = ControllableBroadcastChannel.created.length;
+    // Legacy base reads at epoch 0 and is removed on v2 write.
+    nonEnumStorage.setItem(CACHE_DRAFTS_KEY, JSON.stringify({ sess_1: "legacy" }));
+    expect(readDraftsSnapshot(nonEnumStorage)).toEqual({ epoch: 0, drafts: { sess_1: "legacy" } });
 
-      // Create a stale-generation tab in a separate module instance with a paused BroadcastChannel.
-      vi.resetModules();
-      const freshStoreMod = await import("../src/lib/store");
-      const freshCacheMod = await import("../src/lib/local-cache");
-      resetFreshCache = freshCacheMod.resetLocalCacheForTests;
-      staleTab = freshStoreMod.createAppStore({ transport: serverStale, storage: localStorage });
-      await waitFor(() => staleTab!.getState().auth === "ready");
+    const clearEpoch = beginDraftClear(nonEnumStorage, 0);
+    expect(clearEpoch).toBe(1);
+    expect(nonEnumStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+    expect(readDraftsSnapshot(nonEnumStorage)).toEqual({ epoch: 1, drafts: {} });
 
-      const staleChannel = ControllableBroadcastChannel.created[channelsBeforeStale];
-      expect(staleChannel).toBeDefined();
-      staleChannel!.paused = true;
+    // Newer generation write + stale generation write: higher generation always wins.
+    writeDraftsSnapshot(nonEnumStorage, { epoch: 1, drafts: { sess_1: "gen1" } });
+    writeDraftsSnapshot(nonEnumStorage, { epoch: 0, drafts: { sess_1: "stale gen0" } });
+    expect(readDraftsSnapshot(nonEnumStorage)).toEqual({ epoch: 1, drafts: { sess_1: "gen1" } });
 
-      staleTab.setDraft("sess_1", "Stale pre-clear draft");
-      expect(storedDrafts()).toEqual({ sess_1: "Stale pre-clear draft" });
+    // clearAllDraftsStorage clears all tracked generations and legacy base.
+    clearAllDraftsStorage(nonEnumStorage);
+    expect(readDraftsSnapshot(nonEnumStorage)).toBeNull();
+    expect(data.size).toBe(0);
 
-      // Tab A clears drafts: tombstone `{ v: 2, epoch: clearEpoch, drafts: {} }` lands in storage.
-      await tabA.clearLocalCache({ includeDrafts: true });
-      const clearEpoch = getCacheEpoch();
-      expect(clearEpoch).toBeGreaterThan(0);
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).not.toContain("Stale pre-clear draft");
-
-      // Stale tab types AFTER clear but BEFORE receiving the broadcast -> tombstone rejects the write.
-      staleTab.setDraft("sess_1", "Stale post-clear write attempt");
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).not.toContain("Stale post-clear write attempt");
-
-      // Even erasing in the stale tab must not remove or downgrade the tombstone.
-      staleTab.setDraft("sess_1", "");
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-      staleTab.setDraft("sess_1", "Stale draft before broadcast");
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-
-      // When stale tab later processes the clear broadcast, its memory clears and storage remains clean.
-      staleChannel!.deliverAll();
-      expect(staleTab.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-
-      // A draft typed at the tombstone's own epoch (Tab B at clearEpoch) overwrites the tombstone normally.
-      tabB.setDraft("sess_1", "Same-epoch post-clear draft");
-      expect(storedDraftsEnvelope()).toEqual({
-        v: 2,
-        epoch: clearEpoch,
-        drafts: { sess_1: "Same-epoch post-clear draft" },
-      });
-
-      // Erasing the last draft writes an empty tombstone at clearEpoch (NOT null),
-      // so an older-generation tab still cannot resurrect cleared drafts.
-      tabB.setDraft("sess_1", "");
-      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).not.toBeNull();
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-
-      // Verify a crafted lower-epoch tab loaded earlier cannot overwrite the post-erase tombstone.
-      staleTab.destroy();
-      staleTab = null;
-      resetFreshCache();
-      resetFreshCache = null;
-
-      // Seed a tab at epoch 0 while storage has the clearEpoch tombstone (clearEpoch > 0).
-      const savedTombstone = localStorage.getItem(CACHE_DRAFTS_KEY)!;
-      localStorage.setItem(CACHE_DRAFTS_KEY, JSON.stringify({ v: 2, epoch: 0, drafts: { sess_1: "epoch-0 draft" } }));
-      const oldServer = cachedServer({ title: "Old tab", messages: [] });
-      const oldTab = track(createAppStore({ transport: oldServer, storage: localStorage }));
-      await waitFor(() => oldTab.getState().auth === "ready");
-      // Restore the higher-epoch tombstone written by Tab B's erase.
-      localStorage.setItem(CACHE_DRAFTS_KEY, savedTombstone);
-      oldTab.setDraft("sess_1", "Resurrected after erase");
-      expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: clearEpoch, drafts: {} });
-      expect(localStorage.getItem(CACHE_DRAFTS_KEY)).not.toContain("Resurrected after erase");
-
-      // Reload confirms cleared drafts never reappear.
-      reloadPage();
-      const reloaded = track(createAppStore({ transport: cachedServer({ title: "Chat", messages: [] }), storage: localStorage }));
-      await waitFor(() => reloaded.getState().auth === "ready");
-      expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
-    } finally {
-      staleTab?.destroy();
-      resetFreshCache?.();
-      ControllableBroadcastChannel.reset();
-      if (originalBC) Object.defineProperty(globalThis, "BroadcastChannel", originalBC);
-      else delete (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
-      resetLocalCacheForTests();
-    }
+    // Null storage degrades safely and still advances epoch.
+    expect(readDraftsSnapshot(null)).toBeNull();
+    expect(beginDraftClear(null, 0)).toBe(1);
+    expect(beginDraftClear(null, 42)).toBe(43);
+    expect(beginDraftClear(null, Number.MAX_SAFE_INTEGER)).toBe(Number.MAX_SAFE_INTEGER);
   });
 });
