@@ -1451,6 +1451,94 @@ describe("Main-chat time boundary", () => {
     }
   });
 
+  it("preserves later streamed prose at the deadline even after an earlier completed card turn", async () => {
+    const s = await setupBot("deadline-card-then-prose", {
+      customOpenAi: true,
+    });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 400, finishGraceMs: 250 });
+    const cardContent = [
+      "```spec",
+      '{"op":"add","path":"/root","value":"card"}',
+      '{"op":"add","path":"/elements/card","value":{"type":"Card","props":{},"children":["text"]}}',
+      '{"op":"add","path":"/elements/text","value":{"type":"Text","props":{"text":"Card done"},"children":[]}}',
+      "```",
+    ].join("\n");
+    const laterProse = "Later prose the owner saw.";
+    let requests = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (request.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      requests += 1;
+      if (requests === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: cardContent })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({
+              tool_calls: [{
+                index: 0,
+                id: "card_turn_done",
+                type: "function",
+                function: { name: "current_time", arguments: "{}" },
+              }],
+            })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+            controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: laterProse })));
+          const signal = init?.signal ?? request.signal;
+          const stop = () => controller.error(new DOMException("aborted", "AbortError"));
+          if (signal.aborted) stop();
+          else signal.addEventListener("abort", stop, { once: true });
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+
+    const sent = await sendChat(s, "Show card then answer");
+    if (!sent.accepted || sent.queued) throw new Error("expected a run");
+    await waitUntil(async () => (await s.stub.listEvents(s.botId)).some(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    ));
+
+    const finished = (await s.stub.listEvents(s.botId)).find(
+      event => event.type === "run.finished" && event.runId === sent.run.id,
+    );
+    expect(finished).toMatchObject({
+      status: "done",
+      outcome: { status: "notice", action: { label: "继续", message: "继续" } },
+    });
+    const finishedOutcomeText = finished && finished.type === "run.finished" ? finished.outcome?.text ?? "" : "";
+    expect(finishedOutcomeText).toContain("时间上限");
+    const finishedText = finished && finished.type === "run.finished" ? finished.text ?? "" : "";
+    expect(finishedText.split(laterProse).length - 1).toBe(1);
+
+    const chat = await s.stub.getHistory(s.botId, (await s.hub.getSession(s.sessionId))!);
+    expect(requests).toBe(2);
+    expect(chat.messages).toHaveLength(2);
+    expect(chat.messages[0]?.outcome).toMatchObject({
+      status: "notice",
+      action: { label: "继续", message: "继续" },
+    });
+    expect(chat.messages[0]?.outcome?.text).toContain("时间上限");
+    expect((chat.messages[1]?.text ?? "").split(laterProse).length - 1).toBe(1);
+    expect(chat.messages[1]?.blocks).toBeUndefined();
+
+    const tools = await s.stub.getToolCalls(s.botId, sent.run.id);
+    const finishedTools = tools.filter((row) => row.status === "finished");
+    expect(finishedTools).toHaveLength(1);
+    expect(finishedTools[0]).toMatchObject({
+      call_id: "card_turn_done",
+      tool_name: "current_time",
+      status: "finished",
+    });
+  });
+
   it("allows an answer inside grace after the active limit", async () => {
     const s = await setupBot("stream-grace");
     await s.stub.setWorkLimitsForTests({ mainChatMaxActiveMs: 1 });

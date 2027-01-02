@@ -10161,7 +10161,7 @@ export class BotDO extends DurableObject<Env> {
         doneReply = { validated: { text, prose: text, artifacts: [], errors: [] }, streamed: text };
       } else {
         const wrappedText = this.#storedStream("run.delta", runId)?.text ?? "";
-        if (result.status === "done" || Boolean(this.#storedStream("run.spec", runId)?.done)) {
+        if (result.status === "done") {
           const piSession = this.#piSession(run.session_id);
           const entries = piSession ? await piSession.messages().catch(() => []) : [];
           const turns = assistantTurnTexts(entries, run.started_at);
