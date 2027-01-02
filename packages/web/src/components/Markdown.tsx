@@ -140,7 +140,15 @@ export function InlineMarkdown({ text }: { text: string }) {
 }
 
 /** `links={false}` shows link syntax as written, for text inside a card. */
-export function Markdown({ text, links = true }: { text: string; links?: boolean }) {
+export function Markdown({
+  text,
+  links = true,
+  tablePreview = true,
+}: {
+  text: string;
+  links?: boolean;
+  tablePreview?: boolean;
+}) {
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const returnFocusRef = useRef<HTMLButtonElement | null>(null);
   const inline = (value: string, key: string) => renderInline(value, key, links);
@@ -227,12 +235,14 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
       blocks.push(
         <div key={`block-${currentKey}`} className="mdTableFrame">
           <div className="mdTableWrap">{table}</div>
-          <TablePreviewButton
-            onPress={(trigger) => {
-              returnFocusRef.current = trigger;
-              setPreviewIndex(tableIndex);
-            }}
-          />
+          {tablePreview ? (
+            <TablePreviewButton
+              onPress={(trigger) => {
+                returnFocusRef.current = trigger;
+                setPreviewIndex(tableIndex);
+              }}
+            />
+          ) : null}
         </div>,
       );
       continue;
@@ -321,7 +331,7 @@ export function Markdown({ text, links = true }: { text: string; links?: boolean
   return (
     <div className="markdown">
       {blocks}
-      {previewTable ? (
+      {tablePreview && previewTable ? (
         <TableFullscreenPreview
           title="Table"
           returnFocus={returnFocusRef.current}

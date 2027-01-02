@@ -560,7 +560,12 @@ describe("ReplyFile", () => {
     fetchMock
       .mockResolvedValueOnce(Response.json(mdMeta))
       .mockResolvedValueOnce(Response.json(mdMeta))
-      .mockResolvedValueOnce(new Response("# Release 2.0\n\nAll systems green.", { status: 200 }));
+      .mockResolvedValueOnce(
+        new Response(
+          "# Release 2.0\n\nAll systems green.\n\n| Service | Status |\n| --- | --- |\n| API | OK |",
+          { status: 200 },
+        ),
+      );
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_mdfull", name: "release-notes.md", kind: "markdown", size: 240 }),
     );
@@ -579,6 +584,9 @@ describe("ReplyFile", () => {
     expect(await within(dialog).findByText("Release 2.0")).toBeTruthy();
     expect(within(dialog).getByText("All systems green.")).toBeTruthy();
     expect(dialog.querySelector(".resourceFullscreenMarkdown")).toBeTruthy();
+    expect(dialog.querySelector(".resourceFullscreenMarkdown table")).toBeTruthy();
+    expect(within(dialog).getByText("Service")).toBeTruthy();
+    expect(dialog.querySelector(".tablePreviewButton")).toBeNull();
 
     // Esc closes fullscreen, returns focus to trigger, and leaves inline card collapsed.
     await user.keyboard("{Escape}");

@@ -541,7 +541,7 @@ function MarkdownTextView({
   if (fullscreen) {
     return kind === "markdown" ? (
       <div className="resourceFullscreenDoc resourceFullscreenMarkdown">
-        <Markdown text={textState.text} />
+        <Markdown text={textState.text} tablePreview={false} />
       </div>
     ) : (
       <pre className="resourceFullscreenDoc resourceFullscreenText">{textState.text}</pre>
