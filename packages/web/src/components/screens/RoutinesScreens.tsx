@@ -400,6 +400,8 @@ export function RoutineEditScreen({
     (chat) => chat.archivedAt == null,
   );
   const ownRoutineChatIds = ownChatRoutineSessionIds(state.routines);
+  // Prefer the chat the user has open; otherwise avoid preselecting another
+  // routine's dedicated chat when a regular active chat exists.
   const openChatId = state.openSessionByBot[botId];
   const defaultChatId =
     openChatId && availableChats.some((chat) => chat.id === openChatId)
@@ -535,10 +537,15 @@ export function RoutineEditScreen({
     setError("");
     setBusy(true);
     const timeZone = form.timeZone.trim();
+    // Always send an explicit mode for new routines so choosing own-chat
+    // overrides the server default. Editing an unchanged own-chat routine
+    // omits runIn so it cannot undo a concurrent mode change elsewhere.
     const runInFields =
       form.runIn === "origin-chat"
         ? { runIn: "origin-chat" as const, sessionId: form.sessionId }
-        : { runIn: "own-chat" as const };
+        : routineId && !editingOriginChat
+          ? {}
+          : { runIn: "own-chat" as const };
     const failure = routineId
       ? await store.updateRoutine(routineId, { name, prompt, schedule, timeZone, ...runInFields })
       : await store.createRoutine(botId, { name, prompt, schedule, timeZone, ...runInFields });

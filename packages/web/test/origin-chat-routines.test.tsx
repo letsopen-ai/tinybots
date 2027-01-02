@@ -380,10 +380,8 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
       expect(server.calls.some((call) => call.method === "updateRoutine")).toBe(true),
     );
     const updateCall = server.calls.find((call) => call.method === "updateRoutine")!;
-    expect(updateCall.args[1]).toMatchObject({
-      name: "Morning brief v2",
-      runIn: "own-chat",
-    });
+    expect(updateCall.args[1]).toMatchObject({ name: "Morning brief v2" });
+    expect(updateCall.args[1]).not.toHaveProperty("runIn");
     expect(updateCall.args[1]).not.toHaveProperty("sessionId");
     expect(server.routines[0]?.runIn).toBe("own-chat");
     expect(server.routines[0]?.sessionId).toBe("sess_own_rt");

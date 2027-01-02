@@ -81,7 +81,7 @@ All bodies are JSON. Errors are `{ "error": { "code", "message" } }`.
 | `GET /api/bots/:botId/routines` | List one bot's routines |
 | `POST /api/bots/:botId/routines` | Create a routine (`name`, `schedule`, `prompt`, optional `timeZone`, optional `runIn` defaulting to `origin-chat` with required `sessionId`, or explicit `runIn: "own-chat"`); `201` |
 | `GET /api/routines/:routineId` | Read one routine |
-| `PATCH /api/routines/:routineId` | Update name, schedule, prompt, time zone, or `enabled` |
+| `PATCH /api/routines/:routineId` | Update name, schedule, prompt, time zone, `enabled`, or `runIn`/`sessionId` (omitting `runIn` keeps the stored mode) |
 | `DELETE /api/routines/:routineId` | Delete a routine |
 | `POST /api/routines/:routineId/pause` | Pause a routine and clear its next run |
 | `POST /api/routines/:routineId/resume` | Resume a routine and compute its next run |
