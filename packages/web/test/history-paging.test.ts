@@ -823,4 +823,390 @@ describe("P1-3 web history paging with the local cache", () => {
     await waitFor(() => sessionOf(store).messages.length === 100);
     expect(sessionOf(store).loadingOlder).toBe(false);
   });
+
+  it("N367-1 (a): cursor_ahead rollback reset with NO live events removes rolled-back messages from UI, IDB, subsequent live writes, and reload", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 10));
+    server.historyHighWater = 100;
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 10);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.messages.length === 10 && stored.coveredSeq === 100;
+    });
+
+    // Server rolls back to m001..m008 at latestSeq=10 and sends cursor_ahead reset
+    // with NO live events arriving during or after reset.
+    server.messages.set("sess_1", range(1, 8));
+    server.historyHighWater = 10;
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+
+    // UI must drop m009 and m010 immediately when authoritative history lands.
+    await waitFor(() => sessionOf(store).messages.length === 8);
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+
+    // IDB dump must NOT contain m009 or m010.
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 10 && stored.messages.length === 8;
+    });
+    let dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m009");
+    expect(dump).not.toContain("m010");
+
+    // Next post-reset live event must NEVER write m009 or m010 back into the new-generation cache.
+    const nextMsg = msg(11, { text: "Post-reset reply" });
+    server.messages.get("sess_1")!.push(nextMsg);
+    server.historyHighWater = 12;
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: nextMsg,
+      at: 11,
+    });
+    server.deliverDuplicate("bot_1", {
+      type: "run.finished",
+      seq: 12,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      runId: "run_post_reset",
+      status: "done",
+      at: 12,
+    });
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m011"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 12 && stored.messages.some((message) => message.id === "m011");
+    });
+    dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m009");
+    expect(dump).not.toContain("m010");
+
+    // Simulate reload: preview and post-refresh live state + IDB show only m001..m008 + m011.
+    store.destroy();
+    resetLocalCacheForTests();
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    const originalGetBots = server.getBots.bind(server);
+    let gated = true;
+    server.getBots = async () => {
+      if (gated) {
+        gated = false;
+        await reloadGate;
+      }
+      return originalGetBots();
+    };
+    const reloaded = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => reloaded.getState().cacheView === "preview");
+    expect(sessionOf(reloaded).messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m011",
+    ]);
+    releaseReload();
+    await waitFor(() => reloaded.getState().auth === "ready" && reloaded.getState().cacheView === "live");
+    await waitFor(() => sessionOf(reloaded).fromCache === undefined);
+    expect(sessionOf(reloaded).messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m011",
+    ]);
+    const finalStored = await readCachedHistory("sess_1");
+    expect(finalStored!.messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m011",
+    ]);
+  });
+
+  it("N367-1 (b): cursor_ahead rollback reset with a post-reset live event arriving during in-flight history drops rolled-back messages and keeps the live message in UI, IDB, and reload", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 10));
+    server.historyHighWater = 100;
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 10);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.messages.length === 10 && stored.coveredSeq === 100;
+    });
+
+    // Hold the reset getHistory response in flight while a post-reset live event arrives.
+    let releaseResetHistory!: () => void;
+    const resetHistoryGate = new Promise<void>((resolve) => {
+      releaseResetHistory = resolve;
+    });
+    let holdNextHistory = true;
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (holdNextHistory) {
+        holdNextHistory = false;
+        await resetHistoryGate;
+      }
+      return response;
+    };
+
+    // Server rolls back to m001..m008 at seq 10 and sends cursor_ahead reset.
+    server.messages.set("sess_1", range(1, 8));
+    server.historyHighWater = 10;
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+
+    // Wait for invalidateBotHistories to clear the old generation from IDB.
+    await waitFor(async () => (await readCachedHistory("sess_1")) === null);
+
+    // While reset history is still in flight, a post-reset live message + run.finished arrive.
+    const livePostReset: ApiMessage = {
+      id: "m_post_reset",
+      sessionId: "sess_1",
+      role: "assistant",
+      text: "Post-reset live message",
+      createdAt: 11,
+    };
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: livePostReset,
+      at: 11,
+    });
+    server.deliverDuplicate("bot_1", {
+      type: "run.finished",
+      seq: 12,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      runId: "run_live_post_reset",
+      status: "done",
+      at: 12,
+    });
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m_post_reset"));
+
+    // While staleAfterReset is still pending, IDB must NOT have pre-reset m009/m010 written!
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+
+    // Release authoritative reset history (m001..m008 at snapshotSeq 10).
+    releaseResetHistory();
+
+    // UI must drop m009 & m010 while keeping m_post_reset.
+    await waitFor(() => !sessionOf(store).messages.some((message) => message.id === "m009"));
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m_post_reset",
+    ]);
+
+    // IDB must contain m001..m008 + m_post_reset at coveredSeq 12, with ZERO m009/m010.
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return (
+        stored?.coveredSeq === 12 &&
+        stored.messages.length === 9 &&
+        stored.messages.some((message) => message.id === "m_post_reset")
+      );
+    });
+    const dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m009");
+    expect(dump).not.toContain("m010");
+
+    // Simulate reload: preview shows m001..m008 + m_post_reset (no m009/m010).
+    store.destroy();
+    resetLocalCacheForTests();
+    const preview = await hydrateCache(SCOPE);
+    expect(preview!.activeHistory!.messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m_post_reset",
+    ]);
+  });
+
+  it("N367-1 (c): non-reset live event with seq > snapshotSeq racing latest history is still kept, and opening a non-active session with stale cached tail drops rolled-back messages", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 60));
+    server.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Second chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.messages.set("sess_2", range(1, 8).map((m) => ({ ...m, sessionId: "sess_2" })));
+    server.historyHighWater = 150;
+
+    // Seed sess_2 in IDB with stale tail m009..m010 at coveredSeq=100 (older than server's 150).
+    writeCacheScopeHint(SCOPE);
+    await writeRefreshSnapshot({
+      scopeKey: SCOPE,
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [
+        projectCachedBot({
+          id: "bot_1",
+          name: "Sunny",
+          role: "Assistant",
+          personality: "Warm",
+          glyph: "sun",
+          theme: "apricot",
+        })!,
+      ],
+      sessions: [
+        projectCachedSession({
+          id: "sess_1",
+          botId: "bot_1",
+          title: "Long chat",
+          kind: "chat",
+          archivedAt: null,
+          lastOpenedAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        } as never)!,
+        projectCachedSession({
+          id: "sess_2",
+          botId: "bot_1",
+          title: "Second chat",
+          kind: "chat",
+          archivedAt: null,
+          lastOpenedAt: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        } as never)!,
+      ],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 1,
+        coveredSeq: 100,
+        snapshotSeq: 100,
+        messages: range(1, 60).map(projectCachedMessage),
+      },
+    });
+    await import("../src/lib/local-cache").then(({ writeCachedHistory }) =>
+      writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_2",
+        title: "Second chat",
+        lastOpenedAt: 0,
+        coveredSeq: 100,
+        snapshotSeq: 100,
+        messages: range(1, 10).map((m) => projectCachedMessage({ ...m, sessionId: "sess_2" })),
+      }),
+    );
+    resetLocalCacheForTests();
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).loaded === true && sessionOf(store).fromCache === undefined);
+
+    // 1) Opening non-active sess_2 reads cachedSeed (m001..m010) and fetches m001..m008:
+    // rolled-back m009..m010 MUST NOT appear in UI or remain in IDB.
+    store.selectSession("sess_2");
+    await waitFor(
+      () => store.getState().sessions.find((item) => item.id === "sess_2")?.loaded === true,
+    );
+    const sess2 = store.getState().sessions.find((item) => item.id === "sess_2")!;
+    expect(sess2.messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+    await waitFor(async () => {
+      const stored2 = await readCachedHistory("sess_2");
+      return stored2?.coveredSeq === 150 && stored2.messages.length === 8;
+    });
+    const stored2 = await readCachedHistory("sess_2");
+    expect(stored2!.messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+
+    // 2) Normal non-reset case: live event (seq 160) arrives while a latest
+    // history read (snapshotSeq 150) is in flight -> live event is KEPT.
+    const originalGetHistory = server.getHistory.bind(server);
+    server.sessions.get("bot_1")!.push({
+      id: "sess_3",
+      botId: "bot_1",
+      title: "Race chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.messages.set("sess_3", range(1, 60).map((m) => ({ ...m, sessionId: "sess_3" })));
+    server.historyHighWater = 150;
+    store.refresh();
+    await waitFor(() => store.getState().sessions.some((item) => item.id === "sess_3"));
+    let releaseSess3!: () => void;
+    const sess3Gate = new Promise<void>((resolve) => {
+      releaseSess3 = resolve;
+    });
+    let holdSess3 = true;
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const page = await originalGetHistory(botId, sessionId, options);
+      if (sessionId === "sess_3" && holdSess3) {
+        holdSess3 = false;
+        await sess3Gate;
+      }
+      return page;
+    };
+    store.selectSession("sess_3");
+    await waitFor(() => holdSess3 === false);
+    const liveNewMsg: ApiMessage = {
+      id: "m061_live",
+      sessionId: "sess_3",
+      role: "assistant",
+      text: "Arrived live during non-reset loadHistory",
+      createdAt: 61,
+    };
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 160,
+      botId: "bot_1",
+      sessionId: "sess_3",
+      message: liveNewMsg,
+      at: 61,
+    });
+    await waitFor(() =>
+      store
+        .getState()
+        .sessions.find((item) => item.id === "sess_3")
+        ?.messages.some((message) => message.id === "m061_live") === true,
+    );
+    releaseSess3();
+    await waitFor(
+      () => store.getState().sessions.find((item) => item.id === "sess_3")?.loaded === true,
+    );
+    const sess3 = store.getState().sessions.find((item) => item.id === "sess_3")!;
+    expect(sess3.messages.at(-1)?.id).toBe("m061_live");
+    expect(sess3.messages.length).toBe(51);
+  });
 });

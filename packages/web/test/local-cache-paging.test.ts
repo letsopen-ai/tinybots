@@ -96,6 +96,7 @@ async function writeLatestWindow(options: {
   newestCursor: string | null;
   hasOlder: boolean;
   coveredSeq: number;
+  coverage?: "latest" | "older";
 }): Promise<"written" | "skipped" | "stale" | "error"> {
   return await writeCachedHistory({
     botId: "bot_1",
@@ -108,6 +109,7 @@ async function writeLatestWindow(options: {
       oldestCursor: options.oldestCursor,
       newestCursor: options.newestCursor,
       hasOlder: options.hasOlder,
+      ...(options.coverage ? { coverage: options.coverage } : {}),
     },
     messages: options.messages,
   });
@@ -215,6 +217,7 @@ describe("P1-3 local cache: windowed history merge", () => {
         newestCursor: cursor(150),
         hasOlder: true,
         coveredSeq: 320,
+        coverage: "older",
       }),
     ).toBe("written");
     let stored = await readCachedHistory("sess_1");
@@ -231,7 +234,7 @@ describe("P1-3 local cache: windowed history merge", () => {
       [cursor(101), cursor(150), 320],
       [cursor(151), cursor(200), 310],
     ]);
-    expect(stored!.snapshotSeq).toBe(320);
+    expect(stored!.snapshotSeq).toBe(310);
 
     // Simulate a reload: the record is read straight back from IndexedDB and
     // still reports which pages are verified and which are not.
@@ -248,6 +251,7 @@ describe("P1-3 local cache: windowed history merge", () => {
         newestCursor: cursor(100),
         hasOlder: false,
         coveredSeq: 330,
+        coverage: "older",
       }),
     ).toBe("written");
     stored = await readCachedHistory("sess_1");
@@ -512,5 +516,58 @@ describe("P1-3 local cache: windowed history merge", () => {
     expect(stored!.messages).toHaveLength(201);
     expect(stored!.messages.slice(0, 151).every((message) => message.unverified === true)).toBe(true);
     expect(stored!.messages.slice(151).every((message) => message.unverified === undefined)).toBe(true);
+  });
+
+  it("N367-1: latest window drops rolled-back cached messages newer than the window (and empty latest rollback clears all)", async () => {
+    await seedFullHistory(10, 100);
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(1, 10),
+        oldestCursor: cursor(1),
+        newestCursor: cursor(10),
+        hasOlder: false,
+        coveredSeq: 100,
+        coverage: "latest",
+      }),
+    ).toBe("written");
+
+    // Authoritative latest page no longer has m009..m010 (rolled back / deleted at tail):
+    // cached messages newer than newestCursor (m008) must be dropped, while older
+    // messages (when hasOlder: true) stay unverified.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(5, 8),
+        oldestCursor: cursor(5),
+        newestCursor: cursor(8),
+        hasOlder: true,
+        coveredSeq: 110,
+        coverage: "latest",
+      }),
+    ).toBe("written");
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 8).map((message) => message.id),
+    );
+    expect(stored!.messages.slice(0, 4).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(4).every((message) => message.unverified === undefined)).toBe(true);
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(5), newestCursor: cursor(8), snapshotSeq: 110 },
+    ]);
+
+    // Authoritative latest page rolled back to empty (`hasOlder: false`, no messages):
+    // drops all cached messages and clears verified windows.
+    expect(
+      await writeLatestWindow({
+        messages: [],
+        oldestCursor: null,
+        newestCursor: null,
+        hasOlder: false,
+        coveredSeq: 120,
+        coverage: "latest",
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.messages).toEqual([]);
+    expect(stored!.windows).toEqual([]);
   });
 });

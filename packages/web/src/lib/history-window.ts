@@ -77,6 +77,18 @@ export interface MergeHistoryWindowInput<T extends KeyedMessage> {
    * is treated conservatively as "there may be older messages" (keep them).
    */
   hasOlder?: boolean;
+  /**
+   * Optional predicate controlling whether a local message not in `incoming`
+   * (e.g. strictly newer than the window, or present when an authoritative
+   * latest window is empty with `hasOlder === false`) is kept.
+   *
+   * When omitted, all messages strictly newer than the window are kept
+   * (appropriate for older `before` pages). Authoritative latest pages pass a
+   * predicate returning true only for messages genuinely confirmed by a live
+   * event with `seq > snapshotSeq`, so rolled-back or deleted tail messages
+   * are dropped instead of surviving resets and reloads.
+   */
+  keepNewer?: (message: T) => boolean;
 }
 
 /**
@@ -103,6 +115,12 @@ export function mergeHistoryWindow<T extends KeyedMessage & { unverified?: true 
     const wellFormed = compareHistoryKeys(oldest, newest) <= 0;
     for (const message of input.existing) {
       if (incomingIds.has(message.id)) continue;
+      if (input.keepNewer && input.keepNewer(message)) {
+        // Confirmed by a live event strictly newer than this snapshot: keep it
+        // even if its `(createdAt, id)` ties or sorts inside the window.
+        newerKept.push(message);
+        continue;
+      }
       const vsOldest = compareHistoryKeys(message, oldest);
       const vsNewest = compareHistoryKeys(message, newest);
       if (vsOldest < 0) {
@@ -115,17 +133,26 @@ export function mergeHistoryWindow<T extends KeyedMessage & { unverified?: true 
         continue;
       }
       if (vsNewest > 0) {
-        // Newer than the window: a live-confirmed message that arrived after
-        // the snapshot. Keep it untouched.
-        newerKept.push(message);
+        // Strictly newer than the window: keep only when no predicate restricts
+        // newer messages (older `before` pages). When `keepNewer` is provided
+        // and returned false above, this message was rolled back / deleted.
+        if (!input.keepNewer) newerKept.push(message);
         continue;
       }
       // Inside [oldest, newest]: absent from the server response means deleted.
       // (If malformed bounds overlap, keep conservatively instead of deleting.)
       if (!wellFormed) olderKept.push({ ...message, unverified: true });
     }
+  } else if (input.keepNewer && input.hasOlder === false && input.incoming.length === 0) {
+    // Authoritative empty latest page (`hasOlder: false`, no messages on the
+    // server): drop every local message except those confirmed by a live event
+    // strictly newer than this snapshot.
+    for (const message of input.existing) {
+      if (incomingIds.has(message.id)) continue;
+      if (input.keepNewer(message)) newerKept.push(message);
+    }
   } else {
-    // Empty window or missing cursors: nothing is proven covered.
+    // Empty window or missing cursors without proof of emptiness: keep local.
     for (const message of input.existing) {
       if (!incomingIds.has(message.id)) olderKept.push(message);
     }
@@ -151,6 +178,7 @@ export interface CachedHistoryWindow {
 export function addVerifiedWindow(
   existing: readonly CachedHistoryWindow[],
   added: CachedHistoryWindow,
+  options: { dropNewer?: boolean } = {},
 ): CachedHistoryWindow[] {
   const addedOldest = added.oldestCursor ? decodeHistoryCursor(added.oldestCursor) : null;
   const addedNewest = added.newestCursor ? decodeHistoryCursor(added.newestCursor) : null;
@@ -160,10 +188,9 @@ export function addVerifiedWindow(
     const windowOldest = decodeHistoryCursor(window.oldestCursor);
     const windowNewest = decodeHistoryCursor(window.newestCursor);
     if (!windowOldest || !windowNewest) return false;
-    const disjoint =
-      compareHistoryKeys(windowNewest, addedOldest) < 0 ||
-      compareHistoryKeys(windowOldest, addedNewest) > 0;
-    return disjoint;
+    if (compareHistoryKeys(windowNewest, addedOldest) < 0) return true;
+    if (options.dropNewer) return false;
+    return compareHistoryKeys(windowOldest, addedNewest) > 0;
   });
   kept.push({ ...added });
   kept.sort((a, b) => {

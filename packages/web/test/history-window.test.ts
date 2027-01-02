@@ -202,6 +202,69 @@ describe("mergeHistoryWindow", () => {
     });
     expect(merged.map((item) => item.id)).toEqual(["m_reply", "m_phone"]);
   });
+
+  it("N367-1: keepNewer drops rolled-back tail messages while keeping live-confirmed post-snapshot messages", () => {
+    const existing = [...range(1, 10), { id: "m011_live", createdAt: 11, text: "live" }];
+    const incoming = range(1, 8);
+    // Rollback with no live messages: m009 and m010 are dropped.
+    const rolledBack = mergeHistoryWindow({
+      existing: range(1, 10),
+      incoming,
+      oldestCursor: cursorOf(incoming[0]!),
+      newestCursor: cursorOf(incoming.at(-1)!),
+      hasOlder: false,
+      keepNewer: () => false,
+    });
+    expect(rolledBack.map((item) => item.id)).toEqual(incoming.map((item) => item.id));
+
+    // Rollback with a genuinely newer live message: m009/m010 dropped, m011_live kept.
+    const withLive = mergeHistoryWindow({
+      existing,
+      incoming,
+      oldestCursor: cursorOf(incoming[0]!),
+      newestCursor: cursorOf(incoming.at(-1)!),
+      hasOlder: false,
+      keepNewer: (item) => item.id === "m011_live",
+    });
+    expect(withLive.map((item) => item.id)).toEqual([...incoming.map((item) => item.id), "m011_live"]);
+
+    // Same-millisecond tie where a live-confirmed message's id sorts inside the window:
+    // keepNewer still preserves it.
+    const tiedLive: TestMessage = { id: "m008_a", createdAt: 8, text: "same-ms live" };
+    const newestTie: TestMessage = { id: "m008_z", createdAt: 8, text: "snapshot newest" };
+    const withTie = mergeHistoryWindow({
+      existing: [message(1), tiedLive, newestTie],
+      incoming: [message(1), newestTie],
+      oldestCursor: cursorOf(message(1)),
+      newestCursor: cursorOf(newestTie),
+      hasOlder: false,
+      keepNewer: (item) => item.id === "m008_a",
+    });
+    expect(withTie.map((item) => item.id)).toEqual(["m001", "m008_z", "m008_a"]);
+
+    // Authoritative empty latest page (`hasOlder: false`, no messages on server):
+    // drops rolled-back copies and keeps only post-snapshot live messages.
+    expect(
+      mergeHistoryWindow({
+        existing: range(1, 5),
+        incoming: [],
+        oldestCursor: null,
+        newestCursor: null,
+        hasOlder: false,
+        keepNewer: () => false,
+      }),
+    ).toEqual([]);
+    expect(
+      mergeHistoryWindow({
+        existing: [...range(1, 5), { id: "m_live", createdAt: 6 }],
+        incoming: [],
+        oldestCursor: null,
+        newestCursor: null,
+        hasOlder: false,
+        keepNewer: (item) => item.id === "m_live",
+      }).map((item) => item.id),
+    ).toEqual(["m_live"]);
+  });
 });
 
 describe("verified window bookkeeping", () => {
@@ -242,5 +305,16 @@ describe("verified window bookkeeping", () => {
     expect(isInsideVerifiedWindow(message(100), recorded)).toBe(false);
     expect(isInsideVerifiedWindow(message(151), recorded)).toBe(false);
     expect(isInsideVerifiedWindow({ ...message(120), unverified: true }, recorded)).toBe(false);
+  });
+
+  it("drops stale windows strictly newer than a latest window when dropNewer is true", () => {
+    let windows = addVerifiedWindow([], window(1, 50, 10));
+    windows = addVerifiedWindow(windows, window(151, 200, 10));
+    // Rollback latest window covers 51..100: older [1..50] stays, stale [151..200] drops.
+    const afterLatest = addVerifiedWindow(windows, window(51, 100, 20), { dropNewer: true });
+    expect(afterLatest.map((item) => [item.oldestCursor, item.newestCursor])).toEqual([
+      [cursorOf(message(1)), cursorOf(message(50))],
+      [cursorOf(message(51)), cursorOf(message(100))],
+    ]);
   });
 });

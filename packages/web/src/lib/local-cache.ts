@@ -1340,23 +1340,33 @@ async function putHistoryInTx(
   if (windowInput) {
     // Windowed authoritative response: replace only the covered interval.
     // Older stored messages survive, flagged unverified; a stored message the
-    // server no longer returns inside the window is deleted; newer local
-    // messages stay. This is the same merge the live session uses in memory.
+    // server no longer returns inside the window is deleted. On an older
+    // (`before`) page, newer cached messages stay untouched; on an
+    // authoritative latest page (`coverage !== "older"`), `incomingCovered` is
+    // already `>= existing.coveredSeq`, so any cached message newer than the
+    // window is stale/rolled-back and must be dropped rather than resurrected.
     merged = mergeHistoryWindow<CachedMessage>({
       existing: existing?.messages ?? [],
       incoming: incomingMessages,
       oldestCursor: windowInput.oldestCursor,
       newestCursor: windowInput.newestCursor,
       hasOlder: windowInput.hasOlder,
+      ...(isOlderWindow ? {} : { keepNewer: () => false }),
     });
     windows =
       windowInput.oldestCursor && windowInput.newestCursor
-        ? addVerifiedWindow(existing?.windows ?? [], {
-            oldestCursor: windowInput.oldestCursor,
-            newestCursor: windowInput.newestCursor,
-            snapshotSeq: input.snapshotSeq ?? incomingCovered,
-          })
-        : [...(existing?.windows ?? [])];
+        ? addVerifiedWindow(
+            existing?.windows ?? [],
+            {
+              oldestCursor: windowInput.oldestCursor,
+              newestCursor: windowInput.newestCursor,
+              snapshotSeq: input.snapshotSeq ?? incomingCovered,
+            },
+            { dropNewer: !isOlderWindow },
+          )
+        : !isOlderWindow && windowInput.hasOlder === false && incomingMessages.length === 0
+          ? []
+          : [...(existing?.windows ?? [])];
   } else {
     // Complete canonical list (legacy full snapshot or live-confirmed state):
     // replaces the stored messages; window metadata is carried forward.
