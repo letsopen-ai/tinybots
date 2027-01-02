@@ -2,6 +2,8 @@
   var KEY = "tinybots.appearance";
   var LIGHT_THEME_COLOR = "#05CA47";
   var DARK_THEME_COLOR = "#0B0B0D";
+  var LIGHT_STATUS_BAR_STYLE = "default";
+  var DARK_STATUS_BAR_STYLE = "black";
   var mq =
     typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-color-scheme: dark)")
@@ -32,6 +34,13 @@
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
       meta.setAttribute("content", scheme === "dark" ? DARK_THEME_COLOR : LIGHT_THEME_COLOR);
+    }
+    var statusBarMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusBarMeta) {
+      statusBarMeta.setAttribute(
+        "content",
+        scheme === "dark" ? DARK_STATUS_BAR_STYLE : LIGHT_STATUS_BAR_STYLE,
+      );
     }
   }
 

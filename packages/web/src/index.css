@@ -8809,3 +8809,33 @@ header .botText {
     padding: 4px 6px;
   }
 }
+
+/* iOS standalone PWA status-bar sampler: a real element with a solid
+ * background-color lets iOS colour-extend the opaque system status bar, while
+ * background-clip: text on an empty node paints nothing over app UI. */
+:root {
+  --pwa-status-bar-surface: #F3F5F7;
+}
+:root[data-scheme="dark"] {
+  --pwa-status-bar-surface: #0B0B0D;
+}
+.pwaStatusBar {
+  display: none;
+}
+@supports (-webkit-touch-callout: none) {
+  @media screen and (display-mode: standalone), screen and (display-mode: fullscreen) {
+    .pwaStatusBar {
+      display: block;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 11px;
+      z-index: 2147483647;
+      pointer-events: none;
+      background-color: var(--pwa-status-bar-surface);
+      -webkit-background-clip: text;
+      background-clip: text;
+    }
+  }
+}
