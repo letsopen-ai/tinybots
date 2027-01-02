@@ -211,8 +211,30 @@ function sameAttachmentIds(a: readonly string[], b: readonly string[]): boolean 
 }
 
 // Kept from the pre-rebrand build so unsent drafts survive the upgrade. This is
-// a local browser key, not a brand surface.
+// a local browser key, not a brand surface. The stored value uses a v2 envelope
+// `{ v: 2, epoch, drafts }` (with legacy plain-map reads supported for
+// back-compat). Clearing or erasing all drafts keeps an empty tombstone
+// `{ v: 2, epoch, drafts: {} }` so delayed cross-tab clear broadcasts cannot
+// delete newer-epoch drafts and stale-generation tabs cannot resurrect cleared
+// drafts before processing the broadcast.
 const DRAFTS_KEY = "tinybot.drafts.v1";
+const DRAFTS_FORMAT_VERSION = 2;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidDraftsEpoch(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function extractStringDrafts(source: Record<string, unknown>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === "string") result[key] = value;
+  }
+  return result;
+}
 
 const API_TO_UI: Record<string, CloudConnectionId> = {
   ai_gateway: "gateway",
@@ -1139,33 +1161,72 @@ export function createLiveStore(
     return result;
   }
 
-  function readDrafts(): Record<string, string> {
-    if (!storage) return {};
+  function currentDraftsCacheEpoch(): number {
+    const epoch = getCacheEpoch();
+    return isValidDraftsEpoch(epoch) ? epoch : 0;
+  }
+
+  function readStoredDrafts(): { epoch: number; drafts: Record<string, string> } | null {
+    if (!storage) return null;
     try {
       const raw = storage.getItem(DRAFTS_KEY);
-      if (!raw) return {};
+      if (!raw) return null;
       const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const result: Record<string, string> = {};
-      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value === "string") result[key] = value;
+      if (!isPlainRecord(parsed)) return null;
+      // Legacy plain maps only carry string values, so a non-string `v` marks
+      // a versioned envelope; a session literally named "v" still reads.
+      if (Object.prototype.hasOwnProperty.call(parsed, "v") && typeof parsed.v !== "string") {
+        if (
+          parsed.v === DRAFTS_FORMAT_VERSION &&
+          isValidDraftsEpoch(parsed.epoch) &&
+          isPlainRecord(parsed.drafts)
+        ) {
+          return { epoch: parsed.epoch, drafts: extractStringDrafts(parsed.drafts) };
+        }
+        return null;
       }
-      return result;
+      // Reject versionless envelope-like objects (e.g. `{ epoch: 1, drafts: {} }`)
+      // so metadata fields never leak as fake drafts.
+      if (
+        Object.prototype.hasOwnProperty.call(parsed, "drafts") &&
+        typeof parsed.drafts !== "string"
+      ) {
+        return null;
+      }
+      return { epoch: 0, drafts: extractStringDrafts(parsed) };
     } catch {
-      return {};
+      return null;
     }
   }
 
-  let drafts = readDrafts();
+  const initialStoredDrafts = readStoredDrafts();
+  let drafts: Record<string, string> = initialStoredDrafts ? initialStoredDrafts.drafts : {};
+  let draftsEpoch =
+    Object.keys(drafts).length === 0
+      ? Math.max(initialStoredDrafts ? initialStoredDrafts.epoch : 0, currentDraftsCacheEpoch())
+      : initialStoredDrafts!.epoch;
 
-  function writeDrafts(): void {
+  function writeStoredDrafts(epoch: number, nextDrafts: Record<string, string>): void {
     if (!storage) return;
     try {
-      if (Object.keys(drafts).length === 0) storage.removeItem(DRAFTS_KEY);
-      else storage.setItem(DRAFTS_KEY, JSON.stringify(drafts));
+      storage.setItem(
+        DRAFTS_KEY,
+        JSON.stringify({
+          v: DRAFTS_FORMAT_VERSION,
+          epoch,
+          drafts: nextDrafts,
+        }),
+      );
     } catch {
       // Storage can be unavailable in private browsing; drafts stay in memory.
     }
+  }
+
+  function writeDrafts(): void {
+    if (!storage) return;
+    const stored = readStoredDrafts();
+    if (stored && stored.epoch > draftsEpoch) return;
+    writeStoredDrafts(draftsEpoch, drafts);
   }
 
   function draftFor(sessionId: string): string {
@@ -1580,14 +1641,25 @@ export function createLiveStore(
     cancelCacheWrites();
     if (
       (message.type === "cleared" || message.type === "suspended") &&
-      message.includeDrafts === true &&
-      (message.epoch === undefined || message.epoch !== lastClearedDraftsEpoch)
+      message.includeDrafts === true
     ) {
-      if (message.epoch !== undefined) lastClearedDraftsEpoch = message.epoch;
-      // Also remove DRAFTS_KEY from storage so a stale full-map write that
-      // landed right before this broadcast cannot survive; epoch dedupe above
-      // ensures a second frame of the same epoch never wipes newer drafts.
-      clearAllDraftsInMemory({ removeStorage: true });
+      if (isValidDraftsEpoch(message.epoch)) {
+        if (message.epoch > draftsEpoch) {
+          draftsEpoch = message.epoch;
+          clearAllDraftsInMemory();
+        }
+        // Independently of the in-memory decision, write an empty tombstone at
+        // this clear epoch when storage is absent or older so stale-generation
+        // tabs that write before processing the clear cannot resurrect old
+        // drafts, while preserving same-or-newer-epoch drafts.
+        const stored = readStoredDrafts();
+        if (!stored || stored.epoch < message.epoch) {
+          writeStoredDrafts(message.epoch, {});
+        }
+      } else {
+        // Legacy peer frame without a valid epoch: preserve prior unconditional clear.
+        clearAllDraftsInMemory({ removeStorage: true });
+      }
     }
     if (message.type === "scope-changed" && message.reason !== "miss") {
       // treated like suspension below
@@ -1699,7 +1771,6 @@ export function createLiveStore(
   // Local cache bookkeeping: only canonical confirmed state is ever projected.
   let authoritativeGeneration = 0;
   let hydrationGeneration = 0;
-  let lastClearedDraftsEpoch: number | null = null;
   let cacheScopeKey: string | null = null;
   let cacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
   let cacheControlUnsubscribe: (() => void) | null = null;
