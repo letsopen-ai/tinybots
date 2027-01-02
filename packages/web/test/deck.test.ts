@@ -751,6 +751,11 @@ describe("Works read while they change", () => {
             workV2("w_zero_b", { state: "failed", createdAt: -5, finishedAt: Number.POSITIVE_INFINITY }),
             workV2("w_neg_fallback", { state: "stopped", createdAt: 200, finishedAt: -100 }),
             workV2("w_nan_fallback", { state: "done", createdAt: 300, finishedAt: Number.NaN }),
+            workV2("w_out_of_range_fallback", {
+              state: "done",
+              createdAt: 400,
+              finishedAt: Number.MAX_SAFE_INTEGER,
+            }),
             workV2("w_inf_fallback", { state: "done", createdAt: 150, finishedAt: Number.POSITIVE_INFINITY }),
             workV2("w_valid_older", { state: "done", createdAt: 900, finishedAt: 250 }),
             workV2("w_tie_a", { state: "done", createdAt: 50, finishedAt: 500 }),
@@ -765,6 +770,7 @@ describe("Works read while they change", () => {
       "w_newest",
       "w_tie_b",
       "w_tie_a",
+      "w_out_of_range_fallback",
       "w_nan_fallback",
       "w_valid_older",
       "w_neg_fallback",
@@ -778,8 +784,14 @@ describe("Works read while they change", () => {
     expect(
       workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: Number.POSITIVE_INFINITY }, 9_000),
     ).toBeNull();
+    expect(
+      workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: Number.MAX_SAFE_INTEGER }, 9_000),
+    ).toBeNull();
     expect(workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: -50 }, 9_000)).toBeNull();
     expect(workDurationLabel({ state: "done", startedAt: Number.NaN, finishedAt: 5_000 }, 9_000)).toBeNull();
+    expect(
+      workDurationLabel({ state: "done", startedAt: Number.MAX_SAFE_INTEGER, finishedAt: 5_000 }, 9_000),
+    ).toBeNull();
   });
 });
 

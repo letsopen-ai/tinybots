@@ -189,6 +189,15 @@ describe("mobile chat header", () => {
         },
         {
           ...doneDemo,
+          id: "work_done_out_of_range_ts",
+          title: "Check visa requirements",
+          state: "done",
+          createdAt: now - 30 * 60_000,
+          startedAt: now - 30 * 60_000,
+          finishedAt: Number.MAX_SAFE_INTEGER,
+        },
+        {
+          ...doneDemo,
           id: "work_done_invalid_ts",
           title: "Check luggage policy",
           state: "done",
@@ -203,12 +212,13 @@ describe("mobile chat header", () => {
     const menu = within(screen.getByRole("region", { name: "Current chat" }));
     const section = menu.getByText("Work in this chat").closest("section")!;
     const rows = within(section).getAllByRole("button");
-    expect(rows).toHaveLength(6);
+    expect(rows).toHaveLength(7);
     expect(rows.map((row) => row.querySelector(".mh-title")?.textContent)).toEqual([
       "Compare nonstop flights & rail pass",
       "File travel budget ticket",
       "Check JR Pass blackout dates",
       "Shortlist Kyoto Station hotels",
+      "Check visa requirements",
       "Check luggage policy",
       "Export calendar invites",
     ]);
@@ -222,11 +232,13 @@ describe("mobile chat header", () => {
     expect(rows[3]!.textContent).toContain("Done");
     expect(rows[3]!.textContent).toContain(finishedLabel(now - 9 * 60_000, now));
     expect(rows[3]!.textContent).toContain("4:00");
-    expect(rows[4]!.textContent).toContain("Done");
+    expect(rows[4]!.querySelector(".mh-meta")?.textContent).toBe("Done");
     expect(rows[4]!.textContent).not.toMatch(/NaN|Invalid Date/);
-    expect(rows[5]!.textContent).toContain("Stopped");
-    expect(rows[5]!.textContent).toContain("Yesterday");
-    expect(rows[5]!.textContent).toContain("0:45");
+    expect(rows[5]!.querySelector(".mh-meta")?.textContent).toBe("Done");
+    expect(rows[5]!.textContent).not.toMatch(/NaN|Invalid Date/);
+    expect(rows[6]!.textContent).toContain("Stopped");
+    expect(rows[6]!.textContent).toContain("Yesterday");
+    expect(rows[6]!.textContent).toContain("0:45");
     expect(menu.queryByText(/Elsewhere active|Elsewhere done/)).toBeNull();
 
     await user.click(rows[3]!);

@@ -3,6 +3,8 @@ import type { ApiRoutine } from "@tinybots/protocol";
 /** Short, plain times for the Deck, in this device's time zone. */
 
 const DAY = 86_400_000;
+/** Maximum epoch timestamp representable by JavaScript Date (±8.64e15 ms). */
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 const clockFormat = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
@@ -29,9 +31,9 @@ function pastDay(at: number, now: number): string {
   return dayFormat.format(at);
 }
 
-/** Returns a positive finite epoch timestamp, or null when missing/invalid. */
+/** Returns a positive finite epoch timestamp within JS Date range, or null when missing/invalid. */
 export function validTimestamp(at: number | null | undefined): number | null {
-  return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : null;
+  return typeof at === "number" && Number.isFinite(at) && at > 0 && at <= MAX_DATE_MS ? at : null;
 }
 
 /** "Just now", "20m ago", "2h ago", "Yesterday", "Monday", "Dec 18". */
