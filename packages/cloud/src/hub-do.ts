@@ -325,10 +325,14 @@ interface AppWsAttachment {
   /** True once the connection's initial snapshot + catch-up was sent. */
   synced: boolean;
   /**
-   * v2: true while at least one bot on this socket is in the explicit
-   * unavailable-but-retryable state. If the Hub DO hibernates and drops
-   * in-memory recovery timers, `closeUnsyncedAppSockets()` closes the socket
-   * on wake so the client reconnects for an authoritative catch-up.
+   * v2: bot ids currently in the explicit unavailable-but-retryable state.
+   * Persisted across DO hibernation so wake can re-enter unavailable/pending
+   * state and probe only those bots without closing the healthy app socket.
+   */
+  unavailableBotIds?: string[];
+  /**
+   * Legacy pre-N371-7 marker retained only for reading old attachments created
+   * before `unavailableBotIds` existed.
    */
   hasUnavailableBots?: boolean;
 }
@@ -367,6 +371,11 @@ interface AppSocketState {
   /** Post-exhaustion long-backoff recovery probe count per bot (v2). */
   recoveryAttempts: Map<string, number>;
   /**
+   * v2: timestamp of the last live-event-triggered recovery probe per bot, used
+   * to debounce bursts from a still-unavailable Bot DO.
+   */
+  lastLiveRecoveryProbeAt: Map<string, number>;
+  /**
    * State rebuilt after Hub hibernation. The bot outbox is ordered and
    * gapless, so events are relayed directly and the client filters repeats.
    */
@@ -388,6 +397,8 @@ const APP_CATCHUP_MAX_OVERFLOW_PASSES = 3;
 const APP_CATCHUP_RECOVERY_BASE_MS = 5_000;
 const APP_CATCHUP_RECOVERY_MAX_MS = 60_000;
 const APP_CATCHUP_RECOVERY_MAX_ATTEMPTS = 5;
+/** v2: minimum interval between live-event-triggered recovery probes per bot. */
+const APP_CATCHUP_LIVE_RECOVERY_DEBOUNCE_MS = 1_500;
 
 interface PendingCall {
   callId: string;
@@ -500,6 +511,7 @@ export class HubDO extends DurableObject<Env> {
   private failNextApprovalReads = 0;
   private appRetryBaseMs = 200;
   private appRecoveryBaseMs = APP_CATCHUP_RECOVERY_BASE_MS;
+  private appLiveRecoveryDebounceMs: number | null = null;
   private appWatchRpcDelayMs = 0;
   private machineDeadlineGraceMs = DEADLINE_GRACE_MS;
   private readonly pendingCalls = new Map<string, PendingCall>();
@@ -610,6 +622,9 @@ export class HubDO extends DurableObject<Env> {
       if (oldSoulApprovals.length > 0) ctx.waitUntil(this.announceClosedApprovals(oldSoulApprovals));
       // Not awaited: a Bot object asks the Hub something as it starts.
       ctx.waitUntil(this.eraseDeletedBots());
+      // Restore unavailable-bot tracking on synced sockets adopted across DO
+      // hibernation and trigger recovery probes directly without dropping healthy bots.
+      this.restoreUnavailableAppBots();
     });
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(AUTO_PING_REQUEST, AUTO_PONG_RESPONSE),
@@ -3884,12 +3899,24 @@ export class HubDO extends DurableObject<Env> {
       typeof raw.deviceId === "string" &&
       typeof raw.connectionId === "string"
     ) {
+      const unavailableBotIds = Array.isArray(raw.unavailableBotIds)
+        ? [
+            ...new Set(
+              raw.unavailableBotIds.filter(
+                (id): id is string => typeof id === "string" && id.length > 0,
+              ),
+            ),
+          ].sort()
+        : [];
       return {
         kind: "app",
         deviceId: raw.deviceId,
         connectionId: raw.connectionId,
         synced: raw.synced === true,
-        ...(raw.hasUnavailableBots === true ? { hasUnavailableBots: true } : {}),
+        ...(unavailableBotIds.length > 0 ? { unavailableBotIds } : {}),
+        ...(unavailableBotIds.length === 0 && raw.hasUnavailableBots === true
+          ? { hasUnavailableBots: true }
+          : {}),
       };
     }
     return null;
@@ -5410,6 +5437,14 @@ export class HubDO extends DurableObject<Env> {
       ms === null ? APP_CATCHUP_RECOVERY_BASE_MS : Math.max(1, Math.floor(ms));
   }
 
+  setAppLiveRecoveryDebounceForTests(ms: number | null): void {
+    this.appLiveRecoveryDebounceMs = ms === null ? null : Math.max(0, Math.floor(ms));
+  }
+
+  private liveRecoveryDebounceMs(): number {
+    return this.appLiveRecoveryDebounceMs ?? APP_CATCHUP_LIVE_RECOVERY_DEBOUNCE_MS;
+  }
+
   setSessionPendingDelayForTests(ms: number | null): void {
     this.sessionPendingDelayMs = ms === null ? 0 : Math.max(0, Math.floor(ms));
   }
@@ -5441,18 +5476,50 @@ export class HubDO extends DurableObject<Env> {
   }
 
   /**
-   * Existing hibernated sockets without a completed sync (or with bots still
-   * waiting in unavailable-but-retryable recovery) must reconnect.
+   * Existing hibernated sockets without a completed sync (or legacy pre-upgrade
+   * attachments that only persisted `hasUnavailableBots` without bot ids) must
+   * reconnect. Synced sockets with persisted `unavailableBotIds` stay open and
+   * recover those bots directly via `restoreUnavailableAppBots()`.
    */
   private closeUnsyncedAppSockets(): void {
     for (const ws of this.ctx.getWebSockets("app")) {
       const att = this.getAppAttachment(ws);
-      if (!att || (att.synced && !att.hasUnavailableBots)) continue;
+      if (!att) continue;
+      const legacyUnavailableOnly =
+        att.hasUnavailableBots === true && !(att.unavailableBotIds && att.unavailableBotIds.length > 0);
+      if (att.synced && !legacyUnavailableOnly) continue;
       this.dropAppState(ws, att);
       try {
         ws.close(1012, "sync_lost");
       } catch {
         // Socket may already be closed.
+      }
+    }
+  }
+
+  /**
+   * Re-enters unavailable/pending state for bots persisted on synced sockets
+   * across DO hibernation and kicks off their recovery probes directly so a
+   * failing bot never forces the entire app WebSocket to disconnect.
+   */
+  private restoreUnavailableAppBots(): void {
+    for (const ws of this.ctx.getWebSockets("app")) {
+      if (ws.readyState !== 1) continue;
+      const att = this.getAppAttachment(ws);
+      if (!att || !att.synced || !att.unavailableBotIds?.length) continue;
+      const state = this.appStateFor(ws, att);
+      for (const botId of [...state.unavailableBots]) {
+        if (this.store.getBot(botId) === null) {
+          state.unavailableBots.delete(botId);
+          state.pendingBots.delete(botId);
+          state.pending.delete(botId);
+          state.pendingDroppedSeq.delete(botId);
+          this.clearBotRetry(state, botId);
+          this.syncUnavailableAttachment(state);
+          this.ctx.waitUntil(this.setBotWatch(botId, false));
+          continue;
+        }
+        this.startBotCatchUp(state, botId);
       }
     }
   }
@@ -5480,21 +5547,23 @@ export class HubDO extends DurableObject<Env> {
   private appStateFor(ws: WebSocket, att: AppWsAttachment): AppSocketState {
     let state = this.appStates.get(att.connectionId);
     if (!state) {
+      const unavailableIds = att.synced ? (att.unavailableBotIds ?? []) : [];
       state = {
         ws,
         connectionId: att.connectionId,
         syncStarted: att.synced,
         closed: false,
         cursors: new Map(),
-        v2: false,
-        pendingBots: new Set(),
+        v2: unavailableIds.length > 0,
+        pendingBots: new Set(unavailableIds),
         pending: new Map(),
         pendingDroppedSeq: new Map(),
-        unavailableBots: new Set(),
+        unavailableBots: new Set(unavailableIds),
         catchUps: new Set(),
         retryTimers: new Map(),
         retryAttempts: new Map(),
         recoveryAttempts: new Map(),
+        lastLiveRecoveryProbeAt: new Map(),
         adopted: att.synced,
       };
       this.appStates.set(att.connectionId, state);
@@ -5614,14 +5683,17 @@ export class HubDO extends DurableObject<Env> {
     try {
       const att = this.getAppAttachment(state.ws);
       if (!att) return;
-      const hasUnavailableBots = state.unavailableBots.size > 0;
-      if (Boolean(att.hasUnavailableBots) === hasUnavailableBots) return;
+      const nextIds = [...state.unavailableBots].sort();
+      const prevIds = att.unavailableBotIds ?? [];
+      const same =
+        prevIds.length === nextIds.length && prevIds.every((id, index) => id === nextIds[index]);
+      if (same && !att.hasUnavailableBots) return;
       this.setAppAttachment(state.ws, {
         kind: "app",
         deviceId: att.deviceId,
         connectionId: att.connectionId,
         synced: att.synced,
-        ...(hasUnavailableBots ? { hasUnavailableBots: true } : {}),
+        ...(nextIds.length > 0 ? { unavailableBotIds: nextIds } : {}),
       });
     } catch {
       // Socket may already be closed.
@@ -5636,6 +5708,7 @@ export class HubDO extends DurableObject<Env> {
     }
     state.retryAttempts.delete(botId);
     state.recoveryAttempts.delete(botId);
+    state.lastLiveRecoveryProbeAt.delete(botId);
   }
 
   private clearAllRetries(state: AppSocketState): void {
@@ -5643,6 +5716,7 @@ export class HubDO extends DurableObject<Env> {
     state.retryTimers.clear();
     state.retryAttempts.clear();
     state.recoveryAttempts.clear();
+    state.lastLiveRecoveryProbeAt.clear();
   }
 
   private startBotCatchUp(state: AppSocketState, botId: string): void {
@@ -5945,13 +6019,13 @@ export class HubDO extends DurableObject<Env> {
     this.sendJson(state.ws, { type: "ready", at: this.now() });
     const att = this.getAppAttachment(state.ws);
     if (att) {
-      const hasUnavailableBots = state.unavailableBots.size > 0;
+      const unavailableBotIds = [...state.unavailableBots].sort();
       this.setAppAttachment(state.ws, {
         kind: "app",
         deviceId: att.deviceId,
         connectionId: att.connectionId,
         synced: true,
-        ...(hasUnavailableBots ? { hasUnavailableBots: true } : {}),
+        ...(unavailableBotIds.length > 0 ? { unavailableBotIds } : {}),
       });
     }
   }
@@ -6103,34 +6177,48 @@ export class HubDO extends DurableObject<Env> {
     }
   }
 
+  private maybeTriggerLiveRecovery(state: AppSocketState, botId: string): void {
+    if (!state.v2 || !state.unavailableBots.has(botId) || state.catchUps.has(botId)) return;
+    const now = this.now();
+    const lastProbe = state.lastLiveRecoveryProbeAt.get(botId);
+    if (lastProbe !== undefined && now - lastProbe < this.liveRecoveryDebounceMs()) {
+      return;
+    }
+    const waitingTimer = state.retryTimers.get(botId);
+    if (waitingTimer !== undefined) {
+      clearTimeout(waitingTimer);
+      state.retryTimers.delete(botId);
+    } else {
+      // Backoff probes already stopped; start a fresh bounded recovery cycle.
+      state.recoveryAttempts.delete(botId);
+    }
+    state.lastLiveRecoveryProbeAt.set(botId, now);
+    this.startBotCatchUp(state, botId);
+  }
+
   private broadcastBotEvent(event: ApiEvent): void {
     for (const ws of this.ctx.getWebSockets("app")) {
       if (ws.readyState !== 1) continue;
       const att = this.getAppAttachment(ws);
       if (!att) continue;
-      const state = this.appStates.get(att.connectionId);
+      let state = this.appStates.get(att.connectionId);
       if (!state) {
-        if (att.synced) this.sendJson(ws, event);
-        continue;
+        if (!att.synced) continue;
+        if (att.unavailableBotIds?.length) {
+          state = this.appStateFor(ws, att);
+        } else {
+          this.sendJson(ws, event);
+          continue;
+        }
       }
       if (state.closed || !state.syncStarted) continue;
-      if (state.adopted) {
-        this.sendJson(ws, event);
-        continue;
-      }
       if (state.pendingBots.has(event.botId)) {
         this.bufferBotEvent(state, event);
-        if (
-          state.v2 &&
-          state.unavailableBots.has(event.botId) &&
-          !state.catchUps.has(event.botId) &&
-          !state.retryTimers.has(event.botId)
-        ) {
-          // Backoff probes already stopped; a live event from this bot signals
-          // it may be healthy again, so kick off a fresh authoritative probe.
-          state.recoveryAttempts.delete(event.botId);
-          this.startBotCatchUp(state, event.botId);
-        }
+        this.maybeTriggerLiveRecovery(state, event.botId);
+        continue;
+      }
+      if (state.adopted && !state.cursors.has(event.botId)) {
+        this.sendJson(ws, event);
         continue;
       }
       this.deliverBotEventToState(state, event);
