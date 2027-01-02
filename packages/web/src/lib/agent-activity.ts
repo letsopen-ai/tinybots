@@ -215,6 +215,52 @@ export function reduceAgentActivitySnapshot(snapshot: AgentActivitySnapshot): Ag
   return state;
 }
 
+/**
+ * Idempotently merge a replay snapshot into any existing per-call state and
+ * re-apply newer live WS events by `seq`. Because `updatedSince` queries are
+ * inclusive (`created_at >= ?`), the same snapshot or overlapping same-ms
+ * events may be delivered more than once; duplicate sequences are ignored.
+ * For truncated snapshots, an already-populated local prefix is preserved by
+ * folding only strictly newer `seq` events onto `existing`.
+ */
+export function mergeAgentActivitySnapshot(
+  existing: AgentActivityState | undefined,
+  snapshot: AgentActivitySnapshot,
+  liveEvents: readonly AgentActivityEvent[] = [],
+): AgentActivityState {
+  const ordered = [...snapshot.events].sort((a, b) => a.seq - b.seq);
+  const snapshotMaxSeq = ordered.length > 0 ? ordered[ordered.length - 1]!.seq : 0;
+  const needsStartedHead =
+    existing !== undefined &&
+    existing.runtime === undefined &&
+    ordered[0]?.event.kind === "started" &&
+    ordered[0].seq <= existing.seq;
+
+  let merged: AgentActivityState;
+  if (
+    existing &&
+    existing.seq > 0 &&
+    !needsStartedHead &&
+    (snapshot.truncated === true || existing.seq >= snapshotMaxSeq)
+  ) {
+    merged = existing;
+    for (const entry of ordered) {
+      if (entry.seq > merged.seq) {
+        merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
+      }
+    }
+  } else {
+    merged = reduceAgentActivitySnapshot(snapshot);
+  }
+
+  for (const entry of liveEvents) {
+    if (entry.seq > merged.seq) {
+      merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
+    }
+  }
+  return merged;
+}
+
 export function agentActivityLabel(state: AgentActivityState): string {
   if (state.agent === "antigravity") return "Antigravity";
   if (state.agent === "claude") return "Claude Code";

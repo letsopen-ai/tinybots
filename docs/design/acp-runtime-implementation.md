@@ -55,9 +55,11 @@ The design rationale and compatibility audit live in the design proposal
   `agent.activity` rows on the normal bot event stream.
 - **API + PWA**: `GET /api/bots/:botId/agent-activity` returns materialized
   replay snapshots, bounded since P1-3: by default only calls whose run is
-  still active, or calls that received an event after `updatedSince=<ms>`,
-  each capped at 200 newest events / 48 KiB (plus the call's first `started`
-  event, `truncated: true`); `?full=1` is the explicit legacy replay.
+  still active, or calls that received an event at or after `updatedSince=<ms>`
+  (inclusive `>=` so events finishing in the same millisecond are not missed;
+  clients merge idempotently by `(callId, seq)`), each capped at 200 newest
+  events / 48 KiB (plus the call's first `started` event, `truncated: true`);
+  `?full=1` is the explicit legacy replay.
   `POST /api/bots/:botId/agent-calls/:callId/control`
   accepts only `cancel`, `steer {text}`, and
   `permission_decision {approval_id, decision}`. The web app renders a live

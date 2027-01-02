@@ -321,4 +321,98 @@ describe("P1-3 bounded agent activity replay", () => {
     const invalid = await api(`/api/bots/${botId}/agent-activity?updatedSince=yesterday`);
     expect(invalid.status).toBe(400);
   });
+
+  it("includes same-millisecond finishing events for updatedSince and advances cursor without limit starvation", async () => {
+    const { botId, sessionId } = await seedActivityBot("same_ms");
+    const T = 75_000;
+    // Seed a finished call whose started and completed events share the exact
+    // same `created_at` millisecond T (as happens on fast completions).
+    await runInDurableObject(rawBot(botId) as never, async (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT OR IGNORE INTO bot_sessions (hub_id, pi_id, title, created_at, last_used_at) VALUES (?, ?, 'Chat', 1, 1)",
+        sessionId,
+        `pi_${sessionId}`,
+      );
+      const insertCall = (
+        callId: string,
+        runId: string,
+        createdAt: number,
+        events: EventSpec[],
+      ) => {
+        state.storage.sql.exec(
+          `INSERT OR IGNORE INTO bot_runs
+             (id, bot_id, session_id, session_title, operation_id, status, paused, started_at, updated_at,
+              usage_before_json, usage_per_conversation, connection_id, connection_kind, model_id, timezone, origin, finished_at)
+           VALUES (?, ?, ?, 'Chat', ?, 'done', 0, ?, ?, '{}', 0, 'conn', 'gateway', 'model', 'UTC', 'chat', ?)`,
+          runId,
+          botId,
+          sessionId,
+          `op_${runId}`,
+          createdAt,
+          createdAt,
+          createdAt,
+        );
+        events.forEach((event, index) => {
+          state.storage.sql.exec(
+            `INSERT OR REPLACE INTO bot_agent_activity
+               (call_id, seq, ts, event_json, run_id, session_id, machine_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'machine_act', ?)`,
+            callId,
+            index + 1,
+            createdAt,
+            JSON.stringify(event),
+            runId,
+            sessionId,
+            createdAt,
+          );
+        });
+      };
+
+      // First snapshot saw seq 1 at ms T; seq 2 (completed) then landed in the
+      // same millisecond T and the run finished.
+      insertCall("call_same_ms", "run_same_ms", T, [STARTED, COMPLETED]);
+      // Several additional calls also finished at T to test bounded LIMIT behavior.
+      insertCall("call_tie_a", "run_tie_a", T, [STARTED]);
+      insertCall("call_tie_b", "run_tie_b", T, [STARTED]);
+      insertCall("call_tie_c", "run_tie_c", T, [STARTED]);
+    });
+
+    const rpc = activityRpc(botId);
+
+    // Incremental refresh with updatedSince = T must still return call_same_ms
+    // including its terminal completed event.
+    const sameMs = await rpc.listAgentActivity(botId, { updatedSince: T });
+    const finished = sameMs.find((snapshot) => snapshot.callId === "call_same_ms");
+    expect(finished).toBeDefined();
+    expect(finished!.updatedAt).toBe(T);
+    expect(finished!.events.map((entry) => [entry.seq, entry.event.kind, entry.event.state])).toEqual([
+      [1, "started", undefined],
+      [2, "status", "completed"],
+    ]);
+
+    // When a newer call lands at T + 1, strictly newer calls must outrank
+    // repeated same-ms calls under a tight maxCalls limit so cursor makes progress.
+    await seedCalls(botId, sessionId, [
+      {
+        callId: "call_newer",
+        runId: "run_newer",
+        finished: true,
+        base: T + 1,
+        events: [STARTED, COMPLETED],
+      },
+    ]);
+    const tight = await rpc.listAgentActivity(botId, { updatedSince: T, maxCalls: 2 });
+    expect(tight).toHaveLength(2);
+    expect(tight[0]!.callId).toBe("call_newer");
+    expect(tight[0]!.updatedAt).toBe(T + 2);
+    // Higher max_seq at T breaks ties ahead of 1-event calls at T.
+    expect(tight[1]!.callId).toBe("call_same_ms");
+
+    // Once the client advances updatedSince to the newer call's updatedAt,
+    // all calls from millisecond T are excluded.
+    const nextCursor = Math.max(...tight.map((snapshot) => snapshot.updatedAt));
+    expect(nextCursor).toBe(T + 2);
+    const afterAdvance = await rpc.listAgentActivity(botId, { updatedSince: nextCursor });
+    expect(afterAdvance.map((snapshot) => snapshot.callId)).toEqual(["call_newer"]);
+  });
 });

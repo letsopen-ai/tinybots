@@ -371,7 +371,7 @@ describe("P1-3 web history paging", () => {
 });
 
 describe("P1-3 web history paging with the local cache", () => {
-  async function seedCacheWith200(): Promise<void> {
+  async function seedCacheWith200(coveredSeq = 300): Promise<void> {
     fake = new FakeIndexedDB();
     Object.defineProperty(globalThis, "indexedDB", {
       configurable: true,
@@ -410,8 +410,8 @@ describe("P1-3 web history paging with the local cache", () => {
         sessionId: "sess_1",
         title: "Long chat",
         lastOpenedAt: 1,
-        coveredSeq: 300,
-        snapshotSeq: 300,
+        coveredSeq,
+        snapshotSeq: coveredSeq,
         messages: range(1, 200).map(projectCachedMessage),
       },
     });
@@ -527,5 +527,300 @@ describe("P1-3 web history paging with the local cache", () => {
     const preview = await hydrateCache(SCOPE);
     expect(preview!.activeHistory!.messages).toHaveLength(200);
     expect(preview!.activeHistory!.messages.filter((message) => message.unverified).length).toBe(100);
+  });
+
+  it("F367-1: older (`before`) page read at high-water 200 does not raise includedSeq or cache coveredSeq, so delayed WS events 181..200 are still applied", async () => {
+    // Seed cache at coveredSeq=100 so the initial latest page at H=150 wins.
+    await seedCacheWith200(100);
+
+    const server = cachedServer(range(1, 200));
+    server.historyHighWater = 150;
+    server.activeRuns.set("sess_1", {
+      id: "run_live_1",
+      botId: "bot_1",
+      sessionId: "sess_1",
+      sessionTitle: "Long chat",
+      sourceSessionId: "sess_1",
+      sourceSessionTitle: "Long chat",
+      status: "running",
+      startedAt: 1000,
+      updatedAt: 1000,
+    });
+
+    // Also verify client works even when an older server omits `coverage` on the before page.
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const result = await originalGetHistory(botId, sessionId, options);
+      if (options.before) {
+        delete result.coverage;
+      }
+      return result;
+    };
+
+    // Hold refresh briefly so the 200 cached messages hydrate into preview first.
+    let releaseRefresh!: () => void;
+    const refreshGate = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    const originalGetBots = server.getBots.bind(server);
+    let gated = true;
+    server.getBots = async () => {
+      if (gated) {
+        gated = false;
+        await refreshGate;
+      }
+      return originalGetBots();
+    };
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+    expect(sessionOf(store).messages).toHaveLength(200);
+    releaseRefresh();
+
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).loaded === true && sessionOf(store).fromCache === undefined);
+    expect(sessionOf(store).run?.id).toBe("run_live_1");
+
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 150 && stored.windows.length === 1;
+    });
+
+    // Server advances to high-water 200 (run finishes & writes m201 at seq 181..200),
+    // but WS events 181..200 are still in flight when the user clicks Load earlier.
+    server.historyHighWater = 200;
+    server.activeRuns.delete("sess_1");
+
+    store.loadOlderHistory("sess_1");
+    await waitFor(() => sessionOf(store).messages.filter((message) => message.unverified).length === 100);
+
+    // Wait for the older-page cache write to complete: coveredSeq MUST remain 150,
+    // NOT 200, while older window [m101, m150] is recorded and m001..m100 stay unverified.
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.windows.length === 2;
+    });
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(150);
+    expect(stored!.snapshotSeq).toBe(150);
+    expect(stored!.messages.slice(0, 100).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(100).every((message) => message.unverified === undefined)).toBe(true);
+    // Active run was NOT clobbered by the older page while WS events are still in flight.
+    expect(sessionOf(store).run?.id).toBe("run_live_1");
+
+    // Now delayed WS events seq 181 (session.message) and seq 200 (run.finished) arrive.
+    const lateReply: ApiMessage = {
+      id: "m201",
+      sessionId: "sess_1",
+      role: "assistant",
+      text: "Final answer from seq 181",
+      runId: "run_live_1",
+      createdAt: 201,
+    };
+    server.messages.get("sess_1")!.push(lateReply);
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 181,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: lateReply,
+      at: 201,
+    });
+    server.deliverDuplicate("bot_1", {
+      type: "run.finished",
+      seq: 200,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      runId: "run_live_1",
+      status: "done",
+      at: 202,
+    });
+
+    // Both delayed WS events MUST be applied (not skipped as <= includedSeq).
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m201"));
+    expect(sessionOf(store).messages.find((message) => message.id === "m201")?.text).toBe(
+      "Final answer from seq 181",
+    );
+    expect(sessionOf(store).run).toBeNull();
+
+    // Only after the WS events are applied does cached coveredSeq advance to 200.
+    await waitFor(async () => {
+      const record = await readCachedHistory("sess_1");
+      return record?.coveredSeq === 200 && record.messages.some((message) => message.id === "m201");
+    });
+
+    // A subsequent latest page (refresh at H=250) replaces only its covered window
+    // [m152..m201]; older cached messages m001..m151 stay retained and marked unverified.
+    server.historyHighWater = 250;
+    store.refresh();
+    await waitFor(async () => {
+      const record = await readCachedHistory("sess_1");
+      return record?.coveredSeq === 250 && record.snapshotSeq === 250;
+    });
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.messages).toHaveLength(201);
+    expect(stored!.messages.slice(0, 151).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(151).every((message) => message.unverified === undefined)).toBe(true);
+  });
+
+  it("F367-2: merging the same agent activity response twice does not duplicate events and surfaces same-ms terminal status", async () => {
+    const { server } = serverWithMessages(range(1, 2));
+    server.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Second chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.messages.set("sess_2", []);
+
+    let fetchCount = 0;
+    const baseEvents = [
+      {
+        seq: 1,
+        ts: 500,
+        event: {
+          kind: "started" as const,
+          runtime: "acp" as const,
+          agent: "claude",
+          can_steer: false,
+          can_permission: false,
+        },
+      },
+      {
+        seq: 2,
+        ts: 500,
+        event: { kind: "message_delta" as const, block_id: "b1", text: "Working on it." },
+      },
+    ];
+    const completedEvent = {
+      seq: 3,
+      ts: 500,
+      event: { kind: "status" as const, state: "completed" as const, stop_reason: "end_turn" },
+    };
+
+    const optionsSeen: Array<{ updatedSince?: number } | undefined> = [];
+    const getAgentActivity = vi.fn(async (_botId: string, options?: { updatedSince?: number }) => {
+      fetchCount += 1;
+      optionsSeen.push(options);
+      if (fetchCount === 1) {
+        return {
+          activity: [
+            {
+              callId: "call_same_ms",
+              sessionId: "sess_1",
+              machineId: "mac_1",
+              updatedAt: 500,
+              events: baseEvents,
+            },
+          ],
+        };
+      }
+      // Calls 2 and 3 return the same call at the same updatedAt ms (inclusive >=),
+      // now including the terminal completed event.
+      return {
+        activity: [
+          {
+            callId: "call_same_ms",
+            sessionId: "sess_1",
+            machineId: "mac_1",
+            updatedAt: 500,
+            events: [...baseEvents, completedEvent],
+          },
+        ],
+      };
+    });
+    Object.assign(server, { getAgentActivity });
+
+    const store = track(createAppStore({ transport: server, storage: memoryStorage() }));
+    await waitFor(() => store.getState().auth === "ready");
+    await waitFor(() => sessionOf(store).agentActivities?.call_same_ms?.status === "running");
+    expect(sessionOf(store).agentActivities?.call_same_ms?.blocks).toEqual([
+      { id: "b1", kind: "message", text: "Working on it." },
+    ]);
+
+    // Second incremental refresh passes updatedSince=500 and receives the same-ms
+    // terminal event without duplicating the existing delta text.
+    store.selectSession("sess_2");
+    await waitFor(() => optionsSeen.length === 2);
+    expect(optionsSeen[1]).toEqual({ updatedSince: 500 });
+    await waitFor(() => sessionOf(store).agentActivities?.call_same_ms?.status === "completed");
+    expect(sessionOf(store).agentActivities?.call_same_ms?.blocks).toEqual([
+      { id: "b1", kind: "message", text: "Working on it." },
+    ]);
+
+    // Third refresh merges the exact same response again: still zero duplication.
+    store.selectSession("sess_1");
+    await waitFor(() => optionsSeen.length === 3);
+    expect(optionsSeen[2]).toEqual({ updatedSince: 500 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sessionOf(store).agentActivities?.call_same_ms?.status).toBe("completed");
+    expect(sessionOf(store).agentActivities?.call_same_ms?.seq).toBe(3);
+    expect(sessionOf(store).agentActivities?.call_same_ms?.blocks).toEqual([
+      { id: "b1", kind: "message", text: "Working on it." },
+    ]);
+  });
+
+  it("F367-3: resets loadingOlder when a superseding loadHistory fails and ignores the late older page", async () => {
+    const { server } = serverWithMessages(range(1, 120));
+    const store = track(createAppStore({ transport: server, storage: memoryStorage() }));
+    await waitFor(() => store.getState().auth === "ready");
+    await waitFor(() => sessionOf(store).loaded === true);
+    expect(sessionOf(store).messages).toHaveLength(50);
+
+    let releaseOlder!: () => void;
+    const olderGate = new Promise<void>((resolve) => {
+      releaseOlder = resolve;
+    });
+    let failNextLatest = false;
+    let holdNextOlder = true;
+    const original = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      if (options.before && holdNextOlder) {
+        holdNextOlder = false;
+        const page = await original(botId, sessionId, options);
+        await olderGate;
+        return page;
+      }
+      if (!options.before && failNextLatest) {
+        failNextLatest = false;
+        throw new Error("network down during superseding loadHistory");
+      }
+      return original(botId, sessionId, options);
+    };
+
+    // 1) Start loadOlderHistory and verify it is in flight.
+    store.loadOlderHistory("sess_1");
+    await waitFor(() => sessionOf(store).loadingOlder === true);
+
+    // 2) Trigger a superseding loadHistory (via caught_up reset) that fails.
+    failNextLatest = true;
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 500,
+      resetRequired: true,
+      reason: "replay_limit",
+    });
+
+    // loadingOlder must clear immediately when superseded and remain false after failure.
+    await waitFor(() => sessionOf(store).loadingOlder === false);
+    await waitFor(() => store.getState().toast?.includes("network down") === true);
+    expect(sessionOf(store).loadingOlder).toBe(false);
+
+    // 3) The superseded older-page response resolves late: it must be dropped
+    // and must not flip loadingOlder or corrupt the message list.
+    releaseOlder();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(sessionOf(store).loadingOlder).toBe(false);
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(
+      range(71, 120).map((message) => message.id),
+    );
+
+    // 4) User can click "Load earlier messages" again and it works normally.
+    store.loadOlderHistory("sess_1");
+    await waitFor(() => sessionOf(store).messages.length === 100);
+    expect(sessionOf(store).loadingOlder).toBe(false);
   });
 });

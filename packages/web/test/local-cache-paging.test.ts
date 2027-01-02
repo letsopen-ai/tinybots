@@ -375,4 +375,142 @@ describe("P1-3 local cache: windowed history merge", () => {
     // The valid v2 record survives the sweep.
     expect(store.data.has("sess_1")).toBe(true);
   });
+
+  it("older (`before`) window preserves existing coveredSeq/snapshotSeq, skips creating a record without a latest anchor, and lets a later latest page replace only its window", async () => {
+    // 1) Without an existing record, an older (`before`) page must NOT create a
+    // tail-less cache record claiming coveredSeq at the older read's high water.
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_no_anchor",
+        title: "Unanchored",
+        lastOpenedAt: 5,
+        coveredSeq: 0,
+        snapshotSeq: 200,
+        window: {
+          oldestCursor: cursor(101),
+          newestCursor: cursor(150),
+          hasOlder: true,
+          coverage: "older",
+        },
+        messages: cachedRange(101, 150),
+      }),
+    ).toBe("skipped");
+    expect(await readCachedHistory("sess_no_anchor")).toBeNull();
+
+    // 2) Seed 200 cached messages, then reconcile latest page (151..200) at H=150.
+    await seedFullHistory(200, 100);
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 150,
+        snapshotSeq: 150,
+        window: {
+          oldestCursor: cursor(151),
+          newestCursor: cursor(200),
+          hasOlder: true,
+          coverage: "latest",
+        },
+        messages: cachedRange(151, 200),
+      }),
+    ).toBe("written");
+
+    // 3) Older (`before`) page 101..150 read when server high-water is 200:
+    // merges and verifies 101..150, retains 1..100 as unverified, records the
+    // verified older window, and MUST NOT raise coveredSeq or snapshotSeq to 200.
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 150,
+        snapshotSeq: 200,
+        window: {
+          oldestCursor: cursor(101),
+          newestCursor: cursor(150),
+          hasOlder: true,
+          coverage: "older",
+        },
+        messages: cachedRange(101, 150),
+      }),
+    ).toBe("written");
+
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(150);
+    expect(stored!.snapshotSeq).toBe(150);
+    expect(stored!.messages).toHaveLength(200);
+    expect(stored!.messages.slice(0, 100).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(100).every((message) => message.unverified === undefined)).toBe(true);
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(101), newestCursor: cursor(150), snapshotSeq: 200 },
+      { oldestCursor: cursor(151), newestCursor: cursor(200), snapshotSeq: 150 },
+    ]);
+
+    // 4) Even if a live event already raised coveredSeq to 181, a late older
+    // page still merges its interval and preserves coveredSeq=181 (not rejected
+    // as stale and not bumped to 200).
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 181,
+        messages: [...stored!.messages, projectCachedMessage(apiMessage(201, "live 181"))],
+      }),
+    ).toBe("written");
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 150,
+        snapshotSeq: 200,
+        window: {
+          oldestCursor: cursor(51),
+          newestCursor: cursor(100),
+          hasOlder: true,
+          coverage: "older",
+        },
+        messages: cachedRange(51, 100),
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(181);
+    expect(stored!.snapshotSeq).toBe(150);
+    expect(stored!.messages).toHaveLength(201);
+    expect(stored!.messages.slice(0, 50).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(50).every((message) => message.unverified === undefined)).toBe(true);
+
+    // 5) Subsequent latest page at H=250 (152..201) replaces ONLY its window;
+    // older cached messages 1..151 are retained and marked unverified.
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 250,
+        snapshotSeq: 250,
+        window: {
+          oldestCursor: cursor(152),
+          newestCursor: cursor(201),
+          hasOlder: true,
+          coverage: "latest",
+        },
+        messages: cachedRange(152, 201),
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(250);
+    expect(stored!.snapshotSeq).toBe(250);
+    expect(stored!.messages).toHaveLength(201);
+    expect(stored!.messages.slice(0, 151).every((message) => message.unverified === true)).toBe(true);
+    expect(stored!.messages.slice(151).every((message) => message.unverified === undefined)).toBe(true);
+  });
 });

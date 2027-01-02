@@ -483,6 +483,7 @@ describe("P1-3 history route contract", () => {
     expect(legacy.messages).toHaveLength(65);
     expect(legacy.hasOlder).toBeUndefined();
     expect(legacy.oldestCursor).toBeUndefined();
+    expect(legacy.coverage).toBeUndefined();
 
     const firstResponse = await api(`${path}?limit=20`);
     expect(firstResponse.status).toBe(200);
@@ -491,6 +492,7 @@ describe("P1-3 history route contract", () => {
     expect(first.messages[0]!.id).toBe("r_045");
     expect(first.hasOlder).toBe(true);
     expect(first.hasNewer).toBe(false);
+    expect(first.coverage).toBe("latest");
     expect(first.snapshotSeq).toBeTypeOf("number");
 
     const olderResponse = await api(`${path}?limit=20&before=${encodeURIComponent(first.oldestCursor!)}`);
@@ -499,12 +501,22 @@ describe("P1-3 history route contract", () => {
     expect(older.messages.map((message) => message.id)).toEqual(
       Array.from({ length: 20 }, (_value, index) => `r_${String(25 + index).padStart(3, "0")}`),
     );
+    expect(older.coverage).toBe("older");
+
+    const partialAfterResponse = await api(
+      `${path}?limit=5&after=${encodeURIComponent(encodeHistoryCursor(7_000 + 50, "r_050"))}`,
+    );
+    expect(partialAfterResponse.status).toBe(200);
+    const partialAfter = (await partialAfterResponse.json()) as ApiHistory;
+    expect(partialAfter.hasNewer).toBe(true);
+    expect(partialAfter.coverage).toBe("older");
 
     const tailResponse = await api(`${path}?limit=5&after=${encodeURIComponent(encodeHistoryCursor(7_000 + 59, "r_059"))}`);
     expect(tailResponse.status).toBe(200);
     const tail = (await tailResponse.json()) as ApiHistory;
     expect(tail.messages.map((message) => message.id)).toEqual(["r_060", "r_061", "r_062", "r_063", "r_064"]);
     expect(tail.hasNewer).toBe(false);
+    expect(tail.coverage).toBe("latest");
 
     // Default page size when only a cursor is present.
     const defaulted = (await (await api(`${path}?before=${encodeURIComponent(encodeHistoryCursor(7_050, "r_050"))}`)).json()) as ApiHistory;

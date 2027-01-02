@@ -922,6 +922,7 @@ export class FakeLiveServer implements LiveTransport {
         hasNewer,
         oldestCursor: oldest ? encodeHistoryCursor(oldest.createdAt, oldest.id) : null,
         newestCursor: newest ? encodeHistoryCursor(newest.createdAt, newest.id) : null,
+        coverage: options.before || hasNewer ? "older" : "latest",
       };
     }
     const receipts = (this.events.get(botId) ?? [])

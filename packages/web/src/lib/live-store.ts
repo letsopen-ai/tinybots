@@ -32,8 +32,8 @@ import { isToolCallLimitNotice } from "./chat-outcome";
 import { createLiveDeck } from "./live-deck";
 import {
   applyAgentActivityEvent,
+  mergeAgentActivitySnapshot,
   newAgentActivity,
-  reduceAgentActivitySnapshot,
 } from "./agent-activity";
 import type { FormSubmitResult } from "@/components/reply-ui/context";
 import {
@@ -1532,26 +1532,38 @@ export function createLiveStore(
    * server deleted inside the window. Legacy full responses keep replacing
    * the whole record. Live-confirmed updates arrive through flushCacheWrites.
    */
-  function cacheWriteAuthoritative(botId: string, history: ApiHistory): void {
+  function cacheWriteAuthoritative(
+    botId: string,
+    history: ApiHistory,
+    options: { mode?: "latest" | "older" } = {},
+  ): void {
     if (!cacheLiveWritable()) return;
     if (history.session.kind === "work") return;
     if (history.session.archivedAt != null) return;
+    const isOlder = options.mode === "older" || history.coverage === "older";
     const seq = historySnapshotSeq(history);
-    rememberCoveredSeq(history.session.id, seq);
+    // Only a latest/full read advances the session's covered watermark; an
+    // older (`before`) page only verifies its own historical interval and must
+    // never claim coverage up to the server's current global high watermark.
+    if (!isOlder) {
+      rememberCoveredSeq(history.session.id, seq);
+    }
     const windowed = isWindowedHistory(history);
+    if (isOlder && !windowed) return;
     void writeCachedHistory({
       botId,
       sessionId: history.session.id,
       title: history.session.title,
       lastOpenedAt: history.session.lastOpenedAt,
       snapshotSeq: seq,
-      coveredSeq: seq,
+      coveredSeq: isOlder ? (coveredSeqBySession.get(history.session.id) ?? 0) : seq,
       ...(windowed
         ? {
             window: {
               oldestCursor: history.oldestCursor ?? null,
               newestCursor: history.newestCursor ?? null,
               hasOlder: history.hasOlder === true,
+              coverage: isOlder ? "older" : "latest",
             },
           }
         : {}),
@@ -1662,6 +1674,11 @@ export function createLiveStore(
   // Sequence concurrent history reads per session; only the newest response
   // may apply.
   const historyRequestIdBySession = new Map<string, number>();
+  // Tracks the currently active older-page (`before`) request per session so
+  // superseding `loadHistory` / reset / failure paths always converge
+  // `loadingOlder` back to false without stomping on a newer older-page read.
+  let olderHistoryRequestSeq = 0;
+  const activeOlderHistoryBySession = new Map<string, number>();
   // Bumped by every refresh() commit: history reads started before it belong
   // to the state it replaced and are dropped when they resolve late.
   let historyRefreshEpoch = 0;
@@ -2046,14 +2063,13 @@ export function createLiveStore(
         (candidate) => candidate.id === snapshot.sessionId && candidate.botId === botId,
       );
       if (!target || target.archivedAt != null) continue;
-      // Start from the durable snapshot, then re-apply only live events that
-      // raced the request and are newer than the snapshot's last sequence.
-      let merged = reduceAgentActivitySnapshot(snapshot);
-      for (const entry of agentActivityEvents.get(snapshot.callId) ?? []) {
-        if (entry.seq > merged.seq) {
-          merged = applyAgentActivityEvent(merged, entry, snapshot.machineId);
-        }
-      }
+      // Merge idempotently over any existing call state and re-apply live
+      // events that raced the snapshot and are newer than its last sequence.
+      const merged = mergeAgentActivitySnapshot(
+        target.agentActivities?.[snapshot.callId],
+        snapshot,
+        agentActivityEvents.get(snapshot.callId),
+      );
       target.agentActivities = {
         ...(target.agentActivities ?? {}),
         [snapshot.callId]: merged,
@@ -2065,20 +2081,28 @@ export function createLiveStore(
     draft: AppState,
     botId: string,
     history: ApiHistory,
-    options: { initial?: boolean; preserveLiveState?: boolean; cachedSeed?: readonly Message[] } = {},
+    options: {
+      initial?: boolean;
+      preserveLiveState?: boolean;
+      cachedSeed?: readonly Message[];
+      mode?: "latest" | "older";
+    } = {},
   ): void {
+    const isOlderPage = options.mode === "older" || history.coverage === "older";
     const historySeq = historySnapshotSeq(history);
-    // While the socket is live, live events drive the outgoing cursor; a
-    // history for one session must not advance the bot cursor past an event
-    // still in flight for another session. Initial/offline loads seed it so a
-    // reconnect never starts from 0 for a chat already loaded.
-    if (options.initial || !streamActive) {
-      cursorByBot.set(botId, Math.max(cursorByBot.get(botId) ?? 0, historySeq));
+    if (!isOlderPage) {
+      // While the socket is live, live events drive the outgoing cursor; a
+      // history for one session must not advance the bot cursor past an event
+      // still in flight for another session. Initial/offline loads seed it so a
+      // reconnect never starts from 0 for a chat already loaded.
+      if (options.initial || !streamActive) {
+        cursorByBot.set(botId, Math.max(cursorByBot.get(botId) ?? 0, historySeq));
+      }
+      includedSeqBySession.set(
+        history.session.id,
+        Math.max(includedSeqBySession.get(history.session.id) ?? 0, historySeq),
+      );
     }
-    includedSeqBySession.set(
-      history.session.id,
-      Math.max(includedSeqBySession.get(history.session.id) ?? 0, historySeq),
-    );
     const session = ensureSession(draft, botId, history.session.id, history.session.title);
     const existingStreamRunId = session.streamRunId;
     // A live event for this chat that landed while the history request was
@@ -2126,8 +2150,13 @@ export function createLiveStore(
       }
       session.messages = merged;
       session.hasOlder = history.hasOlder === true;
-      session.oldestCursor = history.oldestCursor ?? null;
-      session.newestCursor = history.newestCursor ?? null;
+      if (isOlderPage) {
+        if (history.oldestCursor) session.oldestCursor = history.oldestCursor;
+        if (!session.newestCursor) session.newestCursor = history.newestCursor ?? null;
+      } else {
+        session.oldestCursor = history.oldestCursor ?? null;
+        session.newestCursor = history.newestCursor ?? null;
+      }
       session.windowedHistory = true;
     } else {
       // Legacy full snapshot (older server or explicit full read): the whole
@@ -2142,13 +2171,23 @@ export function createLiveStore(
       session.newestCursor = null;
       session.windowedHistory = false;
     }
+    session.loadingOlder = false;
+    if (isOlderPage) {
+      // An older (`before`) page only interval-merges historical messages. It
+      // must not overwrite live run/queue/receipt state from a higher global
+      // watermark whose newer WS events may still be in flight.
+      session.loaded = true;
+      const pending = pendingSends.get(session.id);
+      if (pending) markSending(session, pending);
+      session.sending = pending !== undefined;
+      return;
+    }
     if (liveSeqs) {
       for (const [messageId, originSeq] of liveSeqs) {
         if (originSeq <= historySeq) liveSeqs.delete(messageId);
       }
       if (liveSeqs.size === 0) liveMessageSeqBySession.delete(history.session.id);
     }
-    session.loadingOlder = false;
     session.blocked = false;
     delete session.blockedResult;
     delete session.fromCache;
@@ -2810,12 +2849,15 @@ export function createLiveStore(
     resetGenerationByBot.set(botId, generation);
     lastResetFrameByBot.set(botId, { key, at: nowMs });
     const botSessions = state.sessions.filter((session) => session.botId === botId);
+    let clearedLoadingOlder = false;
     for (const session of botSessions) {
       includedSeqBySession.delete(session.id);
       lastEventSeqBySession.delete(session.id);
       liveMessageSeqBySession.delete(session.id);
       coveredSeqBySession.delete(session.id);
       cacheDirtySessions.delete(session.id);
+      activeOlderHistoryBySession.delete(session.id);
+      if (session.loadingOlder === true) clearedLoadingOlder = true;
       // Invalidate every in-flight history read for this bot (open, watchdog,
       // older reset) so a late pre-reset snapshot can never raise
       // includedSeqBySession or overwrite post-reset state.
@@ -2826,6 +2868,15 @@ export function createLiveStore(
       if (session.loaded !== false || hasActiveState(session)) {
         staleAfterReset.add(session.id);
       }
+    }
+    if (clearedLoadingOlder) {
+      setState((draft) => {
+        for (const session of draft.sessions) {
+          if (session.botId === botId && session.loadingOlder === true) {
+            session.loadingOlder = false;
+          }
+        }
+      });
     }
     // Invalidate the old cache generation before deleting this bot's histories;
     // newer snapshots are written with the next generation, never seq-compared
@@ -3698,6 +3749,7 @@ export function createLiveStore(
       for (const [requestSessionId, requestId] of historyRequestIdBySession) {
         historyRequestIdBySession.set(requestSessionId, requestId + 1);
       }
+      activeOlderHistoryBySession.clear();
       historyRefreshEpoch += 1;
       // The bot detail lists every active run, so chats that are not open
       // still know their own run is working. Open histories then confirm it.
@@ -3780,6 +3832,7 @@ export function createLiveStore(
                     oldestCursor: activeHistory.oldestCursor ?? null,
                     newestCursor: activeHistory.newestCursor ?? null,
                     hasOlder: activeHistory.hasOlder === true,
+                    coverage: activeHistory.coverage ?? "latest",
                   },
                 }
               : {}),
@@ -3909,6 +3962,20 @@ export function createLiveStore(
     }
   }
 
+  function clearLoadingOlderIfIdle(botId: string, sessionId: string): void {
+    if (activeOlderHistoryBySession.has(sessionId)) return;
+    const current = state.sessions.find(
+      (candidate) => candidate.id === sessionId && candidate.botId === botId,
+    );
+    if (!current || current.loadingOlder !== true) return;
+    setState((draft) => {
+      const target = draft.sessions.find(
+        (candidate) => candidate.id === sessionId && candidate.botId === botId,
+      );
+      if (target) target.loadingOlder = false;
+    });
+  }
+
   async function loadHistory(
     botId: string,
     sessionId: string,
@@ -3919,6 +3986,11 @@ export function createLiveStore(
     const authGenAtStart = authoritativeGeneration;
     const requestId = (historyRequestIdBySession.get(sessionId) ?? 0) + 1;
     historyRequestIdBySession.set(sessionId, requestId);
+    // Starting a new latest-page read supersedes any in-flight older-page read
+    // for this session: clear its tracker and reset `loadingOlder` immediately
+    // so a subsequent failure or discard cannot leave the button stuck.
+    activeOlderHistoryBySession.delete(sessionId);
+    clearLoadingOlderIfIdle(botId, sessionId);
     const refreshEpochAtStart = historyRefreshEpoch;
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     const current = state.sessions.find(
@@ -3954,14 +4026,18 @@ export function createLiveStore(
       if (closedChats.has(sessionId)) return;
       if (historyRequestIdBySession.get(sessionId) !== requestId) return;
       if (historyRefreshEpoch !== refreshEpochAtStart) return;
+      // Applying this latest page invalidates any older-page read that may have
+      // started against the previous base while this request was in flight.
+      activeOlderHistoryBySession.delete(sessionId);
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState: (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
           cachedSeed,
+          mode: "latest",
         });
       });
       staleAfterReset.delete(sessionId);
-      cacheWriteAuthoritative(botId, history);
+      cacheWriteAuthoritative(botId, history, { mode: "latest" });
       // Activity is intentionally NOT fetched here. Callers opening a chat use
       // loadAgentActivity once instead.
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
@@ -3982,6 +4058,8 @@ export function createLiveStore(
         return;
       }
       updateToast(error instanceof Error ? error.message : "Could not load this chat.");
+    } finally {
+      clearLoadingOlderIfIdle(botId, sessionId);
     }
   }
 
@@ -4003,6 +4081,8 @@ export function createLiveStore(
     const requestId = historyRequestIdBySession.get(sessionId) ?? 0;
     const refreshEpochAtStart = historyRefreshEpoch;
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
+    const olderRequestId = (olderHistoryRequestSeq += 1);
+    activeOlderHistoryBySession.set(sessionId, olderRequestId);
     setState((draft) => {
       const target = draft.sessions.find((session) => session.id === sessionId);
       if (target && target.botId === botId) target.loadingOlder = true;
@@ -4017,20 +4097,20 @@ export function createLiveStore(
       // this page was requested against; drop the late page instead of merging.
       if ((historyRequestIdBySession.get(sessionId) ?? 0) !== requestId) return;
       if (historyRefreshEpoch !== refreshEpochAtStart) return;
+      if (activeOlderHistoryBySession.get(sessionId) !== olderRequestId) return;
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState: (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
+          mode: "older",
         });
       });
-      cacheWriteAuthoritative(botId, history);
+      cacheWriteAuthoritative(botId, history, { mode: "older" });
     } catch (error) {
       if (handleAuthError(error)) return;
       updateToast(error instanceof Error ? error.message : "Could not load earlier messages.");
     } finally {
-      if (
-        (historyRequestIdBySession.get(sessionId) ?? 0) === requestId &&
-        historyRefreshEpoch === refreshEpochAtStart
-      ) {
+      if (activeOlderHistoryBySession.get(sessionId) === olderRequestId) {
+        activeOlderHistoryBySession.delete(sessionId);
         setState((draft) => {
           const target = draft.sessions.find((session) => session.id === sessionId);
           if (target && target.botId === botId) target.loadingOlder = false;

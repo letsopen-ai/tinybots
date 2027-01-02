@@ -1991,7 +1991,7 @@ export async function handleApi(
         return json(errorBody("method_not_allowed", "method not allowed"), 405);
       }
       await getBotOrThrow(hub, botId);
-      // Bounded by default: active calls (or calls updated after
+      // Bounded by default: active calls (or calls updated at or after
       // `updatedSince`), with per-call event/byte caps. `full=1` is the
       // explicit legacy replay for export/debug callers.
       const url = new URL(request.url);

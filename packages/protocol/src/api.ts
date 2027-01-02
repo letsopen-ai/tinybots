@@ -491,6 +491,15 @@ export interface ApiHistory {
   oldestCursor?: string | null;
   /** Windowed reads only: opaque keyset cursor of `messages[last]`, or null when empty. */
   newestCursor?: string | null;
+  /**
+   * Windowed reads only (P1-3): `"latest"` when this window reaches the newest
+   * messages at `snapshotSeq` (so events with seq <= snapshotSeq are reflected);
+   * `"older"` for a historical `before` page (or non-terminal `after` slice)
+   * that only covers `[oldestCursor, newestCursor]` and must NOT advance
+   * session applied-through / cache `coveredSeq`. Absent on legacy responses
+   * and older servers.
+   */
+  coverage?: "latest" | "older";
 }
 
 /** Default page size for a windowed history read (`GET .../messages?limit=`). */

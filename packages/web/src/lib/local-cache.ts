@@ -224,6 +224,12 @@ export interface CacheHistoryInput {
     newestCursor: string | null;
     /** Server's hasOlder: false proves nothing older exists, so stale older copies are dropped. */
     hasOlder?: boolean;
+    /**
+     * `"older"` marks a historical `before` page that only verifies its own
+     * interval: it preserves the record's existing `coveredSeq` and
+     * `snapshotSeq`, and never creates a tail-less record when none exists.
+     */
+    coverage?: "latest" | "older";
   } | null;
 }
 
@@ -1314,12 +1320,21 @@ async function putHistoryInTx(
   // as a paged cache: it is discarded and rebuilt from this write.
   const existing =
     validCachedHistory(rawExisting) && rawExisting.botId === input.botId ? rawExisting : undefined;
+  const windowInput = input.window ?? null;
+  const isOlderWindow = windowInput?.coverage === "older";
+  if (isOlderWindow && !existing) {
+    // An older (`before`) page only covers a historical interval and must never
+    // create a cache record missing the latest tail or claiming coverage at the
+    // older read's global high watermark.
+    return "skipped";
+  }
   const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
   // Stale-write guard: an older high watermark never overwrites a newer copy.
-  if (existing && incomingCovered < existing.coveredSeq) return "stale";
+  // Older (`before`) pages preserve `existing.coveredSeq` instead of competing
+  // on the global high watermark (`botHistoryEpoch` still guards resets).
+  if (!isOlderWindow && existing && incomingCovered < existing.coveredSeq) return "stale";
   const budgets = cacheBudgets();
   const incomingMessages = normaliseCachedMessages(input.messages);
-  const windowInput = input.window ?? null;
   let merged: CachedMessage[];
   let windows: CachedHistoryWindow[];
   if (windowInput) {
@@ -1349,12 +1364,16 @@ async function putHistoryInTx(
     windows = [...(existing?.windows ?? [])];
   }
   const trimmed = trimMessagesForBudget(merged, Math.max(1024, budgets.sessionBytes - 512));
-  const snapshotSeq = existing
-    ? Math.max(
-        existing.snapshotSeq ?? 0,
-        input.snapshotSeq ?? (windowInput ? incomingCovered : existing.snapshotSeq ?? 0),
-      )
-    : input.snapshotSeq ?? incomingCovered;
+  const snapshotSeq =
+    isOlderWindow && existing
+      ? existing.snapshotSeq
+      : existing
+        ? Math.max(
+            existing.snapshotSeq ?? 0,
+            input.snapshotSeq ?? (windowInput ? incomingCovered : existing.snapshotSeq ?? 0),
+          )
+        : input.snapshotSeq ?? incomingCovered;
+  const coveredSeq = isOlderWindow && existing ? existing.coveredSeq : incomingCovered;
   const record: CachedHistory = {
     sessionId: input.sessionId,
     botId: input.botId,
@@ -1362,7 +1381,7 @@ async function putHistoryInTx(
     title: input.title,
     lastOpenedAt: input.lastOpenedAt,
     snapshotSeq,
-    coveredSeq: incomingCovered,
+    coveredSeq,
     cachedAt: input.cachedAt ?? now,
     truncated: Boolean(input.truncated) || trimmed.truncated,
     approxBytes: 0,

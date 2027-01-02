@@ -970,7 +970,7 @@ const APP_EVENT_ENCODER = new TextEncoder();
 
 /**
  * Bounded agent-activity replay (P1-3). The default read returns only active
- * calls (or calls updated after `updatedSince`), and each call is capped by
+ * calls (or calls updated at or after `updatedSince`), and each call is capped by
  * event count and encoded bytes; `full: true` keeps the legacy unbounded
  * replay for explicit callers.
  */
@@ -3049,8 +3049,10 @@ export class BotDO extends DurableObject<Env> {
    *
    * Default mode is bounded (P1-3): only calls that are still active (their run
    * has not finished) or, with `updatedSince`, calls that received an event
-   * after that millisecond timestamp are considered, at most `maxCalls` of
-   * them. Each call keeps the newest events that fit `maxEventsPerCall` and
+   * at or after that millisecond timestamp (inclusive `>=` so events finishing
+   * in the same millisecond as the last seen event are never missed; clients
+   * merge idempotently by `(callId, seq)`) are considered, at most `maxCalls`
+   * of them. Each call keeps the newest events that fit `maxEventsPerCall` and
    * `maxBytesPerCall` (encoded JSON), plus the call's first `started` event so
    * the replay keeps its runtime/agent identity; such a snapshot is marked
    * `truncated: true`. Live updates keep arriving as `agent.activity` WS
@@ -3107,41 +3109,52 @@ export class BotDO extends DurableObject<Env> {
 
     // Candidates come from two bounded, indexed reads instead of grouping the
     // whole activity table: calls of unfinished runs, and (for incremental
-    // refreshes) calls with a row newer than `updatedSince`.
-    const candidates = new Map<string, number>();
+    // refreshes) calls with a row at or after `updatedSince` (`>=` so terminal
+    // events sharing a millisecond with the previous snapshot are not missed).
+    // Ordering by updated_at DESC ensures strictly newer calls always outrank
+    // same-ms calls, so repeated same-ms rows cannot starve `maxCalls` or stall
+    // cursor progress.
+    const candidates = new Map<string, { updatedAt: number; maxSeq: number }>();
     for (const row of this.ctx.storage.sql
-      .exec<{ call_id: string; updated_at: number }>(
-        `SELECT call_id, MAX(created_at) AS updated_at
+      .exec<{ call_id: string; updated_at: number; max_seq: number }>(
+        `SELECT call_id, MAX(created_at) AS updated_at, MAX(seq) AS max_seq
            FROM bot_agent_activity
           WHERE run_id IN (SELECT id FROM bot_runs WHERE finished_at IS NULL)
             AND session_id IN (SELECT hub_id FROM bot_sessions)
           GROUP BY call_id
-          ORDER BY updated_at DESC
+          ORDER BY updated_at DESC, max_seq DESC, call_id ASC
           LIMIT ?`,
         maxCalls,
       )
       .toArray()) {
-      candidates.set(row.call_id, row.updated_at);
+      candidates.set(row.call_id, { updatedAt: row.updated_at, maxSeq: row.max_seq });
     }
     if (updatedSince !== null) {
       for (const row of this.ctx.storage.sql
-        .exec<{ call_id: string; updated_at: number }>(
-          `SELECT call_id, MAX(created_at) AS updated_at
+        .exec<{ call_id: string; updated_at: number; max_seq: number }>(
+          `SELECT call_id, MAX(created_at) AS updated_at, MAX(seq) AS max_seq
              FROM bot_agent_activity
-            WHERE created_at > ?
+            WHERE created_at >= ?
               AND session_id IN (SELECT hub_id FROM bot_sessions)
             GROUP BY call_id
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, max_seq DESC, call_id ASC
             LIMIT ?`,
           updatedSince,
           maxCalls,
         )
         .toArray()) {
-        if (!candidates.has(row.call_id)) candidates.set(row.call_id, row.updated_at);
+        if (!candidates.has(row.call_id)) {
+          candidates.set(row.call_id, { updatedAt: row.updated_at, maxSeq: row.max_seq });
+        }
       }
     }
     const selected = [...candidates.entries()]
-      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .sort(
+        (a, b) =>
+          b[1].updatedAt - a[1].updatedAt ||
+          b[1].maxSeq - a[1].maxSeq ||
+          (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+      )
       .slice(0, maxCalls);
     const out: Array<{
       callId: string;
@@ -10925,6 +10938,7 @@ export class BotDO extends DurableObject<Env> {
       hasNewer: boolean;
       oldestCursor: string | null;
       newestCursor: string | null;
+      coverage?: "latest" | "older";
     },
   ): Promise<any> {
     const memoryReceipts = this.#memoryReceiptsForSession(session.id);
@@ -11112,6 +11126,7 @@ export class BotDO extends DurableObject<Env> {
       hasNewer,
       oldestCursor: oldest ? encodeHistoryCursor(oldest.created_at, oldest.id) : null,
       newestCursor: newest ? encodeHistoryCursor(newest.created_at, newest.id) : null,
+      coverage: before || hasNewer ? "older" : "latest",
     });
   }
 
