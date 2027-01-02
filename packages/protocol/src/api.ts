@@ -731,6 +731,25 @@ export interface ApiAppStreamCaughtUp {
   reason?: string;
 }
 
+/** Minimal read-only run state for one active chat; never carries message text. */
+export interface ApiActiveRunState {
+  sessionId: string;
+  runId: string;
+}
+
+/** Lightweight per-bot watchdog snapshot: active run ids and a Works fingerprint. */
+export interface ApiBotRunStates {
+  botId: string;
+  activeRuns: ApiActiveRunState[];
+  /** Opaque fingerprint of the bot's Work records; changes when the Works list would. */
+  worksVersion: string;
+}
+
+export interface ApiRunStatesSnapshot {
+  at: number;
+  bots: ApiBotRunStates[];
+}
+
 /** Structured BotDO catch-up result shared with the Hub. */
 export interface ApiWatchEventsResult {
   events: ApiEvent[];

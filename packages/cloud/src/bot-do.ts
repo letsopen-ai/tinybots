@@ -30,6 +30,7 @@ import type {
   ApiDreamStatus,
   ApiEvent,
   ApiWatchEventsResult,
+  ApiBotRunStates,
   ApiFormRef,
   ApiMemory,
   ApiMemoryAction,
@@ -13272,6 +13273,63 @@ export class BotDO extends DurableObject<Env> {
       clearTimeout(timer);
       await hub.releaseUsageReservation(runId).catch(() => undefined);
     }
+  }
+
+  /**
+   * Lightweight watchdog read: which chats still have the same active run, and
+   * an opaque fingerprint of the Works rows. Never returns messages or events.
+   */
+  async getRunStates(botId: string): Promise<ApiBotRunStates> {
+    void botId;
+    await this.#ensureReady();
+    const activeRuns = this.#activeRunRows().map((row) => ({
+      sessionId: row.session_id,
+      runId: row.id,
+    }));
+    const works = this.ctx.storage.sql.exec<WorkRow>("SELECT * FROM bot_work ORDER BY id ASC").toArray();
+    let hash = 0x811c9dc5;
+    const mix = (value: string): void => {
+      for (let index = 0; index < value.length; index += 1) {
+        hash ^= value.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193);
+      }
+      hash ^= 0x1f;
+      hash = Math.imul(hash, 0x01000193);
+    };
+    for (const row of works) {
+      for (const value of [
+        row.id,
+        row.title,
+        row.state,
+        row.needs,
+        row.current_run_id,
+        row.thread_session_id,
+        row.origin_session_id,
+        row.origin_run_id,
+        row.origin_message_id,
+        row.result_message_id,
+        row.result_summary,
+        row.executor,
+        row.executor_locked,
+        row.switched_from,
+        row.target_machine_id,
+        row.target_cwd,
+        row.when_done,
+        row.tool_rounds,
+        row.chain_depth,
+        row.reported_at,
+        row.created_at,
+        row.started_at,
+        row.finished_at,
+      ]) {
+        mix(value === null || value === undefined ? "" : String(value));
+      }
+    }
+    return {
+      botId: this.botId,
+      activeRuns,
+      worksVersion: `${works.length}:${(hash >>> 0).toString(16)}`,
+    };
   }
 
   async listWorks(botId: string): Promise<ApiWorkV2[]> {

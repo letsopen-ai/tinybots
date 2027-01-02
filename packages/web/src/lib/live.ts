@@ -17,6 +17,8 @@ import {
   type ApiStepRule,
   type ApiAppEvent,
   type ApiAppStreamSync,
+  type ApiAppStreamCaughtUp,
+  type ApiRunStatesSnapshot,
   type ApiFormSubmitRequest,
 } from "@tinybots/protocol";
 import type {
@@ -192,10 +194,26 @@ export interface LiveInvite {
   expiresAt: number;
 }
 
+/** Why the event stream opened a new socket. Carries no message content. */
+export type LiveReconnectReason =
+  | "boot"
+  | "timer"
+  | "visibility"
+  | "pageshow"
+  | "online"
+  | "timeout"
+  | "reset"
+  | "error"
+  | "send_failed";
+
 export interface LiveStreamHandlers {
   onEvent(botId: string, event: ApiEvent): void;
   onAppEvent(event: ApiAppEvent): void;
   onStatus(status: "connecting" | "open" | "closed"): void;
+  /** v2 per-bot catch-up control frame (ordered after that bot's replay). */
+  onCaughtUp?(frame: ApiAppStreamCaughtUp): void;
+  /** Reconnect diagnostics: reason enum only, never content. */
+  onReconnect?(reason: LiveReconnectReason): void;
 }
 
 export interface LivePageQuery {
@@ -306,6 +324,8 @@ export interface LiveTransport {
   ): Promise<ApiSendResult>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
   getAgentActivity?(botId: string): Promise<{ activity: AgentActivitySnapshot[] }>;
+  /** Aggregated read-only watchdog: active run ids + Works fingerprints only. */
+  getRunStates?(): Promise<ApiRunStatesSnapshot>;
   agentControl?(
     botId: string,
     callId: string,
@@ -584,6 +604,17 @@ export type LiveSecretRefusal =
       error: { code: Exclude<string, "secret_confirm_domain">; message: string };
       request?: ApiSecretRequest;
     };
+
+function reportReconnect(
+  handlers: LiveStreamHandlers,
+  reason: LiveReconnectReason,
+): void {
+  try {
+    handlers.onReconnect?.(reason);
+  } catch {
+    // Diagnostics must never break reconnection.
+  }
+}
 
 export class LiveClient implements LiveTransport {
   readonly baseUrl: string;
@@ -913,6 +944,10 @@ export class LiveClient implements LiveTransport {
 
   getAgentActivity(botId: string): Promise<{ activity: AgentActivitySnapshot[] }> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}/agent-activity`);
+  }
+
+  getRunStates(): Promise<ApiRunStatesSnapshot> {
+    return this.request("/api/run-states");
   }
 
   agentControl(
@@ -1763,14 +1798,17 @@ export class LiveClient implements LiveTransport {
     let pingTimer: ReturnType<typeof setInterval> | null = null;
     let pongTimer: ReturnType<typeof setTimeout> | null = null;
     let readyTimer: ReturnType<typeof setTimeout> | null = null;
+    let probeTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let lastInboundAt = 0;
+    /** Counts every inbound frame; a probe is healthy when this advances. */
+    let inboundCount = 0;
     let ready = false;
-    let hiddenAt: number | null = null;
 
     const PING_INTERVAL_MS = 20_000;
     const PONG_TIMEOUT_MS = 10_000;
     const READY_TIMEOUT_MS = 10_000;
+    const PROBE_TIMEOUT_MS = 2_500;
     const MAX_RECONNECT_MS = 15_000;
 
     const resolveUrl = (): string => {
@@ -1781,6 +1819,13 @@ export class LiveClient implements LiveTransport {
           : new URL("http://localhost");
       const protocol = base.protocol === "https:" ? "wss:" : "ws:";
       return `${protocol}//${base.host}/api/events`;
+    };
+
+    const clearProbe = () => {
+      if (probeTimer !== null) {
+        clearTimeout(probeTimer);
+        probeTimer = null;
+      }
     };
 
     const clearTimers = () => {
@@ -1800,9 +1845,10 @@ export class LiveClient implements LiveTransport {
         clearTimeout(readyTimer);
         readyTimer = null;
       }
+      clearProbe();
     };
 
-    const scheduleReconnect = () => {
+    const scheduleReconnect = (reason: LiveReconnectReason) => {
       if (closed || retryTimer !== null) return;
       const base = Math.min(MAX_RECONNECT_MS, 500 * 2 ** attempt);
       attempt += 1;
@@ -1810,15 +1856,22 @@ export class LiveClient implements LiveTransport {
       const delay = Math.round(base * (0.5 + Math.random() * 0.5));
       retryTimer = setTimeout(() => {
         retryTimer = null;
-        connect();
+        connect(reason);
       }, delay);
     };
 
     const markAlive = () => {
+      inboundCount += 1;
       lastInboundAt = Date.now();
       if (pongTimer !== null) {
         clearTimeout(pongTimer);
         pongTimer = null;
+      }
+      // Any inbound evidence while a foreground probe is pending proves the
+      // socket is alive; no need to wait out the short probe deadline.
+      if (probeTimer !== null) {
+        clearTimeout(probeTimer);
+        probeTimer = null;
       }
     };
 
@@ -1827,15 +1880,48 @@ export class LiveClient implements LiveTransport {
       try {
         next.send(API_EVENT_STREAM_PING);
       } catch {
-        forceReconnect();
+        forceReconnect("send_failed");
         return;
       }
       if (pongTimer !== null) clearTimeout(pongTimer);
       pongTimer = setTimeout(() => {
         pongTimer = null;
         if (closed || socket !== next || next.readyState !== 1) return;
-        if (lastInboundAt < sentAt) forceReconnect();
+        if (lastInboundAt < sentAt) forceReconnect("timeout");
       }, PONG_TIMEOUT_MS);
+    };
+
+    /**
+     * Foreground health check. A socket is reused when it is OPEN and answers
+     * one application-level ping within 2.5s (or any inbound frame arrives).
+     * A long-hidden page is not itself evidence of death: background timers
+     * freeze, so old timestamps are ignored. Concurrent recovery events share
+     * this single probe and never open a second socket.
+     */
+    const startProbe = (reason: LiveReconnectReason) => {
+      if (closed) return;
+      const current = socket;
+      if (!current || current.readyState !== 1) {
+        forceReconnect(reason);
+        return;
+      }
+      if (probeTimer !== null) return;
+      const seen = inboundCount;
+      try {
+        current.send(API_EVENT_STREAM_PING);
+      } catch {
+        forceReconnect("send_failed");
+        return;
+      }
+      probeTimer = setTimeout(() => {
+        probeTimer = null;
+        if (closed || socket !== current) return;
+        if (current.readyState !== 1) {
+          forceReconnect(reason);
+          return;
+        }
+        if (inboundCount === seen) forceReconnect("timeout");
+      }, PROBE_TIMEOUT_MS);
     };
 
     const armReadyDeadline = (next: WebSocket) => {
@@ -1843,14 +1929,7 @@ export class LiveClient implements LiveTransport {
       readyTimer = setTimeout(() => {
         readyTimer = null;
         if (closed || socket !== next || ready) return;
-        if (pingTimer !== null) {
-          clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (pongTimer !== null) {
-          clearTimeout(pongTimer);
-          pongTimer = null;
-        }
+        clearTimers();
         socket = null;
         try {
           next.close();
@@ -1860,11 +1939,11 @@ export class LiveClient implements LiveTransport {
         handlers.onStatus("closed");
         // Timeout is a failed attempt: keep the backoff counter so repeated
         // "connected but never ready" sockets do not spin at minimum delay.
-        scheduleReconnect();
+        scheduleReconnect("timeout");
       }, READY_TIMEOUT_MS);
     };
 
-    const forceReconnect = () => {
+    const forceReconnect = (reason: LiveReconnectReason) => {
       if (closed) return;
       clearTimers();
       const old = socket;
@@ -1878,11 +1957,12 @@ export class LiveClient implements LiveTransport {
         }
       }
       attempt = 0;
-      connect();
+      connect(reason);
     };
 
-    const connect = () => {
+    const connect = (reason: LiveReconnectReason) => {
       if (closed) return;
+      reportReconnect(handlers, reason);
       if (pingTimer !== null) {
         clearInterval(pingTimer);
         pingTimer = null;
@@ -1891,27 +1971,33 @@ export class LiveClient implements LiveTransport {
         clearTimeout(pongTimer);
         pongTimer = null;
       }
+      clearProbe();
       handlers.onStatus("connecting");
       let next: WebSocket;
       try {
         next = new WebSocket(resolveUrl());
       } catch {
         handlers.onStatus("closed");
-        scheduleReconnect();
+        scheduleReconnect("timer");
         return;
       }
       socket = next;
       ready = false;
       lastInboundAt = Date.now();
+      let closeReason: LiveReconnectReason = "timer";
       armReadyDeadline(next);
       next.onopen = () => {
         if (closed || socket !== next) return;
         markAlive();
-        const sync: ApiAppStreamSync = { type: "sync", cursors: { ...getCursors() } };
+        const sync: ApiAppStreamSync = {
+          type: "sync",
+          v: 2,
+          cursors: { ...getCursors() },
+        };
         try {
           next.send(JSON.stringify(sync));
         } catch {
-          forceReconnect();
+          forceReconnect("send_failed");
           return;
         }
         pingTimer = setInterval(() => {
@@ -1932,6 +2018,15 @@ export class LiveClient implements LiveTransport {
         }
         if (!frame || typeof frame !== "object") return;
         const record = frame as Record<string, unknown>;
+        if (record.type === "caught_up") {
+          if (
+            typeof record.botId === "string" &&
+            typeof record.resetRequired === "boolean"
+          ) {
+            handlers.onCaughtUp?.(frame as ApiAppStreamCaughtUp);
+          }
+          return;
+        }
         if (record.type === "ready") {
           if (!ready) {
             ready = true;
@@ -1961,6 +2056,7 @@ export class LiveClient implements LiveTransport {
       };
       next.onerror = () => {
         if (socket === next) {
+          closeReason = "error";
           try {
             next.close();
           } catch {
@@ -1972,54 +2068,28 @@ export class LiveClient implements LiveTransport {
         if (socket !== next) return;
         socket = null;
         ready = false;
-        if (pingTimer !== null) {
-          clearInterval(pingTimer);
-          pingTimer = null;
-        }
-        if (pongTimer !== null) {
-          clearTimeout(pongTimer);
-          pongTimer = null;
-        }
-        if (readyTimer !== null) {
-          clearTimeout(readyTimer);
-          readyTimer = null;
-        }
+        clearTimers();
         handlers.onStatus("closed");
         if (closed) return;
-        scheduleReconnect();
+        scheduleReconnect(closeReason);
       };
-    };
-
-    const maybeReconnectNow = () => {
-      if (closed) return;
-      const current = socket;
-      if (!current || current.readyState !== 1) {
-        forceReconnect();
-        return;
-      }
-      if (Date.now() - lastInboundAt >= PING_INTERVAL_MS + PONG_TIMEOUT_MS) {
-        forceReconnect();
-        return;
-      }
-      sendPing(current);
     };
 
     const onVisibility = () => {
       if (typeof document === "undefined") return;
-      if (document.visibilityState === "hidden") {
-        hiddenAt = Date.now();
-        return;
-      }
-      if (hiddenAt !== null && Date.now() - hiddenAt >= 5_000) {
-        hiddenAt = null;
-        forceReconnect();
-        return;
-      }
-      hiddenAt = null;
-      maybeReconnectNow();
+      if (document.visibilityState === "hidden") return;
+      // Hidden duration is irrelevant: probe once and reuse a healthy socket.
+      startProbe("visibility");
     };
-    const onPageShow = () => forceReconnect();
-    const onOnline = () => forceReconnect();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted === true) {
+        // Restored from bfcache: the old socket may be half-dead.
+        forceReconnect("pageshow");
+        return;
+      }
+      startProbe("pageshow");
+    };
+    const onOnline = () => startProbe("online");
 
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
@@ -2029,7 +2099,7 @@ export class LiveClient implements LiveTransport {
       window.addEventListener("online", onOnline);
     }
 
-    connect();
+    connect("boot");
 
     return () => {
       closed = true;

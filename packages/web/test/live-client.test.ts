@@ -94,6 +94,7 @@ describe("LiveClient app event stream", () => {
     expect(statuses).toEqual(["connecting"]);
     expect(JSON.parse(first.sent[0]!)).toEqual({
       type: "sync",
+      v: 2,
       cursors: { "bot 1": 3 },
     });
 
@@ -129,6 +130,7 @@ describe("LiveClient app event stream", () => {
     second.open();
     expect(JSON.parse(second.sent[0]!)).toEqual({
       type: "sync",
+      v: 2,
       cursors: { "bot 1": 4 },
     });
     second.message({ type: "ready", at: 3 });
@@ -256,32 +258,193 @@ describe("LiveClient app event stream", () => {
     close();
   });
 
-  it("reconnects promptly when a hidden page becomes visible with a stale socket", () => {
-    vi.useFakeTimers();
-    FakeSocket.instances = [];
-    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
-    let visibility: DocumentVisibilityState = "hidden";
+  function withVisibility(initial: DocumentVisibilityState) {
+    let visibility = initial;
     const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
       get: () => visibility,
     });
+    return {
+      set(next: DocumentVisibilityState) {
+        visibility = next;
+      },
+      restore() {
+        if (original) Object.defineProperty(document, "visibilityState", original);
+      },
+    };
+  }
+
+  it("hidden long then visible: probes once and reuses a healthy socket on pong", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("hidden");
+    const reasons: string[] = [];
     const client = new LiveClient({ baseUrl: "https://hub.example.test" });
     const close = client.connectStream(
       () => ({}),
-      { onEvent() {}, onAppEvent() {}, onStatus() {} },
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus() {},
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
     );
     const first = FakeSocket.instances[0]!;
     first.open();
     first.message({ type: "ready", at: 1 });
+    const pingsBefore = first.sent.filter((frame) => frame === '{"t":"ping"}').length;
 
-    // Background tabs suspend timers; simulate time passing without pings.
+    // Background timers freeze; the timestamp is old, but that is not death.
     vi.setSystemTime(Date.now() + 45_000);
-    visibility = "visible";
+    visibility.set("visible");
     document.dispatchEvent(new Event("visibilitychange"));
-    expect(FakeSocket.instances).toHaveLength(2);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(first.sent.filter((frame) => frame === '{"t":"ping"}').length).toBe(pingsBefore + 1);
+
+    first.rawMessage('{"t":"pong"}');
+    vi.advanceTimersByTime(5_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(reasons).toEqual(["boot"]);
     close();
-    if (original) Object.defineProperty(document, "visibilityState", original);
+    visibility.restore();
+  });
+
+  it("probe timeout (2.5 s foreground) rebuilds a zombie OPEN socket once", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("hidden");
+    const reasons: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus() {},
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "ready", at: 1 });
+    vi.setSystemTime(Date.now() + 60_000);
+    visibility.set("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    // The socket is still OPEN and the probe is pending: no second socket yet.
+    expect(FakeSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(2_499);
+    expect(FakeSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "timeout"]);
+    close();
+    visibility.restore();
+  });
+
+  it("coalesces visibility, non-bfcache pageshow and online into one probe", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("visible");
+    const reasons: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus() {},
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "ready", at: 1 });
+    const pingsBefore = first.sent.filter((frame) => frame === '{"t":"ping"}').length;
+    vi.setSystemTime(Date.now() + 30_000);
+    visibility.set("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("online"));
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(first.sent.filter((frame) => frame === '{"t":"ping"}').length).toBe(pingsBefore + 1);
+    // Any inbound frame (not only a pong) proves the link is alive.
+    first.message({ seq: 1, botId: "b", at: 1, type: "run.delta", sessionId: "s", runId: "r", text: "x" } as ApiEvent);
+    vi.advanceTimersByTime(3_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(reasons).toEqual(["boot"]);
+    close();
+    visibility.restore();
+  });
+
+  it("bfcache pageshow forces a rebuild while online during reconnect rebuilds a non-open socket", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const reasons: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus() {},
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "ready", at: 1 });
+    const bfcache = new Event("pageshow");
+    Object.defineProperty(bfcache, "persisted", { value: true });
+    window.dispatchEvent(bfcache);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "pageshow"]);
+
+    // New socket is still CONNECTING (not OPEN). `online` must force a
+    // replacement immediately instead of waiting for the backoff timer.
+    window.dispatchEvent(new Event("online"));
+    expect(FakeSocket.instances).toHaveLength(3);
+    expect(reasons).toEqual(["boot", "pageshow", "online"]);
+    close();
+  });
+
+  it("delivers v2 caught_up frames in order to the handler", () => {
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const caught: unknown[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({ bot_1: 12 }),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus() {},
+        onCaughtUp(frame) {
+          caught.push(frame);
+        },
+      },
+    );
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "caught_up", botId: "bot_1", latestSeq: 12, resetRequired: false });
+    first.message({ type: "caught_up", botId: "bot_1", latestSeq: 5, resetRequired: true, reason: "cursor_ahead" });
+    expect(caught).toEqual([
+      { type: "caught_up", botId: "bot_1", latestSeq: 12, resetRequired: false },
+      { type: "caught_up", botId: "bot_1", latestSeq: 5, resetRequired: true, reason: "cursor_ahead" },
+    ]);
+    close();
   });
 
   it("sends queue/interrupt modes and queue management requests to the expected endpoints", async () => {
