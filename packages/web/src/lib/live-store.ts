@@ -112,7 +112,9 @@ import {
   type CacheRefreshSession,
 } from "./local-cache";
 import {
+  browserDraftStorage,
   clearAllDraftsStorage,
+  hasStoredDraftGenerations,
   isValidDraftsEpoch,
   readDraftsSnapshot,
   writeDraftsSnapshot,
@@ -1130,7 +1132,7 @@ export function createLiveStore(
   options: LiveStoreOptions = {},
 ): AppStore {
   const now = options.now ?? (() => Date.now());
-  const storage = options.storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+  const storage = options.storage !== undefined ? options.storage : browserDraftStorage();
 
   function applyChatGptDeviceResult(result: ApiChatGptDeviceLogin): ApiChatGptDeviceLogin {
     if (result.status === "connected" && result.connection) {
@@ -1150,11 +1152,29 @@ export function createLiveStore(
     writeDraftsSnapshot(storage, { epoch: draftsEpoch, drafts });
   }
 
+  function reconcileDraftsFromStorage(): boolean {
+    const stored = readDraftsSnapshot(storage);
+    if (!stored || stored.epoch <= draftsEpoch) return false;
+    draftsEpoch = stored.epoch;
+    drafts = { ...stored.drafts };
+    setState((draft) => {
+      delete draft.deckDrafts;
+      for (const session of draft.sessions) {
+        session.draft = drafts[session.id] ?? "";
+      }
+      for (const session of draft.archivedSessions) {
+        session.draft = drafts[session.id] ?? "";
+      }
+    });
+    return true;
+  }
+
   function draftFor(sessionId: string): string {
     return drafts[sessionId] ?? "";
   }
 
   function setDraftValue(sessionId: string, value: string): void {
+    reconcileDraftsFromStorage();
     if (value) drafts = { ...drafts, [sessionId]: value };
     else {
       const next = { ...drafts };
@@ -1560,12 +1580,8 @@ export function createLiveStore(
       (message.type === "cleared" || message.type === "suspended") &&
       message.includeDrafts === true
     ) {
-      const clearEpoch = isValidDraftsEpoch(message.draftsEpoch)
-        ? message.draftsEpoch
-        : isValidDraftsEpoch(message.epoch)
-          ? message.epoch
-          : null;
-      if (clearEpoch !== null) {
+      if (isValidDraftsEpoch(message.draftsEpoch)) {
+        const clearEpoch = message.draftsEpoch;
         if (clearEpoch > draftsEpoch) {
           draftsEpoch = clearEpoch;
           clearAllDraftsInMemory();
@@ -1580,8 +1596,10 @@ export function createLiveStore(
         if (!stored || stored.epoch < markerEpoch) {
           writeDraftsSnapshot(storage, { epoch: markerEpoch, drafts: {} });
         }
-      } else {
-        // Legacy peer frame without a valid epoch: preserve prior unconditional clear.
+      } else if (draftsEpoch === 0 && !hasStoredDraftGenerations(storage)) {
+        // Legacy peer frame without a valid draftsEpoch: only clear legacy
+        // plain-map drafts (never delete versioned generation storage or newer
+        // in-memory generations).
         clearAllDraftsInMemory({ removeStorage: true });
       }
     }
@@ -6656,6 +6674,7 @@ export function createLiveStore(
     },
 
     setDeckDraft(botId, text) {
+      reconcileDraftsFromStorage();
       setState((draft) => {
         draft.deckDrafts = { ...draft.deckDrafts, [botId]: text };
       });
@@ -8270,13 +8289,13 @@ export function createLiveStore(
       coveredSeqBySession.clear();
       const includeDrafts = options.includeDrafts === true;
       const minDraftEpoch = draftsEpoch;
-      if (includeDrafts) {
-        clearAllDraftsInMemory();
-      }
       await clearLocalCacheData({
         includeDrafts,
-        ...(includeDrafts ? { minDraftEpoch } : {}),
+        ...(includeDrafts ? { minDraftEpoch, draftStorage: storage } : {}),
       });
+      if (includeDrafts && draftsEpoch <= minDraftEpoch) {
+        clearAllDraftsInMemory();
+      }
       setState((draft) => {
         draft.cacheSuspended = true;
         if (

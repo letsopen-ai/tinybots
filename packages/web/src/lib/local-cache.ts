@@ -25,6 +25,7 @@ import {
   beginDraftClear,
   browserDraftStorage,
   DRAFT_LEGACY_KEY,
+  type DraftStorage,
 } from "./draft-storage";
 
 export const CACHE_DB_NAME = "tinybots-cache-v1";
@@ -1624,11 +1625,17 @@ async function clearAllStores(): Promise<void> {
 /** Explicit/local purge: suspend this page, bump epoch, clear cookie, broadcast, then clear stores. */
 export async function purgeLocalCache(
   reason: string,
-  options: { includeDrafts?: boolean; minDraftEpoch?: number } = {},
+  options: {
+    includeDrafts?: boolean;
+    minDraftEpoch?: number;
+    draftStorage?: DraftStorage | null;
+  } = {},
 ): Promise<void> {
   const includeDrafts = options.includeDrafts === true;
+  const targetDraftStorage =
+    options.draftStorage !== undefined ? options.draftStorage : browserDraftStorage();
   const draftsEpoch = includeDrafts
-    ? beginDraftClear(browserDraftStorage(), options.minDraftEpoch)
+    ? await beginDraftClear(targetDraftStorage, options.minDraftEpoch)
     : undefined;
   suspendLocalCache(reason);
   const epoch = bumpCacheEpoch();
@@ -1673,11 +1680,16 @@ export async function discardUntrustedCache(reason: string): Promise<void> {
 
 /** Manual clear from settings: optionally also remove unsent drafts. Preserves memory chat on the caller side. */
 export async function clearLocalCacheData(
-  options: { includeDrafts?: boolean; minDraftEpoch?: number } = {},
+  options: {
+    includeDrafts?: boolean;
+    minDraftEpoch?: number;
+    draftStorage?: DraftStorage | null;
+  } = {},
 ): Promise<void> {
   await purgeLocalCache("user_clear", {
     includeDrafts: options.includeDrafts === true,
     ...(options.minDraftEpoch !== undefined ? { minDraftEpoch: options.minDraftEpoch } : {}),
+    ...(options.draftStorage !== undefined ? { draftStorage: options.draftStorage } : {}),
   });
 }
 
