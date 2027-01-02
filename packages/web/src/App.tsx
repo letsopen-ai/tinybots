@@ -78,6 +78,29 @@ function UsageNotices() {
   );
 }
 
+function CacheBanner() {
+  const state = useAppState();
+  const store = useAppStore();
+  const view = state.cacheView;
+  if (view !== "preview" && view !== "offline") return null;
+  const active = state.sessions.find(
+    (session) => session.id === state.openSessionByBot[state.activeBotId],
+  );
+  return (
+    <div className="cacheBanner" role="status" aria-live="polite">
+      <span>
+        {view === "offline" ? "本机副本 · 离线" : "本机副本 · 更新中…"}
+        {active?.messages.length ? " · 只读" : ""}
+      </span>
+      {view === "offline" ? (
+        <button type="button" onClick={() => store.refresh()}>
+          Retry
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 function AppView() {
   const state = useAppState();
   const store = useAppStore();
@@ -160,6 +183,7 @@ function AppView() {
         <main>
           {deckOpen ? null : isMobile ? <MobileChatHeader /> : <Header />}
           <PasskeyNotices />
+          <CacheBanner />
           <UsageNotices />
           {deckOpen ? (
             <Deck key={bot.id} bot={bot} />
@@ -182,9 +206,17 @@ function AppView() {
 function AppGate() {
   const state = useAppState();
   if (state.mode === "live") {
-    if (state.auth === "loading" || state.auth === "error") return <BootScreen />;
-    if (state.auth === "signin") return <SignInPage />;
+    // A server passkey requirement always supersedes a local preview.
     if (state.passkeyStep) return <PasskeyStepScreen step={state.passkeyStep} />;
+    const readOnlyPreview =
+      (state.cacheView === "preview" || state.cacheView === "offline") &&
+      state.bots.length > 0 &&
+      state.auth !== "signin" &&
+      state.auth !== "ready";
+    if (!readOnlyPreview) {
+      if (state.auth === "loading" || state.auth === "error") return <BootScreen />;
+      if (state.auth === "signin") return <SignInPage />;
+    }
     if (state.bots.length === 0) {
       return (
         <>

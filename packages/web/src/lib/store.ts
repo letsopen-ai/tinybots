@@ -236,6 +236,10 @@ export interface AppActions {
   setToast(text: string | null, isNote?: boolean): void;
   dispatch(event: TinybotsEvent): void;
   destroy(): void;
+  /** Clears the rebuildable local cache; optionally also removes unsent drafts. */
+  clearLocalCache(options?: { includeDrafts?: boolean }): Promise<void>;
+  /** Feature switch: false disables cache hydration/writes and falls back to the network path. */
+  setLocalCacheEnabled(enabled: boolean): void;
   refresh(): void;
   createBot(input: {
     name: string;
@@ -1899,6 +1903,12 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       });
     },
 
+    async clearLocalCache() {
+      return;
+    },
+    setLocalCacheEnabled() {
+      return;
+    },
     dispatch(event) {
       if (event.type === "task.paused") actions.pauseRun(event.botId);
       else if (event.type === "task.resumed") actions.resumeRun(event.botId);

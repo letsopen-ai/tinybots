@@ -12,8 +12,10 @@ type EventHandler = ((event: unknown) => void) | null;
 interface FakeHost {
   latencyMs: number;
   later(callback: () => void): void;
-  countWrite(): void;
+  countWrite(databaseName?: string): void;
 }
+
+const CACHE_DB = "tinybots-cache-v1";
 
 export class FakeRequest<T = unknown> {
   result: T | undefined = undefined;
@@ -31,30 +33,48 @@ function cloneValue<T>(value: T): T {
 
 class FakeObjectStoreData {
   readonly data = new Map<string, unknown>();
+  readonly indexes = new Map<string, string>();
 
   constructor(
     readonly keyPath: string | null,
     private readonly host: FakeHost,
+    readonly databaseName = "",
   ) {}
+
+  createIndex(name: string, keyPath: string): void {
+    this.indexes.set(name, keyPath);
+  }
 
   get(key: string): unknown {
     const value = this.data.get(key);
     return value === undefined ? undefined : cloneValue(value);
   }
 
-  put(value: unknown): string {
-    if (!this.keyPath || !value || typeof value !== "object") {
+  put(value: unknown, explicitKey?: unknown): string {
+    if (!value || typeof value !== "object") {
       throw new Error("DataError");
     }
-    const key = (value as Record<string, unknown>)[this.keyPath];
+    const key = this.keyPath
+      ? (value as Record<string, unknown>)[this.keyPath]
+      : explicitKey;
     if (typeof key !== "string") throw new Error("DataError");
     this.data.set(key, cloneValue(value));
-    this.host.countWrite();
+    this.host.countWrite(this.databaseName);
     return key;
   }
 
   delete(key: string): undefined {
-    if (this.data.delete(key)) this.host.countWrite();
+    if (this.data.delete(key)) this.host.countWrite(this.databaseName);
+    return undefined;
+  }
+
+  getAll(): unknown[] {
+    return [...this.data.values()].map((value) => cloneValue(value));
+  }
+
+  clear(): undefined {
+    if (this.data.size > 0) this.host.countWrite(this.databaseName);
+    this.data.clear();
     return undefined;
   }
 }
@@ -69,12 +89,20 @@ class FakeObjectStoreHandle {
     return this.transaction.schedule(() => this.data.get(key));
   }
 
-  put(value: unknown): FakeRequest<string> {
-    return this.transaction.schedule(() => this.data.put(value));
+  put(value: unknown, key?: unknown): FakeRequest<string> {
+    return this.transaction.schedule(() => this.data.put(value, key));
   }
 
   delete(key: string): FakeRequest<undefined> {
     return this.transaction.schedule(() => this.data.delete(key));
+  }
+
+  getAll(): FakeRequest<unknown[]> {
+    return this.transaction.schedule(() => this.data.getAll());
+  }
+
+  clear(): FakeRequest<undefined> {
+    return this.transaction.schedule(() => this.data.clear());
   }
 }
 
@@ -170,9 +198,13 @@ class FakeDatabase {
 
   createObjectStore(name: string, options?: { keyPath?: string }): FakeObjectStoreData {
     if (this.stores.has(name)) throw new Error("ConstraintError");
-    const store = new FakeObjectStoreData(options?.keyPath ?? null, this.host);
+    const store = new FakeObjectStoreData(options?.keyPath ?? null, this.host, this.name);
     this.stores.set(name, store);
     return store;
+  }
+
+  deleteObjectStore(name: string): void {
+    this.stores.delete(name);
   }
 
   transaction(
@@ -202,7 +234,15 @@ export class FakeIndexedDB implements FakeHost {
     setTimeout(callback, this.latencyMs);
   }
 
-  countWrite(): void {
+  cacheWrites = 0;
+
+  countWrite(databaseName?: string): void {
+    // Approval-key tests treat this fake as the approval store only; the web
+    // chat cache shares the same browser fake but is counted separately.
+    if (databaseName === CACHE_DB) {
+      this.cacheWrites += 1;
+      return;
+    }
     this.writes += 1;
   }
 
@@ -233,8 +273,24 @@ export class FakeIndexedDB implements FakeHost {
     return request;
   }
 
-  /** Raw records currently stored (already structured clones of what was saved). */
+  /** Raw approval-store records (excludes the separate web chat cache database). */
   records(): unknown[] {
+    return this.recordsExcept(CACHE_DB);
+  }
+
+  private recordsExcept(excluded: string): unknown[] {
+    const all: unknown[] = [];
+    for (const database of this.databases.values()) {
+      if (database.name === excluded) continue;
+      for (const store of database.stores.values()) {
+        all.push(...store.data.values());
+      }
+    }
+    return all;
+  }
+
+  /** Every record in every database, including the web chat cache. */
+  allRecords(): unknown[] {
     const all: unknown[] = [];
     for (const database of this.databases.values()) {
       for (const store of database.stores.values()) {
