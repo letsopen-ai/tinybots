@@ -6,11 +6,25 @@
  * Every operation is best-effort: private mode, blocked storage, quota or
  * corrupt records degrade to a cache miss and the app uses the network path.
  */
-import type { ApiAttachment, ApiImage, ApiMessage, ApiSession, SessionKind } from "@tinybots/protocol";
+import type { Spec } from "@json-render/core";
+import {
+  validateReplyPayload,
+  type ApiAttachment,
+  type ApiImage,
+  type ApiMessage,
+  type ApiSession,
+  type ArtifactKind,
+  type SessionKind,
+} from "@tinybots/protocol";
 
 export const CACHE_DB_NAME = "tinybots-cache-v1";
 const CACHE_DB_VERSION = 1;
 const CACHE_SCHEMA_VERSION = 1;
+/**
+ * Bumped to 2 after F363-1 removed `blocks[].raw` from cached messages so
+ * pre-fix v1 history records are rejected and actively purged from IndexedDB.
+ */
+export const CACHE_HISTORY_SCHEMA_VERSION = 2;
 const META_SCOPE = "scope";
 const META_STATUS = "status";
 const UI_KEY = "ui";
@@ -59,12 +73,26 @@ export interface CachedImage {
   removed?: true;
 }
 
+/** Whitelisted cached reply block. Drops `broken.raw`, artifact content, and unknown block types/fields. */
+export type CachedReplyBlock =
+  | { id: string; type: "text"; markdown: string }
+  | { id: string; type: "ui"; spec: Spec; repaired?: boolean }
+  | {
+      id: string;
+      type: "artifact";
+      artifactId: string;
+      title: string;
+      kind: ArtifactKind;
+      height?: number;
+    }
+  | { id: string; type: "broken"; reason: string; source?: "artifact" };
+
 export interface CachedMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
-  blocks?: unknown;
-  rich?: unknown;
+  blocks?: CachedReplyBlock[];
+  rich?: Spec;
   via?: "button" | "form";
   images?: CachedImage[];
   attachments?: ApiAttachment[];
@@ -78,7 +106,7 @@ export interface CachedMessage {
 export interface CachedHistory {
   sessionId: string;
   botId: string;
-  schemaVersion: 1;
+  schemaVersion: typeof CACHE_HISTORY_SCHEMA_VERSION;
   title: string;
   lastOpenedAt: number;
   snapshotSeq: number;
@@ -134,8 +162,8 @@ export interface LocalCacheStatus {
 }
 
 export type CacheControlMessage =
-  | { type: "cleared"; reason: string }
-  | { type: "suspended"; reason: string }
+  | { type: "cleared"; reason: string; includeDrafts?: boolean; epoch?: number }
+  | { type: "suspended"; reason: string; includeDrafts?: boolean; epoch?: number }
   | { type: "scope-changed"; reason: string };
 
 export interface CacheRefreshBot extends CachedBot {}
@@ -256,6 +284,7 @@ export function setCacheBudgetsForTests(override: { globalBytes: number; session
 let memoryEpoch = 0;
 let suspendedReason: string | null = null;
 let unavailableReason: string | null = null;
+let legacyHistoriesChecked = false;
 const botHistoryEpoch = new Map<string, number>();
 const controlListeners = new Set<(message: CacheControlMessage) => void>();
 let channel: BroadcastChannel | null | undefined;
@@ -345,6 +374,12 @@ export function suspendLocalCache(reason: string): void {
   if (suspendedReason === null) suspendedReason = reason;
 }
 
+/** Resumes cache writes on this page when the user explicitly turns cache back on. */
+export function resumeLocalCache(): void {
+  suspendedReason = null;
+  memoryEpoch = getCacheEpoch();
+}
+
 /** Only a fresh page (module instance) may resume after a suspension. */
 export function resumeLocalCacheForTests(): void {
   suspendedReason = null;
@@ -362,6 +397,7 @@ export function resetLocalCacheForTests(): void {
   dbPromise = null;
   suspendedReason = null;
   unavailableReason = null;
+  legacyHistoriesChecked = false;
   budgetOverride = null;
   botHistoryEpoch.clear();
   controlListeners.clear();
@@ -512,6 +548,8 @@ async function withTx<T>(
   const db = await withTimeout(openDb(), IDB_TIMEOUT_MS, "IndexedDB open timeout");
   const tx = db.transaction(stores as string | string[], mode);
   const done = txDone(tx);
+  // Prevent unhandled rejection when work(tx) rejects before done is awaited.
+  done.catch(() => undefined);
   const value = await withTimeout(work(tx), timeoutMs, "IndexedDB timeout");
   await withTimeout(done, timeoutMs, "IndexedDB commit timeout");
   return value;
@@ -646,7 +684,72 @@ function projectAttachments(attachments: ApiAttachment[] | undefined): ApiAttach
   }));
 }
 
-/** Copies only whitelisted confirmed-message fields; drops form values, fallback raw text, delivery and retry data. */
+function projectCachedRich(rich: unknown): Spec | undefined {
+  if (rich === undefined || rich === null) return undefined;
+  // Legacy `rich` is only ever a single validated json-render card Spec; reject raw/unvetted payloads.
+  if (typeof rich !== "object" || Array.isArray(rich)) return undefined;
+  const validation = validateReplyPayload(rich, { repair: true });
+  if (!validation.ok) return undefined;
+  return cloneJson(validation.spec);
+}
+
+function projectCachedBlocks(blocks: unknown): CachedReplyBlock[] | undefined {
+  if (!Array.isArray(blocks) || blocks.length === 0) return undefined;
+  const projected: CachedReplyBlock[] = [];
+  for (const candidate of blocks) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    const block = candidate as Record<string, unknown>;
+    const id = typeof block.id === "string" && block.id.length > 0 ? block.id : null;
+    const type = typeof block.type === "string" ? block.type : null;
+    if (!id || !type) continue;
+    if (type === "text") {
+      if (typeof block.markdown !== "string") continue;
+      projected.push({ id, type: "text", markdown: block.markdown });
+    } else if (type === "ui") {
+      const spec = projectCachedRich(block.spec);
+      if (!spec) continue;
+      projected.push({
+        id,
+        type: "ui",
+        spec,
+        ...(block.repaired === true ? { repaired: true } : {}),
+      });
+    } else if (type === "artifact") {
+      const artifactId = typeof block.artifactId === "string" ? block.artifactId : null;
+      const title = typeof block.title === "string" ? block.title : null;
+      const kind = block.kind === "html" || block.kind === "mermaid" ? block.kind : null;
+      if (!artifactId || title === null || !kind) continue;
+      const height =
+        typeof block.height === "number" && Number.isFinite(block.height) ? block.height : undefined;
+      projected.push({
+        id,
+        type: "artifact",
+        artifactId,
+        title,
+        kind,
+        ...(height !== undefined ? { height } : {}),
+      });
+    } else if (type === "broken") {
+      // Drop `raw` (unrendered model fence up to 64 KB) just like `richFallback.raw`.
+      projected.push({
+        id,
+        type: "broken",
+        reason: stringField(block.reason),
+        ...(block.source === "artifact" ? { source: "artifact" as const } : {}),
+      });
+    }
+    // Unknown block types are dropped by default.
+  }
+  return projected.length > 0 ? projected : undefined;
+}
+
+/**
+ * Rebuilds only whitelisted confirmed-message display fields.
+ * Rebuilds `blocks` per `ReplyBlock` variant (dropping `broken.raw`, artifact content,
+ * unvalidated UI specs, and unknown block types/fields), validates legacy `rich` specs
+ * via `validateReplyPayload`, and drops `formRef`, `richFallback`, memory/task/soul
+ * receipts, approvals, secret requests, delivery, and retry data.
+ */
 export function projectCachedMessage(message: ApiMessage): CachedMessage {
   const projected: CachedMessage = {
     id: message.id,
@@ -654,8 +757,10 @@ export function projectCachedMessage(message: ApiMessage): CachedMessage {
     text: outputText(message.text),
     createdAt: finiteField(message.createdAt),
   };
-  if (message.blocks !== undefined) projected.blocks = cloneJson(message.blocks);
-  if (message.rich !== undefined) projected.rich = cloneJson(message.rich);
+  const blocks = projectCachedBlocks(message.blocks);
+  if (blocks) projected.blocks = blocks;
+  const rich = projectCachedRich(message.rich);
+  if (rich) projected.rich = rich;
   if (message.via === "button" || message.via === "form") projected.via = message.via;
   const images = projectImages(message.images);
   if (images) projected.images = images;
@@ -707,7 +812,7 @@ function validCachedHistory(value: unknown): value is CachedHistory {
   return Boolean(
     history &&
       typeof history === "object" &&
-      history.schemaVersion === CACHE_SCHEMA_VERSION &&
+      history.schemaVersion === CACHE_HISTORY_SCHEMA_VERSION &&
       typeof history.sessionId === "string" &&
       typeof history.botId === "string" &&
       typeof history.coveredSeq === "number" &&
@@ -724,6 +829,45 @@ function validCachedHistory(value: unknown): value is CachedHistory {
   );
 }
 
+/**
+ * Actively deletes old-schema or malformed history records (for example pre-F363-1
+ * v1 histories that may contain `blocks[].raw`) so stale raw text never lingers
+ * in IndexedDB. Re-checks validity inside the write transaction before deleting
+ * so a concurrent valid write for the same session is never clobbered.
+ */
+async function purgeStaleHistoriesById(staleIds: string[], epoch: number): Promise<void> {
+  if (staleIds.length === 0 || !canWrite(epoch)) return;
+  try {
+    await serialWrite(async () => {
+      if (!canWrite(epoch)) return;
+      await withTx(
+        ["histories", "meta"],
+        "readwrite",
+        async (tx) => {
+          if (!canWrite(epoch)) return;
+          const historyStore = tx.objectStore("histories");
+          let deleted = 0;
+          for (const sessionId of staleIds) {
+            const current = await idbRequest(historyStore.get(sessionId));
+            if (current !== undefined && !validCachedHistory(current)) {
+              await idbRequest(historyStore.delete(sessionId));
+              deleted += 1;
+            }
+          }
+          if (deleted > 0) {
+            const approxBytes = await sumHistoryBytes(tx);
+            const status = await statusFromTx(tx, { approxBytes });
+            await idbRequest(tx.objectStore("meta").put(status, META_STATUS));
+          }
+        },
+        WRITE_TIMEOUT_MS,
+      );
+    });
+  } catch {
+    // Best effort: invalid records are still ignored by readers.
+  }
+}
+
 export async function hydrateCache(scopeKey: string): Promise<CachePreview | null> {
   if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
   const factory = idbFactory();
@@ -731,11 +875,13 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
     unavailableReason = "unavailable";
     return null;
   }
+  const epoch = getCacheEpoch();
+  const checkLegacy = !legacyHistoriesChecked;
   try {
-    return await withTimeout(
-      new Promise<CachePreview | null>((resolve) => {
+    const outcome = await withTimeout(
+      new Promise<{ preview: CachePreview | null; staleIds: string[] }>((resolve) => {
         let settled = false;
-        const finish = (value: CachePreview | null) => {
+        const finish = (value: { preview: CachePreview | null; staleIds: string[] }) => {
           if (settled) return;
           settled = true;
           resolve(value);
@@ -746,7 +892,7 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             try {
               tx = db.transaction(["meta", "ui", "bots", "sessions", "histories"], "readonly");
             } catch {
-              finish(null);
+              finish({ preview: null, staleIds: [] });
               return;
             }
             const meta = tx.objectStore("meta");
@@ -759,9 +905,35 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             let bots: unknown[] = [];
             let sessions: unknown[] = [];
             let history: unknown = null;
-            tx.onerror = () => finish(null);
-            tx.onabort = () => finish(null);
-            tx.oncomplete = () => finish(buildPreview(scopeKey, scope, ui, bots, sessions, history));
+            let allHistories: unknown[] | null = null;
+            tx.onerror = () => finish({ preview: null, staleIds: [] });
+            tx.onabort = () => finish({ preview: null, staleIds: [] });
+            tx.oncomplete = () => {
+              const staleIds: string[] = [];
+              if (allHistories !== null) {
+                for (const record of allHistories) {
+                  if (
+                    record &&
+                    typeof record === "object" &&
+                    typeof (record as { sessionId?: unknown }).sessionId === "string" &&
+                    !validCachedHistory(record)
+                  ) {
+                    staleIds.push((record as { sessionId: string }).sessionId);
+                  }
+                }
+              } else if (
+                history &&
+                typeof history === "object" &&
+                typeof (history as { sessionId?: unknown }).sessionId === "string" &&
+                !validCachedHistory(history)
+              ) {
+                staleIds.push((history as { sessionId: string }).sessionId);
+              }
+              finish({
+                preview: buildPreview(scopeKey, scope, ui, bots, sessions, history),
+                staleIds,
+              });
+            };
             const scopeReq = meta.get(META_SCOPE);
             scopeReq.onsuccess = () => {
               scope = scopeReq.result;
@@ -790,13 +962,24 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             sessionsReq.onsuccess = () => {
               sessions = Array.isArray(sessionsReq.result) ? sessionsReq.result : [];
             };
+            if (checkLegacy) {
+              const allHistoriesReq = historiesStore.getAll();
+              allHistoriesReq.onsuccess = () => {
+                allHistories = Array.isArray(allHistoriesReq.result) ? allHistoriesReq.result : [];
+              };
+            }
           },
-          () => finish(null),
+          () => finish({ preview: null, staleIds: [] }),
         );
       }),
       IDB_TIMEOUT_MS + 250,
       "hydration timeout",
     );
+    if (checkLegacy) legacyHistoriesChecked = true;
+    if (outcome.staleIds.length > 0) {
+      await purgeStaleHistoriesById(outcome.staleIds, epoch);
+    }
+    return outcome.preview;
   } catch {
     unavailableReason = unavailableReason ?? "hydration_failed";
     return null;
@@ -868,13 +1051,18 @@ function buildPreview(
 /** On-demand preview read for a session the user switches to (never network). */
 export async function readCachedHistory(sessionId: string): Promise<CachedHistory | null> {
   if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
+  const epoch = getCacheEpoch();
   try {
     const value = await withTimeout(
       withTx("histories", "readonly", async (tx) => idbRequest(tx.objectStore("histories").get(sessionId))),
       IDB_TIMEOUT_MS,
       "history read timeout",
     );
-    return validCachedHistory(value) ? value : null;
+    if (validCachedHistory(value)) return value;
+    if (value !== undefined) {
+      await purgeStaleHistoriesById([sessionId], epoch);
+    }
+    return null;
   } catch {
     return null;
   }
@@ -919,96 +1107,101 @@ export async function writeRefreshSnapshot(input: CacheRefreshInput): Promise<bo
   const sessions = input.sessions.filter(
     (session) => session && typeof session.id === "string" && typeof session.botId === "string" && session.kind !== ("work" as string),
   );
+  const attempt = async (): Promise<boolean> => {
+    await withTx(
+      ["meta", "ui", "bots", "sessions", "histories"],
+      "readwrite",
+      async (tx) => {
+        if (!canWrite(epoch)) throw new Error("stale_epoch");
+        const meta = tx.objectStore("meta");
+        const existingScope = (await idbRequest(meta.get(META_SCOPE))) as CacheScopeMeta | undefined;
+        await idbRequest(
+          meta.put(
+            existingScope && existingScope.scopeKey === input.scopeKey
+              ? { ...existingScope, updatedAt: now }
+              : normaliseScope(input.scopeKey, now),
+            META_SCOPE,
+          ),
+        );
+        await idbRequest(
+          tx
+            .objectStore("ui")
+            .put({ id: UI_KEY, activeBotId: input.activeBotId, openSessionByBot: input.openSessionByBot, updatedAt: now }, UI_KEY),
+        );
+
+        const oldSessions = (await idbRequest(tx.objectStore("sessions").getAll())) as CachedSession[];
+        const archivedKeep = new Map<string, CachedSession>();
+        for (const old of oldSessions) {
+          if (!old || typeof old.id !== "string") continue;
+          if (old.archivedAt !== null && typeof old.archivedAt === "number") archivedKeep.set(old.id, old);
+        }
+        const botStore = tx.objectStore("bots");
+        const sessionStore = tx.objectStore("sessions");
+        const historyStore = tx.objectStore("histories");
+        const oldBots = (await idbRequest(botStore.getAll())) as Array<{ id?: string }>;
+        const botIds = new Set(bots.map((bot) => bot.id));
+        for (const old of oldBots) if (typeof old?.id === "string" && !botIds.has(old.id)) await idbRequest(botStore.delete(old.id));
+        for (const bot of bots) await idbRequest(botStore.put(bot));
+
+        const activeIds = new Set(sessions.filter((s) => (s.archivedAt ?? null) === null).map((s) => s.id));
+        const keepSessionIds = new Set<string>();
+        for (const session of sessions) {
+          const record: CachedSession = {
+            id: session.id,
+            botId: session.botId,
+            title: session.title,
+            ...(session.kind === "chat" ? { kind: "chat" as const } : {}),
+            archivedAt: session.archivedAt ?? null,
+            lastOpenedAt: session.lastOpenedAt,
+            createdAt: session.createdAt,
+            updatedAt: session.updatedAt,
+          };
+          await idbRequest(sessionStore.put(record));
+          keepSessionIds.add(record.id);
+        }
+        for (const old of oldSessions) {
+          if (typeof old?.id !== "string") continue;
+          if (keepSessionIds.has(old.id)) continue;
+          if (archivedKeep.has(old.id) && botIds.has(old.botId)) {
+            // Metadata of an archived chat may stay; its history must not.
+            await idbRequest(sessionStore.put(archivedKeep.get(old.id)));
+            continue;
+          }
+          await idbRequest(sessionStore.delete(old.id));
+        }
+        const histories = (await idbRequest(historyStore.getAll())) as CachedHistory[];
+        for (const history of histories) {
+          if (!history || typeof history.sessionId !== "string") continue;
+          if (!validCachedHistory(history) || !activeIds.has(history.sessionId) || !keepSessionIds.has(history.sessionId)) {
+            await idbRequest(historyStore.delete(history.sessionId));
+          } else {
+            const session = sessions.find((item) => item.id === history.sessionId);
+            if (!session || session.botId !== history.botId) await idbRequest(historyStore.delete(history.sessionId));
+          }
+        }
+        if (input.activeHistory) {
+          await putHistoryInTx(tx, input.activeHistory, epoch, now, input.scopeKey);
+        }
+        const approxBytes = await sumHistoryBytes(tx);
+        const status = await statusFromTx(tx, {
+          lastSyncAt: now,
+          lastAttemptAt: now,
+          approxBytes,
+          lastError: null,
+        });
+        await idbRequest(meta.put(status, META_STATUS));
+      },
+      WRITE_TIMEOUT_MS,
+    );
+    return true;
+  };
   try {
-    return await serialWrite(async () => {
-      if (!canWrite(epoch)) return false;
-      await withTx(
-        ["meta", "ui", "bots", "sessions", "histories"],
-        "readwrite",
-        async (tx) => {
-          if (!canWrite(epoch)) throw new Error("stale_epoch");
-          const meta = tx.objectStore("meta");
-          const existingScope = (await idbRequest(meta.get(META_SCOPE))) as CacheScopeMeta | undefined;
-          await idbRequest(
-            meta.put(
-              existingScope && existingScope.scopeKey === input.scopeKey
-                ? { ...existingScope, updatedAt: now }
-                : normaliseScope(input.scopeKey, now),
-              META_SCOPE,
-            ),
-          );
-          await idbRequest(
-            tx
-              .objectStore("ui")
-              .put({ id: UI_KEY, activeBotId: input.activeBotId, openSessionByBot: input.openSessionByBot, updatedAt: now }, UI_KEY),
-          );
-
-          const oldSessions = (await idbRequest(tx.objectStore("sessions").getAll())) as CachedSession[];
-          const archivedKeep = new Map<string, CachedSession>();
-          for (const old of oldSessions) {
-            if (!old || typeof old.id !== "string") continue;
-            if (old.archivedAt !== null && typeof old.archivedAt === "number") archivedKeep.set(old.id, old);
-          }
-          const botStore = tx.objectStore("bots");
-          const sessionStore = tx.objectStore("sessions");
-          const historyStore = tx.objectStore("histories");
-          const oldBots = (await idbRequest(botStore.getAll())) as Array<{ id?: string }>;
-          const botIds = new Set(bots.map((bot) => bot.id));
-          for (const old of oldBots) if (typeof old?.id === "string" && !botIds.has(old.id)) await idbRequest(botStore.delete(old.id));
-          for (const bot of bots) await idbRequest(botStore.put(bot));
-
-          const activeIds = new Set(sessions.filter((s) => (s.archivedAt ?? null) === null).map((s) => s.id));
-          const keepSessionIds = new Set<string>();
-          for (const session of sessions) {
-            const record: CachedSession = {
-              id: session.id,
-              botId: session.botId,
-              title: session.title,
-              ...(session.kind === "chat" ? { kind: "chat" as const } : {}),
-              archivedAt: session.archivedAt ?? null,
-              lastOpenedAt: session.lastOpenedAt,
-              createdAt: session.createdAt,
-              updatedAt: session.updatedAt,
-            };
-            await idbRequest(sessionStore.put(record));
-            keepSessionIds.add(record.id);
-          }
-          for (const old of oldSessions) {
-            if (typeof old?.id !== "string") continue;
-            if (keepSessionIds.has(old.id)) continue;
-            if (archivedKeep.has(old.id) && botIds.has(old.botId)) {
-              // Metadata of an archived chat may stay; its history must not.
-              await idbRequest(sessionStore.put(archivedKeep.get(old.id)));
-              continue;
-            }
-            await idbRequest(sessionStore.delete(old.id));
-          }
-          const histories = (await idbRequest(historyStore.getAll())) as CachedHistory[];
-          for (const history of histories) {
-            if (!history || typeof history.sessionId !== "string") continue;
-            if (!activeIds.has(history.sessionId) || !keepSessionIds.has(history.sessionId)) {
-              await idbRequest(historyStore.delete(history.sessionId));
-            } else {
-              const session = sessions.find((item) => item.id === history.sessionId);
-              if (!session || session.botId !== history.botId) await idbRequest(historyStore.delete(history.sessionId));
-            }
-          }
-          if (input.activeHistory) {
-            await putHistoryInTx(tx, input.activeHistory, epoch, now, input.scopeKey);
-          }
-          const approxBytes = await sumHistoryBytes(tx);
-          const status = await statusFromTx(tx, {
-            lastSyncAt: now,
-            lastAttemptAt: now,
-            approxBytes,
-            lastError: null,
-          });
-          await idbRequest(meta.put(status, META_STATUS));
-        },
-        WRITE_TIMEOUT_MS,
-      );
-      return true;
-    });
+    return await serialWrite(() =>
+      attemptWriteWithQuotaRetry("refresh", () => canWrite(epoch), attempt, {
+        stale: false,
+        failed: false,
+      }),
+    );
   } catch (error) {
     handleWriteFailure(error, "refresh");
     return false;
@@ -1058,7 +1251,8 @@ async function putHistoryInTx(
   if (!canWrite(epoch)) throw new Error("stale_epoch");
   if (input.archivedAt !== null && input.archivedAt !== undefined) return;
   const historyStore = tx.objectStore("histories");
-  const existing = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
+  const rawExisting = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
+  const existing = validCachedHistory(rawExisting) ? rawExisting : undefined;
   if (scopeKey && existing && existing.botId !== input.botId) return;
   const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
   if (existing && incomingCovered < existing.coveredSeq && !input.snapshotSeq) return;
@@ -1069,7 +1263,7 @@ async function putHistoryInTx(
   const record: CachedHistory = {
     sessionId: input.sessionId,
     botId: input.botId,
-    schemaVersion: 1,
+    schemaVersion: CACHE_HISTORY_SCHEMA_VERSION,
     title: input.title,
     lastOpenedAt: input.lastOpenedAt,
     snapshotSeq: existing
@@ -1155,50 +1349,66 @@ async function evictOldestForQuota(): Promise<void> {
   });
 }
 
+/**
+ * Executes a serialized cache write with one quota-recovery retry:
+ * on QuotaExceededError, evicts the oldest ~20% of histories and retries once.
+ * Suspends with reason "quota" only if the retry also fails.
+ */
+async function attemptWriteWithQuotaRetry<T>(
+  reason: "refresh" | "history",
+  canProceed: () => boolean,
+  attempt: () => Promise<T>,
+  fallback: { stale: T; failed: T },
+): Promise<T> {
+  if (!canProceed()) return fallback.stale;
+  try {
+    return await attempt();
+  } catch (error) {
+    if (error instanceof Error && error.message === "stale_epoch") {
+      return fallback.stale;
+    }
+    if (isQuotaError(error)) {
+      try {
+        await evictOldestForQuota();
+        if (!canProceed()) return fallback.stale;
+        return await attempt();
+      } catch (retryError) {
+        if (retryError instanceof Error && retryError.message === "stale_epoch") {
+          return fallback.stale;
+        }
+        handleWriteFailure(retryError, reason);
+        return fallback.failed;
+      }
+    }
+    handleWriteFailure(error, reason);
+    return fallback.failed;
+  }
+}
+
 /** Writes one canonical history (authoritative snapshot or confirmed live update). */
 export async function writeCachedHistory(input: CacheHistoryInput): Promise<"written" | "skipped" | "stale" | "error"> {
   if (!cacheFeatureEnabled() || suspendedReason !== null || unavailableReason !== null) return "skipped";
   const epoch = getCacheEpoch();
   const botEpoch = botHistoryEpoch.get(input.botId) ?? 0;
   const now = input.cachedAt ?? Date.now();
-  const run = async (): Promise<"written" | "skipped" | "stale"> => {
-    if (!canWrite(epoch) || (botHistoryEpoch.get(input.botId) ?? 0) !== botEpoch) return "stale";
-    const attempt = async (): Promise<"written" | "stale"> => {
-      await withTx("histories", "readwrite", async (tx) => {
-        if (!canWrite(epoch) || (botHistoryEpoch.get(input.botId) ?? 0) !== botEpoch) throw new Error("stale_epoch");
-        await putHistoryInTx(tx, input, epoch, now);
-        const budgets = cacheBudgets();
-        await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
-      }, WRITE_TIMEOUT_MS);
-      return "written";
-    };
-    try {
-      const result = await attempt();
-      await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
-      return result;
-    } catch (error) {
-      if (isQuotaError(error)) {
-        try {
-          await evictOldestForQuota();
-          if (!canWrite(epoch)) return "stale";
-          const result = await attempt();
-          await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
-          return result;
-        } catch (retryError) {
-          handleWriteFailure(retryError, "history");
-          return "stale";
-        }
-      }
-      const message = error instanceof Error ? error.message : "";
-      if (message === "stale_epoch" || message.includes("timeout")) {
-        if (message === "stale_epoch") return "stale";
-      }
-      handleWriteFailure(error, "history");
-      return "stale";
-    }
+  const canProceed = () => canWrite(epoch) && (botHistoryEpoch.get(input.botId) ?? 0) === botEpoch;
+  const attempt = async (): Promise<"written"> => {
+    await withTx("histories", "readwrite", async (tx) => {
+      if (!canProceed()) throw new Error("stale_epoch");
+      await putHistoryInTx(tx, input, epoch, now);
+      const budgets = cacheBudgets();
+      await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
+    }, WRITE_TIMEOUT_MS);
+    await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
+    return "written";
   };
   try {
-    return await serialWrite(run);
+    return await serialWrite(() =>
+      attemptWriteWithQuotaRetry("history", canProceed, attempt, {
+        stale: "stale",
+        failed: "error",
+      }),
+    );
   } catch {
     return "error";
   }
@@ -1280,21 +1490,34 @@ async function clearAllStores(): Promise<void> {
 }
 
 /** Explicit/local purge: suspend this page, bump epoch, clear cookie, broadcast, then clear stores. */
-export async function purgeLocalCache(reason: string): Promise<void> {
+export async function purgeLocalCache(
+  reason: string,
+  options: { includeDrafts?: boolean } = {},
+): Promise<void> {
+  const includeDrafts = options.includeDrafts === true;
+  if (includeDrafts) {
+    localRemove(DRAFTS_KEY);
+  }
   suspendLocalCache(reason);
   const epoch = bumpCacheEpoch();
   clearCacheScopeHint();
   botHistoryEpoch.clear();
-  announce({ type: "suspended", reason });
-  notifyLocal({ type: "suspended", reason });
+  const suspendedMessage: CacheControlMessage = includeDrafts
+    ? { type: "suspended", reason, includeDrafts: true, epoch }
+    : { type: "suspended", reason, epoch };
+  announce(suspendedMessage);
+  notifyLocal(suspendedMessage);
   try {
     await enqueue(async () => {
       // Clear regardless of epoch/suspension; it already happened after bump.
       if (getCacheEpoch() !== epoch) return;
       await clearAllStores();
     });
-    announce({ type: "cleared", reason });
-    notifyLocal({ type: "cleared", reason });
+    const clearedMessage: CacheControlMessage = includeDrafts
+      ? { type: "cleared", reason, includeDrafts: true, epoch }
+      : { type: "cleared", reason, epoch };
+    announce(clearedMessage);
+    notifyLocal(clearedMessage);
   } catch {
     // Storage already unusable; best effort.
   }
@@ -1318,10 +1541,7 @@ export async function discardUntrustedCache(reason: string): Promise<void> {
 
 /** Manual clear from settings: optionally also remove unsent drafts. Preserves memory chat on the caller side. */
 export async function clearLocalCacheData(options: { includeDrafts?: boolean } = {}): Promise<void> {
-  await purgeLocalCache("user_clear");
-  if (options.includeDrafts) {
-    localRemove(DRAFTS_KEY);
-  }
+  await purgeLocalCache("user_clear", { includeDrafts: options.includeDrafts === true });
 }
 
 export const CACHE_DRAFTS_KEY = DRAFTS_KEY;
@@ -1352,7 +1572,9 @@ export async function getLocalCacheStatus(scopeKey?: string | null): Promise<Loc
       let histories = 0;
       let messages = 0;
       if (!scopeKey || scope?.scopeKey === scopeKey) {
-        const all = (await idbRequest(tx.objectStore("histories").getAll())) as CachedHistory[];
+        const all = ((await idbRequest(tx.objectStore("histories").getAll())) as unknown[]).filter(
+          validCachedHistory,
+        );
         histories = all.length;
         messages = all.reduce((sum, item) => sum + (Array.isArray(item?.messages) ? item.messages.length : 0), 0);
       }

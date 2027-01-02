@@ -676,6 +676,10 @@ async function main() {
   }
 
   async function sendMessage(question) {
+    await page.waitFor(
+      "!!document.getElementById('composer') && !document.querySelector('.cacheBanner')",
+      { label: "live composer (out of cached preview)", timeout: 20000 },
+    );
     await page.fillByAria("Message", question);
     await page.clickByAria("Send message");
     await page.waitFor(
@@ -1866,7 +1870,10 @@ async function main() {
     // Adding and enabling the connector opened the 5-minute approval window;
     // reload so this first approval card starts closed and asks for the passkey.
     await page.goto(`${webUrl}/`);
-    await page.waitFor("!!document.getElementById('composer')", { label: "connector chat" });
+    await page.waitFor(
+      "!!document.getElementById('composer') && !document.querySelector('.cacheBanner')",
+      { label: "connector chat" },
+    );
     mcpServer.reset();
     // Turning the connector on also allowed its read-only tool, so no card waits.
     modelServer.queue([

@@ -88,6 +88,7 @@ import {
   clearLocalCacheData,
   deleteCachedHistory,
   discardUntrustedCache,
+  getCacheEpoch,
   hydrateCache,
   invalidateBotHistories,
   onCacheControl,
@@ -98,6 +99,7 @@ import {
   readCacheScopeHint,
   readCachedHistory,
   removeCachedSession,
+  resumeLocalCache,
   setLocalCacheEnabled as setCacheFeatureEnabled,
   suspendLocalCache,
   writeCacheScopeHint,
@@ -106,6 +108,8 @@ import {
   type CachedBot,
   type CachedMessage,
   type CacheControlMessage,
+  type CacheHistoryInput,
+  type CacheRefreshSession,
 } from "./local-cache";
 import { getTopSessionForBot } from "./selectors";
 import {
@@ -1240,6 +1244,22 @@ export function createLiveStore(
     };
   }
 
+  function clearAllDraftsInMemory(options: { removeStorage?: boolean } = {}): void {
+    drafts = {};
+    if (options.removeStorage && storage) {
+      try {
+        storage.removeItem(DRAFTS_KEY);
+      } catch {
+        // Storage may be unavailable.
+      }
+    }
+    setState((draft) => {
+      delete draft.deckDrafts;
+      for (const session of draft.sessions) session.draft = "";
+      for (const session of draft.archivedSessions) session.draft = "";
+    });
+  }
+
   function previewMessage(message: CachedMessage): Message {
     const result: Message = {
       id: message.id,
@@ -1247,7 +1267,13 @@ export function createLiveStore(
       text: message.text,
       createdAt: message.createdAt,
     };
-    if (message.blocks !== undefined) result.blocks = message.blocks as Message["blocks"];
+    if (Array.isArray(message.blocks)) {
+      result.blocks = message.blocks.map((block) =>
+        block && typeof block === "object" && block.type === "broken"
+          ? { ...block, raw: "" }
+          : block,
+      );
+    }
     if (message.rich !== undefined) result.rich = message.rich;
     if (message.via) result.via = message.via;
     if (message.images?.length) result.images = message.images as unknown as Message["images"];
@@ -1261,6 +1287,7 @@ export function createLiveStore(
 
   function applyCachePreview(preview: Awaited<ReturnType<typeof hydrateCache>> & {}): void {
     if (!preview) return;
+    if (cacheSuspendedReason() !== null || state.cacheSuspended === true) return;
     const bots = preview.bots.map(previewBot);
     const sessions: Session[] = [];
     const archivedSessions: Session[] = [];
@@ -1278,14 +1305,14 @@ export function createLiveStore(
         },
         draftFor(cached.id),
       );
+      const isActiveCached = cached.id === preview.activeHistory?.sessionId;
       mapped.fromCache = true;
-      mapped.loaded = cached.id === preview.activeHistory?.sessionId;
-      mapped.messages =
-        cached.id === preview.activeHistory?.sessionId && !cached.kind
-          ? (preview.activeHistory?.messages ?? []).map(previewMessage)
-          : [];
-      if (cached.id === preview.activeHistory?.sessionId) {
-        mapped.messages = (preview.activeHistory?.messages ?? []).map(previewMessage);
+      mapped.loaded = isActiveCached;
+      mapped.messages = isActiveCached
+        ? (preview.activeHistory?.messages ?? []).map(previewMessage)
+        : [];
+      if (isActiveCached && preview.activeHistory?.truncated) {
+        mapped.cacheTruncated = true;
       }
       if (cached.archivedAt !== null) archivedSessions.push(mapped);
       else sessions.push(mapped);
@@ -1302,7 +1329,6 @@ export function createLiveStore(
       openSessionByBot: preview.openSessionByBot,
       cacheView: offline ? "offline" : "preview",
       hydratedScope: preview.scopeKey,
-      cacheSuspended: false,
       auth: state.auth === "ready" ? "ready" : "loading",
       bootError: null,
     };
@@ -1314,6 +1340,10 @@ export function createLiveStore(
       state = { ...state, cacheView: "none", hydratedScope: null, cacheSuspended: false };
       return;
     }
+    if (cacheSuspendedReason() !== null || state.cacheSuspended === true) {
+      state = { ...state, cacheView: "none", hydratedScope: null, cacheSuspended: true };
+      return;
+    }
     const hint = readCacheScopeHint();
     if (!hint) {
       state = { ...state, cacheView: "none", hydratedScope: null };
@@ -1322,21 +1352,54 @@ export function createLiveStore(
       return;
     }
     const generation = authoritativeGeneration;
-    state = { ...state, cacheView: "hydrating", hydratedScope: hint, cacheSuspended: false };
+    const hydrationGen = ++hydrationGeneration;
+    const epoch = getCacheEpoch();
+    state = { ...state, cacheView: "hydrating", hydratedScope: hint };
     void hydrateCache(hint)
       .then((preview) => {
-        if (destroyed || generation !== authoritativeGeneration) return;
+        if (
+          destroyed ||
+          generation !== authoritativeGeneration ||
+          hydrationGen !== hydrationGeneration
+        ) {
+          return;
+        }
         if (state.auth === "ready" || state.auth === "signin" || state.passkeyStep) return;
+        const epochChanged = getCacheEpoch() !== epoch;
+        const suspendedNow = cacheSuspendedReason() !== null || state.cacheSuspended === true;
+        const hintChanged = readCacheScopeHint() !== hint;
+        if (epochChanged || suspendedNow || hintChanged || state.cacheView !== "hydrating") {
+          if (state.cacheView === "hydrating" || (suspendedNow && state.cacheSuspended !== true)) {
+            state = {
+              ...state,
+              cacheView: state.cacheView === "hydrating" ? "none" : state.cacheView,
+              hydratedScope: state.cacheView === "hydrating" ? null : state.hydratedScope,
+              ...(suspendedNow || epochChanged ? { cacheSuspended: true } : {}),
+            };
+            emitChange();
+          }
+          return;
+        }
         if (!preview) {
           state = { ...state, cacheView: "none", hydratedScope: null };
+          emitChange();
           void discardUntrustedCache("hydration_miss");
           return;
         }
         applyCachePreview(preview);
       })
       .catch(() => {
-        if (destroyed || generation !== authoritativeGeneration) return;
-        state = { ...state, cacheView: "none", hydratedScope: null };
+        if (
+          destroyed ||
+          generation !== authoritativeGeneration ||
+          hydrationGen !== hydrationGeneration
+        ) {
+          return;
+        }
+        if (state.cacheView === "hydrating") {
+          state = { ...state, cacheView: "none", hydratedScope: null };
+          emitChange();
+        }
       });
   }
 
@@ -1346,14 +1409,26 @@ export function createLiveStore(
 
   async function loadCachedSessionPreview(sessionId: string): Promise<void> {
     if (!cacheReadOnlyView() || destroyed) return;
+    const epoch = getCacheEpoch();
     const cached = await readCachedHistory(sessionId);
-    if (!cached || destroyed || !cacheReadOnlyView()) return;
+    if (
+      !cached ||
+      destroyed ||
+      !cacheReadOnlyView() ||
+      getCacheEpoch() !== epoch ||
+      cacheSuspendedReason() !== null ||
+      state.cacheSuspended === true
+    ) {
+      return;
+    }
     setState((draft) => {
       const target = draft.sessions.find((session) => session.id === sessionId);
       if (!target || !target.fromCache) return;
       target.messages = cached.messages.map(previewMessage);
       target.loaded = true;
       target.title = cached.title;
+      if (cached.truncated) target.cacheTruncated = true;
+      else delete target.cacheTruncated;
     });
   }
 
@@ -1383,6 +1458,7 @@ export function createLiveStore(
 
   function cacheWritableSession(botId: string, sessionId: string): Session | null {
     if (!cacheLiveWritable()) return null;
+    if (staleAfterReset.has(sessionId)) return null;
     const session = state.sessions.find(
       (candidate) => candidate.id === sessionId && candidate.botId === botId,
     );
@@ -1428,6 +1504,7 @@ export function createLiveStore(
         .map((message) => projectCachedMessage(message as unknown as ApiMessage));
       const covered = Math.max(
         coveredSeqBySession.get(sessionId) ?? 0,
+        includedSeqBySession.get(sessionId) ?? 0,
         lastEventSeqBySession.get(sessionId) ?? 0,
       );
       if (covered <= 0) continue;
@@ -1451,27 +1528,56 @@ export function createLiveStore(
       typeof history.snapshotSeq === "number" && Number.isFinite(history.snapshotSeq)
         ? history.snapshotSeq
         : history.lastSeq;
-    rememberCoveredSeq(history.session.id, seq);
+    const appliedLiveSeq = lastEventSeqBySession.get(history.session.id) ?? 0;
+    const reconciled =
+      appliedLiveSeq > seq
+        ? state.sessions.find(
+            (candidate) => candidate.id === history.session.id && candidate.botId === botId,
+          )
+        : undefined;
+    const coveredSeq = reconciled ? appliedLiveSeq : seq;
+    const messages = reconciled
+      ? reconciled.messages
+          .filter((message) => !message.delivery)
+          .map((message) => projectCachedMessage(message as unknown as ApiMessage))
+      : history.messages.map(projectCachedMessage);
+    rememberCoveredSeq(history.session.id, coveredSeq);
     void writeCachedHistory({
       botId,
       sessionId: history.session.id,
       title: history.session.title,
       lastOpenedAt: history.session.lastOpenedAt,
       snapshotSeq: seq,
-      coveredSeq: seq,
-      messages: history.messages.map(projectCachedMessage),
+      coveredSeq,
+      messages,
       archivedAt: history.session.archivedAt ?? null,
     });
   }
 
   function handleCacheControl(message: CacheControlMessage): void {
     if (destroyed) return;
+    hydrationGeneration += 1;
     suspendLocalCache(message.reason || message.type);
     cancelCacheWrites();
+    if (
+      (message.type === "cleared" || message.type === "suspended") &&
+      message.includeDrafts === true &&
+      (message.epoch === undefined || message.epoch !== lastClearedDraftsEpoch)
+    ) {
+      if (message.epoch !== undefined) lastClearedDraftsEpoch = message.epoch;
+      // Also remove DRAFTS_KEY from storage so a stale full-map write that
+      // landed right before this broadcast cannot survive; epoch dedupe above
+      // ensures a second frame of the same epoch never wipes newer drafts.
+      clearAllDraftsInMemory({ removeStorage: true });
+    }
     if (message.type === "scope-changed" && message.reason !== "miss") {
       // treated like suspension below
     }
-    if (state.cacheView === "preview" || state.cacheView === "offline") {
+    if (
+      state.cacheView === "hydrating" ||
+      state.cacheView === "preview" ||
+      state.cacheView === "offline"
+    ) {
       state = {
         ...state,
         bots: [],
@@ -1493,6 +1599,7 @@ export function createLiveStore(
   }
 
   function purgeStoreCache(reason: string): void {
+    hydrationGeneration += 1;
     cancelCacheWrites();
     cacheDirtySessions.clear();
     void purgeLocalCache(reason);
@@ -1518,6 +1625,19 @@ export function createLiveStore(
   // Last live event applied per chat, so a history snapshot taken before a
   // race is not applied over newer stream state.
   const lastEventSeqBySession = new Map<string, number>();
+  // Origin live-event seq for each message inserted/updated by WS events.
+  // Cleared on reset generation bump so pre-reset rolled-back messages are
+  // never preserved when a post-reset live event races an authoritative load.
+  const liveMessageSeqBySession = new Map<string, Map<string, number>>();
+  function recordLiveMessageSeq(sessionId: string, messageId: string, seq: number): void {
+    if (!messageId || !Number.isFinite(seq) || seq <= 0) return;
+    let byMessage = liveMessageSeqBySession.get(sessionId);
+    if (!byMessage) {
+      byMessage = new Map();
+      liveMessageSeqBySession.set(sessionId, byMessage);
+    }
+    byMessage.set(messageId, Math.max(byMessage.get(messageId) ?? 0, Math.floor(seq)));
+  }
   const earlyEventsByBot = new Map<string, ApiEvent[]>();
   // Lightweight watchdog replaces the old 10 s full-history poll.
   const RUN_WATCHDOG_DEFAULT_MS = 30_000;
@@ -1540,6 +1660,8 @@ export function createLiveStore(
   const finishedRunIds = new Set<string>();
   // Local cache bookkeeping: only canonical confirmed state is ever projected.
   let authoritativeGeneration = 0;
+  let hydrationGeneration = 0;
+  let lastClearedDraftsEpoch: number | null = null;
   let cacheScopeKey: string | null = null;
   let cacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
   let cacheControlUnsubscribe: (() => void) | null = null;
@@ -1587,7 +1709,7 @@ export function createLiveStore(
   }
 
   function isPageVisible(): boolean {
-    return typeof document === "undefined" || document.visibilityState === "visible";
+    return typeof document === "undefined" || document.visibilityState !== "hidden";
   }
 
   function runWatchdogEnabled(): boolean {
@@ -1687,6 +1809,18 @@ export function createLiveStore(
     if (document.visibilityState === "hidden") {
       clearRunWatchdog();
       return;
+    }
+    // Refresh any active sessions kept stale by a reset while the page was hidden.
+    if (!destroyed && state.auth === "ready" && !cacheReadOnlyView()) {
+      for (const session of state.sessions) {
+        if (
+          !closedChats.has(session.id) &&
+          staleAfterReset.has(session.id) &&
+          hasActiveState(session)
+        ) {
+          void loadHistory(session.botId, session.id, { reason: "reset" });
+        }
+      }
     }
     // Back in the foreground with something still shown as running: at most
     // one immediate confirmation, then return to the normal interval.
@@ -1948,16 +2082,34 @@ export function createLiveStore(
     if (history.session.kind) session.kind = history.session.kind;
     session.lastOpenedAt = history.session.lastOpenedAt;
     const historyMessages = history.messages.map(mapApiMessage);
-    // Keep local sends in their original order unless the snapshot includes them.
+    // Keep optimistic local sends and non-optimistic live WS messages whose
+    // recorded origin event seq is strictly newer than this authoritative
+    // snapshot. Pre-reset rolled-back messages have no post-reset live seq and
+    // are dropped even when a newer live event raced the history request.
     const known = new Set(historyMessages.map((message) => message.id));
+    const liveSeqs = liveMessageSeqBySession.get(history.session.id);
     for (const message of session.messages) {
-      if ((newerLiveEvent || message.delivery) && !known.has(message.id)) {
+      if (known.has(message.id)) continue;
+      if (message.delivery) {
+        historyMessages.push(message);
+        continue;
+      }
+      const originSeq = liveSeqs?.get(message.id);
+      if (originSeq !== undefined && originSeq > historySeq) {
         historyMessages.push(message);
       }
+    }
+    if (liveSeqs) {
+      for (const [messageId, originSeq] of liveSeqs) {
+        if (originSeq <= historySeq) liveSeqs.delete(messageId);
+      }
+      if (liveSeqs.size === 0) liveMessageSeqBySession.delete(history.session.id);
     }
     session.messages = historyMessages;
     session.blocked = false;
     delete session.blockedResult;
+    delete session.fromCache;
+    delete session.cacheTruncated;
     session.loaded = true;
     const pending = pendingSends.get(session.id);
     if (pending) markSending(session, pending);
@@ -2258,6 +2410,7 @@ export function createLiveStore(
         case "session.message": {
           const session = ensureSession(draft, botId, event.sessionId);
           const message = mapApiMessage(event.message);
+          recordLiveMessageSeq(event.sessionId, message.id, event.seq);
           const stored = upsertMessage(session, message);
           if (message.role === "user" && pendingSends.get(session.id)?.clientId === message.id) {
             stored.delivery = "sending";
@@ -2460,7 +2613,10 @@ export function createLiveStore(
         case "run.finished": {
           finishedRunIds.add(event.runId);
           const session = ensureSession(draft, botId, event.sessionId);
-          if (event.message) upsertMessage(session, mapApiMessage(event.message));
+          if (event.message) {
+            recordLiveMessageSeq(event.sessionId, event.message.id, event.seq);
+            upsertMessage(session, mapApiMessage(event.message));
+          }
           if (event.toolUse) {
             const assistant = session.messages.find(
               (candidate) => candidate.role === "assistant" && candidate.runId === event.runId,
@@ -2557,21 +2713,27 @@ export function createLiveStore(
     if (event.type === "run.finished") void loadUsage({ silent: true });
     // Cache only canonical confirmed state. run.delta/run.spec/run.tool and
     // agent.activity never write; a persisted session.message or a final
-    // message carried by run.finished does.
+    // message carried by run.finished does. Sessions marked staleAfterReset
+    // must not write pre-reset in-memory messages until authoritative history lands.
     if (event.type === "session.message" && event.message) {
-      rememberCoveredSeq(event.sessionId, event.seq);
-      scheduleCacheWrite(botId, event.sessionId, false);
+      if (!staleAfterReset.has(event.sessionId)) {
+        rememberCoveredSeq(event.sessionId, event.seq);
+        scheduleCacheWrite(botId, event.sessionId, false);
+      }
     } else if (event.type === "run.finished") {
-      rememberCoveredSeq(event.sessionId, event.seq);
-      scheduleCacheWrite(botId, event.sessionId, true);
+      if (!staleAfterReset.has(event.sessionId)) {
+        rememberCoveredSeq(event.sessionId, event.seq);
+        scheduleCacheWrite(botId, event.sessionId, true);
+      }
     }
   }
 
   /**
    * v2 per-bot control frame. A normal frame just settles the catch-up
    * bookkeeping. A reset frame synchronously lowers/clears the client cursor
-   * and every session boundary for that bot, marks loaded chats stale, and
-   * fetches each currently open chat once per reset generation.
+   * and every session boundary for that bot, invalidates in-flight history
+   * reads for the bot, marks loaded/active chats stale, and fetches open chats
+   * (plus visible active chats) once per reset generation.
    */
   function handleCaughtUp(frame: ApiAppStreamCaughtUp): void {
     if (destroyed) return;
@@ -2587,19 +2749,6 @@ export function createLiveStore(
       // Normal completion: clear any pending/reset marker for this bot.
       return;
     }
-    earlyEventsByBot.delete(botId);
-    const botSessions = state.sessions.filter((session) => session.botId === botId);
-    for (const session of botSessions) {
-      includedSeqBySession.delete(session.id);
-      lastEventSeqBySession.delete(session.id);
-      coveredSeqBySession.delete(session.id);
-      cacheDirtySessions.delete(session.id);
-      if (session.loaded !== false) staleAfterReset.add(session.id);
-    }
-    // Invalidate the old cache generation before deleting this bot's histories;
-    // newer snapshots are written with the next generation, never seq-compared
-    // against the old one.
-    void invalidateBotHistories(botId);
     const key = `${hasLatest ? Math.floor(frame.latestSeq!) : "null"}:${frame.reason ?? "reset"}`;
     const nowMs = Date.now();
     const previous = lastResetFrameByBot.get(botId);
@@ -2608,22 +2757,53 @@ export function createLiveStore(
       previous.key === key &&
       (resetRefreshInFlightByBot.has(botId) || nowMs - previous.at < RESET_DUPLICATE_WINDOW_MS)
     ) {
-      // Duplicate frame for the same reset generation: cursors/seq were
-      // already synchronized above, but do not trigger another full read.
+      // Duplicate frame for the same reset generation: cursors were already
+      // synchronized above; do not bump generation/requestIds or trigger
+      // another full read.
       return;
     }
+    earlyEventsByBot.delete(botId);
     const generation = (resetGenerationByBot.get(botId) ?? 0) + 1;
     resetGenerationByBot.set(botId, generation);
     lastResetFrameByBot.set(botId, { key, at: nowMs });
+    const botSessions = state.sessions.filter((session) => session.botId === botId);
+    for (const session of botSessions) {
+      includedSeqBySession.delete(session.id);
+      lastEventSeqBySession.delete(session.id);
+      liveMessageSeqBySession.delete(session.id);
+      coveredSeqBySession.delete(session.id);
+      cacheDirtySessions.delete(session.id);
+      // Invalidate every in-flight history read for this bot (open, watchdog,
+      // older reset) so a late pre-reset snapshot can never raise
+      // includedSeqBySession or overwrite post-reset state.
+      historyRequestIdBySession.set(
+        session.id,
+        (historyRequestIdBySession.get(session.id) ?? 0) + 1,
+      );
+      if (session.loaded !== false || hasActiveState(session)) {
+        staleAfterReset.add(session.id);
+      }
+    }
+    // Invalidate the old cache generation before deleting this bot's histories;
+    // newer snapshots are written with the next generation, never seq-compared
+    // against the old one.
+    void invalidateBotHistories(botId);
     const targets: string[] = [];
     const openIds = new Set(Object.values(state.openSessionByBot));
     const activeOpen = state.openSessionByBot[state.activeBotId];
     if (activeOpen) openIds.add(activeOpen);
+    const pageVisible = isPageVisible();
     for (const session of botSessions) {
-      // Immediate only for chats currently open in a bot (and the active
-      // chat); everything else keeps its stale marker and refreshes on open.
-      if (!openIds.has(session.id)) continue;
-      if (session.loaded === false && !staleAfterReset.has(session.id)) continue;
+      if (closedChats.has(session.id)) continue;
+      // Immediate refresh for:
+      // 1) All open chats of this bot (including those still loading /
+      //    loaded === false, so an invalidated open read is replaced).
+      // 2) Non-open chats with tracked active runtime state while the page is
+      //    visible; when hidden, skip immediate refresh and keep them stale
+      //    until returning to visible or opened.
+      const isOpen = openIds.has(session.id);
+      const isVisibleActive = pageVisible && hasActiveState(session);
+      if (!isOpen && !isVisibleActive) continue;
       targets.push(session.id);
     }
     resetRefreshInFlightByBot.set(botId, generation);
@@ -3328,6 +3508,7 @@ export function createLiveStore(
         cursorByBot.clear();
         includedSeqBySession.clear();
         lastEventSeqBySession.clear();
+        liveMessageSeqBySession.clear();
         setState((draft) => {
           draft.cloud = cloud;
           draft.aiGateway = aiGateway;
@@ -3447,7 +3628,10 @@ export function createLiveStore(
       cursorByBot.clear();
       includedSeqBySession.clear();
       lastEventSeqBySession.clear();
+      liveMessageSeqBySession.clear();
       staleAfterReset.clear();
+      resetRefreshInFlightByBot.clear();
+      lastResetFrameByBot.clear();
       watchdogWorksVersionByBot.clear();
       // The bot detail lists every active run, so chats that are not open
       // still know their own run is working. Open histories then confirm it.
@@ -3611,17 +3795,20 @@ export function createLiveStore(
     options: { resetGeneration?: number; reason?: "watchdog" | "reset" | "open" | "reconnect" } = {},
   ): Promise<void> {
     if (cacheReadOnlyView()) return;
+    const resetGenAtStart = options.resetGeneration ?? (resetGenerationByBot.get(botId) ?? 0);
+    const authGenAtStart = authoritativeGeneration;
     const requestId = (historyRequestIdBySession.get(sessionId) ?? 0) + 1;
     historyRequestIdBySession.set(sessionId, requestId);
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
       const history = await transport.getHistory(botId, sessionId);
-      if (closedChats.has(sessionId)) return;
-      // A newer read for this session superseded this one (open, reset, watchdog).
-      if (historyRequestIdBySession.get(sessionId) !== requestId) return;
+      if (destroyed || closedChats.has(sessionId)) return;
+      // Discard if superseded by a newer read for this session, a bot reset
+      // generation bump, or a full refresh.
       if (
-        options.resetGeneration !== undefined &&
-        resetGenerationByBot.get(botId) !== options.resetGeneration
+        historyRequestIdBySession.get(sessionId) !== requestId ||
+        (resetGenerationByBot.get(botId) ?? 0) !== resetGenAtStart ||
+        authoritativeGeneration !== authGenAtStart
       ) {
         return;
       }
@@ -3642,7 +3829,15 @@ export function createLiveStore(
         void deck.loadWorks(botId, works?.loaded.works === true);
       }
     } catch (error) {
+      if (destroyed) return;
       if (handleAuthError(error)) return;
+      if (
+        historyRequestIdBySession.get(sessionId) !== requestId ||
+        (resetGenerationByBot.get(botId) ?? 0) !== resetGenAtStart ||
+        authoritativeGeneration !== authGenAtStart
+      ) {
+        return;
+      }
       updateToast(error instanceof Error ? error.message : "Could not load this chat.");
     }
   }
@@ -4251,6 +4446,7 @@ export function createLiveStore(
     cursorByBot.clear();
     includedSeqBySession.clear();
     lastEventSeqBySession.clear();
+    liveMessageSeqBySession.clear();
     coveredSeqBySession.clear();
     finishedRunIds.clear();
     setState((draft) => {
@@ -7710,19 +7906,21 @@ export function createLiveStore(
     },
 
     async clearLocalCache(options = {}) {
+      hydrationGeneration += 1;
       cancelCacheWrites();
       coveredSeqBySession.clear();
-      await clearLocalCacheData({ includeDrafts: options.includeDrafts === true });
-      if (options.includeDrafts === true) {
-        drafts = {};
-        setState((draft) => {
-          delete draft.deckDrafts;
-          for (const session of draft.sessions) session.draft = "";
-        });
+      const includeDrafts = options.includeDrafts === true;
+      if (includeDrafts) {
+        clearAllDraftsInMemory({ removeStorage: true });
       }
+      await clearLocalCacheData({ includeDrafts });
       setState((draft) => {
         draft.cacheSuspended = true;
-        if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+        if (
+          draft.cacheView === "hydrating" ||
+          draft.cacheView === "preview" ||
+          draft.cacheView === "offline"
+        ) {
           draft.bots = [];
           draft.sessions = [];
           draft.archivedSessions = [];
@@ -7736,11 +7934,17 @@ export function createLiveStore(
 
     setLocalCacheEnabled(enabled) {
       setCacheFeatureEnabled(enabled);
-      if (!enabled) cancelCacheWrites();
-      setState((draft) => {
-        if (!enabled) {
+      if (!enabled) {
+        hydrationGeneration += 1;
+        cancelCacheWrites();
+        cacheScopeKey = null;
+        setState((draft) => {
           draft.cacheSuspended = true;
-          if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+          if (
+            draft.cacheView === "hydrating" ||
+            draft.cacheView === "preview" ||
+            draft.cacheView === "offline"
+          ) {
             draft.bots = [];
             draft.sessions = [];
             draft.archivedSessions = [];
@@ -7750,12 +7954,132 @@ export function createLiveStore(
             draft.hydratedScope = null;
           } else if (draft.auth === "ready") {
             draft.cacheView = "none";
+            draft.hydratedScope = null;
           }
-        } else {
-          draft.cacheView = draft.auth === "ready" ? "live" : "none";
-          draft.cacheSuspended = cacheSuspendedReason() !== null;
+        });
+        return;
+      }
+
+      // Runtime enable: clear this page's suspended/paused flags, derive scope
+      // from current auth state, write the scope hint cookie, and persist a
+      // snapshot immediately (or trigger refresh if the device id is not yet known).
+      resumeLocalCache();
+      const scopeKey = state.approvalDevice?.id ?? null;
+      if (state.auth === "ready") {
+        if (scopeKey) {
+          cacheScopeKey = scopeKey;
+          setState((draft) => {
+            draft.cacheView = "live";
+            draft.hydratedScope = scopeKey;
+            draft.cacheSuspended = false;
+          });
+          const snapshotBots = state.bots
+            .map((bot) => projectCachedBot(bot))
+            .filter((bot): bot is NonNullable<typeof bot> => bot !== null);
+          const snapshotSessions: CacheRefreshSession[] = [
+            ...state.sessions,
+            ...state.archivedSessions,
+          ]
+            .filter((session) => session.kind !== "work" && !session.fromCache)
+            .map((session) => {
+              const firstAt = session.messages[0]?.createdAt ?? session.lastOpenedAt;
+              const lastAt = session.messages.at(-1)?.createdAt ?? session.lastOpenedAt;
+              return {
+                id: session.id,
+                botId: session.botId,
+                title: session.title,
+                ...(session.kind === "chat" ? { kind: "chat" as const } : {}),
+                archivedAt: session.archivedAt,
+                lastOpenedAt: session.lastOpenedAt,
+                createdAt: firstAt,
+                updatedAt: lastAt,
+              };
+            });
+          const activeSessionId = state.openSessionByBot[state.activeBotId];
+          const activeSession = activeSessionId
+            ? state.sessions.find(
+                (session) =>
+                  session.id === activeSessionId && session.botId === state.activeBotId,
+              )
+            : undefined;
+          let activeHistoryInput: CacheHistoryInput | null = null;
+          if (
+            activeSession &&
+            activeSession.kind !== "work" &&
+            activeSession.archivedAt === null &&
+            activeSession.loaded !== false &&
+            !activeSession.fromCache &&
+            !staleAfterReset.has(activeSession.id) &&
+            !closedChats.has(activeSession.id)
+          ) {
+            const covered = Math.max(
+              coveredSeqBySession.get(activeSession.id) ?? 0,
+              includedSeqBySession.get(activeSession.id) ?? 0,
+              lastEventSeqBySession.get(activeSession.id) ?? 0,
+            );
+            rememberCoveredSeq(activeSession.id, covered);
+            activeHistoryInput = {
+              botId: activeSession.botId,
+              sessionId: activeSession.id,
+              title: activeSession.title,
+              lastOpenedAt: activeSession.lastOpenedAt,
+              snapshotSeq: includedSeqBySession.get(activeSession.id) ?? covered,
+              coveredSeq: covered,
+              messages: activeSession.messages
+                .filter((message) => !message.delivery)
+                .map((message) => projectCachedMessage(message as unknown as ApiMessage)),
+              archivedAt: activeSession.archivedAt,
+            };
+          }
+          const commitScope = scopeKey;
+          const openMap = { ...state.openSessionByBot };
+          const activeBotId = state.activeBotId;
+          const priorHint = readCacheScopeHint();
+          if (!priorHint || priorHint === commitScope) {
+            writeCacheScopeHint(commitScope);
+          }
+          void (async () => {
+            try {
+              if (priorHint && priorHint !== commitScope) {
+                await discardUntrustedCache("scope_changed");
+                if (!cacheFeatureEnabled() || cacheScopeKey !== commitScope) return;
+                writeCacheScopeHint(commitScope);
+              }
+              await writeRefreshSnapshot({
+                scopeKey: commitScope,
+                activeBotId,
+                openSessionByBot: openMap,
+                bots: snapshotBots,
+                sessions: snapshotSessions,
+                activeHistory: activeHistoryInput,
+              });
+            } catch {
+              // Cache is rebuildable; network state stays live.
+            }
+          })();
+          return;
         }
+        // Device id is not available yet; trigger a refresh to fetch it and seed cache.
+        cacheScopeKey = null;
+        setState((draft) => {
+          draft.cacheView = "none";
+          draft.hydratedScope = null;
+          draft.cacheSuspended = false;
+        });
+        void refresh().catch(() => undefined);
+        return;
+      }
+
+      setState((draft) => {
+        draft.cacheView = "none";
+        draft.hydratedScope = null;
+        draft.cacheSuspended = false;
       });
+      if (state.auth === "error") {
+        void refresh().catch(() => undefined);
+      } else if (state.auth === "loading") {
+        startCacheHydration();
+      }
     },
   };
 
@@ -7798,78 +8122,10 @@ export function createLiveStore(
   startCacheHydration();
   void refresh();
 
-  const PREVIEW_ALLOWED = new Set<string>([
-    "selectSession",
-    "selectBotTopSession",
-    "setDraft",
-    "toggleSessions",
-    "expandBotsBot",
-    "setToast",
-    "openScreen",
-    "openRoot",
-    "openBots",
-    "openAppSettings",
-    "replaceScreen",
-    "backScreen",
-    "closeModal",
-    "openBotComputers",
-    "openMachineFromComputers",
-    "openMachineFromBot",
-    "dispatch",
-    "destroy",
-    "clearLocalCache",
-    "setLocalCacheEnabled",
-    "refresh",
-  ]);
-  const PREVIEW_VOID_REFUSED = new Set<string>([
-    "sendMessage",
-    "attachFiles",
-    "removePendingAttachment",
-    "retryPendingAttachment",
-    "removeQueuedMessage",
-    "clearQueuedMessages",
-    "dispatchQueuedMessage",
-    "interruptQueuedMessages",
-    "pauseRun",
-    "resumeRun",
-    "stopRun",
-    "togglePin",
-    "chooseComputer",
-    "setTheme",
-    "setAutoMemory",
-    "setSessionPresence",
-    "setDelegateToCodex",
-    "undoMemory",
-    "restoreMemory",
-    "deleteMemory",
-    "createBot",
-    "deleteBot",
-  ]);
-  const PREVIEW_FALSE_REFUSED = new Set<string>(["selectModel", "editMemory"]);
-  /**
-   * Read-only preview/offline enforcement at the action layer: every write or
-   * network action is refused here, not only disabled in the UI. Navigation,
-   * scrolling, local search and draft editing remain available.
-   */
-  const guardedActions = new Proxy(actions, {
-    get(target, property, receiver) {
-      const value = Reflect.get(target, property, receiver);
-      if (typeof value !== "function") return value;
-      return (...args: unknown[]) => {
-        if (
-          typeof property === "string" &&
-          !PREVIEW_ALLOWED.has(property) &&
-          cacheReadOnlyView() &&
-          !state.passkeyStep
-        ) {
-          if (PREVIEW_VOID_REFUSED.has(property)) return undefined;
-          if (PREVIEW_FALSE_REFUSED.has(property)) return false;
-          return Promise.resolve("本机副本为只读，联网更新完成后才能操作。");
-        }
-        return value.apply(receiver, args);
-      };
-    },
-  });
+  const guardedActions = createPreviewActionGuard(
+    actions,
+    () => cacheReadOnlyView() && !state.passkeyStep,
+  );
 
   return {
     ...guardedActions,
@@ -7879,5 +8135,343 @@ export function createLiveStore(
       return () => listeners.delete(listener);
     },
   };
+}
+
+export const PREVIEW_READONLY_MESSAGE = "本机副本为只读，联网更新完成后才能操作。";
+
+export class PreviewReadOnlyError extends Error {
+  readonly code = "PREVIEW_READONLY" as const;
+  readonly action: string;
+
+  constructor(action: string, message = PREVIEW_READONLY_MESSAGE) {
+    super(message);
+    this.name = "PreviewReadOnlyError";
+    this.action = action;
+  }
+}
+
+export type PreviewActionPolicy =
+  | "allow"
+  | "refuse_void"
+  | "refuse_async_void"
+  | "refuse_false"
+  | "refuse_async_false"
+  | "refuse_error_string"
+  | "refuse_async_error_string"
+  | "refuse_async_null"
+  | "refuse_async_ok_error"
+  | "refuse_async_ok_message"
+  | "refuse_async_status_failed"
+  | "refuse_async_removal"
+  | "refuse_async_failure"
+  | "refuse_async_connect_provider"
+  | "refuse_reject_async";
+
+/**
+ * Exhaustive classification of every AppActions method during read-only local
+ * cache preview/offline mode. Typed against `keyof AppActions` so adding a new
+ * action fails typecheck and unit tests until explicitly classified.
+ */
+export const PREVIEW_ACTION_POLICY = {
+  // Local readonly navigation, draft editing, cache controls and refresh.
+  selectSession: "allow",
+  selectBotTopSession: "allow",
+  setDraft: "allow",
+  toggleSessions: "allow",
+  expandBotsBot: "allow",
+  setToast: "allow",
+  openScreen: "allow",
+  openRoot: "allow",
+  openBots: "allow",
+  openAppSettings: "allow",
+  replaceScreen: "allow",
+  backScreen: "allow",
+  closeModal: "allow",
+  openBotComputers: "allow",
+  openMachineFromComputers: "allow",
+  openMachineFromBot: "allow",
+  dispatch: "allow",
+  destroy: "allow",
+  clearLocalCache: "allow",
+  setLocalCacheEnabled: "allow",
+  refresh: "allow",
+
+  // Refused sync void actions.
+  sendMessage: "refuse_void",
+  attachFiles: "refuse_void",
+  removePendingAttachment: "refuse_void",
+  retryPendingAttachment: "refuse_void",
+  removeQueuedMessage: "refuse_void",
+  clearQueuedMessages: "refuse_void",
+  dispatchQueuedMessage: "refuse_void",
+  interruptQueuedMessages: "refuse_void",
+  pauseRun: "refuse_void",
+  resumeRun: "refuse_void",
+  stopRun: "refuse_void",
+  togglePin: "refuse_void",
+  chooseComputer: "refuse_void",
+  setTheme: "refuse_void",
+  setAutoMemory: "refuse_void",
+  setSessionPresence: "refuse_void",
+  setDelegateToCodex: "refuse_void",
+  undoMemory: "refuse_void",
+  restoreMemory: "refuse_void",
+  deleteMemory: "refuse_void",
+  saveMachineAccess: "refuse_void",
+  startPairing: "refuse_void",
+  setGatewayBilling: "refuse_void",
+  setGatewayId: "refuse_void",
+  setGatewayModel: "refuse_void",
+  setChatGptState: "refuse_void",
+  setCustomState: "refuse_void",
+  disconnectConnection: "refuse_void",
+  createBot: "refuse_void",
+  createSession: "refuse_void",
+  retryMessage: "refuse_void",
+  discardFailedMessage: "refuse_void",
+  clickReply: "refuse_void",
+  createInvite: "refuse_void",
+  loadPasskeyStatus: "refuse_void",
+  closePasskeyStep: "refuse_void",
+  loadMemories: "refuse_void",
+  loadConnectors: "refuse_void",
+  loadSecrets: "refuse_void",
+  loadRoutines: "refuse_void",
+  openRoutineChat: "refuse_void",
+  openDeck: "refuse_void",
+  closeDeck: "refuse_void",
+  setDeckDraft: "refuse_void",
+  openWorkThread: "refuse_void",
+  loadUsage: "refuse_void",
+  loadPushConfig: "refuse_void",
+  openApprovalTarget: "refuse_void",
+
+  // Refused async Promise<void> actions.
+  dismissPasskeyNotice: "refuse_async_void",
+  loadMachines: "refuse_async_void",
+  cancelChatGptDeviceLogin: "refuse_async_void",
+  setConnectorBotEnabled: "refuse_async_void",
+  allowConnectorReadTools: "refuse_async_void",
+  setConnectorToolPolicy: "refuse_async_void",
+  loadDeck: "refuse_async_void",
+  loadOutputs: "refuse_async_void",
+  loadWorks: "refuse_async_void",
+  loadMoreDeck: "refuse_async_void",
+  acknowledgeUsageNotices: "refuse_async_void",
+
+  // Refused sync boolean actions.
+  selectModel: "refuse_false",
+  simulateCodeEntry: "refuse_false",
+
+  // Refused async Promise<boolean> actions.
+  editMemory: "refuse_async_false",
+  renameBot: "refuse_async_false",
+  saveSoul: "refuse_async_false",
+  archiveSession: "refuse_async_false",
+  restoreSession: "refuse_async_false",
+  deleteSession: "refuse_async_false",
+  loadDevices: "refuse_async_false",
+  loadPasskeys: "refuse_async_false",
+  removeMachine: "refuse_async_false",
+  deleteRoutine: "refuse_async_false",
+  pauseRoutine: "refuse_async_false",
+  resumeRoutine: "refuse_async_false",
+  deleteWork: "refuse_async_false",
+
+  // Refused sync string | null error-returning actions.
+  addMachineNote: "refuse_error_string",
+  approveComputer: "refuse_error_string",
+
+  // Refused async Promise<string | null> or Promise<T | string> error-returning actions.
+  setBotOutlawMode: "refuse_async_error_string",
+  updateBotLimits: "refuse_async_error_string",
+  setRunNotifications: "refuse_async_error_string",
+  deleteBot: "refuse_async_error_string",
+  renameSession: "refuse_async_error_string",
+  loadArchivedSessions: "refuse_async_error_string",
+  loadArchiveRetention: "refuse_async_error_string",
+  saveArchiveRetention: "refuse_async_error_string",
+  exportData: "refuse_async_error_string",
+  checkPasskey: "refuse_async_error_string",
+  setApprovalWindow: "refuse_async_error_string",
+  undoPasskeyNotice: "refuse_async_error_string",
+  signInWithPasskey: "refuse_async_error_string",
+  renameMachine: "refuse_async_error_string",
+  updateMachine: "refuse_async_error_string",
+  resetMachineAgentUsage: "refuse_async_error_string",
+  addMemory: "refuse_async_error_string",
+  saveGatewayConnection: "refuse_async_error_string",
+  saveChatGptConnection: "refuse_async_error_string",
+  refreshChatGptConnection: "refuse_async_error_string",
+  saveChatGptModel: "refuse_async_error_string",
+  saveCustomConnection: "refuse_async_error_string",
+  saveModelWindow: "refuse_async_error_string",
+  deleteConnector: "refuse_async_error_string",
+  testConnector: "refuse_async_error_string",
+  signOutConnector: "refuse_async_error_string",
+  decideApproval: "refuse_async_error_string",
+  cancelSecretRequest: "refuse_async_error_string",
+  deleteSecret: "refuse_async_error_string",
+  createRoutine: "refuse_async_error_string",
+  updateRoutine: "refuse_async_error_string",
+  runRoutine: "refuse_async_error_string",
+  cancelTask: "refuse_async_error_string",
+  restoreTask: "refuse_async_error_string",
+  startChat: "refuse_async_error_string",
+  resolveTask: "refuse_async_error_string",
+  undoSoulChange: "refuse_async_error_string",
+  loadMemoryBatch: "refuse_async_error_string",
+  undoMemoryBatch: "refuse_async_error_string",
+  restoreSoul: "refuse_async_error_string",
+  loadWorkSwitchOptions: "refuse_async_error_string",
+  saveUsageSettings: "refuse_async_error_string",
+  enablePushNotifications: "refuse_async_error_string",
+  disablePushNotifications: "refuse_async_error_string",
+  sendTestPushNotification: "refuse_async_error_string",
+
+  // Refused async Promise<T | null> loaders (null means unavailable).
+  loadStepRules: "refuse_async_null",
+  removeStepRule: "refuse_async_null",
+  loadDreamStatus: "refuse_async_null",
+  loadSoulVersions: "refuse_async_null",
+  loadWorkDetail: "refuse_async_null",
+
+  // Refused async structured result actions.
+  agentControl: "refuse_async_ok_error",
+  sendWorkMessage: "refuse_async_ok_error",
+  controlWork: "refuse_async_ok_error",
+  switchWorkAgent: "refuse_async_ok_error",
+  dismissWorkStall: "refuse_async_ok_error",
+
+  submitForm: "refuse_async_ok_message",
+  saveProviderConnection: "refuse_async_ok_message",
+  fulfilSecretRequest: "refuse_async_ok_message",
+  replaceSecret: "refuse_async_ok_message",
+  resolveUnknown: "refuse_async_ok_message",
+  inboxCallDetails: "refuse_async_ok_message",
+
+  addPasskey: "refuse_async_status_failed",
+  confirmPasskey: "refuse_async_status_failed",
+  startChatGptDeviceLogin: "refuse_async_status_failed",
+  pollChatGptDeviceLogin: "refuse_async_status_failed",
+
+  revokeDevice: "refuse_async_removal",
+  logout: "refuse_async_removal",
+  removePasskey: "refuse_async_removal",
+
+  setRequirePasskey: "refuse_async_failure",
+  createConnector: "refuse_async_failure",
+  updateConnector: "refuse_async_failure",
+  beginConnectorSignIn: "refuse_async_failure",
+
+  connectProvider: "refuse_async_connect_provider",
+
+  // Refused async catalog loaders whose error contract is rejection.
+  loadChatGptModels: "refuse_reject_async",
+  loadGatewayGateways: "refuse_reject_async",
+  loadGatewayModels: "refuse_reject_async",
+  loadProviderModels: "refuse_reject_async",
+} as const satisfies Readonly<Record<keyof AppActions, PreviewActionPolicy>>;
+
+function isAsyncFunction(fn: unknown): boolean {
+  if (typeof fn !== "function") return false;
+  return (
+    fn.constructor?.name === "AsyncFunction" ||
+    Object.prototype.toString.call(fn) === "[object AsyncFunction]"
+  );
+}
+
+function refusePreviewAction(
+  action: string,
+  policy: PreviewActionPolicy | undefined,
+  original: unknown,
+): unknown {
+  switch (policy) {
+    case "refuse_void":
+      return undefined;
+    case "refuse_async_void":
+      return Promise.resolve(undefined);
+    case "refuse_false":
+      return false;
+    case "refuse_async_false":
+      return Promise.resolve(false);
+    case "refuse_error_string":
+      return PREVIEW_READONLY_MESSAGE;
+    case "refuse_async_error_string":
+      return Promise.resolve(PREVIEW_READONLY_MESSAGE);
+    case "refuse_async_null":
+      return Promise.resolve(null);
+    case "refuse_async_ok_error":
+      return Promise.resolve({ ok: false, error: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_ok_message":
+      return Promise.resolve({ ok: false, message: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_status_failed":
+      return Promise.resolve({ status: "failed" as const, message: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_removal":
+      return Promise.resolve({
+        ok: false,
+        conflict: false,
+        signedOut: false,
+        message: PREVIEW_READONLY_MESSAGE,
+      });
+    case "refuse_async_failure":
+      return Promise.resolve({
+        cancelled: false,
+        failure: PREVIEW_READONLY_MESSAGE,
+        connector: null,
+      });
+    case "refuse_async_connect_provider":
+      return Promise.resolve({
+        ok: false,
+        failure: PREVIEW_READONLY_MESSAGE,
+        saved: false,
+        needsConfirmation: false,
+        existing: null,
+        connectorId: null,
+        name: null,
+        host: null,
+        toolCount: null,
+        testError: null,
+        enabledForBot: false,
+      } satisfies ConnectProviderResult);
+    case "refuse_reject_async":
+      return Promise.reject(new PreviewReadOnlyError(action));
+    default: {
+      // Unlisted action: explicitly reject with PREVIEW_READONLY rather than
+      // returning a truthy string that violates sync/boolean/void contracts.
+      const error = new PreviewReadOnlyError(action);
+      if (isAsyncFunction(original)) return Promise.reject(error);
+      throw error;
+    }
+  }
+}
+
+/**
+ * Read-only preview/offline enforcement at the action layer: every write or
+ * network action is explicitly classified and refused here, not only disabled
+ * in the UI. Unlisted actions are explicitly rejected with PREVIEW_READONLY.
+ */
+export function createPreviewActionGuard<T extends object>(
+  targetActions: T,
+  isReadOnly: () => boolean,
+  policyTable: Readonly<Record<string, PreviewActionPolicy>> = PREVIEW_ACTION_POLICY,
+): T {
+  return new Proxy(targetActions, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (typeof property === "string" && isReadOnly()) {
+          const policy = Object.prototype.hasOwnProperty.call(policyTable, property)
+            ? policyTable[property]
+            : undefined;
+          if (policy !== "allow") {
+            return refusePreviewAction(property, policy, value);
+          }
+        }
+        return value.apply(receiver, args);
+      };
+    },
+  });
 }
 

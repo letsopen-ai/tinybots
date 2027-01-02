@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ApiMessage } from "@tinybots/protocol";
-import { createAppStore, type AppStore } from "../src/lib/store";
+import type { ConnectProviderResult } from "../src/lib/api";
+import { createAppStore, type AppActions, type AppStore } from "../src/lib/store";
+import {
+  createPreviewActionGuard,
+  PREVIEW_ACTION_POLICY,
+  PREVIEW_READONLY_MESSAGE,
+  PreviewReadOnlyError,
+  type PreviewActionPolicy,
+} from "../src/lib/live-store";
 import { FakeIndexedDB } from "./fake-indexeddb";
 import { FakeLiveServer, serverWithBot } from "./fake-live";
 import {
@@ -11,6 +19,10 @@ import {
   readCacheScopeHint,
   readCachedHistory,
   resetLocalCacheForTests,
+  setCacheBudgetsForTests,
+  setLocalCacheEnabled,
+  writeCachedHistory,
+  projectCachedMessage,
 } from "../src/lib/local-cache";
 
 const SCOPE = "dev_scope_cache";
@@ -71,6 +83,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setCacheBudgetsForTests(null);
   for (const store of stores.splice(0)) store.destroy();
   resetLocalCacheForTests();
   localStorage.clear();
@@ -133,7 +146,7 @@ describe("local cache in the live store", () => {
     store.togglePin("bot_1", "mac_1");
     store.setAutoMemory("bot_1", true);
     expect(store.selectModel("bot_1", "chatgpt")).toBe(false);
-    expect(await store.archiveSession("sess_1")).toBe("本机副本为只读，联网更新完成后才能操作。");
+    expect(await store.archiveSession("sess_1")).toBe(false);
     expect(await store.decideApproval("bot_1", "approval_x", { decision: "approve" } as never)).toMatch(/只读/);
     expect(cloud.calls.some((call) => ["sendMessage", "stop", "pause", "updateBot", "archiveSession", "resolveApproval"].includes(call.method))).toBe(false);
     expect(cloud.presence).toEqual([]);
@@ -351,5 +364,866 @@ describe("local cache in the live store", () => {
     expect(store.getState().passkeyStep).toBe("check");
     expect(store.getState().cacheView).not.toBe("preview");
     expect(store.getState().cacheView).not.toBe("offline");
+  });
+
+  it("skips cache writes for staleAfterReset sessions until authoritative history lands (F363-2)", async () => {
+    const server = cachedServer({
+      title: "Before reset",
+      messages: [cloudMessage("m_pre", "assistant", "Stale pre-reset message", 1)],
+    });
+    server.config.autoReply = false;
+    const store = await seedCache(server);
+    expect((await readCachedHistory("sess_1"))?.messages.map((m) => m.id)).toEqual(["m_pre"]);
+
+    // Prepare post-reset server state and intercept reset history reads.
+    server.messages.set("sess_1", [cloudMessage("m_auth", "assistant", "Authoritative post-reset reply", 20)]);
+    const origGetHistory = server.getHistory.bind(server);
+    let historyMode: "slow_fail" | "slow_succeed" | "normal" = "slow_fail";
+    let releaseHistory: (() => void) | null = null;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      if (historyMode === "slow_fail") {
+        await new Promise<void>((resolve) => {
+          releaseHistory = resolve;
+        });
+        throw new Error("temporary history failure");
+      }
+      if (historyMode === "slow_succeed") {
+        await new Promise<void>((resolve) => {
+          releaseHistory = resolve;
+        });
+      }
+      const history = await origGetHistory(botId, sessionId);
+      return { ...history, lastSeq: 12, snapshotSeq: 12 };
+    };
+
+    // Server sends caught_up resetRequired; reset history is in flight and slow.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 5,
+      resetRequired: true,
+      reason: "replay_limit_events",
+    });
+    await waitFor(() => releaseHistory !== null);
+
+    // Buffered live events arrive after caught_up while the session is still staleAfterReset.
+    server.emit("bot_1", {
+      type: "session.message",
+      sessionId: "sess_1",
+      message: cloudMessage("m_buf_msg", "assistant", "Buffered message during reset", 10),
+    });
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_buf",
+      status: "done",
+      text: "Buffered finished during reset",
+      message: cloudMessage("m_buf_done", "assistant", "Buffered finished during reset", 11),
+    } as never);
+
+    // Wait past the 350 ms debounce: stale pre-reset messages must NOT be written under the new epoch.
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+
+    // Even if the reset history request fails, subsequent live events still must not write stale history.
+    releaseHistory!();
+    releaseHistory = null;
+    await waitFor(() => store.getState().toast !== null);
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_buf_2",
+      status: "done",
+      text: "Still stale",
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+
+    // Once a subsequent authoritative reset refresh succeeds, cache is written cleanly with authoritative history.
+    historyMode = "slow_succeed";
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 12,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => releaseHistory !== null);
+    releaseHistory!();
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m_auth";
+    });
+    expect(store.getState().sessions[0]!.messages.map((m) => m.id)).toContain("m_auth");
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+  });
+
+  it("cross-tab clear during slow hydration cancels hydrating and never renders cleared preview (F363-3)", async () => {
+    const seedServer = cachedServer({
+      title: "Sensitive cached chat",
+      messages: [cloudMessage("m_secret", "assistant", "Must never flash after clear", 1)],
+    });
+    const tabB = await seedCache(seedServer);
+    expect(readCacheScopeHint()).toBe(SCOPE);
+
+    // Slow down IDB so Tab A stays in `hydrating` while Tab B clears.
+    fake.latencyMs = 50;
+    const cloudA = cachedServer({
+      title: "Cloud A",
+      messages: [cloudMessage("m_cloud", "assistant", "Cloud reply", 2)],
+    });
+    let releaseNetwork!: () => void;
+    const networkGate = new Promise<void>((resolve) => {
+      releaseNetwork = resolve;
+    });
+    const origGetBots = cloudA.getBots.bind(cloudA);
+    cloudA.getBots = async () => {
+      await networkGate;
+      return origGetBots();
+    };
+
+    const tabA = track(createAppStore({ transport: cloudA, storage: localStorage }));
+    const observedViews: Array<string | undefined> = [tabA.getState().cacheView];
+    let sawCachedMessages = false;
+    const unsub = tabA.subscribe(() => {
+      const s = tabA.getState();
+      observedViews.push(s.cacheView);
+      if (s.sessions.some((sess) => sess.messages.some((m) => m.id === "m_secret"))) {
+        sawCachedMessages = true;
+      }
+    });
+
+    expect(tabA.getState().cacheView).toBe("hydrating");
+
+    // Tab B clears while Tab A's IDB hydration is still in flight.
+    await tabB.clearLocalCache();
+
+    // Wait long enough for the slow IDB hydration transaction to settle.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    unsub();
+
+    expect(sawCachedMessages).toBe(false);
+    expect(observedViews).not.toContain("preview");
+    expect(observedViews).not.toContain("offline");
+    expect(tabA.getState().cacheView).toBe("none");
+    expect(tabA.getState().hydratedScope).toBeNull();
+    expect(tabA.getState().cacheSuspended).toBe(true);
+    expect(tabA.getState().bots).toEqual([]);
+    expect(tabA.getState().sessions).toEqual([]);
+
+    releaseNetwork();
+    await waitFor(() => tabA.getState().auth === "ready");
+    expect(tabA.getState().cacheSuspended).toBe(true);
+  });
+
+  it("simulated BroadcastChannel clear during slow hydration cancels hydrating even without shared store call (F363-3)", async () => {
+    await seedCache(
+      cachedServer({
+        title: "Broadcast cached chat",
+        messages: [cloudMessage("m_bc", "assistant", "Cleared via BroadcastChannel", 1)],
+      }),
+    );
+    reloadPage();
+
+    fake.latencyMs = 80;
+    const cloudA = cachedServer({ title: "Cloud A", messages: [] });
+    let releaseNetwork!: () => void;
+    const networkGate = new Promise<void>((resolve) => {
+      releaseNetwork = resolve;
+    });
+    const origGetBots = cloudA.getBots.bind(cloudA);
+    cloudA.getBots = async () => {
+      await networkGate;
+      return origGetBots();
+    };
+
+    const tabA = track(createAppStore({ transport: cloudA, storage: localStorage }));
+    const observedViews: Array<string | undefined> = [tabA.getState().cacheView];
+    const unsub = tabA.subscribe(() => observedViews.push(tabA.getState().cacheView));
+    expect(tabA.getState().cacheView).toBe("hydrating");
+
+    const peerChannel = new BroadcastChannel("tinybots-cache");
+    peerChannel.postMessage({ type: "cleared", reason: "user_clear" });
+    await waitFor(() => tabA.getState().cacheView === "none" && tabA.getState().cacheSuspended === true);
+
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    peerChannel.close();
+    unsub();
+
+    expect(observedViews).not.toContain("preview");
+    expect(observedViews).not.toContain("offline");
+    expect(tabA.getState().cacheView).toBe("none");
+    expect(tabA.getState().hydratedScope).toBeNull();
+    expect(tabA.getState().cacheSuspended).toBe(true);
+
+    releaseNetwork();
+    await waitFor(() => tabA.getState().auth === "ready");
+  });
+
+  it("clearing with includeDrafts wipes drafts in other tabs so later typing never writes old drafts back (F363-4)", async () => {
+    const serverA = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    const secondSession = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Chat 2",
+      lastOpenedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    serverA.sessions.get("bot_1")!.push(secondSession);
+    serverA.messages.set("sess_2", []);
+
+    const serverB = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    serverB.sessions.get("bot_1")!.push({ ...secondSession });
+    serverB.messages.set("sess_2", []);
+
+    const tabA = await seedCache(serverA);
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    tabA.setDraft("sess_1", "Tab A draft 1");
+    tabB.setDraft("sess_1", "Tab B secret draft 1");
+    tabB.setDraft("sess_2", "Tab B secret draft 2");
+    tabB.setDeckDraft("bot_1", "Tab B deck draft");
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Tab B secret draft 1");
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("Tab B secret draft 2");
+    expect(tabB.getState().deckDrafts?.bot_1).toBe("Tab B deck draft");
+
+    // Tab A clears cache WITH includeDrafts: true.
+    await tabA.clearLocalCache({ includeDrafts: true });
+
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+    expect(tabA.getState().sessions.every((s) => s.draft === "")).toBe(true);
+    expect(tabB.getState().sessions.every((s) => s.draft === "")).toBe(true);
+    expect(tabB.getState().deckDrafts).toBeUndefined();
+
+    // Tab B now types in sess_2: localStorage must only contain the new draft, never the deleted ones.
+    tabB.setDraft("sess_2", "Brand new draft");
+    const persisted = JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}") as Record<string, string>;
+    expect(persisted).toEqual({ sess_2: "Brand new draft" });
+    expect(JSON.stringify(persisted)).not.toContain("Tab B secret draft 1");
+    expect(JSON.stringify(persisted)).not.toContain("Tab B secret draft 2");
+    expect(JSON.stringify(persisted)).not.toContain("Tab A draft 1");
+  });
+
+  it("clearing without includeDrafts keeps drafts intact in other tabs (F363-4)", async () => {
+    const serverA = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    const serverB = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+
+    const tabA = await seedCache(serverA);
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    tabB.setDraft("sess_1", "Keep this unsent draft");
+    tabB.setDeckDraft("bot_1", "Keep this deck draft");
+
+    // Default clear (includeDrafts omitted / false) must NOT clear drafts in Tab A or Tab B.
+    await tabA.clearLocalCache();
+
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Keep this unsent draft");
+    expect(tabB.getState().deckDrafts?.bot_1).toBe("Keep this deck draft");
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "Keep this unsent draft",
+    });
+
+    // A BroadcastChannel cleared message with includeDrafts: true from another tab wipes drafts too.
+    const peerChannel = new BroadcastChannel("tinybots-cache");
+    localStorage.removeItem(CACHE_DRAFTS_KEY);
+    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true });
+    await waitFor(
+      () =>
+        tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
+        tabB.getState().deckDrafts === undefined,
+    );
+    peerChannel.close();
+    tabB.setDraft("sess_1", "After peer broadcast");
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "After peer broadcast",
+    });
+  });
+
+  it("runtime enable after starting disabled sets scope hint, writes snapshot/history and enables subsequent live writes without reload (F363-5)", async () => {
+    setLocalCacheEnabled(false);
+    const server = cachedServer({
+      title: "Started disabled",
+      messages: [cloudMessage("m1", "user", "Hi", 1), cloudMessage("m2", "assistant", "Hello", 2)],
+    });
+    server.config.autoReply = false;
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+    expect(store.getState().cacheView).toBe("none");
+    expect(readCacheScopeHint()).toBeNull();
+    expect(await readCachedHistory("sess_1")).toBeNull();
+
+    // Enable local cache at runtime without reloading the page.
+    store.setLocalCacheEnabled(true);
+    expect(store.getState().cacheView).toBe("live");
+    expect(store.getState().cacheSuspended).toBe(false);
+    expect(store.getState().hydratedScope).toBe(SCOPE);
+    expect(readCacheScopeHint()).toBe(SCOPE);
+
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m1,m2";
+    });
+    const status = await getLocalCacheStatus();
+    expect(status.enabled).toBe(true);
+    expect(status.suspended).toBe(false);
+    expect(status.histories).toBe(1);
+    expect(status.messages).toBe(2);
+
+    // Subsequent confirmed WS messages also write to IDB.
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_after_enable",
+      status: "done",
+      text: "After enable",
+      message: cloudMessage("m3", "assistant", "After enable", 3),
+    } as never);
+    await waitFor(async () => (await readCachedHistory("sess_1"))?.messages.some((m) => m.id === "m3") === true);
+
+    // Disabling at runtime still suspends and stops further writes.
+    store.setLocalCacheEnabled(false);
+    expect(store.getState().cacheSuspended).toBe(true);
+    expect(store.getState().cacheView).toBe("none");
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_after_disable",
+      status: "done",
+      text: "After disable",
+      message: cloudMessage("m4", "assistant", "After disable", 4),
+    } as never);
+    await waitFor(() => store.getState().sessions[0]!.messages.some((m) => m.id === "m4"));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    const rawDump = JSON.stringify(fake.allRecords());
+    expect(rawDump).toContain("After enable");
+    expect(rawDump).not.toContain("After disable");
+  });
+
+  it("runtime enable triggers refresh when approvalDevice id is not yet available (F363-5)", async () => {
+    setLocalCacheEnabled(false);
+    const server = cachedServer({
+      title: "Deferred device",
+      messages: [cloudMessage("m1", "assistant", "Ready", 1)],
+    });
+    // Start without an approvalDevice id, then provide one on the subsequent refresh.
+    server.approvalDevice = null;
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+    expect(store.getState().approvalDevice).toBeNull();
+    expect(readCacheScopeHint()).toBeNull();
+
+    server.approvalDevice = { id: SCOPE, approvalWindowMinutes: 5 };
+    store.setLocalCacheEnabled(true);
+    await waitFor(() => store.getState().cacheView === "live" && readCacheScopeHint() === SCOPE);
+    await waitFor(async () => (await readCachedHistory("sess_1"))?.messages.map((m) => m.id).join(",") === "m1");
+  });
+
+  it("populates cacheTruncated on preview and on-demand cached session load, and clears it on authoritative load (F363-7)", async () => {
+    setCacheBudgetsForTests({ globalBytes: 100_000, sessionBytes: 2200 });
+    const bigMessages: ApiMessage[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      bigMessages.push(cloudMessage(`m_${i}`, "assistant", `${i}:${"x".repeat(900)}`, i + 1));
+    }
+    const seedServer = cachedServer({ title: "Truncated chat", messages: bigMessages });
+    seedServer.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Second truncated chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    seedServer.messages.set("sess_2", []);
+    await seedCache(seedServer);
+    // Also cache a truncated history for sess_2 to test on-demand preview switching.
+    await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_2",
+      title: "Second truncated chat",
+      lastOpenedAt: 0,
+      coveredSeq: 2,
+      snapshotSeq: 2,
+      truncated: true,
+      messages: [projectCachedMessage({ id: "s2_m1", sessionId: "sess_2", role: "assistant", text: "Recent only", createdAt: 2 })],
+    });
+    expect((await readCachedHistory("sess_1"))?.truncated).toBe(true);
+    reloadPage();
+
+    const cloud = cachedServer({
+      title: "Truncated chat",
+      messages: [cloudMessage("m_full", "assistant", "Full online history", 10)],
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getBots = cloud.getBots.bind(cloud);
+    cloud.getBots = async () => {
+      await gate;
+      return getBots();
+    };
+    const store = track(createAppStore({ transport: cloud, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.cacheTruncated).toBe(true);
+
+    // Switching to sess_2 in preview loads its cached history on-demand and surfaces cacheTruncated.
+    store.selectSession("sess_2");
+    await waitFor(() => store.getState().sessions.find((s) => s.id === "sess_2")?.loaded === true);
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.cacheTruncated).toBe(true);
+
+    // Switch back and release cloud refresh: authoritative history clears cacheTruncated.
+    store.selectSession("sess_1");
+    release();
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.cacheTruncated).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.fromCache).toBeUndefined();
+  });
+
+  it("classifies every store action exhaustively and enforces contract-correct preview refusals + PREVIEW_READONLY rejection (F363-8)", async () => {
+    await seedCache(
+      cachedServer({
+        title: "Readonly check",
+        messages: [cloudMessage("m1", "assistant", "Cached message", 1)],
+      }),
+    );
+    reloadPage();
+
+    const cloud = cachedServer({ title: "Cloud", messages: [] });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getBots = cloud.getBots.bind(cloud);
+    cloud.getBots = async () => {
+      await gate;
+      return getBots();
+    };
+    const store = track(createAppStore({ transport: cloud, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+
+    // Exhaustive check: every action key on the store is classified, and every classified key exists.
+    const storeActionKeys = Object.keys(store)
+      .filter((key) => key !== "getState" && key !== "subscribe")
+      .sort();
+    const policyKeys = Object.keys(PREVIEW_ACTION_POLICY).sort();
+    expect(storeActionKeys).toEqual(policyKeys);
+    for (const key of storeActionKeys) {
+      expect(typeof (store as unknown as Record<string, unknown>)[key]).toBe("function");
+      expect(Object.prototype.hasOwnProperty.call(PREVIEW_ACTION_POLICY, key)).toBe(true);
+    }
+
+    // Representative refused actions return contract-correct values (never truthy strings for booleans/voids).
+    expect(store.sendMessage("blocked", "sess_1")).toBeUndefined();
+    expect(store.retryMessage("sess_1", "m1")).toBeUndefined();
+    expect(store.discardFailedMessage("sess_1", "m1")).toBeUndefined();
+    expect(store.clickReply("sess_1", "m1", "el", "click")).toBeUndefined();
+    expect(store.createSession("bot_1")).toBeUndefined();
+    expect(await store.dismissPasskeyNotice("n1")).toBeUndefined();
+    expect(await store.loadDeck("bot_1")).toBeUndefined();
+    expect(await store.acknowledgeUsageNotices(["u1"])).toBeUndefined();
+
+    expect(store.selectModel("bot_1", "chatgpt")).toBe(false);
+    expect(store.simulateCodeEntry()).toBe(false);
+    expect(await store.archiveSession("sess_1")).toBe(false);
+    expect(await store.restoreSession("sess_1")).toBe(false);
+    expect(await store.deleteSession("sess_1")).toBe(false);
+    expect(await store.renameBot("bot_1", "New")).toBe(false);
+    expect(await store.saveSoul("bot_1", { personality: "p", soul: "s" })).toBe(false);
+    expect(await store.editMemory("mem_1", "text")).toBe(false);
+    expect(await store.deleteRoutine("r1")).toBe(false);
+    expect(await store.deleteWork("bot_1", "w1")).toBe(false);
+
+    expect(store.addMachineNote("mac_1", "note")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(store.approveComputer("mac", null)).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.deleteBot("bot_1")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.renameSession("sess_1", "New")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.decideApproval("bot_1", "a1", "allow_once")).toBe(PREVIEW_READONLY_MESSAGE);
+
+    expect(await store.loadStepRules("bot_1")).toBeNull();
+    expect(await store.loadDreamStatus("bot_1")).toBeNull();
+    expect(await store.loadSoulVersions("bot_1")).toBeNull();
+    expect(await store.loadWorkDetail("bot_1", "w1")).toBeNull();
+
+    expect(await store.agentControl("bot_1", "c1", { action: "cancel" } as never)).toEqual({
+      ok: false,
+      error: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.submitForm("sess_1", "m1", { blockId: "b1", elementId: "e1", values: {} } as never)).toEqual({
+      ok: false,
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.addPasskey("key")).toEqual({
+      status: "failed",
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.logout()).toEqual({
+      ok: false,
+      conflict: false,
+      signedOut: false,
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.setRequirePasskey(true)).toMatchObject({
+      cancelled: false,
+      failure: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.connectProvider({} as never)).toEqual({
+      ok: false,
+      failure: PREVIEW_READONLY_MESSAGE,
+      saved: false,
+      needsConfirmation: false,
+      existing: null,
+      connectorId: null,
+      name: null,
+      host: null,
+      toolCount: null,
+      testError: null,
+      enabledForBot: false,
+    });
+    await expect(store.loadChatGptModels()).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+    await expect(store.loadProviderModels("openrouter")).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+
+    // No server/network mutations or presence occurred during preview.
+    expect(cloud.streamConnections).toBe(0);
+    expect(cloud.presence).toEqual([]);
+    expect(cloud.calls.filter((call) => call.method !== "getBots" && call.method !== "getConnections" && call.method !== "getMachines" && call.method !== "getPasskeys")).toEqual([]);
+
+    // Unlisted / unknown actions are explicitly rejected with PREVIEW_READONLY (sync throws, async rejects).
+    let readOnly = true;
+    let syncRan = false;
+    let asyncRan = false;
+    const guarded = createPreviewActionGuard(
+      {
+        unknownSyncAction() {
+          syncRan = true;
+          return "ok";
+        },
+        async unknownAsyncAction() {
+          asyncRan = true;
+          return "ok";
+        },
+      },
+      () => readOnly,
+    );
+    let syncErr: unknown;
+    try {
+      guarded.unknownSyncAction();
+    } catch (error) {
+      syncErr = error;
+    }
+    expect(syncErr).toBeInstanceOf(PreviewReadOnlyError);
+    expect((syncErr as PreviewReadOnlyError).code).toBe("PREVIEW_READONLY");
+    expect(syncRan).toBe(false);
+
+    await expect(guarded.unknownAsyncAction()).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+    expect(asyncRan).toBe(false);
+
+    readOnly = false;
+    expect(guarded.unknownSyncAction()).toBe("ok");
+    expect(await guarded.unknownAsyncAction()).toBe("ok");
+    expect(syncRan).toBe(true);
+    expect(asyncRan).toBe(true);
+
+    release();
+    await waitFor(() => store.getState().auth === "ready");
+  });
+
+  it("N371-5: PREVIEW_ACTION_POLICY refusal return shapes match every AppActions return contract at compile time", () => {
+    type PolicyRefusalReturn<P extends PreviewActionPolicy> = P extends "refuse_void"
+      ? void
+      : P extends "refuse_async_void"
+        ? Promise<void>
+        : P extends "refuse_false"
+          ? boolean
+          : P extends "refuse_async_false"
+            ? Promise<boolean>
+            : P extends "refuse_error_string"
+              ? string
+              : P extends "refuse_async_error_string"
+                ? Promise<string>
+                : P extends "refuse_async_null"
+                  ? Promise<null>
+                  : P extends "refuse_async_ok_error"
+                    ? Promise<{ ok: false; error: string }>
+                    : P extends "refuse_async_ok_message"
+                      ? Promise<{ ok: false; message: string }>
+                      : P extends "refuse_async_status_failed"
+                        ? Promise<{ status: "failed"; message: string }>
+                        : P extends "refuse_async_removal"
+                          ? Promise<{
+                              ok: false;
+                              conflict: false;
+                              signedOut: false;
+                              message: string;
+                            }>
+                          : P extends "refuse_async_failure"
+                            ? Promise<{ cancelled: false; failure: string; connector: null }>
+                            : P extends "refuse_async_connect_provider"
+                              ? Promise<ConnectProviderResult>
+                              : P extends "refuse_reject_async"
+                                ? Promise<never>
+                                : never;
+
+    type ContractCheck = {
+      [K in keyof AppActions]: (typeof PREVIEW_ACTION_POLICY)[K] extends "allow"
+        ? true
+        : PolicyRefusalReturn<(typeof PREVIEW_ACTION_POLICY)[K]> extends ReturnType<
+              NonNullable<AppActions[K]>
+            >
+          ? true
+          : ["refusal return shape does not satisfy AppActions return type", K];
+    };
+
+    // Every value in ContractCheck must be `true`; any mismatch fails `tsc --noEmit`.
+    type AssertAllTrue<T extends Record<string, true>> = T;
+    const verified: AssertAllTrue<ContractCheck> | null = null;
+    expect(verified).toBeNull();
+  });
+
+  it("N371-3(a): rollback reset with no live events drops rolled-back message from memory, IDB, and reload preview", async () => {
+    const server = cachedServer({
+      title: "Rollback clean",
+      messages: [
+        cloudMessage("m1", "user", "Keep 1", 1),
+        cloudMessage("m2", "assistant", "Keep 2", 2),
+        cloudMessage("m_rolled", "assistant", "Rolled back by server", 3),
+      ],
+    });
+    server.config.autoReply = false;
+    const origGetHistory = server.getHistory.bind(server);
+    let historySeq = 180;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      const history = await origGetHistory(botId, sessionId);
+      return { ...history, lastSeq: historySeq, snapshotSeq: historySeq };
+    };
+
+    const store = await seedCache(server);
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+      "m_rolled",
+    ]);
+
+    // Server rolls back to seq 10 and drops m_rolled.
+    server.messages.set("sess_1", [
+      cloudMessage("m1", "user", "Keep 1", 1),
+      cloudMessage("m2", "assistant", "Keep 2", 2),
+    ]);
+    historySeq = 10;
+
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+
+    await waitFor(() => {
+      const ids = store.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id);
+      return ids?.join(",") === "m1,m2";
+    });
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m1,m2";
+    });
+
+    // Reload preview only shows surviving messages, never m_rolled.
+    reloadPage();
+    const nextServer = cachedServer({ title: "Rollback clean", messages: [] });
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    const nextGetBots = nextServer.getBots.bind(nextServer);
+    nextServer.getBots = async () => {
+      await reloadGate;
+      return nextGetBots();
+    };
+    const reloaded = track(createAppStore({ transport: nextServer, storage: localStorage }));
+    await waitFor(() => reloaded.getState().cacheView === "preview");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+    ]);
+    releaseReload();
+    await waitFor(() => reloaded.getState().auth === "ready");
+  });
+
+  it("N371-3(b): rollback reset racing a post-reset live event drops pre-reset m_rolled from UI+cache while keeping the post-reset message across reload", async () => {
+    const server = cachedServer({
+      title: "Rollback race",
+      messages: [
+        cloudMessage("m1", "user", "Keep 1", 1),
+        cloudMessage("m2", "assistant", "Keep 2", 2),
+        cloudMessage("m_rolled", "assistant", "Pre-reset rolled back", 3),
+      ],
+    });
+    server.config.autoReply = false;
+    const origGetHistory = server.getHistory.bind(server);
+    let historySeq = 180;
+    let holdHistory = false;
+    let releaseResetHistory: (() => void) | null = null;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      if (holdHistory) {
+        await new Promise<void>((resolve) => {
+          releaseResetHistory = resolve;
+        });
+      }
+      const history = await origGetHistory(botId, sessionId);
+      return { ...history, lastSeq: historySeq, snapshotSeq: historySeq };
+    };
+
+    const store = await seedCache(server);
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+      "m_rolled",
+    ]);
+
+    // Server rolls back to seq 10 (without m_rolled) and holds the reset history
+    // response so a post-reset live event (seq 11) arrives while it is in flight.
+    server.messages.set("sess_1", [
+      cloudMessage("m1", "user", "Keep 1", 1),
+      cloudMessage("m2", "assistant", "Keep 2", 2),
+    ]);
+    historySeq = 10;
+    holdHistory = true;
+
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => releaseResetHistory !== null);
+
+    // Post-reset live event (seq 11) arrives during the in-flight reset history request.
+    server.deliverEvent("bot_1", {
+      seq: 11,
+      botId: "bot_1",
+      at: 200,
+      type: "session.message",
+      sessionId: "sess_1",
+      message: cloudMessage("m_post_reset", "assistant", "Post-reset live reply", 200),
+    });
+
+    // Let authoritative history (snapshotSeq 10, [m1, m2]) resolve.
+    holdHistory = false;
+    releaseResetHistory!();
+
+    await waitFor(() => {
+      const ids = store.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id);
+      return ids?.join(",") === "m1,m2,m_post_reset";
+    });
+    expect(
+      store.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id),
+    ).toEqual(["m1", "m2", "m_post_reset"]);
+
+    // Cache must also drop m_rolled and persist [m1, m2, m_post_reset].
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m1,m2,m_post_reset";
+    });
+    const cached = await readCachedHistory("sess_1");
+    expect(cached?.messages.map((m) => m.id)).toEqual(["m1", "m2", "m_post_reset"]);
+    expect(cached?.coveredSeq).toBe(11);
+
+    // Reloading into preview shows the exact post-reset set without m_rolled.
+    reloadPage();
+    const nextServer = cachedServer({ title: "Rollback race", messages: [] });
+    let releaseReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReload = resolve;
+    });
+    const nextGetBots = nextServer.getBots.bind(nextServer);
+    nextServer.getBots = async () => {
+      await reloadGate;
+      return nextGetBots();
+    };
+    const reloaded = track(createAppStore({ transport: nextServer, storage: localStorage }));
+    await waitFor(() => reloaded.getState().cacheView === "preview");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.messages.map((m) => m.id)).toEqual([
+      "m1",
+      "m2",
+      "m_post_reset",
+    ]);
+    releaseReload();
+    await waitFor(() => reloaded.getState().auth === "ready");
+  });
+
+  it("N371-6: receiving cross-tab includeDrafts clear also removes stale localStorage map while keeping epoch dedupe", async () => {
+    const server = cachedServer({
+      title: "Draft race",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    const tabB = await seedCache(server);
+    tabB.setDraft("sess_1", "Stale draft written right before broadcast");
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "Stale draft written right before broadcast",
+    });
+
+    // Simulate Tab A having cleared storage earlier, then Tab B's pre-broadcast
+    // write putting the old map back in localStorage right before Tab B receives
+    // Tab A's BroadcastChannel frame.
+    const peerChannel = new BroadcastChannel("tinybots-cache");
+    peerChannel.postMessage({
+      type: "suspended",
+      reason: "user_clear",
+      includeDrafts: true,
+      epoch: 77,
+    });
+
+    await waitFor(
+      () =>
+        tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
+        localStorage.getItem(CACHE_DRAFTS_KEY) === null,
+    );
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+
+    // User types a brand-new draft in Tab B after the suspended frame; the
+    // follow-up cleared frame with the same epoch (77) must NOT wipe it.
+    tabB.setDraft("sess_1", "Fresh draft after clear");
+    peerChannel.postMessage({
+      type: "cleared",
+      reason: "user_clear",
+      includeDrafts: true,
+      epoch: 77,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+      "Fresh draft after clear",
+    );
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "Fresh draft after clear",
+    });
+    peerChannel.close();
   });
 });

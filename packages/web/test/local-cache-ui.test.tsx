@@ -58,7 +58,11 @@ function makeServer(messages: ApiMessage[], title = "Cloud chat"): FakeLiveServe
   return server;
 }
 
-async function seedPreview(title = "Cached title", text = "Old cached reply"): Promise<void> {
+async function seedPreview(
+  title = "Cached title",
+  text = "Old cached reply",
+  options: { truncated?: boolean } = {},
+): Promise<void> {
   writeCacheScopeHint(SCOPE);
   await writeRefreshSnapshot({
     scopeKey: SCOPE,
@@ -73,6 +77,7 @@ async function seedPreview(title = "Cached title", text = "Old cached reply"): P
       lastOpenedAt: 1,
       coveredSeq: 3,
       snapshotSeq: 3,
+      ...(options.truncated ? { truncated: true } : {}),
       messages: [projectCachedMessage({ id: "cached_1", sessionId: "sess_1", role: "assistant", text, createdAt: 1 })],
     },
   });
@@ -196,5 +201,37 @@ describe("local cache UI", () => {
     expect(store.getState().sessions[0]!.draft).toBe("keep my draft");
     expect(localStorage.getItem("tinybot.drafts.v1")).toContain("keep my draft");
     expect(cloud.calls.some((call) => call.method === "logout" || call.method === "deleteSession")).toBe(false);
+  });
+
+  it("surfaces a truncation notice in preview when cached history is truncated and clears it after authoritative load (F363-7)", async () => {
+    await seedPreview("Partial chat", "Latest cached reply", { truncated: true });
+    resetLocalCacheForTests();
+    const cloud = makeServer([
+      { id: "cloud_old", sessionId: "sess_1", role: "assistant", text: "Earlier online message", createdAt: 1 },
+      { id: "cloud_new", sessionId: "sess_1", role: "assistant", text: "Latest online reply", createdAt: 2 },
+    ]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getBots = cloud.getBots.bind(cloud);
+    cloud.getBots = async () => {
+      await gate;
+      return getBots();
+    };
+    const store = createAppStore({ transport: cloud, storage: localStorage });
+    stores.push(store);
+    render(<App store={store} />);
+
+    await screen.findByText("Latest cached reply");
+    const notice = screen.getByText(/Showing recent cached messages only — earlier messages can be loaded when online/i);
+    expect(notice.getAttribute("role")).toBe("status");
+
+    release();
+    await screen.findByText("Earlier online message");
+    await waitForCondition(() => store.getState().cacheView === "live");
+    expect(
+      screen.queryByText(/Showing recent cached messages only — earlier messages can be loaded when online/i),
+    ).toBeNull();
   });
 });

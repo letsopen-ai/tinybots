@@ -590,7 +590,16 @@ describe("Worker static assets, setup page and security headers", () => {
       "/.env.local",
       "/.ENV",
       "/%2eenv",
+      "/%252eenv",
+      "/%25252eenv",
+      "/%2525252525252eenv",
+      "/%252egit/config",
+      "/%25252egit/HEAD",
+      "/nested/%252eenv",
+      "/foo%252f%252eenv",
       "/%E0%A4%A/.env",
+      "/%E0%A4%A/%252eenv",
+      "/.well-known/%252eenv",
       "/.git",
       "/.git/config",
       "/nested/.git/HEAD",
@@ -607,6 +616,7 @@ describe("Worker static assets, setup page and security headers", () => {
       "/INDEX.PHP",
       "/xmlrpc.php",
       "/wp-login.php",
+      "/wp-login%252ephp",
       "/foo.php.bak",
       "/shell.phtml",
       // SQL dump / database probes
@@ -642,6 +652,7 @@ describe("Worker static assets, setup page and security headers", () => {
 
     const validSpaRoutes = [
       "/bots/some/deep/route",
+      "/bots/my%20bot/deep%2520route",
       "/settings/profile",
       "/bots/some.v2/route",
       "/.well-known/security.txt",
@@ -668,6 +679,10 @@ describe("Worker static assets, setup page and security headers", () => {
     const unauthApiProbe = await call(testEnv, makeRequest("/api/.env"));
     expect(unauthApiProbe.status).toBe(401);
     await expect(unauthApiProbe.json()).resolves.toEqual({ error: "unauthorized" });
+
+    const unauthApiDoubleEncodedProbe = await call(testEnv, makeRequest("/api/%252eenv"));
+    expect(unauthApiDoubleEncodedProbe.status).toBe(401);
+    await expect(unauthApiDoubleEncodedProbe.json()).resolves.toEqual({ error: "unauthorized" });
 
     // Unauthenticated unknown /api/auth/* paths still reach handleAuthRequest -> 401 JSON.
     const unauthAuthUnknown = await call(testEnv, makeRequest("/api/auth/unknown"));

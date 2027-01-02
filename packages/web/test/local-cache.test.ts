@@ -4,7 +4,9 @@ import { FakeIndexedDB } from "./fake-indexeddb";
 import {
   CACHE_DB_NAME,
   CACHE_DRAFTS_KEY,
+  CACHE_HISTORY_SCHEMA_VERSION,
   cacheBudgets,
+  cacheSuspendedReason,
   clearCacheScopeHint,
   clearLocalCacheData,
   getCacheEpoch,
@@ -88,11 +90,19 @@ afterEach(async () => {
 });
 
 describe("local cache whitelist projections", () => {
+  const validCardSpec = {
+    root: "card",
+    elements: {
+      card: { type: "Card", props: { title: "Summary" }, children: ["body"] },
+      body: { type: "Text", props: { text: "Safe card text" }, children: [] },
+    },
+  };
+
   it("keeps only allowed message fields and drops form values, fallback raw text and local delivery state", () => {
     const projected = projectCachedMessage(
       message("m1", "Confirmed reply", {
-        blocks: [{ kind: "text", text: "Confirmed reply" }] as never,
-        rich: { root: "card" },
+        blocks: [{ id: "b1", type: "text", markdown: "Confirmed reply" }],
+        rich: validCardSpec,
         via: "form",
         formRef: { messageId: "m0", elementId: "form1", values: { secretInput: "do-not-store" } } as never,
         richFallback: { raw: "raw model fallback that must not be cached" } as never,
@@ -136,8 +146,8 @@ describe("local cache whitelist projections", () => {
       via: "form",
       createdAt: 10,
     });
-    expect(projected.blocks).toBeTruthy();
-    expect(projected.rich).toEqual({ root: "card" });
+    expect(projected.blocks).toEqual([{ id: "b1", type: "text", markdown: "Confirmed reply" }]);
+    expect(projected.rich).toEqual(validCardSpec);
     expect(projected.images?.[0]).toMatchObject({ id: "img1", width: 10, height: 20, sourceLabel: "Mac" });
     expect(projected.attachments?.[0]).toMatchObject({ id: "att1", size: 12, name: "notes.txt" });
     const serialized = JSON.stringify(projected);
@@ -155,6 +165,144 @@ describe("local cache whitelist projections", () => {
       "deliveryError",
     ]) {
       expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it("rebuilds blocks and rich via explicit whitelists and keeps broken.raw and forbidden fields out of IDB", async () => {
+    const withBrokenAndForbidden = message("m_privacy", "Safe summary", {
+      blocks: [
+        { id: "b_text", type: "text", markdown: "Visible markdown", raw: "EXTRA_TEXT_RAW", secret: "TEXT_SECRET" },
+        { id: "b_ui", type: "ui", spec: validCardSpec, repaired: true, raw: "EXTRA_UI_RAW" },
+        {
+          id: "b_bad_ui",
+          type: "ui",
+          spec: { root: "evil", elements: { evil: { type: "EvilWidget", props: { raw: "UNVETTED_UI_SECRET" } } } },
+        },
+        {
+          id: "b_art",
+          type: "artifact",
+          artifactId: "art_1",
+          title: "Flowchart",
+          kind: "mermaid",
+          height: 360,
+          content: "ARTIFACT_RAW_CONTENT_MUST_NOT_CACHE",
+          raw: "ARTIFACT_EXTRA_RAW",
+        },
+        {
+          id: "b_broken_card",
+          type: "broken",
+          raw: "BROKEN_CARD_UNRENDERED_RAW_64K_SECRET",
+          reason: "invalid spec",
+        },
+        {
+          id: "b_broken_art",
+          type: "broken",
+          raw: "BROKEN_ARTIFACT_UNRENDERED_RAW_SECRET",
+          reason: "too large",
+          source: "artifact",
+        },
+        {
+          id: "b_unknown",
+          type: "unrecognized_block",
+          raw: "UNKNOWN_BLOCK_RAW_SECRET",
+          payload: "UNKNOWN_BLOCK_PAYLOAD",
+        },
+      ] as never,
+      rich: { raw: "UNVETTED_RICH_RAW_SECRET", secret: "UNVETTED_RICH_PAYLOAD" } as never,
+      richFallback: { raw: "RICH_FALLBACK_RAW_SECRET", reason: "parse error" } as never,
+      formRef: {
+        messageId: "m0",
+        blockId: "b0",
+        elementId: "f1",
+        submissionId: "sub1",
+        values: { apiKey: "FORM_REF_SECRET_VALUE" },
+      } as never,
+      memoryReceipts: [{ text: "MEMORY_RECEIPT_SECRET" }],
+      soulReceipts: [{ text: "SOUL_RECEIPT_SECRET" }],
+      memoryBatches: [{ summary: "MEMORY_BATCH_SECRET" }],
+      memoryUses: [{ snippet: "MEMORY_USE_SECRET" }],
+      taskReceipts: [{ title: "TASK_RECEIPT_SECRET" }],
+      approvals: [{ id: "app_1", secret: "APPROVAL_SECRET" }],
+      secretRequests: [{ id: "sec_1", value: "SECRET_REQUEST_VALUE" }],
+      approvalProof: { signature: "APPROVAL_PROOF_SECRET" },
+      token: "BEARER_TOKEN_SECRET",
+    } as never);
+
+    const withValidRich = message("m_valid_rich", "Card reply", {
+      rich: validCardSpec,
+    });
+
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope_privacy",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [bot],
+      sessions: [session],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Privacy check",
+        lastOpenedAt: 10,
+        coveredSeq: 10,
+        snapshotSeq: 10,
+        messages: [
+          projectCachedMessage(withBrokenAndForbidden),
+          projectCachedMessage(withValidRich),
+        ],
+      },
+    });
+
+    const stored = await readCachedHistory("sess_1");
+    expect(stored?.messages).toHaveLength(2);
+    expect(stored?.messages[0]?.blocks).toEqual([
+      { id: "b_text", type: "text", markdown: "Visible markdown" },
+      { id: "b_ui", type: "ui", spec: validCardSpec, repaired: true },
+      { id: "b_art", type: "artifact", artifactId: "art_1", title: "Flowchart", kind: "mermaid", height: 360 },
+      { id: "b_broken_card", type: "broken", reason: "invalid spec" },
+      { id: "b_broken_art", type: "broken", reason: "too large", source: "artifact" },
+    ]);
+    expect(stored?.messages[0]?.rich).toBeUndefined();
+    expect(stored?.messages[1]?.rich).toEqual(validCardSpec);
+
+    const idbDump = JSON.stringify(fake.allRecords());
+    expect(idbDump).not.toMatch(/"raw"\s*:/);
+    for (const forbidden of [
+      "EXTRA_TEXT_RAW",
+      "TEXT_SECRET",
+      "EXTRA_UI_RAW",
+      "UNVETTED_UI_SECRET",
+      "ARTIFACT_RAW_CONTENT_MUST_NOT_CACHE",
+      "ARTIFACT_EXTRA_RAW",
+      "BROKEN_CARD_UNRENDERED_RAW_64K_SECRET",
+      "BROKEN_ARTIFACT_UNRENDERED_RAW_SECRET",
+      "UNKNOWN_BLOCK_RAW_SECRET",
+      "UNKNOWN_BLOCK_PAYLOAD",
+      "unrecognized_block",
+      "UNVETTED_RICH_RAW_SECRET",
+      "UNVETTED_RICH_PAYLOAD",
+      "RICH_FALLBACK_RAW_SECRET",
+      "richFallback",
+      "FORM_REF_SECRET_VALUE",
+      "formRef",
+      "MEMORY_RECEIPT_SECRET",
+      "memoryReceipts",
+      "SOUL_RECEIPT_SECRET",
+      "soulReceipts",
+      "MEMORY_BATCH_SECRET",
+      "memoryBatches",
+      "MEMORY_USE_SECRET",
+      "memoryUses",
+      "TASK_RECEIPT_SECRET",
+      "taskReceipts",
+      "APPROVAL_SECRET",
+      "approvals",
+      "SECRET_REQUEST_VALUE",
+      "secretRequests",
+      "APPROVAL_PROOF_SECRET",
+      "approvalProof",
+      "BEARER_TOKEN_SECRET",
+    ]) {
+      expect(idbDump).not.toContain(forbidden);
     }
   });
 
@@ -436,5 +584,317 @@ describe("local cache storage", () => {
     const status = await getLocalCacheStatus();
     expect(status.available).toBe(false);
     expect(cacheBudgets().globalBytes).toBeGreaterThan(0);
+  });
+});
+
+describe("QuotaExceeded fault injection (F363-6)", () => {
+  function quotaError(): DOMException {
+    return new DOMException("Storage quota exceeded", "QuotaExceededError");
+  }
+
+  async function seedFiveHistories(): Promise<void> {
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: `sess_${i}`,
+        title: `Chat ${i}`,
+        lastOpenedAt: i,
+        coveredSeq: i,
+        snapshotSeq: i,
+        cachedAt: i * 100,
+        messages: [projectCachedMessage(message(`m_${i}`, `history ${i}`))],
+      });
+      expect(res).toBe("written");
+    }
+  }
+
+  it("writeCachedHistory evicts oldest ~20% on QuotaExceededError and succeeds on retry without suspending", async () => {
+    await seedFiveHistories();
+    let injected = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "histories" && key === "sess_6" && injected === 0) {
+        injected += 1;
+        throw quotaError();
+      }
+    };
+
+    const result = await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_6",
+      title: "Chat 6",
+      lastOpenedAt: 6,
+      coveredSeq: 6,
+      snapshotSeq: 6,
+      cachedAt: 600,
+      messages: [projectCachedMessage(message("m_6", "recovered history"))],
+    });
+    fake.beforePut = undefined;
+
+    expect(injected).toBe(1);
+    expect(result).toBe("written");
+    expect(cacheSuspendedReason()).toBeNull();
+    // Oldest 20% of 5 (= 1) evicted: sess_1 gone, sess_2..5 and sess_6 present.
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    for (const id of ["sess_2", "sess_3", "sess_4", "sess_5", "sess_6"]) {
+      expect(await readCachedHistory(id)).not.toBeNull();
+    }
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(false);
+    expect(status.reason).toBeNull();
+    expect(status.lastError).toBeNull();
+    expect(status.histories).toBe(5);
+  });
+
+  it("writeCachedHistory suspends with reason quota when the retry also fails with QuotaExceededError", async () => {
+    await seedFiveHistories();
+    const controlEvents: CacheControlMessage[] = [];
+    const off = onCacheControl((msg) => controlEvents.push(msg));
+    let attempts = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "histories" && key === "sess_6") {
+        attempts += 1;
+        throw quotaError();
+      }
+    };
+
+    const result = await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_6",
+      title: "Chat 6",
+      lastOpenedAt: 6,
+      coveredSeq: 6,
+      snapshotSeq: 6,
+      cachedAt: 600,
+      messages: [projectCachedMessage(message("m_6", "still fails"))],
+    });
+    fake.beforePut = undefined;
+    off();
+
+    expect(attempts).toBe(2); // Initial attempt + exactly 1 retry.
+    expect(result).toBe("error");
+    expect(await readCachedHistory("sess_1")).toBeNull(); // Eviction happened before retry.
+    expect(await readCachedHistory("sess_6")).toBeNull();
+    expect(cacheSuspendedReason()).toBe("quota");
+    expect(controlEvents).toContainEqual({ type: "suspended", reason: "quota" });
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(true);
+    expect(status.reason).toBe("quota");
+    // Further writes are skipped once suspended.
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_7",
+        title: "Skipped",
+        lastOpenedAt: 7,
+        coveredSeq: 7,
+        messages: [],
+      }),
+    ).toBe("skipped");
+  });
+
+  it("writeRefreshSnapshot evicts oldest ~20% on QuotaExceededError and succeeds on retry without suspending", async () => {
+    await seedFiveHistories();
+    const sessions = [1, 2, 3, 4, 5, 6].map((i) => ({
+      ...session,
+      id: `sess_${i}`,
+      title: `Chat ${i}`,
+      lastOpenedAt: i,
+    }));
+    let injected = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "meta" && key === "scope" && injected === 0) {
+        injected += 1;
+        throw quotaError();
+      }
+    };
+
+    const ok = await writeRefreshSnapshot({
+      scopeKey: "dev_scope_quota_ok",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_6" },
+      bots: [bot],
+      sessions,
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_6",
+        title: "Chat 6",
+        lastOpenedAt: 6,
+        coveredSeq: 6,
+        snapshotSeq: 6,
+        cachedAt: 600,
+        messages: [projectCachedMessage(message("m_6", "snapshot recovered"))],
+      },
+    });
+    fake.beforePut = undefined;
+
+    expect(injected).toBe(1);
+    expect(ok).toBe(true);
+    expect(cacheSuspendedReason()).toBeNull();
+    // Oldest 20% of 5 (= 1) evicted: sess_1 gone, sess_2..5 and sess_6 present.
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    for (const id of ["sess_2", "sess_3", "sess_4", "sess_5", "sess_6"]) {
+      expect(await readCachedHistory(id)).not.toBeNull();
+    }
+    const preview = await hydrateCache("dev_scope_quota_ok");
+    expect(preview?.activeHistory?.sessionId).toBe("sess_6");
+    expect(preview?.activeHistory?.messages.map((m) => m.id)).toEqual(["m_6"]);
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(false);
+    expect(status.reason).toBeNull();
+    expect(status.lastError).toBeNull();
+  });
+
+  it("writeRefreshSnapshot suspends with reason quota when the retry also fails with QuotaExceededError", async () => {
+    await seedFiveHistories();
+    const controlEvents: CacheControlMessage[] = [];
+    const off = onCacheControl((msg) => controlEvents.push(msg));
+    const sessions = [1, 2, 3, 4, 5, 6].map((i) => ({
+      ...session,
+      id: `sess_${i}`,
+      title: `Chat ${i}`,
+      lastOpenedAt: i,
+    }));
+    let attempts = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "meta" && key === "scope") {
+        attempts += 1;
+        throw quotaError();
+      }
+    };
+
+    const ok = await writeRefreshSnapshot({
+      scopeKey: "dev_scope_quota_fail",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_6" },
+      bots: [bot],
+      sessions,
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_6",
+        title: "Chat 6",
+        lastOpenedAt: 6,
+        coveredSeq: 6,
+        snapshotSeq: 6,
+        cachedAt: 600,
+        messages: [projectCachedMessage(message("m_6", "snapshot fails twice"))],
+      },
+    });
+    fake.beforePut = undefined;
+    off();
+
+    expect(attempts).toBe(2); // Initial attempt + exactly 1 retry.
+    expect(ok).toBe(false);
+    expect(await readCachedHistory("sess_1")).toBeNull(); // Eviction ran before retry.
+    expect(await readCachedHistory("sess_6")).toBeNull();
+    expect(cacheSuspendedReason()).toBe("quota");
+    expect(controlEvents).toContainEqual({ type: "suspended", reason: "quota" });
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(true);
+    expect(status.reason).toBe("quota");
+  });
+});
+
+describe("N371-2 legacy history schema purge", () => {
+  it("actively deletes old v1 history records containing broken.raw on hydrate while keeping current-schema records", async () => {
+    const sessCurrent = { ...session, id: "sess_current", title: "Current", lastOpenedAt: 20 };
+    const sessLegacy = { ...session, id: "sess_legacy", title: "Legacy", lastOpenedAt: 10 };
+
+    // Write valid current-schema scope + sessions + active history.
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope_migrate",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_current" },
+      bots: [bot],
+      sessions: [sessCurrent, sessLegacy],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_current",
+        title: "Current",
+        lastOpenedAt: 20,
+        snapshotSeq: 12,
+        coveredSeq: 12,
+        messages: [projectCachedMessage(message("m_cur", "Safe current message"))],
+      },
+    });
+
+    // Inject a pre-F363-1 v1 history record containing forbidden `blocks[].raw`
+    // directly into IndexedDB (simulating an existing user upgrading from #363).
+    const db = fake.databases.get(CACHE_DB_NAME)!;
+    const historiesStore = db.stores.get("histories")!;
+    historiesStore.data.set("sess_legacy", {
+      sessionId: "sess_legacy",
+      botId: "bot_1",
+      schemaVersion: 1,
+      title: "Legacy",
+      lastOpenedAt: 10,
+      snapshotSeq: 5,
+      coveredSeq: 5,
+      cachedAt: 100,
+      truncated: false,
+      approxBytes: 512,
+      messages: [
+        {
+          id: "m_legacy",
+          role: "assistant",
+          text: "broken reply",
+          createdAt: 10,
+          blocks: [
+            {
+              id: "b_legacy",
+              type: "broken",
+              reason: "invalid json",
+              raw: "SECRET_PRE_FIX_BROKEN_RAW_PAYLOAD",
+            },
+          ],
+        },
+      ],
+    });
+
+    // Simulate a fresh page load hydrating from IndexedDB.
+    resetLocalCacheForTests();
+    const preview = await hydrateCache("dev_scope_migrate");
+
+    // Current-schema active history hydrates cleanly.
+    expect(preview).not.toBeNull();
+    expect(preview?.activeHistory?.schemaVersion).toBe(CACHE_HISTORY_SCHEMA_VERSION);
+    expect(preview?.activeHistory?.sessionId).toBe("sess_current");
+    expect(preview?.activeHistory?.messages.map((m) => m.id)).toEqual(["m_cur"]);
+
+    // Old v1 record was actively deleted from IndexedDB, and an entire IDB dump
+    // contains zero occurrences of the legacy raw text.
+    expect(historiesStore.data.has("sess_legacy")).toBe(false);
+    expect(historiesStore.data.has("sess_current")).toBe(true);
+    const dump = JSON.stringify(
+      Object.fromEntries(
+        [...db.stores.entries()].map(([name, store]) => [name, [...store.data.entries()]]),
+      ),
+    );
+    expect(dump).not.toContain("SECRET_PRE_FIX_BROKEN_RAW_PAYLOAD");
+    expect(dump).not.toContain("m_legacy");
+
+    // Also verify on-demand readCachedHistory deletes an old-schema record if detected later.
+    historiesStore.data.set("sess_legacy_ondemand", {
+      sessionId: "sess_legacy_ondemand",
+      botId: "bot_1",
+      schemaVersion: 1,
+      title: "Legacy On-Demand",
+      lastOpenedAt: 9,
+      snapshotSeq: 4,
+      coveredSeq: 4,
+      cachedAt: 90,
+      truncated: false,
+      approxBytes: 256,
+      messages: [
+        {
+          id: "m_od",
+          role: "assistant",
+          text: "broken",
+          createdAt: 9,
+          blocks: [{ id: "b_od", type: "broken", reason: "bad", raw: "ONDEMAND_RAW_SECRET" }],
+        },
+      ],
+    });
+    expect(await readCachedHistory("sess_legacy_ondemand")).toBeNull();
+    expect(historiesStore.data.has("sess_legacy_ondemand")).toBe(false);
   });
 });

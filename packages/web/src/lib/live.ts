@@ -1804,6 +1804,11 @@ export class LiveClient implements LiveTransport {
     /** Counts every inbound frame; a probe is healthy when this advances. */
     let inboundCount = 0;
     let ready = false;
+    /** Single-flight guard for recovery reconnects while the socket is not OPEN. */
+    let recoveryInFlight = false;
+    /** Records a recovery event that arrived while a recovery connect was in flight. */
+    let pendingRecoveryProbe = false;
+    let pendingRecoveryReason: LiveReconnectReason | null = null;
 
     const PING_INTERVAL_MS = 20_000;
     const PONG_TIMEOUT_MS = 10_000;
@@ -1887,7 +1892,7 @@ export class LiveClient implements LiveTransport {
       pongTimer = setTimeout(() => {
         pongTimer = null;
         if (closed || socket !== next || next.readyState !== 1) return;
-        if (lastInboundAt < sentAt) forceReconnect("timeout");
+        if (lastInboundAt < sentAt) forceReconnect("timeout", true);
       }, PONG_TIMEOUT_MS);
     };
 
@@ -1896,13 +1901,19 @@ export class LiveClient implements LiveTransport {
      * one application-level ping within 2.5s (or any inbound frame arrives).
      * A long-hidden page is not itself evidence of death: background timers
      * freeze, so old timestamps are ignored. Concurrent recovery events share
-     * this single probe and never open a second socket.
+     * this single probe (when OPEN) or single-flight reconnect (when not OPEN)
+     * and never open a second concurrent socket.
      */
     const startProbe = (reason: LiveReconnectReason) => {
       if (closed) return;
       const current = socket;
       if (!current || current.readyState !== 1) {
-        forceReconnect(reason);
+        if (recoveryInFlight && current && current.readyState === 0) {
+          pendingRecoveryProbe = true;
+          pendingRecoveryReason = reason;
+          return;
+        }
+        forceReconnect(reason, true);
         return;
       }
       if (probeTimer !== null) return;
@@ -1910,17 +1921,17 @@ export class LiveClient implements LiveTransport {
       try {
         current.send(API_EVENT_STREAM_PING);
       } catch {
-        forceReconnect("send_failed");
+        forceReconnect("send_failed", true);
         return;
       }
       probeTimer = setTimeout(() => {
         probeTimer = null;
         if (closed || socket !== current) return;
         if (current.readyState !== 1) {
-          forceReconnect(reason);
+          forceReconnect(reason, true);
           return;
         }
-        if (inboundCount === seen) forceReconnect("timeout");
+        if (inboundCount === seen) forceReconnect("timeout", true);
       }, PROBE_TIMEOUT_MS);
     };
 
@@ -1931,6 +1942,9 @@ export class LiveClient implements LiveTransport {
         if (closed || socket !== next || ready) return;
         clearTimers();
         socket = null;
+        recoveryInFlight = false;
+        pendingRecoveryProbe = false;
+        pendingRecoveryReason = null;
         try {
           next.close();
         } catch {
@@ -1943,9 +1957,11 @@ export class LiveClient implements LiveTransport {
       }, READY_TIMEOUT_MS);
     };
 
-    const forceReconnect = (reason: LiveReconnectReason) => {
+    const forceReconnect = (reason: LiveReconnectReason, recovery = false) => {
       if (closed) return;
       clearTimers();
+      pendingRecoveryProbe = false;
+      pendingRecoveryReason = null;
       const old = socket;
       socket = null;
       ready = false;
@@ -1956,6 +1972,7 @@ export class LiveClient implements LiveTransport {
           // Ignore.
         }
       }
+      recoveryInFlight = recovery;
       attempt = 0;
       connect(reason);
     };
@@ -1977,6 +1994,9 @@ export class LiveClient implements LiveTransport {
       try {
         next = new WebSocket(resolveUrl());
       } catch {
+        recoveryInFlight = false;
+        pendingRecoveryProbe = false;
+        pendingRecoveryReason = null;
         handlers.onStatus("closed");
         scheduleReconnect("timer");
         return;
@@ -1988,6 +2008,7 @@ export class LiveClient implements LiveTransport {
       armReadyDeadline(next);
       next.onopen = () => {
         if (closed || socket !== next) return;
+        recoveryInFlight = false;
         markAlive();
         const sync: ApiAppStreamSync = {
           type: "sync",
@@ -2004,6 +2025,12 @@ export class LiveClient implements LiveTransport {
           if (closed || socket !== next || next.readyState !== 1) return;
           sendPing(next);
         }, PING_INTERVAL_MS);
+        if (pendingRecoveryProbe) {
+          const probeReason = pendingRecoveryReason ?? "online";
+          pendingRecoveryProbe = false;
+          pendingRecoveryReason = null;
+          startProbe(probeReason);
+        }
       };
       next.onmessage = (message) => {
         if (closed || socket !== next) return;
@@ -2068,6 +2095,9 @@ export class LiveClient implements LiveTransport {
         if (socket !== next) return;
         socket = null;
         ready = false;
+        recoveryInFlight = false;
+        pendingRecoveryProbe = false;
+        pendingRecoveryReason = null;
         clearTimers();
         handlers.onStatus("closed");
         if (closed) return;
@@ -2083,8 +2113,15 @@ export class LiveClient implements LiveTransport {
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted === true) {
-        // Restored from bfcache: the old socket may be half-dead.
-        forceReconnect("pageshow");
+        // Restored from bfcache: the old socket may be half-dead. Coalesce if
+        // a recovery connect is already in flight so bursts never spawn
+        // multiple concurrent sockets.
+        if (recoveryInFlight && socket && socket.readyState === 0) {
+          pendingRecoveryProbe = true;
+          pendingRecoveryReason = "pageshow";
+          return;
+        }
+        forceReconnect("pageshow", true);
         return;
       }
       startProbe("pageshow");
@@ -2103,6 +2140,9 @@ export class LiveClient implements LiveTransport {
 
     return () => {
       closed = true;
+      recoveryInFlight = false;
+      pendingRecoveryProbe = false;
+      pendingRecoveryReason = null;
       clearTimers();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
