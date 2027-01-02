@@ -102,6 +102,7 @@ import {
 } from "@tinybots/protocol";
 import type { Env } from "./env";
 import { getHub } from "./auth/session";
+import type { SessionPending } from "./hub-do";
 import {
   MEMORY_SUPPRESSED_MESSAGE,
   normalizeCanonicalMemory,
@@ -10477,10 +10478,12 @@ export class BotDO extends DurableObject<Env> {
           };
         })()
       : null;
-    const [approvals, secretRequests] = await Promise.all([
-      this.#hub().listApprovals({ sessionId: session.id }).catch(() => []),
-      this.#hub().listSecretRequests({ sessionId: session.id }).catch(() => []),
-    ]);
+    let pending: SessionPending;
+    try {
+      pending = await this.#hub().getSessionPending(session.id);
+    } catch {
+      pending = { approvals: [], secretRequests: [], partial: true };
+    }
     return {
       session,
       messages,
@@ -10490,8 +10493,9 @@ export class BotDO extends DurableObject<Env> {
       soulReceipts: this.#soulReceiptsForSession(session.id),
       memoryBatches: this.#memoryBatchesForSession(session.id),
       memoryUses: this.#memoryUsesForSession(session.id),
-      approvals: approvals.map(toApiApproval),
-      secretRequests,
+      approvals: pending.approvals.map(toApiApproval),
+      secretRequests: pending.secretRequests,
+      ...(pending.partial ? { pendingPartial: true } : {}),
       queuedMessages: this.#listQueuedMessages(session.id),
     };
   }

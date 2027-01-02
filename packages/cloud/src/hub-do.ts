@@ -402,6 +402,16 @@ export type HubOutcome<T> =
   | { ok: true; result: T }
   | { ok: false; code: string; error: string };
 
+export type BotAndSessionResult =
+  | { ok: true; bot: BotRecord; session: SessionRecord }
+  | { ok: false; code: "bot_not_found" | "session_not_found"; error: string };
+
+export interface SessionPending {
+  approvals: ApprovalRecord[];
+  secretRequests: ApiSecretRequest[];
+  partial: boolean;
+}
+
 /** Proof context required by every Hub RPC method that can widen access. */
 export interface AccessProofInput {
   deviceId: string;
@@ -1241,6 +1251,25 @@ export class HubDO extends DurableObject<Env> {
 
   async getSession(sessionId: string): Promise<SessionRecord | null> {
     return this.store.getSession(sessionId);
+  }
+
+  async getBotAndSession(
+    botId: string,
+    sessionId: string,
+  ): Promise<BotAndSessionResult> {
+    const bot = this.store.getBot(botId);
+    if (!bot) {
+      return { ok: false, code: "bot_not_found", error: `bot ${botId} does not exist` };
+    }
+    const session = this.store.getSession(sessionId);
+    if (!session || session.botId !== botId) {
+      return {
+        ok: false,
+        code: "session_not_found",
+        error: `session ${sessionId} does not exist for this bot`,
+      };
+    }
+    return { ok: true, bot, session };
   }
 
   async listSessions(botId: string, options?: { includeArchived?: boolean }): Promise<SessionRecord[]> {
@@ -2604,6 +2633,29 @@ export class HubDO extends DurableObject<Env> {
     } = {},
   ): Promise<ApprovalRecord[]> {
     return this.store.listApprovals(filter);
+  }
+
+  /**
+   * Reads both approvals and secret requests for a session in one RPC.
+   * Each side is isolated in its own try/catch so a single-side read failure
+   * never throws: the failed side is `[]` with `partial: true`, while the
+   * other side is still returned.
+   */
+  async getSessionPending(sessionId: string): Promise<SessionPending> {
+    let partial = false;
+    let approvals: ApprovalRecord[] = [];
+    try {
+      approvals = this.store.listApprovals({ sessionId });
+    } catch {
+      partial = true;
+    }
+    let secretRequests: ApiSecretRequest[] = [];
+    try {
+      secretRequests = this.secrets.listRequests({ sessionId });
+    } catch {
+      partial = true;
+    }
+    return { approvals, secretRequests, partial };
   }
 
   async resolveApproval(
