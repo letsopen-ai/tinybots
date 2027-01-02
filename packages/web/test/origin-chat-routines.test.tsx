@@ -177,7 +177,7 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     expect(within(plainBtn).queryByText("Scheduled")).toBeNull();
   });
 
-  it("supports creating, inspecting, and editing origin-chat vs own-chat routines in the web form", async () => {
+  it("defaults new routines to origin-chat with an active chat preselected, supports explicit own-chat creation, and preserves stored mode on edit", async () => {
     const { server } = serverWithChats();
     const { user } = renderLive(server);
     await screen.findByRole("button", { name: /App settings/ });
@@ -189,16 +189,13 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     const whereGroup = within(formDialog).getByRole("group", { name: "Where it runs" });
     const ownChoice = within(whereGroup).getByRole("button", { name: "Its own new chat" });
     const existingChoice = within(whereGroup).getByRole("button", { name: "An existing chat" });
-    expect(ownChoice.getAttribute("aria-pressed")).toBe("true");
-    expect(within(formDialog).queryByLabelText("Chat to run in")).toBeNull();
-
-    // Choose existing chat and pick "Tokyo planning".
-    await user.click(existingChoice);
     expect(existingChoice.getAttribute("aria-pressed")).toBe("true");
+    expect(ownChoice.getAttribute("aria-pressed")).toBe("false");
     expect(within(formDialog).getByText(/Runs in place in the selected chat/i)).toBeTruthy();
-    const select = within(formDialog).getByLabelText("Chat to run in");
-    await user.selectOptions(select, "sess_origin");
+    const select = within(formDialog).getByLabelText("Chat to run in") as HTMLSelectElement;
+    expect(select.value).toBe("sess_origin");
 
+    // Creating with just name and prompt uses the default origin-chat mode and preselected chat.
     await user.type(within(formDialog).getByLabelText("Routine name"), "Check gate");
     await user.type(within(formDialog).getByLabelText("Routine prompt"), "Check departure gate.");
     await user.click(within(formDialog).getByRole("button", { name: "Create routine" }));
@@ -243,6 +240,153 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     expect(updateCall.args[1]).toMatchObject({ runIn: "own-chat" });
     expect(server.routines[0]?.runIn).toBe("own-chat");
     expect(server.routines[0]?.sessionId).toBeNull();
+
+    // Creating a NEW routine and explicitly choosing "Its own new chat" sends runIn: "own-chat" with no origin binding.
+    const botsAfterEdit = await screen.findByRole("dialog", { name: "Bots" });
+    await user.click(within(botsAfterEdit).getByRole("button", { name: /New routine for Sunny/ }));
+    const ownForm = await screen.findByRole("dialog", { name: "New routine" });
+    await user.click(
+      within(within(ownForm).getByRole("group", { name: "Where it runs" })).getByRole("button", {
+        name: "Its own new chat",
+      }),
+    );
+    expect(within(ownForm).queryByLabelText("Chat to run in")).toBeNull();
+    await user.type(within(ownForm).getByLabelText("Routine name"), "Separate digest");
+    await user.type(within(ownForm).getByLabelText("Routine prompt"), "Write a dedicated digest.");
+    await user.click(within(ownForm).getByRole("button", { name: "Create routine" }));
+
+    await waitFor(
+      () => expect(server.calls.filter((call) => call.method === "createRoutine")).toHaveLength(2),
+    );
+    const ownCreateCall = server.calls.filter((call) => call.method === "createRoutine")[1]!;
+    expect(ownCreateCall.args[1]).toMatchObject({
+      name: "Separate digest",
+      runIn: "own-chat",
+    });
+    expect(ownCreateCall.args[1]).not.toHaveProperty("sessionId");
+    const createdOwn = server.routines.find((r) => r.name === "Separate digest")!;
+    expect(createdOwn.runIn).toBe("own-chat");
+    expect(createdOwn.sessionId).toBeNull();
+  });
+
+  it("guides the user when a bot has no active chats and lets them create an own-chat routine instead", async () => {
+    const { server } = serverWithChats();
+    server.bots.push({
+      id: "bot_empty",
+      name: "Quiet",
+      themeColor: "moss",
+      modelConnectionId: "ai_gateway",
+      modelId: "fake-model",
+      autoMemory: true,
+      computerMode: "auto",
+      pinnedMachineId: null,
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    // Bot only has a Work thread, so it has zero active regular chats available for origin-chat.
+    server.sessions.set("bot_empty", [
+      {
+        id: "sess_work_only",
+        botId: "bot_empty",
+        kind: "work",
+        title: "Background work",
+        lastOpenedAt: 10,
+        createdAt: 2,
+        updatedAt: 10,
+      },
+    ]);
+    server.messages.set("sess_work_only", []);
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: /App settings/ });
+
+    store.openScreen({ name: "routineEdit", botId: "bot_empty" });
+
+    const formDialog = await screen.findByRole("dialog", { name: "New routine" });
+    const whereGroup = within(formDialog).getByRole("group", { name: "Where it runs" });
+    expect(
+      within(whereGroup).getByRole("button", { name: "An existing chat" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(within(formDialog).getByRole("status").textContent).toMatch(
+      /No active chats exist.*Create a chat first or choose/i,
+    );
+
+    await user.type(within(formDialog).getByLabelText("Routine name"), "Solo check");
+    await user.type(within(formDialog).getByLabelText("Routine prompt"), "Check solo status.");
+    await user.click(within(formDialog).getByRole("button", { name: "Create routine" }));
+
+    expect(within(formDialog).getByRole("alert").textContent).toContain(
+      "There are no active chats available",
+    );
+    expect(server.calls.some((call) => call.method === "createRoutine")).toBe(false);
+
+    // Switching to "Its own new chat" succeeds with explicit own-chat.
+    await user.click(within(whereGroup).getByRole("button", { name: "Its own new chat" }));
+    await user.click(within(formDialog).getByRole("button", { name: "Create routine" }));
+
+    await waitFor(() =>
+      expect(server.calls.some((call) => call.method === "createRoutine")).toBe(true),
+    );
+    const createCall = server.calls.find((call) => call.method === "createRoutine")!;
+    expect(createCall.args[0]).toBe("bot_empty");
+    expect(createCall.args[1]).toMatchObject({
+      name: "Solo check",
+      runIn: "own-chat",
+    });
+    expect(server.routines[0]?.runIn).toBe("own-chat");
+    expect(server.routines[0]?.sessionId).toBeNull();
+  });
+
+  it("keeps existing own-chat routines in own-chat mode when editing without changing mode", async () => {
+    const { server } = serverWithChats();
+    server.routines.push({
+      id: "rt_existing_own",
+      botId: "bot_1",
+      name: "Morning brief",
+      schedule: { kind: "daily", time: "08:00" },
+      scheduleText: "every day at 08:00 (UTC)",
+      timeZone: "UTC",
+      prompt: "Summarize news.",
+      runIn: "own-chat",
+      enabled: true,
+      nextRunAt: Date.now() + 3_600_000,
+      lastRunAt: null,
+      lastOutcome: null,
+      lastReason: null,
+      sessionId: "sess_own_rt",
+      createdAt: 50,
+    });
+
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: /App settings/ });
+    await waitFor(() => expect(store.getState().routines?.length).toBe(1));
+
+    store.openScreen({ name: "routineEdit", botId: "bot_1", routineId: "rt_existing_own" });
+    const editDialog = await screen.findByRole("dialog", { name: "Edit routine" });
+    const whereGroup = within(editDialog).getByRole("group", { name: "Where it runs" });
+    expect(
+      within(whereGroup).getByRole("button", { name: "Its own new chat" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      within(whereGroup).getByRole("button", { name: "An existing chat" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    expect(within(editDialog).queryByLabelText("Chat to run in")).toBeNull();
+
+    const nameInput = within(editDialog).getByLabelText("Routine name") as HTMLInputElement;
+    await user.clear(nameInput);
+    await user.type(nameInput, "Morning brief v2");
+    await user.click(within(editDialog).getByRole("button", { name: "Save routine" }));
+
+    await waitFor(() =>
+      expect(server.calls.some((call) => call.method === "updateRoutine")).toBe(true),
+    );
+    const updateCall = server.calls.find((call) => call.method === "updateRoutine")!;
+    expect(updateCall.args[1]).toMatchObject({
+      name: "Morning brief v2",
+      runIn: "own-chat",
+    });
+    expect(updateCall.args[1]).not.toHaveProperty("sessionId");
+    expect(server.routines[0]?.runIn).toBe("own-chat");
+    expect(server.routines[0]?.sessionId).toBe("sess_own_rt");
   });
 
   it("warns before archiving a chat with active bound tasks in sidebar, cancels cleanly, and deletes active tasks on confirm", async () => {

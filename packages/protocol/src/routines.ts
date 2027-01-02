@@ -31,7 +31,16 @@ export type ApiRoutineAction = (typeof API_ROUTINE_ACTIONS)[number];
 export const API_ROUTINE_RUN_INS = ["own-chat", "origin-chat"] as const;
 export type ApiRoutineRunIn = (typeof API_ROUTINE_RUN_INS)[number];
 
-/** Normalizes `runIn` so missing values from older servers/caches default to `"own-chat"`. */
+/** Default run mode for newly created routines when `runIn` is omitted. */
+export const DEFAULT_ROUTINE_RUN_IN: ApiRoutineRunIn = "origin-chat";
+
+/**
+ * Normalizes `runIn` on stored or returned routines.
+ *
+ * Newly created routines default to {@link DEFAULT_ROUTINE_RUN_IN} (`"origin-chat"`),
+ * while a missing `runIn` on an existing or legacy routine (for example from older
+ * servers or caches) means `"own-chat"`.
+ */
 export function routineRunIn(
   routine: { runIn?: ApiRoutineRunIn | null } | null | undefined,
 ): ApiRoutineRunIn {
@@ -69,7 +78,9 @@ export interface ApiCreateRoutineRequest {
   prompt: string;
   /** Owner IANA time zone; defaults to UTC. */
   timeZone?: string;
+  /** Where the new routine runs; defaults to {@link DEFAULT_ROUTINE_RUN_IN} (`"origin-chat"`), which requires a valid `sessionId`. */
   runIn?: ApiRoutineRunIn;
+  /** Target existing active regular chat ID when `runIn` is `"origin-chat"` (or omitted). Ignored when `runIn` is `"own-chat"`. */
   sessionId?: string | null;
 }
 
@@ -79,6 +90,7 @@ export interface ApiUpdateRoutineRequest {
   prompt?: string;
   timeZone?: string;
   enabled?: boolean;
+  /** Omit to preserve the routine's stored run mode. */
   runIn?: ApiRoutineRunIn;
   sessionId?: string | null;
 }

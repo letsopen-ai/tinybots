@@ -739,6 +739,7 @@ describe("usage recording per run", () => {
       prompt: "Do routine work",
       schedule: { kind: "daily", time: "09:00" },
       timezone: "UTC",
+      runIn: "own-chat",
     });
     const runResult = await routine.hub.runRoutineNow(created.id);
     expect(runResult.started).toBe(true);

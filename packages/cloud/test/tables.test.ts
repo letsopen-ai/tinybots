@@ -194,6 +194,7 @@ describe("HubStore: routines, approvals, actions and usage records", () => {
     const routine = await stub.createRoutine({
       id: "rt_1",
       botId: "bot_r",
+      runIn: "own-chat",
       sessionId: "sess_1",
       name: "Morning brief",
       scheduleCron: "0 9 * * *",
@@ -226,6 +227,7 @@ describe("HubStore: routines, approvals, actions and usage records", () => {
       (hub) =>
         hub.createRoutine({
           botId: "bot_r",
+          runIn: "own-chat",
           name: "Empty prompt",
           scheduleCron: "* * * * *",
           prompt: "  ",

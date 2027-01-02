@@ -1172,6 +1172,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
         prompt: wish,
         schedule,
         timezone: "UTC",
+        runIn: "own-chat",
         ...(promptAuthor ? { promptAuthor } : {}),
       });
     expect(await run((await create()).id)).toBe(1);
@@ -2307,6 +2308,7 @@ describe("Machine tool broker (real workerd + fake node over WSS)", () => {
       prompt: "Write the status file.",
       schedule: { kind: "daily", time: "08:00" },
       timezone: "UTC",
+      runIn: "own-chat",
       nextRunAt: Date.now() - 1_000,
     });
     await s.stub.scriptTurns([

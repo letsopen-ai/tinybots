@@ -588,6 +588,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
       name: "Morning digest",
       prompt: "Check overnight status and summarize.",
       schedule: { kind: "daily", time: "08:00" },
+      runIn: "own-chat",
       timezone: "UTC",
     });
 
@@ -709,6 +710,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
         name: "Health Check",
         prompt: "Inspect status.",
         schedule: { kind: "daily", time: "08:00" },
+        runIn: "own-chat",
         timezone: "UTC",
       });
 
@@ -790,6 +792,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
         name: "Deep scan",
         prompt: "Read files and hand off if needed.",
         schedule: { kind: "daily", time: "08:00" },
+        runIn: "own-chat",
         timezone: "UTC",
       });
 
@@ -956,6 +959,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
         name: "Nightly refactor",
         prompt: "Delegate refactoring to a background Worker.",
         schedule: { kind: "daily", time: "08:00" },
+        runIn: "own-chat",
         timezone: "America/Los_Angeles",
       });
 
@@ -1100,6 +1104,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
       name: "Batch dispatch",
       prompt: "Dispatch two Workers with no owner present.",
       schedule: { kind: "daily", time: "08:00" },
+      runIn: "own-chat",
       timezone: "UTC",
     });
 
@@ -1252,6 +1257,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
       name: "Retry and fail check",
       prompt: "Run check.",
       schedule: { kind: "daily", time: "08:00" },
+      runIn: "own-chat",
       timezone: "UTC",
     });
 
@@ -1305,6 +1311,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
       name: "Legacy scheduled work",
       prompt: "Already ran before upgrade.",
       schedule: { kind: "daily", time: "08:00" },
+      runIn: "own-chat",
       timezone: "UTC",
     });
     const session = await s.hub.createSession({
@@ -1397,6 +1404,7 @@ describe("Issue #335: Routine main-chat dispatch turns and always-on Work runtim
       name: "Concurrent routine",
       prompt: "Run beside chat.",
       schedule: { kind: "daily", time: "10:00" },
+      runIn: "own-chat",
       timezone: "UTC",
     });
     await s.stub.scriptTurns([{ kind: "text", text: "Routine ran beside chat." }]);

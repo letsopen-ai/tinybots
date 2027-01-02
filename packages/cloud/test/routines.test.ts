@@ -140,6 +140,8 @@ async function createRoutine(
     prompt?: string;
     schedule?: ApiRoutineSchedule;
     timeZone?: string;
+    runIn?: "own-chat" | "origin-chat";
+    sessionId?: string | null;
   } = {},
 ) {
   return hub.createRoutine({
@@ -149,6 +151,8 @@ async function createRoutine(
     prompt: input.prompt ?? "Summarize the news.",
     schedule: input.schedule ?? { kind: "daily", time: "08:00" },
     timezone: input.timeZone ?? "UTC",
+    runIn: input.runIn ?? "own-chat",
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
   });
 }
 
@@ -1352,6 +1356,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
           prompt: "Too many",
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
+          runIn: "own-chat",
         }),
       ).rejects.toThrow(/200 routines/);
     });
@@ -1396,6 +1401,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
           prompt: "Too many",
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
+          runIn: "own-chat",
         }),
       ).rejects.toThrow(/200 routines/);
     });
@@ -1410,6 +1416,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
           prompt: "Too many",
           schedule: { kind: "daily", time: "09:00" },
           timezone: "UTC",
+          runIn: "own-chat",
         }),
       ).rejects.toThrow(/200 routines/);
     });
@@ -1746,22 +1753,25 @@ describe("routines in workerd with the fake model and controlled time", () => {
   it("keeps routine tool effects idempotent by run id and call id", async () => {
     const s = await setupBot("idempotent-tool");
     await s.hub.setTestNow(T0);
+    const session = await s.hub.createSession({ botId: s.botId, title: "Once" });
     const first = await s.hub.applyRoutineCreate({
       callId: "call_once",
       runId: "run_once",
       botId: s.botId,
-      sessionId: "sess_once",
+      sessionId: session.id,
       name: "Only once",
       prompt: "Do it.",
       schedule: { kind: "daily", time: "09:00" },
       timeZone: "UTC",
     });
     expect(first.replayed).toBe(false);
+    expect(first.routine?.runIn).toBe("origin-chat");
+    expect(first.routine?.sessionId).toBe(session.id);
     const second = await s.hub.applyRoutineCreate({
       callId: "call_once",
       runId: "run_once",
       botId: s.botId,
-      sessionId: "sess_once",
+      sessionId: session.id,
       name: "Only once",
       prompt: "Do it.",
       schedule: { kind: "daily", time: "09:00" },
@@ -1839,6 +1849,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
       prompt: "Purge bookkeeping.",
       schedule: { kind: "daily", time: "08:00" },
       timezone: "UTC",
+      runIn: "own-chat",
     });
     const now = Date.now();
     const old = now - 31 * 24 * 60 * 60 * 1000;
@@ -1905,6 +1916,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
         prompt: "Say hello.",
         schedule: { kind: "daily", time: "08:00" },
         timeZone: "Asia/Shanghai",
+        runIn: "own-chat",
       }),
     });
     expect(createdRes.status).toBe(201);
@@ -1979,6 +1991,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
         prompt: "One-off HTTP.",
         schedule: { kind: "once", at: "2026-12-19T15:00" },
         timeZone: "Asia/Shanghai",
+        runIn: "own-chat",
       }),
     });
     expect(onceLocalRes.status).toBe(201);
@@ -2008,6 +2021,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
         prompt: "Offset HTTP.",
         schedule: { kind: "once", at: "2026-12-19T15:00+08:00" },
         timeZone: "UTC",
+        runIn: "own-chat",
       }),
     });
     expect(offsetRes.status).toBe(201);
@@ -2021,6 +2035,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
         prompt: "Bad number.",
         schedule: { kind: "once", at: 1_766_000_000 },
         timeZone: "UTC",
+        runIn: "own-chat",
       }),
     });
     expect(secondsRes.status).toBe(400);
@@ -2057,21 +2072,32 @@ describe("routines in workerd with the fake model and controlled time", () => {
     expect(await alarmAt()).toBe(baseline);
   });
 
-  it("supports origin-chat via routine_create tool, reuses the bound chat on every run, and defaults to own-chat", async () => {
+  it("defaults routine_create tool to origin-chat bound to current chat, reuses the bound chat on every run, and still supports explicit origin-chat and own-chat", async () => {
     const s = await setupBot("origin_tool");
     await s.hub.setTestNow(T0);
     const originSession = await s.hub.createSession({ botId: s.botId, title: "Project chat" });
 
-    // Tool creates an origin-chat routine bound to current session and an own-chat routine by default.
+    // Omitted runIn defaults to origin-chat bound to current session; explicit origin-chat and own-chat also work.
     await s.stub.scriptTurns([
       {
         kind: "toolCall",
-        id: "call_origin_1",
+        id: "call_origin_default",
         name: "routine_create",
         args: {
           name: "Daily standup",
           prompt: "Post standup update.",
           schedule: { kind: "daily", time: "08:00" },
+          timeZone: "UTC",
+        },
+      },
+      {
+        kind: "toolCall",
+        id: "call_origin_explicit",
+        name: "routine_create",
+        args: {
+          name: "Explicit origin check",
+          prompt: "Check again in this chat.",
+          schedule: { kind: "daily", time: "10:00" },
           timeZone: "UTC",
           runIn: "origin-chat",
         },
@@ -2085,37 +2111,47 @@ describe("routines in workerd with the fake model and controlled time", () => {
           prompt: "Summarize in own chat.",
           schedule: { kind: "daily", time: "09:00" },
           timeZone: "UTC",
+          runIn: "own-chat",
         },
       },
-      { kind: "text", text: "Scheduled both." },
+      { kind: "text", text: "Scheduled all three." },
     ]);
     const sent = await s.stub.sendMessage({
       botId: s.botId,
       sessionId: originSession.id,
       sessionTitle: originSession.title,
-      text: "Set up both schedules.",
+      text: "Set up my schedules.",
       timeZone: "UTC",
     });
     expect(sent.accepted).toBe(true);
-    await waitUntil(async () => (await s.hub.listRoutines(s.botId)).length === 2);
+    await waitUntil(async () => (await s.hub.listRoutines(s.botId)).length === 3);
 
     const routines = await s.hub.listRoutines(s.botId);
     const originRoutine = routines.find((r) => r.name === "Daily standup")!;
+    const explicitOriginRoutine = routines.find((r) => r.name === "Explicit origin check")!;
     const ownRoutine = routines.find((r) => r.name === "Separate brief")!;
     expect(originRoutine.runIn).toBe("origin-chat");
     expect(originRoutine.sessionId).toBe(originSession.id);
+    expect(explicitOriginRoutine.runIn).toBe("origin-chat");
+    expect(explicitOriginRoutine.sessionId).toBe(originSession.id);
     expect(ownRoutine.runIn).toBe("own-chat");
     expect(ownRoutine.sessionId).toBeNull();
 
     const calls = await s.stub.getToolCalls(s.botId);
-    const originCall = calls.find((c) => c.call_id === "call_origin_1" && c.status === "finished");
+    const originCall = calls.find(
+      (c) => c.call_id === "call_origin_default" && c.status === "finished",
+    );
+    const explicitOriginCall = calls.find(
+      (c) => c.call_id === "call_origin_explicit" && c.status === "finished",
+    );
     const ownCall = calls.find((c) => c.call_id === "call_own_1" && c.status === "finished");
     expect(originCall?.output).toContain("to run in this chat");
+    expect(explicitOriginCall?.output).toContain("to run in this chat");
     expect(ownCall?.output).toContain("in its own chat");
 
-    // Replaying the exact same tool call is idempotent and returns the same routine.
+    // Replaying the exact same omitted-runIn tool call is idempotent and returns the same routine.
     const replayed = await s.hub.applyRoutineCreate({
-      callId: "call_origin_1",
+      callId: "call_origin_default",
       runId: sent.run.id,
       botId: s.botId,
       sessionId: originSession.id,
@@ -2123,12 +2159,12 @@ describe("routines in workerd with the fake model and controlled time", () => {
       prompt: "Post standup update.",
       schedule: { kind: "daily", time: "08:00" },
       timeZone: "UTC",
-      runIn: "origin-chat",
     });
     expect(replayed.replayed).toBe(true);
     expect(replayed.routineId).toBe(originRoutine.id);
 
-    // Pause ownRoutine so only originRoutine fires.
+    // Pause the other routines so only originRoutine fires.
+    await s.hub.updateRoutine(explicitOriginRoutine.id, { enabled: false, nextRunAt: null });
     await s.hub.updateRoutine(ownRoutine.id, { enabled: false, nextRunAt: null });
 
     // First scheduled fire runs directly in originSession — no new session created.
@@ -2194,13 +2230,60 @@ describe("routines in workerd with the fake model and controlled time", () => {
     const archivedChat = await s.hub.createSession({ botId: s.botId, title: "Archived chat" });
     await s.hub.archiveSession(archivedChat.id);
 
-    // Own-chat create ignores any supplied sessionId and returns runIn: "own-chat".
+    // Omitted runIn defaults to origin-chat and binds to a valid sessionId.
+    const defaultOriginRes = await api(`/api/bots/${s.botId}/routines`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Default origin",
+        prompt: "Do it in place.",
+        schedule: { kind: "daily", time: "08:00" },
+        sessionId: chat.id,
+      }),
+    });
+    expect(defaultOriginRes.status).toBe(201);
+    const defaultOrigin = (await json<{ routine: ApiRoutine }>(defaultOriginRes)).routine;
+    expect(defaultOrigin.runIn).toBe("origin-chat");
+    expect(defaultOrigin.sessionId).toBe(chat.id);
+
+    // Omitted runIn without sessionId fails with 400 routine_invalid.
+    const defaultOriginMissingRes = await api(`/api/bots/${s.botId}/routines`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Default origin missing session",
+        prompt: "Do it.",
+        schedule: { kind: "daily", time: "08:00" },
+      }),
+    });
+    expect(defaultOriginMissingRes.status).toBe(400);
+    expect(await defaultOriginMissingRes.json()).toMatchObject({
+      error: { code: "routine_invalid" },
+    });
+
+    // Top-level POST /api/routines also defaults omitted runIn to origin-chat.
+    const topLevelDefaultRes = await api("/api/routines", {
+      method: "POST",
+      body: JSON.stringify({
+        botId: s.botId,
+        name: "Top-level default origin",
+        prompt: "Check status.",
+        schedule: { kind: "daily", time: "08:00" },
+        sessionId: chat.id,
+      }),
+    });
+    expect(topLevelDefaultRes.status).toBe(201);
+    expect((await json<{ routine: ApiRoutine }>(topLevelDefaultRes)).routine).toMatchObject({
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+
+    // Explicit own-chat create ignores any supplied sessionId and returns runIn: "own-chat" (and works without sessionId).
     const ownRes = await api(`/api/bots/${s.botId}/routines`, {
       method: "POST",
       body: JSON.stringify({
         name: "Own ignores session",
         prompt: "Do it.",
         schedule: { kind: "daily", time: "08:00" },
+        runIn: "own-chat",
         sessionId: chat.id,
       }),
     });
@@ -2208,6 +2291,51 @@ describe("routines in workerd with the fake model and controlled time", () => {
     const ownRoutine = (await json<{ routine: ApiRoutine }>(ownRes)).routine;
     expect(ownRoutine.runIn).toBe("own-chat");
     expect(ownRoutine.sessionId).toBeNull();
+
+    const ownNoSessionRes = await api(`/api/bots/${s.botId}/routines`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Own without session",
+        prompt: "Do it.",
+        schedule: { kind: "daily", time: "08:00" },
+        runIn: "own-chat",
+      }),
+    });
+    expect(ownNoSessionRes.status).toBe(201);
+    expect((await json<{ routine: ApiRoutine }>(ownNoSessionRes)).routine).toMatchObject({
+      runIn: "own-chat",
+      sessionId: null,
+    });
+
+    // PATCH omitting runIn preserves each routine's stored mode and sessionId.
+    const ownPatchRes = await api(`/api/routines/${ownRoutine.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Own still own" }),
+    });
+    expect(ownPatchRes.status).toBe(200);
+    expect((await json<{ routine: ApiRoutine }>(ownPatchRes)).routine).toMatchObject({
+      name: "Own still own",
+      runIn: "own-chat",
+      sessionId: null,
+    });
+
+    const originPatchRes = await api(`/api/routines/${defaultOrigin.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Origin still origin" }),
+    });
+    expect(originPatchRes.status).toBe(200);
+    expect((await json<{ routine: ApiRoutine }>(originPatchRes)).routine).toMatchObject({
+      name: "Origin still origin",
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+
+    // Clean up extra active bound tasks on chat before the archive-after-pause step below.
+    const topLevelDefault = (await s.hub.listRoutines(s.botId)).find(
+      (r) => r.name === "Top-level default origin",
+    )!;
+    await s.hub.deleteRoutine(defaultOrigin.id);
+    await s.hub.deleteRoutine(topLevelDefault.id);
 
     // Invalid origin-chat creations are rejected with 400 routine_invalid.
     for (const badSessionId of [undefined, null, "", "sess_missing", otherChat.id, workThread.id, archivedChat.id]) {
@@ -2290,6 +2418,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
         prompt: "Run once to allocate dedicated chat.",
         schedule: { kind: "daily", time: "08:00" },
         timeZone: "UTC",
+        runIn: "own-chat",
       }),
     });
     expect(createdRes.status).toBe(201);
@@ -2439,6 +2568,7 @@ describe("routines in workerd with the fake model and controlled time", () => {
       prompt: "Say hello.",
       schedule,
       timezone: "UTC",
+      runIn: "own-chat",
     });
 
     // Seed a pre-upgrade routine_tool_calls row whose request_key omits `runIn`.
@@ -2464,8 +2594,8 @@ describe("routines in workerd with the fake model and controlled time", () => {
       );
     });
 
-    // Replaying with default own-chat matches the pre-upgrade key and does not create a duplicate.
-    const replayed = await s.hub.applyRoutineCreate({
+    // Replaying with omitted runIn falls back to the pre-upgrade key and returns the existing own-chat routine.
+    const replayedDefault = await s.hub.applyRoutineCreate({
       callId: "call_legacy",
       runId: "run_legacy",
       botId: s.botId,
@@ -2475,8 +2605,41 @@ describe("routines in workerd with the fake model and controlled time", () => {
       timeZone: "UTC",
       prompt: "Say hello.",
     });
-    expect(replayed.replayed).toBe(true);
-    expect(replayed.routineId).toBe(preUpgradeRoutine.id);
+    expect(replayedDefault.replayed).toBe(true);
+    expect(replayedDefault.routineId).toBe(preUpgradeRoutine.id);
+    expect(replayedDefault.routine?.runIn).toBe("own-chat");
+
+    // Replaying with explicit own-chat also matches the pre-upgrade key without creating a duplicate.
+    const replayedOwn = await s.hub.applyRoutineCreate({
+      callId: "call_legacy",
+      runId: "run_legacy",
+      botId: s.botId,
+      sessionId: chat.id,
+      name: "Legacy own task",
+      schedule,
+      timeZone: "UTC",
+      prompt: "Say hello.",
+      runIn: "own-chat",
+    });
+    expect(replayedOwn.replayed).toBe(true);
+    expect(replayedOwn.routineId).toBe(preUpgradeRoutine.id);
     expect(await s.hub.listRoutines(s.botId)).toHaveLength(1);
+
+    // A fresh call with omitted runIn creates a new origin-chat routine bound to the current chat.
+    const freshDefault = await s.hub.applyRoutineCreate({
+      callId: "call_fresh",
+      runId: "run_fresh",
+      botId: s.botId,
+      sessionId: chat.id,
+      name: "Fresh default task",
+      schedule,
+      timeZone: "UTC",
+      prompt: "Say hello.",
+    });
+    expect(freshDefault.replayed).toBe(false);
+    expect(freshDefault.routine?.runIn).toBe("origin-chat");
+    expect(freshDefault.routine?.sessionId).toBe(chat.id);
+    expect(freshDefault.outcomeText).toContain("to run in this chat");
+    expect(await s.hub.listRoutines(s.botId)).toHaveLength(2);
   });
 });

@@ -54,6 +54,7 @@ import {
   type ApiRoutineOutcome,
   type ApiRoutineRunIn,
   type ApiRoutineSchedule,
+  DEFAULT_ROUTINE_RUN_IN,
   type ApprovalWindowChoice,
   type ApprovalWindowMinutes,
   type MachineSystemStats,
@@ -7091,11 +7092,11 @@ export class HubStore {
       );
     }
     const runIn =
-      input.runIn === undefined ? "own-chat" : this.validateRoutineRunIn(input.runIn);
+      input.runIn === undefined ? DEFAULT_ROUTINE_RUN_IN : this.validateRoutineRunIn(input.runIn);
     const sessionId =
       runIn === "origin-chat"
         ? this.validateOriginChatSession(input.botId, input.sessionId).id
-        : (input.sessionId ?? null);
+        : null;
     const name = input.name.trim();
     const prompt = input.prompt.trim();
     const timezone =
@@ -7659,21 +7660,28 @@ export class HubStore {
   }): RoutineToolWriteResult {
     return this.tx(() => {
       const runIn =
-        input.runIn === undefined ? "own-chat" : this.validateRoutineRunIn(input.runIn);
-      const requestKey = JSON.stringify({
+        input.runIn === undefined ? DEFAULT_ROUTINE_RUN_IN : this.validateRoutineRunIn(input.runIn);
+      const baseKey = {
         action: "create",
         name: input.name.trim(),
         schedule: input.schedule,
         timeZone: input.timeZone ?? null,
         prompt: input.prompt.trim(),
+      };
+      const requestKey = JSON.stringify({
+        ...baseKey,
         ...(runIn === "origin-chat" ? { runIn, sessionId: input.sessionId } : {}),
       });
-      const existing = this.readRoutineToolCall(
-        input.runId,
-        input.botId,
-        input.callId,
-        requestKey,
-      );
+      const existing =
+        this.readRoutineToolCall(input.runId, input.botId, input.callId, requestKey) ??
+        (input.runIn === undefined && runIn === "origin-chat"
+          ? this.readRoutineToolCall(
+              input.runId,
+              input.botId,
+              input.callId,
+              JSON.stringify(baseKey),
+            )
+          : null);
       if (existing) return existing;
       const timezone =
         input.timeZone === undefined ? "UTC" : this.validateRoutineTimezone(input.timeZone);
