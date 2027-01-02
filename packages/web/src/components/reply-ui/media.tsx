@@ -1,7 +1,9 @@
-import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { SharedFileKind } from "@tinybots/protocol";
 import { Icon, type IconName } from "@/components/Icon";
 import { Markdown } from "@/components/Markdown";
+import { ResourceFullscreenOverlay } from "@/components/ResourceFullscreenOverlay";
 import { ReplyActionContext } from "./context";
 import type { ReplyProps } from "./text";
 
@@ -391,30 +393,52 @@ function ReplyAudioInner({
   );
 }
 
-function MarkdownTextPreview({
-  botId,
-  fileId,
-  kind,
-  sizeHint,
-  downloadHref,
-  displayName,
-}: {
-  botId: string;
-  fileId: string;
-  kind: "markdown" | "text";
-  sizeHint: number | null;
-  downloadHref: string;
-  displayName: string;
-}) {
-  const [textState, setTextState] = useState<PreviewTextState>(() =>
-    sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES
-      ? { status: "too_large" }
-      : { status: "loading" },
-  );
+const FULLSCREEN_KINDS: ReadonlySet<SharedFileKind> = new Set([
+  "markdown",
+  "text",
+  "image",
+  "video",
+  "html",
+]);
+
+function moveVideoHost(target: HTMLElement, host: HTMLElement) {
+  if (host.parentNode === target) return;
+  const video = host.querySelector("video");
+  const wasPlaying = Boolean(video && !video.paused && !video.ended);
+  const moveBefore = (
+    target as HTMLElement & { moveBefore?: (node: Node, child: Node | null) => void }
+  ).moveBefore;
+  if (typeof moveBefore === "function" && host.isConnected) {
+    try {
+      moveBefore.call(target, host, null);
+      return;
+    } catch {
+      // Fall back to appendChild when moveBefore cannot cross container boundaries.
+    }
+  }
+  target.appendChild(host);
+  if (wasPlaying && video && video.paused) {
+    void video.play().catch(() => undefined);
+  }
+}
+
+function useSharedFileText(
+  botId: string | undefined,
+  fileId: string,
+  enabled: boolean,
+  sizeHint: number | null,
+): PreviewTextState {
+  const [textState, setTextState] = useState<PreviewTextState>({ status: "idle" });
+  const sizeHintRef = useRef(sizeHint);
+  sizeHintRef.current = sizeHint;
 
   useEffect(() => {
-    if (sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES) {
-      setTextState({ status: "too_large" });
+    if (!enabled || !botId) {
+      setTextState((prev) => (prev.status === "idle" ? prev : { status: "idle" }));
+      return;
+    }
+    if (sizeHintRef.current !== null && sizeHintRef.current > MAX_TEXT_PREVIEW_BYTES) {
+      setTextState((prev) => (prev.status === "too_large" ? prev : { status: "too_large" }));
       return;
     }
     const controller = new AbortController();
@@ -458,9 +482,28 @@ function MarkdownTextPreview({
         setTextState({ status: "error" });
       });
     return () => controller.abort();
-  }, [botId, fileId, sizeHint]);
+  }, [botId, fileId, enabled]);
 
-  if (textState.status === "loading") {
+  if (enabled && sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES) {
+    return { status: "too_large" };
+  }
+  return textState;
+}
+
+function MarkdownTextView({
+  textState,
+  kind,
+  downloadHref,
+  displayName,
+  fullscreen = false,
+}: {
+  textState: PreviewTextState;
+  kind: "markdown" | "text";
+  downloadHref: string;
+  displayName: string;
+  fullscreen?: boolean;
+}) {
+  if (textState.status === "idle" || textState.status === "loading") {
     return (
       <p className="replyMediaNote" role="status">
         Loading preview…
@@ -494,6 +537,16 @@ function MarkdownTextPreview({
   }
   if (textState.status !== "ready") return null;
 
+  if (fullscreen) {
+    return kind === "markdown" ? (
+      <div className="resourceFullscreenDoc resourceFullscreenMarkdown">
+        <Markdown text={textState.text} tablePreview={false} />
+      </div>
+    ) : (
+      <pre className="resourceFullscreenDoc resourceFullscreenText">{textState.text}</pre>
+    );
+  }
+
   return kind === "markdown" ? (
     <div className="replyMediaMarkdown" tabIndex={0}>
       <Markdown text={textState.text} />
@@ -517,11 +570,20 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
   const live = context?.live === true;
   const { state, setState, retry } = useSharedFileMeta(botId, fileId, live);
   const [expanded, setExpanded] = useState(false);
+  const [fullscreenTrigger, setFullscreenTrigger] = useState<HTMLButtonElement | null>(null);
   const [rechecking, setRechecking] = useState(false);
   const [mediaError, setMediaError] = useState(false);
+  const [overlayVideoSlot, setOverlayVideoSlot] = useState<HTMLDivElement | null>(null);
   const titleId = useId();
   const previewBtnRef = useRef<HTMLButtonElement>(null);
   const recheckAbortRef = useRef<AbortController | null>(null);
+  const inlineVideoSlotRef = useRef<HTMLDivElement | null>(null);
+  const videoHostRef = useRef<HTMLDivElement | null>(null);
+  if (!videoHostRef.current && typeof document !== "undefined") {
+    const host = document.createElement("div");
+    host.className = "resourceFullscreenVideoHost";
+    videoHostRef.current = host;
+  }
 
   useEffect(() => () => recheckAbortRef.current?.abort(), []);
 
@@ -535,9 +597,55 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
   const canAccess = Boolean(botId && !live && meta && meta.online && meta.fileRelay);
   const canPreview = canAccess && PREVIEWABLE_KINDS.has(kind);
   const htmlTooLarge = kind === "html" && displaySize !== null && displaySize > MAX_HTML_PREVIEW_BYTES;
+  const textTooLarge =
+    (kind === "markdown" || kind === "text") &&
+    displaySize !== null &&
+    displaySize > MAX_TEXT_PREVIEW_BYTES;
+  const fullscreen = fullscreenTrigger !== null;
+  const isTextKind = kind === "markdown" || kind === "text";
+  const textState = useSharedFileText(
+    botId,
+    fileId,
+    isTextKind && canAccess && (expanded || fullscreen),
+    displaySize,
+  );
+  const textUnavailable =
+    isTextKind &&
+    (textTooLarge ||
+      textState.status === "too_large" ||
+      textState.status === "not_found" ||
+      textState.status === "error");
+  const canFullscreen =
+    canPreview &&
+    FULLSCREEN_KINDS.has(kind) &&
+    !htmlTooLarge &&
+    !textUnavailable &&
+    !mediaError;
+
   const streamHref = botId ? fileStreamUrl(botId, fileId) : "";
   const downloadHref = botId ? fileDownloadUrl(botId, fileId) : "";
   const previewHref = botId ? filePreviewUrl(botId, fileId) : "";
+
+  const shouldMountVideo =
+    kind === "video" && canAccess && !mediaError && Boolean(botId) && (expanded || fullscreen);
+
+  // Move the single stable video host between the inline slot and the fullscreen
+  // overlay slot without unmounting or reloading the <video> element.
+  useLayoutEffect(() => {
+    const host = videoHostRef.current;
+    if (!host || !shouldMountVideo) return;
+    if (fullscreen && overlayVideoSlot) {
+      moveVideoHost(overlayVideoSlot, host);
+      return () => {
+        if (inlineVideoSlotRef.current?.isConnected) {
+          moveVideoHost(inlineVideoSlotRef.current, host);
+        }
+      };
+    }
+    if (!fullscreen && expanded && inlineVideoSlotRef.current) {
+      moveVideoHost(inlineVideoSlotRef.current, host);
+    }
+  }, [shouldMountVideo, fullscreen, expanded, overlayVideoSlot]);
 
   const closePreview = () => {
     recheckAbortRef.current?.abort();
@@ -545,6 +653,35 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
     setExpanded(false);
     setMediaError(false);
     previewBtnRef.current?.focus();
+  };
+
+  const closeFullscreen = useCallback(() => {
+    setFullscreenTrigger(null);
+  }, []);
+
+  const recheckAvailability = async (): Promise<SharedFileMetaResponse | null> => {
+    if (!botId) return null;
+    recheckAbortRef.current?.abort();
+    const controller = new AbortController();
+    recheckAbortRef.current = controller;
+    setRechecking(true);
+    try {
+      const next = await fetchSharedFileMeta(botId, fileId, controller.signal);
+      if (controller.signal.aborted) return null;
+      setState(next);
+      if (next.status === "ready" && next.meta.online && next.meta.fileRelay) {
+        return next.meta;
+      }
+      return null;
+    } catch {
+      if (controller.signal.aborted) return null;
+      setState({ status: "error" });
+      return null;
+    } finally {
+      if (!controller.signal.aborted) {
+        setRechecking(false);
+      }
+    }
   };
 
   const togglePreview = async () => {
@@ -559,25 +696,28 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
       return;
     }
     // Recheck live availability before mounting an iframe that would hit X-Frame-Options: DENY.
-    recheckAbortRef.current?.abort();
-    const controller = new AbortController();
-    recheckAbortRef.current = controller;
-    setRechecking(true);
-    try {
-      const next = await fetchSharedFileMeta(botId, fileId, controller.signal);
-      if (controller.signal.aborted) return;
-      setState(next);
-      if (next.status === "ready" && next.meta.online && next.meta.fileRelay) {
-        setExpanded(true);
-      }
-    } catch {
-      if (controller.signal.aborted) return;
-      setState({ status: "error" });
-    } finally {
-      if (!controller.signal.aborted) {
-        setRechecking(false);
-      }
+    const fresh = await recheckAvailability();
+    if (fresh) {
+      setExpanded(true);
     }
+  };
+
+  const openFullscreen = async (trigger: HTMLButtonElement) => {
+    if (!botId || !canFullscreen) return;
+    // When already expanded inline, move immediately so video playback continues seamlessly.
+    if (expanded) {
+      setFullscreenTrigger(trigger);
+      return;
+    }
+    const fresh = await recheckAvailability();
+    if (!fresh) return;
+    const freshKind = inferKind(fresh.kind, propKind, fresh.mime, fresh.name);
+    if (!FULLSCREEN_KINDS.has(freshKind)) return;
+    if (freshKind === "html" && fresh.size > MAX_HTML_PREVIEW_BYTES) return;
+    if ((freshKind === "markdown" || freshKind === "text") && fresh.size > MAX_TEXT_PREVIEW_BYTES) {
+      return;
+    }
+    setFullscreenTrigger(trigger);
   };
 
   return (
@@ -586,8 +726,8 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
       aria-labelledby={titleId}
       data-kind={kind}
       onKeyDown={(event) => {
-        // Closes preview when focus is inside the card chrome (focus inside an iframe does not bubble here; Close buttons always work).
-        if (event.key === "Escape" && expanded) {
+        // Closes inline preview when focus is inside the card chrome (never steals Esc from fullscreen overlay).
+        if (event.key === "Escape" && expanded && !fullscreen) {
           event.stopPropagation();
           closePreview();
         }
@@ -597,16 +737,66 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
         <div className={`replyMediaIcon replyMediaIcon-${kind}`} aria-hidden="true">
           <Icon name={KIND_ICONS[kind]} size={18} />
         </div>
-        <div className="replyMediaMeta">
-          <div className="replyMediaTitle" id={titleId}>
-            {displayName}
+        <div className="replyMediaTitle" id={titleId}>
+          {displayName}
+        </div>
+        {canAccess ? (
+          <div className="replyCardActions">
+            {kind === "pdf" ? (
+              <a
+                className="resourceIconBtn"
+                href={streamHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`Open ${displayName} in new tab`}
+                title="Open in new tab"
+              >
+                <Icon name="external" size={16} />
+              </a>
+            ) : null}
+            <a
+              className="resourceIconBtn"
+              href={downloadHref}
+              download={displayName}
+              aria-label={`Download ${displayName}`}
+              title="Download"
+            >
+              <Icon name="download" size={16} />
+            </a>
+            {canFullscreen ? (
+              <button
+                type="button"
+                className="resourceIconBtn"
+                aria-label={`Fullscreen preview: ${displayName}`}
+                aria-haspopup="dialog"
+                title="Fullscreen preview"
+                disabled={rechecking}
+                onClick={(event) => void openFullscreen(event.currentTarget)}
+              >
+                <Icon name="expand" size={16} />
+              </button>
+            ) : null}
+            {canPreview ? (
+              <button
+                ref={previewBtnRef}
+                type="button"
+                className={`resourceIconBtn${expanded ? " isExpanded" : ""}`}
+                aria-expanded={expanded}
+                aria-label={expanded ? `Collapse ${displayName}` : `Expand ${displayName}`}
+                title={expanded ? "Collapse preview" : "Expand preview"}
+                disabled={rechecking}
+                onClick={() => void togglePreview()}
+              >
+                <Icon name="down" size={16} className="resourceChevron" />
+              </button>
+            ) : null}
           </div>
-          <div className="replyMediaSub">
-            <span className="replyMediaKindBadge">{KIND_LABELS[kind]}</span>
-            {sizeLabel ? <span>{sizeLabel}</span> : null}
-            {showMime ? <span className="replyMediaMime">{mimeLabel}</span> : null}
-            {meta ? <StatusPill online={meta.online} /> : null}
-          </div>
+        ) : null}
+        <div className="replyMediaSub">
+          <span className="replyMediaKindBadge">{KIND_LABELS[kind]}</span>
+          {sizeLabel ? <span>{sizeLabel}</span> : null}
+          {showMime ? <span className="replyMediaMime">{mimeLabel}</span> : null}
+          {meta ? <StatusPill online={meta.online} /> : null}
         </div>
       </div>
 
@@ -652,66 +842,8 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
         </div>
       ) : null}
 
-      {canAccess ? (
-        <div className="replyMediaActions">
-          {canPreview ? (
-            <button
-              ref={previewBtnRef}
-              type="button"
-              className={`replyMediaBtn ${expanded ? "replyMediaBtnGhost" : "replyMediaBtnPrimary"}`}
-              aria-expanded={expanded}
-              disabled={rechecking}
-              onClick={() => void togglePreview()}
-            >
-              {expanded ? (
-                <>
-                  <Icon name="x" size={14} />
-                  <span>Hide</span>
-                </>
-              ) : (
-                <>
-                  <Icon name={kind === "audio" || kind === "video" ? "play" : "file"} size={14} />
-                  <span>{rechecking ? "Checking…" : kind === "audio" ? "Play" : "Preview"}</span>
-                </>
-              )}
-            </button>
-          ) : null}
-          {kind === "pdf" ? (
-            <a
-              className="replyMediaBtn replyMediaBtnGhost"
-              href={streamHref}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <Icon name="external" size={14} />
-              <span>Open</span>
-            </a>
-          ) : null}
-          <a
-            className="replyMediaBtn replyMediaBtnGhost"
-            href={downloadHref}
-            download={displayName}
-          >
-            <Icon name="download" size={15} />
-            <span>Download</span>
-          </a>
-        </div>
-      ) : null}
-
       {expanded && canPreview && botId ? (
         <div className="replyMediaPreview">
-          <div className="replyMediaPreviewBar">
-            <span>{kind === "html" ? "Sandboxed preview" : `${KIND_LABELS[kind]} preview`}</span>
-            <button
-              type="button"
-              className="replyChip"
-              aria-label={`Close preview of ${displayName}`}
-              onClick={closePreview}
-            >
-              Close
-            </button>
-          </div>
-
           {kind === "audio" ? (
             <ReplyAudio
               fileId={fileId}
@@ -725,14 +857,7 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
                 Couldn't play this video. Download it instead.
               </p>
             ) : (
-              <video
-                className="replyMediaVideo"
-                src={streamHref}
-                controls
-                preload="metadata"
-                aria-label={displayName}
-                onError={() => setMediaError(true)}
-              />
+              <div ref={inlineVideoSlotRef} className="replyMediaVideoSlot" />
             )
           ) : kind === "image" ? (
             mediaError ? (
@@ -784,16 +909,92 @@ function ReplyFileInner({ fileId, name, caption, kind: propKind, size, mime }: R
               />
             </div>
           ) : (
-            <MarkdownTextPreview
-              botId={botId}
-              fileId={fileId}
+            <MarkdownTextView
+              textState={textState}
               kind={kind === "markdown" ? "markdown" : "text"}
-              sizeHint={displaySize}
               downloadHref={downloadHref}
               displayName={displayName}
             />
           )}
         </div>
+      ) : null}
+
+      {shouldMountVideo && videoHostRef.current
+        ? createPortal(
+            <video
+              className="replyMediaVideo"
+              src={streamHref}
+              controls
+              preload="metadata"
+              aria-label={displayName}
+              onError={() => setMediaError(true)}
+            />,
+            videoHostRef.current,
+          )
+        : null}
+
+      {fullscreen && canAccess && botId ? (
+        <ResourceFullscreenOverlay
+          title={displayName}
+          fallbackTitle={KIND_LABELS[kind]}
+          variant={
+            kind === "image"
+              ? "image"
+              : kind === "video"
+                ? "video"
+                : kind === "html"
+                  ? "frame"
+                  : "document"
+          }
+          closeOnBackdropClick={kind === "image"}
+          bodyTabIndex={isTextKind ? 0 : undefined}
+          returnFocus={fullscreenTrigger}
+          onClose={closeFullscreen}
+        >
+          {kind === "image" ? (
+            mediaError ? (
+              <p className="replyMediaNote replyMediaNoteError" role="status">
+                Couldn't load this image. Download it instead.
+              </p>
+            ) : (
+              <img
+                className="resourceFullscreenImage"
+                src={streamHref}
+                alt={displayName}
+                onError={() => setMediaError(true)}
+              />
+            )
+          ) : kind === "video" ? (
+            mediaError ? (
+              <p className="replyMediaNote replyMediaNoteError" role="status">
+                Couldn't play this video. Download it instead.
+              </p>
+            ) : (
+              <div ref={setOverlayVideoSlot} className="resourceFullscreenVideoSlot" />
+            )
+          ) : kind === "html" ? (
+            <div className="replyMediaFrameWrap">
+              <p className="replyMediaSandboxHint">
+                Runs in a sandbox. Don't type passwords or keys into it. If the preview looks blank, download it.
+              </p>
+              <iframe
+                className="replyMediaFrame"
+                title={displayName}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                src={previewHref}
+              />
+            </div>
+          ) : (
+            <MarkdownTextView
+              textState={textState}
+              kind={kind === "markdown" ? "markdown" : "text"}
+              downloadHref={downloadHref}
+              displayName={displayName}
+              fullscreen
+            />
+          )}
+        </ResourceFullscreenOverlay>
       ) : null}
     </section>
   );

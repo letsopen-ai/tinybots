@@ -298,7 +298,7 @@ async function main() {
       await page.waitFor(`(() => { const h = ${frameHeight}; return h > 200 && h !== 320; })()`, { label: "tip height" });
       const request = frameRequests.find((entry) => entry.id === "tip");
       assert(request.signedIn && request.dest === "iframe", "frame did not carry the Strict cookie as an iframe load");
-      await page.clickByText("Stop");
+      await page.clickAriaByPrefix("Stop ");
       assert(!(await page.evaluate("Boolean(document.querySelector('iframe'))")), "Stop left the frame");
       await page.close();
     });
@@ -314,7 +314,7 @@ async function main() {
         await page.evaluate("document.hasFocus() && document.activeElement?.tagName === 'TEXTAREA'"),
         `the page took the focus: ${await page.evaluate("document.activeElement?.tagName")}`,
       );
-      await page.clickByText("Stop");
+      await page.clickAriaByPrefix("Stop ");
       await sleep(300);
       assert(!(await page.evaluate("Boolean(document.querySelector('iframe'))")), "it started again after Stop");
       await page.close();
@@ -456,12 +456,12 @@ async function main() {
           await run(tip);
           await tip.waitFor(`(() => { const h = ${frameHeight}; return h > 200 && h !== 320; })()`, { label: "tip height" });
           await save(tip, "html-running");
-          await tip.clickByText("View source");
+          await tip.clickByAria("View source");
           await tip.waitFor("Boolean(document.querySelector('.artifactSource'))");
           await save(tip, "html-source");
-          await tip.clickByText("Hide source");
+          await tip.clickByAria("Hide source");
           await tip.setViewport(mobile ? 390 : 900, mobile ? 844 : 1000, mobile);
-          await tip.clickByText("Full screen");
+          await tip.clickAriaByPrefix("Fullscreen preview:");
           await save(tip, "html-full-screen");
           await tip.close();
           const fresh = await open("tip", { scheme, mobile, prose: "Here is a small calculator for the bill.", isNew: true });
@@ -486,7 +486,7 @@ async function main() {
     await sleep(1200);
     const responsive = await Promise.race([busy.evaluate("true"), sleep(3000).then(() => false)]);
     if (responsive) {
-      await busy.clickByText("Stop");
+      await busy.clickAriaByPrefix("Stop ");
       assert(!(await busy.evaluate("Boolean(document.querySelector('iframe'))")), "Stop did not end a busy page");
     }
     log(`recorded: with an endless loop running, the app ${responsive ? "stays responsive and Stop works" : "freezes"}`);
