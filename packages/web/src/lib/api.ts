@@ -214,6 +214,12 @@ export interface Message {
   /** Tokens and elapsed time of the run that wrote this assistant reply. */
   usage?: ApiMessageUsage;
   runId?: string;
+  /**
+   * Local only: kept from the on-device cache or an earlier page, not yet
+   * confirmed by an authoritative history window in this round. Never sent to
+   * the server and never written into a verified window.
+   */
+  unverified?: true;
 }
 
 /** Idempotency details kept when a queued send's response was lost. */
@@ -270,6 +276,19 @@ export interface Session {
   fromCache?: boolean;
   /** True when the cached local copy of this chat was truncated to fit storage limits. */
   cacheTruncated?: boolean;
+  /**
+   * Paging (P1-3): true when the server says messages older than the oldest
+   * loaded page exist. Absent/false on a legacy full-history session.
+   */
+  hasOlder?: boolean;
+  /** Opaque cursor of the oldest loaded server page; pass as `before` for the previous page. */
+  oldestCursor?: string | null;
+  /** Opaque cursor of the newest server page this session has reconciled. */
+  newestCursor?: string | null;
+  /** True while an older page request is in flight. */
+  loadingOlder?: boolean;
+  /** True once a windowed (not full-snapshot) history response was applied. */
+  windowedHistory?: boolean;
 }
 
 export interface TaskRun {

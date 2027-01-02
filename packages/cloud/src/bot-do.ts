@@ -97,6 +97,10 @@ import {
   reuseAttachmentMessageIdFromInput,
 } from "@tinybots/protocol";
 import {
+  HISTORY_PAGE_DEFAULT,
+  HISTORY_PAGE_MAX,
+  decodeHistoryCursor,
+  encodeHistoryCursor,
   extractStreamingSpec,
   memoryBatchText,
   stripSpecFences,
@@ -512,6 +516,12 @@ interface MessageRow extends Record<string, SqlStorageValue> {
   interaction_json: string | null;
   run_id: string | null;
   created_at: number;
+}
+
+/** Batched media metadata of one chat's messages, keyed by message id. */
+interface MessageMedia {
+  images: Map<string, ApiImage[]>;
+  attachments: Map<string, ApiAttachment[]>;
 }
 
 interface QueuedMessageRow extends Record<string, SqlStorageValue> {
@@ -957,6 +967,34 @@ class AttachmentClaimError extends Error {}
 const APP_CATCHUP_MAX_EVENTS = 500;
 const APP_CATCHUP_MAX_BYTES = 1024 * 1024;
 const APP_EVENT_ENCODER = new TextEncoder();
+
+/**
+ * Bounded agent-activity replay (P1-3). The default read returns only active
+ * calls (or calls updated at or after `updatedSince`), and each call is capped by
+ * event count and encoded bytes; `full: true` keeps the legacy unbounded
+ * replay for explicit callers.
+ */
+const AGENT_ACTIVITY_FULL_CALL_LIMIT = 20;
+const AGENT_ACTIVITY_DEFAULT_MAX_CALLS = 20;
+const AGENT_ACTIVITY_HARD_MAX_CALLS = 50;
+const AGENT_ACTIVITY_DEFAULT_MAX_EVENTS = 200;
+const AGENT_ACTIVITY_HARD_MAX_EVENTS = 500;
+const AGENT_ACTIVITY_DEFAULT_MAX_BYTES = 48 * 1024;
+const AGENT_ACTIVITY_HARD_MAX_BYTES = 128 * 1024;
+
+/** Clamp an optional integer option into [min, max], falling back to `fallback`. */
+function boundedInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(value)));
+}
+
+/**
+ * Encoded JSON byte length of one activity event as the API returns it
+ * (`{seq,ts,event}`; event_json is already compact JSON from JSON.stringify).
+ */
+function encodedActivitySize(seq: number, ts: number, eventJson: string): number {
+  return APP_EVENT_ENCODER.encode(`{"seq":${seq},"ts":${ts},"event":${eventJson}}`).length;
+}
 
 export class BotDO extends DurableObject<Env> {
   readonly botId: string;
@@ -1692,6 +1730,8 @@ export class BotDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_agent_activity_recent
         ON bot_agent_activity (created_at);
+      CREATE INDEX IF NOT EXISTS idx_bot_agent_activity_run
+        ON bot_agent_activity (run_id);
       CREATE TABLE IF NOT EXISTS bot_replies (
         message_id TEXT PRIMARY KEY,
         spec_json TEXT NOT NULL,
@@ -2718,9 +2758,57 @@ export class BotDO extends DurableObject<Env> {
     };
   }
 
-  #messageRow(row: MessageRow): ApiMessage {
-    const images = this.#imagesForMessage(row.id);
-    const attachments = this.#attachmentsForMessage(row.id);
+  /**
+   * Images and attachments of every message in one chat, grouped by message
+   * id. Two SELECTs per table per read (constant), replacing the two
+   * per-message lookups that made history reads 1 + 2N statements. Only
+   * metadata is read; image bytes never leave SQLite. Media of other chats is
+   * excluded through the session's message ids.
+   */
+  #messageMediaForSession(sessionId: string): MessageMedia {
+    const images = new Map<string, ApiImage[]>();
+    const attachments = new Map<string, ApiAttachment[]>();
+    const imageRows = this.ctx.storage.sql
+      .exec<ImageRow & { removed: number; message_id: string }>(
+        `SELECT id, message_id, mime_type, width, height, caption, source_kind, source_label, created_at,
+                data IS NULL AS removed
+         FROM bot_images
+         WHERE message_id IN (SELECT id FROM bot_messages WHERE session_id = ?)
+         ORDER BY created_at ASC, rowid ASC`,
+        sessionId,
+      )
+      .toArray();
+    for (const row of imageRows) {
+      const image: ApiImage = {
+        ...this.#imageRowToApi(row),
+        ...(row.removed === 1 ? { removed: true as const } : {}),
+      };
+      const list = images.get(row.message_id);
+      if (list) list.push(image);
+      else images.set(row.message_id, [image]);
+    }
+    const attachmentRows = this.ctx.storage.sql
+      .exec<AttachmentMetaRow & { message_id: string }>(
+        `SELECT id, session_id, message_id, queued_id, name, mime_type, kind, size,
+                width, height, created_at, expires_at
+         FROM bot_attachments
+         WHERE message_id IN (SELECT id FROM bot_messages WHERE session_id = ?)
+         ORDER BY created_at ASC, rowid ASC`,
+        sessionId,
+      )
+      .toArray();
+    for (const row of attachmentRows) {
+      const attachment = this.#attachmentMeta(row);
+      const list = attachments.get(row.message_id);
+      if (list) list.push(attachment);
+      else attachments.set(row.message_id, [attachment]);
+    }
+    return { images, attachments };
+  }
+
+  #messageRow(row: MessageRow, media?: MessageMedia): ApiMessage {
+    const images = media ? media.images.get(row.id) ?? [] : this.#imagesForMessage(row.id);
+    const attachments = media ? media.attachments.get(row.id) ?? [] : this.#attachmentsForMessage(row.id);
     return {
       id: row.id,
       sessionId: row.session_id,
@@ -2782,8 +2870,12 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /** One stored message plus the usage of the run that wrote it, if any. */
-  #messageWithUsage(row: MessageRow, usages: Map<string, ApiMessageUsage>): ApiMessage {
-    const message = this.#messageRow(row);
+  #messageWithUsage(
+    row: MessageRow,
+    usages: Map<string, ApiMessageUsage>,
+    media?: MessageMedia,
+  ): ApiMessage {
+    const message = this.#messageRow(row, media);
     const usage = row.role === "assistant" && row.run_id ? usages.get(row.run_id) : undefined;
     if (usage) message.usage = usage;
     return message;
@@ -2952,22 +3044,147 @@ export class BotDO extends DurableObject<Env> {
     return { ok: true };
   }
 
-  /** Materialized replay for reload/reconnect: latest calls with ordered events. */
-  async listAgentActivity(botId: string): Promise<
+  /**
+   * Materialized replay of live local-agent calls for reload/reconnect.
+   *
+   * Default mode is bounded (P1-3): only calls that are still active (their run
+   * has not finished) or, with `updatedSince`, calls that received an event
+   * at or after that millisecond timestamp (inclusive `>=` so events finishing
+   * in the same millisecond as the last seen event are never missed; clients
+   * merge idempotently by `(callId, seq)`) are considered, at most `maxCalls`
+   * of them. Each call keeps the newest events that fit `maxEventsPerCall` and
+   * `maxBytesPerCall` (encoded JSON), plus the call's first `started` event so
+   * the replay keeps its runtime/agent identity; such a snapshot is marked
+   * `truncated: true`. Live updates keep arriving as `agent.activity` WS
+   * events without any replay.
+   *
+   * `full: true` is the explicit legacy entry (export/debug/old callers): the
+   * 20 most recently updated calls with every event, unbounded.
+   */
+  async listAgentActivity(
+    botId: string,
+    options: {
+      full?: boolean;
+      updatedSince?: number;
+      maxCalls?: number;
+      maxEventsPerCall?: number;
+      maxBytesPerCall?: number;
+    } = {},
+  ): Promise<
     Array<{
       callId: string;
       sessionId: string;
       runId: string | null;
       machineId: string;
       updatedAt: number;
-      events: unknown[];
+      events: Array<{ seq: number; ts: number; event: unknown }>;
+      truncated?: true;
     }>
   > {
     if (botId !== this.botId) return [];
     await this.#ensureReady();
+    if (options.full === true) return this.#listAgentActivityFull();
+    const maxCalls = boundedInt(
+      options.maxCalls,
+      1,
+      AGENT_ACTIVITY_HARD_MAX_CALLS,
+      AGENT_ACTIVITY_DEFAULT_MAX_CALLS,
+    );
+    const maxEvents = boundedInt(
+      options.maxEventsPerCall,
+      1,
+      AGENT_ACTIVITY_HARD_MAX_EVENTS,
+      AGENT_ACTIVITY_DEFAULT_MAX_EVENTS,
+    );
+    const maxBytes = boundedInt(
+      options.maxBytesPerCall,
+      512,
+      AGENT_ACTIVITY_HARD_MAX_BYTES,
+      AGENT_ACTIVITY_DEFAULT_MAX_BYTES,
+    );
+    const updatedSince =
+      typeof options.updatedSince === "number" && Number.isFinite(options.updatedSince)
+        ? Math.max(0, Math.floor(options.updatedSince))
+        : null;
+
+    // Candidates come from two bounded, indexed reads instead of grouping the
+    // whole activity table: calls of unfinished runs, and (for incremental
+    // refreshes) calls with a row at or after `updatedSince` (`>=` so terminal
+    // events sharing a millisecond with the previous snapshot are not missed).
+    // Ordering by updated_at DESC ensures strictly newer calls always outrank
+    // same-ms calls, so repeated same-ms rows cannot starve `maxCalls` or stall
+    // cursor progress.
+    const candidates = new Map<string, { updatedAt: number; maxSeq: number }>();
+    for (const row of this.ctx.storage.sql
+      .exec<{ call_id: string; updated_at: number; max_seq: number }>(
+        `SELECT call_id, MAX(created_at) AS updated_at, MAX(seq) AS max_seq
+           FROM bot_agent_activity
+          WHERE run_id IN (SELECT id FROM bot_runs WHERE finished_at IS NULL)
+            AND session_id IN (SELECT hub_id FROM bot_sessions)
+          GROUP BY call_id
+          ORDER BY updated_at DESC, max_seq DESC, call_id ASC
+          LIMIT ?`,
+        maxCalls,
+      )
+      .toArray()) {
+      candidates.set(row.call_id, { updatedAt: row.updated_at, maxSeq: row.max_seq });
+    }
+    if (updatedSince !== null) {
+      for (const row of this.ctx.storage.sql
+        .exec<{ call_id: string; updated_at: number; max_seq: number }>(
+          `SELECT call_id, MAX(created_at) AS updated_at, MAX(seq) AS max_seq
+             FROM bot_agent_activity
+            WHERE created_at >= ?
+              AND session_id IN (SELECT hub_id FROM bot_sessions)
+            GROUP BY call_id
+            ORDER BY updated_at DESC, max_seq DESC, call_id ASC
+            LIMIT ?`,
+          updatedSince,
+          maxCalls,
+        )
+        .toArray()) {
+        if (!candidates.has(row.call_id)) {
+          candidates.set(row.call_id, { updatedAt: row.updated_at, maxSeq: row.max_seq });
+        }
+      }
+    }
+    const selected = [...candidates.entries()]
+      .sort(
+        (a, b) =>
+          b[1].updatedAt - a[1].updatedAt ||
+          b[1].maxSeq - a[1].maxSeq ||
+          (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+      )
+      .slice(0, maxCalls);
+    const out: Array<{
+      callId: string;
+      sessionId: string;
+      runId: string | null;
+      machineId: string;
+      updatedAt: number;
+      events: Array<{ seq: number; ts: number; event: unknown }>;
+      truncated?: true;
+    }> = [];
+    for (const [callId] of selected) {
+      const snapshot = this.#readAgentActivityTail(callId, maxEvents, maxBytes);
+      if (snapshot) out.push(snapshot);
+    }
+    return out;
+  }
+
+  /** Legacy unbounded replay: latest 20 calls with every stored event. */
+  #listAgentActivityFull(): Array<{
+    callId: string;
+    sessionId: string;
+    runId: string | null;
+    machineId: string;
+    updatedAt: number;
+    events: Array<{ seq: number; ts: number; event: unknown }>;
+  }> {
     const calls = this.ctx.storage.sql
       .exec<{ call_id: string }>(
-        "SELECT a.call_id FROM bot_agent_activity a JOIN bot_sessions s ON s.hub_id = a.session_id GROUP BY a.call_id ORDER BY MAX(a.created_at) DESC LIMIT 20",
+        "SELECT a.call_id FROM bot_agent_activity a JOIN bot_sessions s ON s.hub_id = a.session_id GROUP BY a.call_id ORDER BY MAX(a.created_at) DESC LIMIT ?",
+        AGENT_ACTIVITY_FULL_CALL_LIMIT,
       )
       .toArray();
     const out: Array<{
@@ -2976,7 +3193,7 @@ export class BotDO extends DurableObject<Env> {
       runId: string | null;
       machineId: string;
       updatedAt: number;
-      events: unknown[];
+      events: Array<{ seq: number; ts: number; event: unknown }>;
     }> = [];
     for (const { call_id } of calls) {
       const rows = this.ctx.storage.sql
@@ -3009,6 +3226,123 @@ export class BotDO extends DurableObject<Env> {
       });
     }
     return out;
+  }
+
+  /**
+   * Newest events of one call within the event and byte caps. The query reads
+   * at most `maxEvents + 1` rows, so a call with a huge backlog is never read
+   * in full. When older events are omitted the first `started` event is kept
+   * as a head so the client still learns runtime/agent/capabilities.
+   */
+  #readAgentActivityTail(
+    callId: string,
+    maxEvents: number,
+    maxBytes: number,
+  ): {
+    callId: string;
+    sessionId: string;
+    runId: string | null;
+    machineId: string;
+    updatedAt: number;
+    events: Array<{ seq: number; ts: number; event: unknown }>;
+    truncated?: true;
+  } | null {
+    type ActivityRow = {
+      seq: number;
+      ts: number;
+      event_json: string;
+      run_id: string | null;
+      session_id: string | null;
+      machine_id: string;
+      created_at: number;
+    };
+    const rowsDesc = this.ctx.storage.sql
+      .exec<ActivityRow>(
+        `SELECT seq, ts, event_json, run_id, session_id, machine_id, created_at
+           FROM bot_agent_activity
+          WHERE call_id = ?
+          ORDER BY seq DESC
+          LIMIT ?`,
+        callId,
+        maxEvents + 1,
+      )
+      .toArray();
+    const newest = rowsDesc[0];
+    if (!newest) return null;
+    const byCount = rowsDesc.length > maxEvents;
+    const tailDesc = byCount ? rowsDesc.slice(0, maxEvents) : rowsDesc;
+    const keptDesc: ActivityRow[] = [];
+    let bytes = 0;
+    for (const row of tailDesc) {
+      const size = encodedActivitySize(row.seq, row.ts, row.event_json);
+      // Always keep the newest event, even if a single protocol-maximum
+      // event is larger than the byte budget.
+      if (keptDesc.length > 0 && bytes + size > maxBytes) break;
+      keptDesc.push(row);
+      bytes += size;
+    }
+    let truncated = byCount || keptDesc.length < rowsDesc.length || keptDesc.length < tailDesc.length;
+    let head: { row: ActivityRow; size: number } | null = null;
+    if (truncated && maxEvents > 1) {
+      const earliestKept = keptDesc[keptDesc.length - 1]!;
+      const firstRow = this.ctx.storage.sql
+        .exec<ActivityRow>(
+          `SELECT seq, ts, event_json, run_id, session_id, machine_id, created_at
+             FROM bot_agent_activity
+            WHERE call_id = ?
+            ORDER BY seq ASC
+            LIMIT 1`,
+          callId,
+        )
+        .toArray()[0];
+      if (firstRow && firstRow.seq < earliestKept.seq) {
+        try {
+          const parsed = JSON.parse(firstRow.event_json) as { kind?: unknown } | null;
+          if (parsed?.kind === "started") {
+            head = { row: firstRow, size: encodedActivitySize(firstRow.seq, firstRow.ts, firstRow.event_json) };
+          }
+        } catch {
+          // A corrupt first row is not worth a special case.
+        }
+      }
+      if (head) {
+        // Make room for the head inside both caps (the newest event always stays).
+        while (
+          keptDesc.length > 1 &&
+          (keptDesc.length + 1 > maxEvents || bytes + head.size > maxBytes)
+        ) {
+          const dropped = keptDesc.pop()!;
+          bytes -= encodedActivitySize(dropped.seq, dropped.ts, dropped.event_json);
+        }
+        // Never let the helpful head push a one-event tail past the byte cap;
+        // the newest event alone always stays.
+        if (keptDesc.length + 1 > maxEvents || bytes + head.size > maxBytes) head = null;
+      }
+    }
+    const ordered = [...keptDesc].reverse();
+    const events = ordered.map((row) => ({
+      seq: row.seq,
+      ts: row.ts,
+      event: JSON.parse(row.event_json) as unknown,
+    }));
+    if (head) {
+      events.unshift({
+        seq: head.row.seq,
+        ts: head.row.ts,
+        event: JSON.parse(head.row.event_json) as unknown,
+      });
+    }
+    // A head plus full tail can only happen when older rows existed.
+    if (head) truncated = true;
+    return {
+      callId,
+      sessionId: newest.session_id ?? "",
+      runId: newest.run_id,
+      machineId: newest.machine_id,
+      updatedAt: newest.created_at,
+      events,
+      ...(truncated ? { truncated: true as const } : {}),
+    };
   }
 
   /** Sends a narrow ACP control action to the computer running this call. */
@@ -10577,39 +10911,36 @@ export class BotDO extends DurableObject<Env> {
   // History & reply clicks
   // -------------------------------------------------------------------------
 
-  async getHistory(botId: string, session: SessionRecord): Promise<any> {
-    void botId;
-    await this.#ensureReady();
-    await this.#ensureSession(session.id, session.title).catch(() => undefined);
-    // Snapshot boundary: flush buffered deltas and capture messages, the active
-    // run (with its streamed text/spec), the durable memory receipts and the
-    // persistent high watermark in one synchronous segment BEFORE the first
-    // Hub RPC await. Events committed while the RPC is in flight therefore
-    // have seq > lastSeq and are replayed from the cursor instead of being
-    // counted as included but absent from `messages`.
-    this.#flushAllDeltas();
-    const usageByRun = this.#messageUsageByRun(session.id);
-    const messages = this.ctx.storage.sql
-      .exec<MessageRow>(
-        "SELECT * FROM bot_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
-        session.id,
-      )
-      .toArray()
-      .map((row) => this.#messageWithUsage(row, usageByRun));
-    const activeRow = this.#activeRunRowForSession(session.id);
-    const activeRun = activeRow
-      ? (() => {
-          const run = this.#runRecord(activeRow);
-          const streamText = this.#storedStream("run.delta", activeRow.id)?.text;
-          const streamSpec = this.#storedStream("run.spec", activeRow.id);
-          return {
-            ...run,
-            ...(streamText ? { streamText } : {}),
-            ...(streamSpec ? { streamSpec } : {}),
-          };
-        })()
-      : null;
-    const snapshotSeq = this.#lastSeq();
+  #activeRunSnapshot(activeRow: RunRow): ApiRun {
+    const run = this.#runRecord(activeRow);
+    const streamText = this.#storedStream("run.delta", activeRow.id)?.text;
+    const streamSpec = this.#storedStream("run.spec", activeRow.id);
+    return {
+      ...run,
+      ...(streamText ? { streamText } : {}),
+      ...(streamSpec ? { streamSpec } : {}),
+    };
+  }
+
+  /**
+   * Shared reply envelope for full and windowed history reads. The caller has
+   * already captured the messages, active run and `snapshotSeq` in one
+   * synchronous SQLite segment after `#flushAllDeltas()`; only approvals and
+   * secret requests below come from the Hub and may lag that boundary.
+   */
+  async #historyReply(
+    session: SessionRecord,
+    messages: ApiMessage[],
+    activeRun: ApiRun | null,
+    snapshotSeq: number,
+    window?: {
+      hasOlder: boolean;
+      hasNewer: boolean;
+      oldestCursor: string | null;
+      newestCursor: string | null;
+      coverage?: "latest" | "older";
+    },
+  ): Promise<any> {
     const memoryReceipts = this.#memoryReceiptsForSession(session.id);
     const soulReceipts = this.#soulReceiptsForSession(session.id);
     const memoryBatches = this.#memoryBatchesForSession(session.id);
@@ -10629,6 +10960,7 @@ export class BotDO extends DurableObject<Env> {
       activeRun,
       lastSeq: snapshotSeq,
       snapshotSeq,
+      ...(window ?? {}),
       memoryReceipts,
       soulReceipts,
       memoryBatches,
@@ -10638,6 +10970,164 @@ export class BotDO extends DurableObject<Env> {
       ...(pending.partial ? { pendingPartial: true } : {}),
       queuedMessages,
     };
+  }
+
+  async getHistory(botId: string, session: SessionRecord): Promise<any> {
+    // Legacy full history: the shape and behaviour older clients rely on.
+    void botId;
+    await this.#ensureReady();
+    await this.#ensureSession(session.id, session.title).catch(() => undefined);
+    // Snapshot boundary: flush buffered deltas and capture messages, the active
+    // run (with its streamed text/spec), the durable memory receipts and the
+    // persistent high watermark in one synchronous segment BEFORE the first
+    // Hub RPC await. Events committed while the RPC is in flight therefore
+    // have seq > lastSeq and are replayed from the cursor instead of being
+    // counted as included but absent from `messages`.
+    this.#flushAllDeltas();
+    const usageByRun = this.#messageUsageByRun(session.id);
+    const media = this.#messageMediaForSession(session.id);
+    const messages = this.ctx.storage.sql
+      .exec<MessageRow>(
+        "SELECT * FROM bot_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
+        session.id,
+      )
+      .toArray()
+      .map((row) => this.#messageWithUsage(row, usageByRun, media));
+    const activeRow = this.#activeRunRowForSession(session.id);
+    const activeRun = activeRow ? this.#activeRunSnapshot(activeRow) : null;
+    const snapshotSeq = this.#lastSeq();
+    return await this.#historyReply(session, messages, activeRun, snapshotSeq);
+  }
+
+  /**
+   * Windowed history (P1-3). Messages are ordered by (created_at, id):
+   * - no cursor: the newest `limit` messages;
+   * - `before`: the `limit` messages right before that keyset cursor (older page);
+   * - `after`: up to `limit` messages strictly newer than that cursor, starting
+   *   at the oldest one after it. It is forward tail paging, NOT a complete
+   *   delta/edit stream: in-place changes (outcome, usage) arrive as WS events
+   *   or by re-reading the page.
+   * The returned window is contiguous and authoritative for the interval
+   * between `oldestCursor` and `newestCursor` at `snapshotSeq`.
+   */
+  async getHistoryPage(
+    botId: string,
+    session: SessionRecord,
+    query: { limit?: number; before?: string | null; after?: string | null } = {},
+  ): Promise<any> {
+    void botId;
+    await this.#ensureReady();
+    await this.#ensureSession(session.id, session.title).catch(() => undefined);
+    const requestedLimit = Math.floor(query.limit ?? HISTORY_PAGE_DEFAULT);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit >= 1
+        ? Math.min(HISTORY_PAGE_MAX, requestedLimit)
+        : HISTORY_PAGE_DEFAULT;
+    const before = query.before ? decodeHistoryCursor(query.before) : null;
+    const after = query.after ? decodeHistoryCursor(query.after) : null;
+    if ((query.before && !before) || (query.after && !after)) {
+      throw new Error("invalid_history_cursor");
+    }
+    // Same snapshot boundary as getHistory: flush buffered deltas, then read
+    // the window, usage, media, active run and persistent high watermark in
+    // one synchronous segment before the first await.
+    this.#flushAllDeltas();
+    let rows: MessageRow[];
+    let hasOlder = false;
+    let hasNewer = false;
+    if (after) {
+      const fetched = this.ctx.storage.sql
+        .exec<MessageRow>(
+          `SELECT * FROM bot_messages
+            WHERE session_id = ?
+              AND (created_at > ? OR (created_at = ? AND id > ?))
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?`,
+          session.id,
+          after.createdAt,
+          after.createdAt,
+          after.id,
+          limit + 1,
+        )
+        .toArray();
+      hasNewer = fetched.length > limit;
+      rows = hasNewer ? fetched.slice(0, limit) : fetched;
+      const first = rows[0];
+      if (first) {
+        hasOlder =
+          this.ctx.storage.sql
+            .exec(
+              `SELECT 1 AS present FROM bot_messages
+                WHERE session_id = ? AND (created_at < ? OR (created_at = ? AND id < ?))
+                LIMIT 1`,
+              session.id,
+              first.created_at,
+              first.created_at,
+              first.id,
+            )
+            .toArray().length > 0;
+      }
+    } else {
+      // The newest page (no cursor) or the page right before `before`: both
+      // walk the (session_id, created_at, id) index backwards, newest first.
+      const fetched = before
+        ? this.ctx.storage.sql
+            .exec<MessageRow>(
+              `SELECT * FROM bot_messages
+                WHERE session_id = ?
+                  AND (created_at < ? OR (created_at = ? AND id < ?))
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?`,
+              session.id,
+              before.createdAt,
+              before.createdAt,
+              before.id,
+              limit + 1,
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<MessageRow>(
+              `SELECT * FROM bot_messages
+                WHERE session_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?`,
+              session.id,
+              limit + 1,
+            )
+            .toArray();
+      hasOlder = fetched.length > limit;
+      rows = (hasOlder ? fetched.slice(0, limit) : fetched).reverse();
+      const last = rows[rows.length - 1];
+      if (last) {
+        hasNewer =
+          this.ctx.storage.sql
+            .exec(
+              `SELECT 1 AS present FROM bot_messages
+                WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND id > ?))
+                LIMIT 1`,
+              session.id,
+              last.created_at,
+              last.created_at,
+              last.id,
+            )
+            .toArray().length > 0;
+      }
+    }
+    const usageByRun = this.#messageUsageByRun(session.id);
+    const media = this.#messageMediaForSession(session.id);
+    const messages = rows.map((row) => this.#messageWithUsage(row, usageByRun, media));
+    const activeRow = this.#activeRunRowForSession(session.id);
+    const activeRun = activeRow ? this.#activeRunSnapshot(activeRow) : null;
+    const snapshotSeq = this.#lastSeq();
+    const oldest = rows[0];
+    const newest = rows[rows.length - 1];
+    return await this.#historyReply(session, messages, activeRun, snapshotSeq, {
+      hasOlder,
+      hasNewer,
+      oldestCursor: oldest ? encodeHistoryCursor(oldest.created_at, oldest.id) : null,
+      newestCursor: newest ? encodeHistoryCursor(newest.created_at, newest.id) : null,
+      coverage: before || hasNewer ? "older" : "latest",
+    });
   }
 
   async getMessagesPage(
@@ -10655,6 +11145,7 @@ export class BotDO extends DurableObject<Env> {
     }
     this.#flushAllDeltas();
     const usageByRun = this.#messageUsageByRun(sessionId);
+    const media = this.#messageMediaForSession(sessionId);
     return this.ctx.storage.sql
       .exec<MessageRow>(
         `SELECT * FROM bot_messages
@@ -10666,7 +11157,7 @@ export class BotDO extends DurableObject<Env> {
         Math.max(0, Math.floor(offset)),
       )
       .toArray()
-      .map((row) => this.#messageWithUsage(row, usageByRun));
+      .map((row) => this.#messageWithUsage(row, usageByRun, media));
   }
 
   async clickReply(input: {

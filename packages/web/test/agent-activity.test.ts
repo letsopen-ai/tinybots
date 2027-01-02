@@ -4,6 +4,7 @@ import {
   agentActivityIsActive,
   agentActivityLabel,
   applyAgentActivityEvent,
+  mergeAgentActivitySnapshot,
   newAgentActivity,
   reduceAgentActivitySnapshot,
 } from "../src/lib/agent-activity";
@@ -140,5 +141,80 @@ describe("agent activity reducer", () => {
     });
     expect(state.blocks[0]?.text).toBe("hello world");
     expect(state.seq).toBe(2);
+  });
+
+  it("merges repeated same-ms snapshots idempotently and surfaces newly appended terminal events", () => {
+    const startedSnapshot: import("@tinybots/protocol").AgentActivitySnapshot = {
+      callId: "c_same",
+      sessionId: "s1",
+      machineId: "m1",
+      updatedAt: 5000,
+      events: [
+        {
+          seq: 1,
+          ts: 5000,
+          event: {
+            kind: "started",
+            runtime: "acp",
+            agent: "claude",
+            can_steer: false,
+            can_permission: false,
+          },
+        },
+        {
+          seq: 2,
+          ts: 5000,
+          event: { kind: "message_delta", block_id: "b1", text: "Done." },
+        },
+      ],
+    };
+
+    const first = mergeAgentActivitySnapshot(undefined, startedSnapshot);
+    const repeated = mergeAgentActivitySnapshot(first, startedSnapshot);
+    expect(repeated).toBe(first);
+    expect(repeated.blocks).toEqual([{ id: "b1", kind: "message", text: "Done." }]);
+    expect(repeated.status).toBe("running");
+
+    // Same millisecond, now with seq 3 terminal completed event appended.
+    const completedSnapshot: import("@tinybots/protocol").AgentActivitySnapshot = {
+      ...startedSnapshot,
+      events: [
+        ...startedSnapshot.events,
+        {
+          seq: 3,
+          ts: 5000,
+          event: { kind: "status", state: "completed", stop_reason: "end_turn" },
+        },
+      ],
+    };
+    const mergedCompleted = mergeAgentActivitySnapshot(repeated, completedSnapshot);
+    expect(mergedCompleted.status).toBe("completed");
+    expect(mergedCompleted.seq).toBe(3);
+    expect(mergedCompleted.blocks).toEqual([{ id: "b1", kind: "message", text: "Done." }]);
+
+    // Merging the completed snapshot a second time does not duplicate text or events.
+    const mergedTwice = mergeAgentActivitySnapshot(mergedCompleted, completedSnapshot);
+    expect(mergedTwice).toBe(mergedCompleted);
+    expect(mergedTwice.blocks).toEqual([{ id: "b1", kind: "message", text: "Done." }]);
+
+    // A truncated snapshot preserves an already-accumulated local prefix.
+    const truncatedLater: import("@tinybots/protocol").AgentActivitySnapshot = {
+      callId: "c_same",
+      sessionId: "s1",
+      machineId: "m1",
+      updatedAt: 5001,
+      truncated: true,
+      events: [
+        startedSnapshot.events[0]!,
+        {
+          seq: 4,
+          ts: 5001,
+          event: { kind: "message_delta", block_id: "b1", text: " Extra." },
+        },
+      ],
+    };
+    const preserved = mergeAgentActivitySnapshot(mergedTwice, truncatedLater);
+    expect(preserved.blocks).toEqual([{ id: "b1", kind: "message", text: "Done. Extra." }]);
+    expect(preserved.seq).toBe(4);
   });
 });

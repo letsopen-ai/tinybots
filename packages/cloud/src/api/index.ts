@@ -2,8 +2,11 @@ import {
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   API_RECOMMENDED_MODELS,
+  HISTORY_PAGE_DEFAULT,
+  HISTORY_PAGE_MAX,
   MEMORY_RANDOM_TEXT_MESSAGE,
   WORK_LOCAL_AGENTS,
+  decodeHistoryCursor,
   isStepKind,
   modelWindowProblem,
   type ApiAttachment,
@@ -173,6 +176,11 @@ interface BotRpc {
   getSharedFile(botId: string, fileId: string): Promise<StoredSharedFile | null>;
   ensureSession(botId: string, sessionId: string, title: string): Promise<void>;
   getHistory(botId: string, session: SessionRecord): Promise<ApiHistory>;
+  getHistoryPage(
+    botId: string,
+    session: SessionRecord,
+    query: { limit?: number; before?: string | null; after?: string | null },
+  ): Promise<ApiHistory>;
   renameSession(botId: string, sessionId: string, title: string): Promise<void>;
   stopAndWait(botId: string, sessionId: string, cause?: "user" | "unexpected"): Promise<boolean>;
   deleteSession(botId: string, sessionId: string): Promise<void>;
@@ -225,7 +233,16 @@ interface BotRpc {
     submissionId: string;
     values: unknown;
   }): Promise<ApiSendResult>;
-  listAgentActivity(botId: string): Promise<
+  listAgentActivity(
+    botId: string,
+    options?: {
+      full?: boolean;
+      updatedSince?: number;
+      maxCalls?: number;
+      maxEventsPerCall?: number;
+      maxBytesPerCall?: number;
+    },
+  ): Promise<
     Array<{
       callId: string;
       sessionId: string;
@@ -233,6 +250,7 @@ interface BotRpc {
       machineId: string;
       updatedAt: number;
       events: unknown[];
+      truncated?: true;
     }>
   >;
   agentControl(
@@ -1792,7 +1810,40 @@ export async function handleApi(
 
       if (parts[5] === "messages" && parts.length === 6) {
         if (method === "GET") {
-          const history = await stub.getHistory(botId, session);
+          const url = new URL(request.url);
+          const rawLimit = url.searchParams.get("limit");
+          const before = url.searchParams.get("before");
+          const after = url.searchParams.get("after");
+          if (rawLimit === null && before === null && after === null) {
+            // Legacy clients and callers: the original full-history response,
+            // unchanged (no paging fields).
+            const history = await stub.getHistory(botId, session);
+            return json(history as ApiHistory);
+          }
+          if (before !== null && after !== null) {
+            return json(
+              errorBody("invalid_request", "before and after are mutually exclusive"),
+              400,
+            );
+          }
+          let limit: number = HISTORY_PAGE_DEFAULT;
+          if (rawLimit !== null) {
+            if (!/^\d+$/.test(rawLimit)) {
+              return json(errorBody("invalid_request", "limit must be a positive integer"), 400);
+            }
+            limit = Math.max(1, Math.min(HISTORY_PAGE_MAX, Number(rawLimit)));
+          }
+          if (
+            (before !== null && !decodeHistoryCursor(before)) ||
+            (after !== null && !decodeHistoryCursor(after))
+          ) {
+            return json(errorBody("invalid_request", "invalid message cursor"), 400);
+          }
+          const history = await stub.getHistoryPage(botId, session, {
+            limit,
+            ...(before !== null ? { before } : {}),
+            ...(after !== null ? { after } : {}),
+          });
           return json(history as ApiHistory);
         }
         if (method === "POST") {
@@ -1940,7 +1991,30 @@ export async function handleApi(
         return json(errorBody("method_not_allowed", "method not allowed"), 405);
       }
       await getBotOrThrow(hub, botId);
-      const activity = await botStub(env, botId).listAgentActivity(botId);
+      // Bounded by default: active calls (or calls updated at or after
+      // `updatedSince`), with per-call event/byte caps. `full=1` is the
+      // explicit legacy replay for export/debug callers.
+      const url = new URL(request.url);
+      const rawFull = url.searchParams.get("full");
+      if (rawFull === "1" || rawFull === "true") {
+        const activity = await botStub(env, botId).listAgentActivity(botId, { full: true });
+        return json({ activity });
+      }
+      const rawSince = url.searchParams.get("updatedSince");
+      let updatedSince: number | undefined;
+      if (rawSince !== null) {
+        if (!/^\d+$/.test(rawSince) || !Number.isSafeInteger(Number(rawSince))) {
+          return json(
+            errorBody("invalid_request", "updatedSince must be a millisecond timestamp"),
+            400,
+          );
+        }
+        updatedSince = Number(rawSince);
+      }
+      const activity = await botStub(env, botId).listAgentActivity(
+        botId,
+        updatedSince === undefined ? {} : { updatedSince },
+      );
       return json({ activity });
     }
 

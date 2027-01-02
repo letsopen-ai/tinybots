@@ -54,7 +54,13 @@ The design rationale and compatibility audit live in the design proposal
   `bot_agent_activity` (primary key `call_id, seq`) and publishes
   `agent.activity` rows on the normal bot event stream.
 - **API + PWA**: `GET /api/bots/:botId/agent-activity` returns materialized
-  replay snapshots; `POST /api/bots/:botId/agent-calls/:callId/control`
+  replay snapshots, bounded since P1-3: by default only calls whose run is
+  still active, or calls that received an event at or after `updatedSince=<ms>`
+  (inclusive `>=` so events finishing in the same millisecond are not missed;
+  clients merge idempotently by `(callId, seq)`), each capped at 200 newest
+  events / 48 KiB (plus the call's first `started` event, `truncated: true`);
+  `?full=1` is the explicit legacy replay.
+  `POST /api/bots/:botId/agent-calls/:callId/control`
   accepts only `cancel`, `steer {text}`, and
   `permission_decision {approval_id, decision}`. The web app renders a live
   `AgentActivityCard` in the thread with progress text, collapsible thoughts,
@@ -67,10 +73,12 @@ The design rationale and compatibility audit live in the design proposal
   `(call_id, seq)`, and `agent.activity` bot events are replayed by the
   existing `/api/events?after=` cursor. Durable Object hibernation/restart
   keeps both.
-- On load/reconnect the PWA fetches `/api/bots/:botId/agent-activity`
-  (latest 20 calls) and reduces ordered events; live events that raced the
-  snapshot win only when their `seq` is newer. The reducer ignores
-  `seq <= lastApplied`, so duplicate replays are harmless.
+- The PWA fetches `/api/bots/:botId/agent-activity` once when a chat is
+  opened/switched to (not with every history read), sending the newest
+  `updatedAt` it has applied as `updatedSince`, and reduces ordered events;
+  live events that raced the snapshot win only when their `seq` is newer.
+  The reducer ignores `seq <= lastApplied`, so duplicate replays are harmless.
+  Normal live updates arrive as `agent.activity` events on the bot stream.
 - The node replays its in-memory ring (active and recently finished calls)
   whenever a Hub advertises `agent_acp`; it keeps no sessions across a node
   restart. No cross-call ACP `session/load`/`resume` is attempted.

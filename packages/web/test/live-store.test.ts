@@ -2408,4 +2408,67 @@ describe("P0-1 lightweight pulling", () => {
       visibility.restore();
     }
   });
+
+  it("N367-1: legacy full history rollback with in-flight post-reset live event drops rolled-back messages and keeps the live message", async () => {
+    const { server } = serverWithBot();
+    server.messages.set("sess_1", [
+      { id: "m1", sessionId: "sess_1", role: "user", text: "kept", createdAt: 1 },
+      { id: "m_rolled", sessionId: "sess_1", role: "assistant", text: "rolled back", createdAt: 2 },
+    ]);
+    // Simulate a legacy server that omits all paging fields.
+    const originalGetHistory = server.getHistory.bind(server);
+    let releaseReset!: () => void;
+    const resetGate = new Promise<void>((resolve) => {
+      releaseReset = resolve;
+    });
+    let holdNext = false;
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      delete response.hasOlder;
+      delete response.hasNewer;
+      delete response.oldestCursor;
+      delete response.newestCursor;
+      delete response.coverage;
+      if (holdNext) {
+        holdNext = false;
+        await resetGate;
+      }
+      return response;
+    };
+
+    const store = await liveStore(server);
+    expect(store.getState().sessions[0]!.messages.map((m) => m.id)).toEqual(["m1", "m_rolled"]);
+
+    // Roll back server to only m1 and emit cursor_ahead reset while holding getHistory.
+    server.messages.set("sess_1", [
+      { id: "m1", sessionId: "sess_1", role: "user", text: "kept", createdAt: 1 },
+    ]);
+    server.historyHighWater = 10;
+    holdNext = true;
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 10,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => holdNext === false);
+
+    // Post-reset live message arrives while authoritative legacy history is in flight.
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: { id: "m_live", sessionId: "sess_1", role: "assistant", text: "post-reset", createdAt: 11 },
+      at: 11,
+    });
+    await waitFor(() =>
+      store.getState().sessions[0]!.messages.some((message) => message.id === "m_live"),
+    );
+
+    releaseReset();
+    await waitFor(() => !store.getState().sessions[0]!.messages.some((m) => m.id === "m_rolled"));
+    expect(store.getState().sessions[0]!.messages.map((m) => m.id)).toEqual(["m1", "m_live"]);
+  });
 });
