@@ -374,10 +374,10 @@ describe("clipboardImageFiles", () => {
     expect(result[6]).toBe(tiny);
   });
 
-  it("reconciles identical File references after the six-image window", async () => {
+  it("reconciles identical File references across the whole list", async () => {
     const largeSize = 5 * 1024 * 1024;
-    const large = [1, 2, 3, 4, 5, 6].map((index) => {
-      const file = png(`large-${index}.png`, [index]);
+    const large = Array.from({ length: 12 }, (_, offset) => {
+      const file = png(`large-${offset + 1}.png`, [offset + 1]);
       Object.defineProperty(file, "size", { value: largeSize });
       return file;
     });
@@ -387,9 +387,34 @@ describe("clipboardImageFiles", () => {
       items: entries.map((file) => item(file)),
       files: entries,
     });
-    expect(result).toHaveLength(7);
+    expect(result).toHaveLength(13);
     expect(result).toEqual(entries);
     for (const [index, file] of entries.entries()) expect(result[index]).toBe(file);
+  });
+
+  it("reconciles a tiny image after large wrappers that the total-size cap rejects", async () => {
+    const largeSize = 5 * 1024 * 1024;
+    const large = (): File[] =>
+      Array.from({ length: 6 }, (_, offset) => {
+        const file = png(`large-${offset + 1}.png`, [offset + 1]);
+        Object.defineProperty(file, "size", { value: largeSize });
+        return file;
+      });
+    const itemFiles = large();
+    const fileFiles = large();
+    const itemTiny = png("tiny.png", [7]);
+    const fileTiny = png("tiny.png", [7]);
+
+    const result = await clipboardImageFiles({
+      items: [...itemFiles, itemTiny].map((file) => item(file)),
+      files: [...fileFiles, fileTiny],
+    });
+    // Only four 5 MiB files fit the 24 MiB cap; the fifth/sixth are rejected
+    // by validation, and the tiny image after them must attach exactly once.
+    expect(result.filter((file) => file.name === "tiny.png")).toEqual([fileTiny]);
+    for (let index = 1; index <= 4; index += 1) {
+      expect(result.filter((file) => file.name === `large-${index}.png`)).toHaveLength(1);
+    }
   });
 
   it("uses the complete item order when items cover every listed file", async () => {
