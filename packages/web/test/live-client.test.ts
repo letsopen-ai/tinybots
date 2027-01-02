@@ -538,6 +538,62 @@ describe("LiveClient app event stream", () => {
     visibility.restore();
   });
 
+  it("N371-4: probe timeout reconnect coalesces online + pageshow burst while replacement socket is CONNECTING", () => {
+    vi.useFakeTimers();
+    FakeSocket.instances = [];
+    globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+    const visibility = withVisibility("visible");
+    const reasons: string[] = [];
+    const statuses: string[] = [];
+    const client = new LiveClient({ baseUrl: "https://hub.example.test" });
+    const close = client.connectStream(
+      () => ({}),
+      {
+        onEvent() {},
+        onAppEvent() {},
+        onStatus(status) {
+          statuses.push(status);
+        },
+        onReconnect(reason) {
+          reasons.push(reason);
+        },
+      },
+    );
+    // Socket #1 is OPEN (zombie: ignores pings).
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    first.message({ type: "ready", at: 1 });
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // Foreground visibility triggers probe on OPEN zombie socket; probe times out -> socket #2 (CONNECTING).
+    visibility.set("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(first.sent.filter((frame) => frame === '{"t":"ping"}')).toHaveLength(1);
+    vi.advanceTimersByTime(2_600);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "timeout"]);
+    expect(FakeSocket.instances[1]!.readyState).toBe(0);
+
+    // Burst online + pageshow while socket #2 is still CONNECTING: must coalesce, NOT spawn socket #3.
+    window.dispatchEvent(new Event("online"));
+    window.dispatchEvent(new Event("pageshow"));
+    const bfcache = new Event("pageshow");
+    Object.defineProperty(bfcache, "persisted", { value: true });
+    window.dispatchEvent(bfcache);
+    expect(FakeSocket.instances).toHaveLength(2);
+    expect(reasons).toEqual(["boot", "timeout"]);
+
+    // Socket #2 opens and receives ready -> recovers cleanly with only 2 sockets total.
+    const second = FakeSocket.instances[1]!;
+    second.open();
+    second.message({ type: "ready", at: 2 });
+    expect(statuses.at(-1)).toBe("open");
+    vi.advanceTimersByTime(5_000);
+    expect(FakeSocket.instances).toHaveLength(2);
+    close();
+    visibility.restore();
+  });
+
   it("delivers v2 caught_up frames in order to the handler", () => {
     FakeSocket.instances = [];
     globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;

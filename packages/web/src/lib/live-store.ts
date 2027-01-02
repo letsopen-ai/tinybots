@@ -1527,15 +1527,28 @@ export function createLiveStore(
       typeof history.snapshotSeq === "number" && Number.isFinite(history.snapshotSeq)
         ? history.snapshotSeq
         : history.lastSeq;
-    rememberCoveredSeq(history.session.id, seq);
+    const appliedLiveSeq = lastEventSeqBySession.get(history.session.id) ?? 0;
+    const reconciled =
+      appliedLiveSeq > seq
+        ? state.sessions.find(
+            (candidate) => candidate.id === history.session.id && candidate.botId === botId,
+          )
+        : undefined;
+    const coveredSeq = reconciled ? appliedLiveSeq : seq;
+    const messages = reconciled
+      ? reconciled.messages
+          .filter((message) => !message.delivery)
+          .map((message) => projectCachedMessage(message as unknown as ApiMessage))
+      : history.messages.map(projectCachedMessage);
+    rememberCoveredSeq(history.session.id, coveredSeq);
     void writeCachedHistory({
       botId,
       sessionId: history.session.id,
       title: history.session.title,
       lastOpenedAt: history.session.lastOpenedAt,
       snapshotSeq: seq,
-      coveredSeq: seq,
-      messages: history.messages.map(projectCachedMessage),
+      coveredSeq,
+      messages,
       archivedAt: history.session.archivedAt ?? null,
     });
   }
@@ -1551,7 +1564,10 @@ export function createLiveStore(
       (message.epoch === undefined || message.epoch !== lastClearedDraftsEpoch)
     ) {
       if (message.epoch !== undefined) lastClearedDraftsEpoch = message.epoch;
-      clearAllDraftsInMemory({ removeStorage: false });
+      // Also remove DRAFTS_KEY from storage so a stale full-map write that
+      // landed right before this broadcast cannot survive; epoch dedupe above
+      // ensures a second frame of the same epoch never wipes newer drafts.
+      clearAllDraftsInMemory({ removeStorage: true });
     }
     if (message.type === "scope-changed" && message.reason !== "miss") {
       // treated like suspension below
@@ -1608,6 +1624,19 @@ export function createLiveStore(
   // Last live event applied per chat, so a history snapshot taken before a
   // race is not applied over newer stream state.
   const lastEventSeqBySession = new Map<string, number>();
+  // Origin live-event seq for each message inserted/updated by WS events.
+  // Cleared on reset generation bump so pre-reset rolled-back messages are
+  // never preserved when a post-reset live event races an authoritative load.
+  const liveMessageSeqBySession = new Map<string, Map<string, number>>();
+  function recordLiveMessageSeq(sessionId: string, messageId: string, seq: number): void {
+    if (!messageId || !Number.isFinite(seq) || seq <= 0) return;
+    let byMessage = liveMessageSeqBySession.get(sessionId);
+    if (!byMessage) {
+      byMessage = new Map();
+      liveMessageSeqBySession.set(sessionId, byMessage);
+    }
+    byMessage.set(messageId, Math.max(byMessage.get(messageId) ?? 0, Math.floor(seq)));
+  }
   const earlyEventsByBot = new Map<string, ApiEvent[]>();
   // Lightweight watchdog replaces the old 10 s full-history poll.
   const RUN_WATCHDOG_DEFAULT_MS = 30_000;
@@ -2052,12 +2081,28 @@ export function createLiveStore(
     if (history.session.kind) session.kind = history.session.kind;
     session.lastOpenedAt = history.session.lastOpenedAt;
     const historyMessages = history.messages.map(mapApiMessage);
-    // Keep local sends in their original order unless the snapshot includes them.
+    // Keep optimistic local sends and non-optimistic live WS messages whose
+    // recorded origin event seq is strictly newer than this authoritative
+    // snapshot. Pre-reset rolled-back messages have no post-reset live seq and
+    // are dropped even when a newer live event raced the history request.
     const known = new Set(historyMessages.map((message) => message.id));
+    const liveSeqs = liveMessageSeqBySession.get(history.session.id);
     for (const message of session.messages) {
-      if ((newerLiveEvent || message.delivery) && !known.has(message.id)) {
+      if (known.has(message.id)) continue;
+      if (message.delivery) {
+        historyMessages.push(message);
+        continue;
+      }
+      const originSeq = liveSeqs?.get(message.id);
+      if (originSeq !== undefined && originSeq > historySeq) {
         historyMessages.push(message);
       }
+    }
+    if (liveSeqs) {
+      for (const [messageId, originSeq] of liveSeqs) {
+        if (originSeq <= historySeq) liveSeqs.delete(messageId);
+      }
+      if (liveSeqs.size === 0) liveMessageSeqBySession.delete(history.session.id);
     }
     session.messages = historyMessages;
     session.blocked = false;
@@ -2364,6 +2409,7 @@ export function createLiveStore(
         case "session.message": {
           const session = ensureSession(draft, botId, event.sessionId);
           const message = mapApiMessage(event.message);
+          recordLiveMessageSeq(event.sessionId, message.id, event.seq);
           const stored = upsertMessage(session, message);
           if (message.role === "user" && pendingSends.get(session.id)?.clientId === message.id) {
             stored.delivery = "sending";
@@ -2566,7 +2612,10 @@ export function createLiveStore(
         case "run.finished": {
           finishedRunIds.add(event.runId);
           const session = ensureSession(draft, botId, event.sessionId);
-          if (event.message) upsertMessage(session, mapApiMessage(event.message));
+          if (event.message) {
+            recordLiveMessageSeq(event.sessionId, event.message.id, event.seq);
+            upsertMessage(session, mapApiMessage(event.message));
+          }
           if (event.toolUse) {
             const assistant = session.messages.find(
               (candidate) => candidate.role === "assistant" && candidate.runId === event.runId,
@@ -2717,6 +2766,7 @@ export function createLiveStore(
     for (const session of botSessions) {
       includedSeqBySession.delete(session.id);
       lastEventSeqBySession.delete(session.id);
+      liveMessageSeqBySession.delete(session.id);
       coveredSeqBySession.delete(session.id);
       cacheDirtySessions.delete(session.id);
       // Invalidate every in-flight history read for this bot (open, watchdog,
@@ -3454,6 +3504,7 @@ export function createLiveStore(
         cursorByBot.clear();
         includedSeqBySession.clear();
         lastEventSeqBySession.clear();
+        liveMessageSeqBySession.clear();
         setState((draft) => {
           draft.cloud = cloud;
           draft.aiGateway = aiGateway;
@@ -3573,6 +3624,7 @@ export function createLiveStore(
       cursorByBot.clear();
       includedSeqBySession.clear();
       lastEventSeqBySession.clear();
+      liveMessageSeqBySession.clear();
       staleAfterReset.clear();
       resetRefreshInFlightByBot.clear();
       lastResetFrameByBot.clear();
@@ -4390,6 +4442,7 @@ export function createLiveStore(
     cursorByBot.clear();
     includedSeqBySession.clear();
     lastEventSeqBySession.clear();
+    liveMessageSeqBySession.clear();
     coveredSeqBySession.clear();
     finishedRunIds.clear();
     setState((draft) => {
@@ -8115,7 +8168,7 @@ export type PreviewActionPolicy =
  * cache preview/offline mode. Typed against `keyof AppActions` so adding a new
  * action fails typecheck and unit tests until explicitly classified.
  */
-export const PREVIEW_ACTION_POLICY: Readonly<Record<keyof AppActions, PreviewActionPolicy>> = {
+export const PREVIEW_ACTION_POLICY = {
   // Local readonly navigation, draft editing, cache controls and refresh.
   selectSession: "allow",
   selectBotTopSession: "allow",
@@ -8314,7 +8367,7 @@ export const PREVIEW_ACTION_POLICY: Readonly<Record<keyof AppActions, PreviewAct
   loadGatewayGateways: "refuse_reject_async",
   loadGatewayModels: "refuse_reject_async",
   loadProviderModels: "refuse_reject_async",
-};
+} as const satisfies Readonly<Record<keyof AppActions, PreviewActionPolicy>>;
 
 function isAsyncFunction(fn: unknown): boolean {
   if (typeof fn !== "function") return false;
@@ -8375,7 +8428,8 @@ function refusePreviewAction(
         host: null,
         toolCount: null,
         testError: null,
-      });
+        enabledForBot: false,
+      } satisfies ConnectProviderResult);
     case "refuse_reject_async":
       return Promise.reject(new PreviewReadOnlyError(action));
     default: {

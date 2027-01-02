@@ -20,6 +20,11 @@ import {
 export const CACHE_DB_NAME = "tinybots-cache-v1";
 const CACHE_DB_VERSION = 1;
 const CACHE_SCHEMA_VERSION = 1;
+/**
+ * Bumped to 2 after F363-1 removed `blocks[].raw` from cached messages so
+ * pre-fix v1 history records are rejected and actively purged from IndexedDB.
+ */
+export const CACHE_HISTORY_SCHEMA_VERSION = 2;
 const META_SCOPE = "scope";
 const META_STATUS = "status";
 const UI_KEY = "ui";
@@ -101,7 +106,7 @@ export interface CachedMessage {
 export interface CachedHistory {
   sessionId: string;
   botId: string;
-  schemaVersion: 1;
+  schemaVersion: typeof CACHE_HISTORY_SCHEMA_VERSION;
   title: string;
   lastOpenedAt: number;
   snapshotSeq: number;
@@ -279,6 +284,7 @@ export function setCacheBudgetsForTests(override: { globalBytes: number; session
 let memoryEpoch = 0;
 let suspendedReason: string | null = null;
 let unavailableReason: string | null = null;
+let legacyHistoriesChecked = false;
 const botHistoryEpoch = new Map<string, number>();
 const controlListeners = new Set<(message: CacheControlMessage) => void>();
 let channel: BroadcastChannel | null | undefined;
@@ -391,6 +397,7 @@ export function resetLocalCacheForTests(): void {
   dbPromise = null;
   suspendedReason = null;
   unavailableReason = null;
+  legacyHistoriesChecked = false;
   budgetOverride = null;
   botHistoryEpoch.clear();
   controlListeners.clear();
@@ -805,7 +812,7 @@ function validCachedHistory(value: unknown): value is CachedHistory {
   return Boolean(
     history &&
       typeof history === "object" &&
-      history.schemaVersion === CACHE_SCHEMA_VERSION &&
+      history.schemaVersion === CACHE_HISTORY_SCHEMA_VERSION &&
       typeof history.sessionId === "string" &&
       typeof history.botId === "string" &&
       typeof history.coveredSeq === "number" &&
@@ -822,6 +829,45 @@ function validCachedHistory(value: unknown): value is CachedHistory {
   );
 }
 
+/**
+ * Actively deletes old-schema or malformed history records (for example pre-F363-1
+ * v1 histories that may contain `blocks[].raw`) so stale raw text never lingers
+ * in IndexedDB. Re-checks validity inside the write transaction before deleting
+ * so a concurrent valid write for the same session is never clobbered.
+ */
+async function purgeStaleHistoriesById(staleIds: string[], epoch: number): Promise<void> {
+  if (staleIds.length === 0 || !canWrite(epoch)) return;
+  try {
+    await serialWrite(async () => {
+      if (!canWrite(epoch)) return;
+      await withTx(
+        ["histories", "meta"],
+        "readwrite",
+        async (tx) => {
+          if (!canWrite(epoch)) return;
+          const historyStore = tx.objectStore("histories");
+          let deleted = 0;
+          for (const sessionId of staleIds) {
+            const current = await idbRequest(historyStore.get(sessionId));
+            if (current !== undefined && !validCachedHistory(current)) {
+              await idbRequest(historyStore.delete(sessionId));
+              deleted += 1;
+            }
+          }
+          if (deleted > 0) {
+            const approxBytes = await sumHistoryBytes(tx);
+            const status = await statusFromTx(tx, { approxBytes });
+            await idbRequest(tx.objectStore("meta").put(status, META_STATUS));
+          }
+        },
+        WRITE_TIMEOUT_MS,
+      );
+    });
+  } catch {
+    // Best effort: invalid records are still ignored by readers.
+  }
+}
+
 export async function hydrateCache(scopeKey: string): Promise<CachePreview | null> {
   if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
   const factory = idbFactory();
@@ -829,11 +875,13 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
     unavailableReason = "unavailable";
     return null;
   }
+  const epoch = getCacheEpoch();
+  const checkLegacy = !legacyHistoriesChecked;
   try {
-    return await withTimeout(
-      new Promise<CachePreview | null>((resolve) => {
+    const outcome = await withTimeout(
+      new Promise<{ preview: CachePreview | null; staleIds: string[] }>((resolve) => {
         let settled = false;
-        const finish = (value: CachePreview | null) => {
+        const finish = (value: { preview: CachePreview | null; staleIds: string[] }) => {
           if (settled) return;
           settled = true;
           resolve(value);
@@ -844,7 +892,7 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             try {
               tx = db.transaction(["meta", "ui", "bots", "sessions", "histories"], "readonly");
             } catch {
-              finish(null);
+              finish({ preview: null, staleIds: [] });
               return;
             }
             const meta = tx.objectStore("meta");
@@ -857,9 +905,35 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             let bots: unknown[] = [];
             let sessions: unknown[] = [];
             let history: unknown = null;
-            tx.onerror = () => finish(null);
-            tx.onabort = () => finish(null);
-            tx.oncomplete = () => finish(buildPreview(scopeKey, scope, ui, bots, sessions, history));
+            let allHistories: unknown[] | null = null;
+            tx.onerror = () => finish({ preview: null, staleIds: [] });
+            tx.onabort = () => finish({ preview: null, staleIds: [] });
+            tx.oncomplete = () => {
+              const staleIds: string[] = [];
+              if (allHistories !== null) {
+                for (const record of allHistories) {
+                  if (
+                    record &&
+                    typeof record === "object" &&
+                    typeof (record as { sessionId?: unknown }).sessionId === "string" &&
+                    !validCachedHistory(record)
+                  ) {
+                    staleIds.push((record as { sessionId: string }).sessionId);
+                  }
+                }
+              } else if (
+                history &&
+                typeof history === "object" &&
+                typeof (history as { sessionId?: unknown }).sessionId === "string" &&
+                !validCachedHistory(history)
+              ) {
+                staleIds.push((history as { sessionId: string }).sessionId);
+              }
+              finish({
+                preview: buildPreview(scopeKey, scope, ui, bots, sessions, history),
+                staleIds,
+              });
+            };
             const scopeReq = meta.get(META_SCOPE);
             scopeReq.onsuccess = () => {
               scope = scopeReq.result;
@@ -888,13 +962,24 @@ export async function hydrateCache(scopeKey: string): Promise<CachePreview | nul
             sessionsReq.onsuccess = () => {
               sessions = Array.isArray(sessionsReq.result) ? sessionsReq.result : [];
             };
+            if (checkLegacy) {
+              const allHistoriesReq = historiesStore.getAll();
+              allHistoriesReq.onsuccess = () => {
+                allHistories = Array.isArray(allHistoriesReq.result) ? allHistoriesReq.result : [];
+              };
+            }
           },
-          () => finish(null),
+          () => finish({ preview: null, staleIds: [] }),
         );
       }),
       IDB_TIMEOUT_MS + 250,
       "hydration timeout",
     );
+    if (checkLegacy) legacyHistoriesChecked = true;
+    if (outcome.staleIds.length > 0) {
+      await purgeStaleHistoriesById(outcome.staleIds, epoch);
+    }
+    return outcome.preview;
   } catch {
     unavailableReason = unavailableReason ?? "hydration_failed";
     return null;
@@ -966,13 +1051,18 @@ function buildPreview(
 /** On-demand preview read for a session the user switches to (never network). */
 export async function readCachedHistory(sessionId: string): Promise<CachedHistory | null> {
   if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
+  const epoch = getCacheEpoch();
   try {
     const value = await withTimeout(
       withTx("histories", "readonly", async (tx) => idbRequest(tx.objectStore("histories").get(sessionId))),
       IDB_TIMEOUT_MS,
       "history read timeout",
     );
-    return validCachedHistory(value) ? value : null;
+    if (validCachedHistory(value)) return value;
+    if (value !== undefined) {
+      await purgeStaleHistoriesById([sessionId], epoch);
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1082,7 +1172,7 @@ export async function writeRefreshSnapshot(input: CacheRefreshInput): Promise<bo
         const histories = (await idbRequest(historyStore.getAll())) as CachedHistory[];
         for (const history of histories) {
           if (!history || typeof history.sessionId !== "string") continue;
-          if (!activeIds.has(history.sessionId) || !keepSessionIds.has(history.sessionId)) {
+          if (!validCachedHistory(history) || !activeIds.has(history.sessionId) || !keepSessionIds.has(history.sessionId)) {
             await idbRequest(historyStore.delete(history.sessionId));
           } else {
             const session = sessions.find((item) => item.id === history.sessionId);
@@ -1161,7 +1251,8 @@ async function putHistoryInTx(
   if (!canWrite(epoch)) throw new Error("stale_epoch");
   if (input.archivedAt !== null && input.archivedAt !== undefined) return;
   const historyStore = tx.objectStore("histories");
-  const existing = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
+  const rawExisting = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
+  const existing = validCachedHistory(rawExisting) ? rawExisting : undefined;
   if (scopeKey && existing && existing.botId !== input.botId) return;
   const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
   if (existing && incomingCovered < existing.coveredSeq && !input.snapshotSeq) return;
@@ -1172,7 +1263,7 @@ async function putHistoryInTx(
   const record: CachedHistory = {
     sessionId: input.sessionId,
     botId: input.botId,
-    schemaVersion: 1,
+    schemaVersion: CACHE_HISTORY_SCHEMA_VERSION,
     title: input.title,
     lastOpenedAt: input.lastOpenedAt,
     snapshotSeq: existing
@@ -1481,7 +1572,9 @@ export async function getLocalCacheStatus(scopeKey?: string | null): Promise<Loc
       let histories = 0;
       let messages = 0;
       if (!scopeKey || scope?.scopeKey === scopeKey) {
-        const all = (await idbRequest(tx.objectStore("histories").getAll())) as CachedHistory[];
+        const all = ((await idbRequest(tx.objectStore("histories").getAll())) as unknown[]).filter(
+          validCachedHistory,
+        );
         histories = all.length;
         messages = all.reduce((sum, item) => sum + (Array.isArray(item?.messages) ? item.messages.length : 0), 0);
       }

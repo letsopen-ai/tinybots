@@ -1892,7 +1892,7 @@ export class LiveClient implements LiveTransport {
       pongTimer = setTimeout(() => {
         pongTimer = null;
         if (closed || socket !== next || next.readyState !== 1) return;
-        if (lastInboundAt < sentAt) forceReconnect("timeout");
+        if (lastInboundAt < sentAt) forceReconnect("timeout", true);
       }, PONG_TIMEOUT_MS);
     };
 
@@ -1921,7 +1921,7 @@ export class LiveClient implements LiveTransport {
       try {
         current.send(API_EVENT_STREAM_PING);
       } catch {
-        forceReconnect("send_failed");
+        forceReconnect("send_failed", true);
         return;
       }
       probeTimer = setTimeout(() => {
@@ -1931,7 +1931,7 @@ export class LiveClient implements LiveTransport {
           forceReconnect(reason, true);
           return;
         }
-        if (inboundCount === seen) forceReconnect("timeout");
+        if (inboundCount === seen) forceReconnect("timeout", true);
       }, PROBE_TIMEOUT_MS);
     };
 

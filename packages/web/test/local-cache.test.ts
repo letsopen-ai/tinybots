@@ -4,6 +4,7 @@ import { FakeIndexedDB } from "./fake-indexeddb";
 import {
   CACHE_DB_NAME,
   CACHE_DRAFTS_KEY,
+  CACHE_HISTORY_SCHEMA_VERSION,
   cacheBudgets,
   cacheSuspendedReason,
   clearCacheScopeHint,
@@ -790,5 +791,110 @@ describe("QuotaExceeded fault injection (F363-6)", () => {
     const status = await getLocalCacheStatus();
     expect(status.suspended).toBe(true);
     expect(status.reason).toBe("quota");
+  });
+});
+
+describe("N371-2 legacy history schema purge", () => {
+  it("actively deletes old v1 history records containing broken.raw on hydrate while keeping current-schema records", async () => {
+    const sessCurrent = { ...session, id: "sess_current", title: "Current", lastOpenedAt: 20 };
+    const sessLegacy = { ...session, id: "sess_legacy", title: "Legacy", lastOpenedAt: 10 };
+
+    // Write valid current-schema scope + sessions + active history.
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope_migrate",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_current" },
+      bots: [bot],
+      sessions: [sessCurrent, sessLegacy],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_current",
+        title: "Current",
+        lastOpenedAt: 20,
+        snapshotSeq: 12,
+        coveredSeq: 12,
+        messages: [projectCachedMessage(message("m_cur", "Safe current message"))],
+      },
+    });
+
+    // Inject a pre-F363-1 v1 history record containing forbidden `blocks[].raw`
+    // directly into IndexedDB (simulating an existing user upgrading from #363).
+    const db = fake.databases.get(CACHE_DB_NAME)!;
+    const historiesStore = db.stores.get("histories")!;
+    historiesStore.data.set("sess_legacy", {
+      sessionId: "sess_legacy",
+      botId: "bot_1",
+      schemaVersion: 1,
+      title: "Legacy",
+      lastOpenedAt: 10,
+      snapshotSeq: 5,
+      coveredSeq: 5,
+      cachedAt: 100,
+      truncated: false,
+      approxBytes: 512,
+      messages: [
+        {
+          id: "m_legacy",
+          role: "assistant",
+          text: "broken reply",
+          createdAt: 10,
+          blocks: [
+            {
+              id: "b_legacy",
+              type: "broken",
+              reason: "invalid json",
+              raw: "SECRET_PRE_FIX_BROKEN_RAW_PAYLOAD",
+            },
+          ],
+        },
+      ],
+    });
+
+    // Simulate a fresh page load hydrating from IndexedDB.
+    resetLocalCacheForTests();
+    const preview = await hydrateCache("dev_scope_migrate");
+
+    // Current-schema active history hydrates cleanly.
+    expect(preview).not.toBeNull();
+    expect(preview?.activeHistory?.schemaVersion).toBe(CACHE_HISTORY_SCHEMA_VERSION);
+    expect(preview?.activeHistory?.sessionId).toBe("sess_current");
+    expect(preview?.activeHistory?.messages.map((m) => m.id)).toEqual(["m_cur"]);
+
+    // Old v1 record was actively deleted from IndexedDB, and an entire IDB dump
+    // contains zero occurrences of the legacy raw text.
+    expect(historiesStore.data.has("sess_legacy")).toBe(false);
+    expect(historiesStore.data.has("sess_current")).toBe(true);
+    const dump = JSON.stringify(
+      Object.fromEntries(
+        [...db.stores.entries()].map(([name, store]) => [name, [...store.data.entries()]]),
+      ),
+    );
+    expect(dump).not.toContain("SECRET_PRE_FIX_BROKEN_RAW_PAYLOAD");
+    expect(dump).not.toContain("m_legacy");
+
+    // Also verify on-demand readCachedHistory deletes an old-schema record if detected later.
+    historiesStore.data.set("sess_legacy_ondemand", {
+      sessionId: "sess_legacy_ondemand",
+      botId: "bot_1",
+      schemaVersion: 1,
+      title: "Legacy On-Demand",
+      lastOpenedAt: 9,
+      snapshotSeq: 4,
+      coveredSeq: 4,
+      cachedAt: 90,
+      truncated: false,
+      approxBytes: 256,
+      messages: [
+        {
+          id: "m_od",
+          role: "assistant",
+          text: "broken",
+          createdAt: 9,
+          blocks: [{ id: "b_od", type: "broken", reason: "bad", raw: "ONDEMAND_RAW_SECRET" }],
+        },
+      ],
+    });
+    expect(await readCachedHistory("sess_legacy_ondemand")).toBeNull();
+    expect(historiesStore.data.has("sess_legacy_ondemand")).toBe(false);
   });
 });
