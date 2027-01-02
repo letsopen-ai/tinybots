@@ -87,6 +87,7 @@ import {
   clearLocalCacheData,
   deleteCachedHistory,
   discardUntrustedCache,
+  getCacheEpoch,
   hydrateCache,
   invalidateBotHistories,
   onCacheControl,
@@ -1239,6 +1240,22 @@ export function createLiveStore(
     };
   }
 
+  function clearAllDraftsInMemory(options: { removeStorage?: boolean } = {}): void {
+    drafts = {};
+    if (options.removeStorage && storage) {
+      try {
+        storage.removeItem(DRAFTS_KEY);
+      } catch {
+        // Storage may be unavailable.
+      }
+    }
+    setState((draft) => {
+      delete draft.deckDrafts;
+      for (const session of draft.sessions) session.draft = "";
+      for (const session of draft.archivedSessions) session.draft = "";
+    });
+  }
+
   function previewMessage(message: CachedMessage): Message {
     const result: Message = {
       id: message.id,
@@ -1246,7 +1263,13 @@ export function createLiveStore(
       text: message.text,
       createdAt: message.createdAt,
     };
-    if (message.blocks !== undefined) result.blocks = message.blocks as Message["blocks"];
+    if (Array.isArray(message.blocks)) {
+      result.blocks = message.blocks.map((block) =>
+        block && typeof block === "object" && block.type === "broken"
+          ? { ...block, raw: "" }
+          : block,
+      );
+    }
     if (message.rich !== undefined) result.rich = message.rich;
     if (message.via) result.via = message.via;
     if (message.images?.length) result.images = message.images as unknown as Message["images"];
@@ -1260,6 +1283,7 @@ export function createLiveStore(
 
   function applyCachePreview(preview: Awaited<ReturnType<typeof hydrateCache>> & {}): void {
     if (!preview) return;
+    if (cacheSuspendedReason() !== null || state.cacheSuspended === true) return;
     const bots = preview.bots.map(previewBot);
     const sessions: Session[] = [];
     const archivedSessions: Session[] = [];
@@ -1301,7 +1325,6 @@ export function createLiveStore(
       openSessionByBot: preview.openSessionByBot,
       cacheView: offline ? "offline" : "preview",
       hydratedScope: preview.scopeKey,
-      cacheSuspended: false,
       auth: state.auth === "ready" ? "ready" : "loading",
       bootError: null,
     };
@@ -1313,6 +1336,10 @@ export function createLiveStore(
       state = { ...state, cacheView: "none", hydratedScope: null, cacheSuspended: false };
       return;
     }
+    if (cacheSuspendedReason() !== null || state.cacheSuspended === true) {
+      state = { ...state, cacheView: "none", hydratedScope: null, cacheSuspended: true };
+      return;
+    }
     const hint = readCacheScopeHint();
     if (!hint) {
       state = { ...state, cacheView: "none", hydratedScope: null };
@@ -1321,21 +1348,54 @@ export function createLiveStore(
       return;
     }
     const generation = authoritativeGeneration;
-    state = { ...state, cacheView: "hydrating", hydratedScope: hint, cacheSuspended: false };
+    const hydrationGen = ++hydrationGeneration;
+    const epoch = getCacheEpoch();
+    state = { ...state, cacheView: "hydrating", hydratedScope: hint };
     void hydrateCache(hint)
       .then((preview) => {
-        if (destroyed || generation !== authoritativeGeneration) return;
+        if (
+          destroyed ||
+          generation !== authoritativeGeneration ||
+          hydrationGen !== hydrationGeneration
+        ) {
+          return;
+        }
         if (state.auth === "ready" || state.auth === "signin" || state.passkeyStep) return;
+        const epochChanged = getCacheEpoch() !== epoch;
+        const suspendedNow = cacheSuspendedReason() !== null || state.cacheSuspended === true;
+        const hintChanged = readCacheScopeHint() !== hint;
+        if (epochChanged || suspendedNow || hintChanged || state.cacheView !== "hydrating") {
+          if (state.cacheView === "hydrating" || (suspendedNow && state.cacheSuspended !== true)) {
+            state = {
+              ...state,
+              cacheView: state.cacheView === "hydrating" ? "none" : state.cacheView,
+              hydratedScope: state.cacheView === "hydrating" ? null : state.hydratedScope,
+              ...(suspendedNow || epochChanged ? { cacheSuspended: true } : {}),
+            };
+            emitChange();
+          }
+          return;
+        }
         if (!preview) {
           state = { ...state, cacheView: "none", hydratedScope: null };
+          emitChange();
           void discardUntrustedCache("hydration_miss");
           return;
         }
         applyCachePreview(preview);
       })
       .catch(() => {
-        if (destroyed || generation !== authoritativeGeneration) return;
-        state = { ...state, cacheView: "none", hydratedScope: null };
+        if (
+          destroyed ||
+          generation !== authoritativeGeneration ||
+          hydrationGen !== hydrationGeneration
+        ) {
+          return;
+        }
+        if (state.cacheView === "hydrating") {
+          state = { ...state, cacheView: "none", hydratedScope: null };
+          emitChange();
+        }
       });
   }
 
@@ -1345,8 +1405,18 @@ export function createLiveStore(
 
   async function loadCachedSessionPreview(sessionId: string): Promise<void> {
     if (!cacheReadOnlyView() || destroyed) return;
+    const epoch = getCacheEpoch();
     const cached = await readCachedHistory(sessionId);
-    if (!cached || destroyed || !cacheReadOnlyView()) return;
+    if (
+      !cached ||
+      destroyed ||
+      !cacheReadOnlyView() ||
+      getCacheEpoch() !== epoch ||
+      cacheSuspendedReason() !== null ||
+      state.cacheSuspended === true
+    ) {
+      return;
+    }
     setState((draft) => {
       const target = draft.sessions.find((session) => session.id === sessionId);
       if (!target || !target.fromCache) return;
@@ -1382,6 +1452,7 @@ export function createLiveStore(
 
   function cacheWritableSession(botId: string, sessionId: string): Session | null {
     if (!cacheLiveWritable()) return null;
+    if (staleAfterReset.has(sessionId)) return null;
     const session = state.sessions.find(
       (candidate) => candidate.id === sessionId && candidate.botId === botId,
     );
@@ -1465,12 +1536,25 @@ export function createLiveStore(
 
   function handleCacheControl(message: CacheControlMessage): void {
     if (destroyed) return;
+    hydrationGeneration += 1;
     suspendLocalCache(message.reason || message.type);
     cancelCacheWrites();
+    if (
+      (message.type === "cleared" || message.type === "suspended") &&
+      message.includeDrafts === true &&
+      (message.epoch === undefined || message.epoch !== lastClearedDraftsEpoch)
+    ) {
+      if (message.epoch !== undefined) lastClearedDraftsEpoch = message.epoch;
+      clearAllDraftsInMemory({ removeStorage: false });
+    }
     if (message.type === "scope-changed" && message.reason !== "miss") {
       // treated like suspension below
     }
-    if (state.cacheView === "preview" || state.cacheView === "offline") {
+    if (
+      state.cacheView === "hydrating" ||
+      state.cacheView === "preview" ||
+      state.cacheView === "offline"
+    ) {
       state = {
         ...state,
         bots: [],
@@ -1492,6 +1576,7 @@ export function createLiveStore(
   }
 
   function purgeStoreCache(reason: string): void {
+    hydrationGeneration += 1;
     cancelCacheWrites();
     cacheDirtySessions.clear();
     void purgeLocalCache(reason);
@@ -1539,6 +1624,8 @@ export function createLiveStore(
   const finishedRunIds = new Set<string>();
   // Local cache bookkeeping: only canonical confirmed state is ever projected.
   let authoritativeGeneration = 0;
+  let hydrationGeneration = 0;
+  let lastClearedDraftsEpoch: number | null = null;
   let cacheScopeKey: string | null = null;
   let cacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
   let cacheControlUnsubscribe: (() => void) | null = null;
@@ -2553,13 +2640,18 @@ export function createLiveStore(
     if (event.type === "run.finished") void loadUsage({ silent: true });
     // Cache only canonical confirmed state. run.delta/run.spec/run.tool and
     // agent.activity never write; a persisted session.message or a final
-    // message carried by run.finished does.
+    // message carried by run.finished does. Sessions marked staleAfterReset
+    // must not write pre-reset in-memory messages until authoritative history lands.
     if (event.type === "session.message" && event.message) {
-      rememberCoveredSeq(event.sessionId, event.seq);
-      scheduleCacheWrite(botId, event.sessionId, false);
+      if (!staleAfterReset.has(event.sessionId)) {
+        rememberCoveredSeq(event.sessionId, event.seq);
+        scheduleCacheWrite(botId, event.sessionId, false);
+      }
     } else if (event.type === "run.finished") {
-      rememberCoveredSeq(event.sessionId, event.seq);
-      scheduleCacheWrite(botId, event.sessionId, true);
+      if (!staleAfterReset.has(event.sessionId)) {
+        rememberCoveredSeq(event.sessionId, event.seq);
+        scheduleCacheWrite(botId, event.sessionId, true);
+      }
     }
   }
 
@@ -7706,19 +7798,21 @@ export function createLiveStore(
     },
 
     async clearLocalCache(options = {}) {
+      hydrationGeneration += 1;
       cancelCacheWrites();
       coveredSeqBySession.clear();
-      await clearLocalCacheData({ includeDrafts: options.includeDrafts === true });
-      if (options.includeDrafts === true) {
-        drafts = {};
-        setState((draft) => {
-          delete draft.deckDrafts;
-          for (const session of draft.sessions) session.draft = "";
-        });
+      const includeDrafts = options.includeDrafts === true;
+      if (includeDrafts) {
+        clearAllDraftsInMemory({ removeStorage: true });
       }
+      await clearLocalCacheData({ includeDrafts });
       setState((draft) => {
         draft.cacheSuspended = true;
-        if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+        if (
+          draft.cacheView === "hydrating" ||
+          draft.cacheView === "preview" ||
+          draft.cacheView === "offline"
+        ) {
           draft.bots = [];
           draft.sessions = [];
           draft.archivedSessions = [];
@@ -7732,11 +7826,18 @@ export function createLiveStore(
 
     setLocalCacheEnabled(enabled) {
       setCacheFeatureEnabled(enabled);
-      if (!enabled) cancelCacheWrites();
+      if (!enabled) {
+        hydrationGeneration += 1;
+        cancelCacheWrites();
+      }
       setState((draft) => {
         if (!enabled) {
           draft.cacheSuspended = true;
-          if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+          if (
+            draft.cacheView === "hydrating" ||
+            draft.cacheView === "preview" ||
+            draft.cacheView === "offline"
+          ) {
             draft.bots = [];
             draft.sessions = [];
             draft.archivedSessions = [];

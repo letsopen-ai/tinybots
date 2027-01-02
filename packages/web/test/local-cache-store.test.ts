@@ -352,4 +352,294 @@ describe("local cache in the live store", () => {
     expect(store.getState().cacheView).not.toBe("preview");
     expect(store.getState().cacheView).not.toBe("offline");
   });
+
+  it("skips cache writes for staleAfterReset sessions until authoritative history lands (F363-2)", async () => {
+    const server = cachedServer({
+      title: "Before reset",
+      messages: [cloudMessage("m_pre", "assistant", "Stale pre-reset message", 1)],
+    });
+    server.config.autoReply = false;
+    const store = await seedCache(server);
+    expect((await readCachedHistory("sess_1"))?.messages.map((m) => m.id)).toEqual(["m_pre"]);
+
+    // Prepare post-reset server state and intercept reset history reads.
+    server.messages.set("sess_1", [cloudMessage("m_auth", "assistant", "Authoritative post-reset reply", 20)]);
+    const origGetHistory = server.getHistory.bind(server);
+    let historyMode: "slow_fail" | "slow_succeed" | "normal" = "slow_fail";
+    let releaseHistory: (() => void) | null = null;
+    server.getHistory = async (botId: string, sessionId: string) => {
+      if (historyMode === "slow_fail") {
+        await new Promise<void>((resolve) => {
+          releaseHistory = resolve;
+        });
+        throw new Error("temporary history failure");
+      }
+      if (historyMode === "slow_succeed") {
+        await new Promise<void>((resolve) => {
+          releaseHistory = resolve;
+        });
+      }
+      const history = await origGetHistory(botId, sessionId);
+      return { ...history, lastSeq: 12, snapshotSeq: 12 };
+    };
+
+    // Server sends caught_up resetRequired; reset history is in flight and slow.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 5,
+      resetRequired: true,
+      reason: "replay_limit_events",
+    });
+    await waitFor(() => releaseHistory !== null);
+
+    // Buffered live events arrive after caught_up while the session is still staleAfterReset.
+    server.emit("bot_1", {
+      type: "session.message",
+      sessionId: "sess_1",
+      message: cloudMessage("m_buf_msg", "assistant", "Buffered message during reset", 10),
+    });
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_buf",
+      status: "done",
+      text: "Buffered finished during reset",
+      message: cloudMessage("m_buf_done", "assistant", "Buffered finished during reset", 11),
+    } as never);
+
+    // Wait past the 350 ms debounce: stale pre-reset messages must NOT be written under the new epoch.
+    await new Promise((resolve) => setTimeout(resolve, 420));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+
+    // Even if the reset history request fails, subsequent live events still must not write stale history.
+    releaseHistory!();
+    releaseHistory = null;
+    await waitFor(() => store.getState().toast !== null);
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_buf_2",
+      status: "done",
+      text: "Still stale",
+    } as never);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+
+    // Once a subsequent authoritative reset refresh succeeds, cache is written cleanly with authoritative history.
+    historyMode = "slow_succeed";
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 12,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    await waitFor(() => releaseHistory !== null);
+    releaseHistory!();
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m_auth";
+    });
+    expect(store.getState().sessions[0]!.messages.map((m) => m.id)).toContain("m_auth");
+    expect(JSON.stringify(fake.allRecords())).not.toContain("Stale pre-reset message");
+  });
+
+  it("cross-tab clear during slow hydration cancels hydrating and never renders cleared preview (F363-3)", async () => {
+    const seedServer = cachedServer({
+      title: "Sensitive cached chat",
+      messages: [cloudMessage("m_secret", "assistant", "Must never flash after clear", 1)],
+    });
+    const tabB = await seedCache(seedServer);
+    expect(readCacheScopeHint()).toBe(SCOPE);
+
+    // Slow down IDB so Tab A stays in `hydrating` while Tab B clears.
+    fake.latencyMs = 50;
+    const cloudA = cachedServer({
+      title: "Cloud A",
+      messages: [cloudMessage("m_cloud", "assistant", "Cloud reply", 2)],
+    });
+    let releaseNetwork!: () => void;
+    const networkGate = new Promise<void>((resolve) => {
+      releaseNetwork = resolve;
+    });
+    const origGetBots = cloudA.getBots.bind(cloudA);
+    cloudA.getBots = async () => {
+      await networkGate;
+      return origGetBots();
+    };
+
+    const tabA = track(createAppStore({ transport: cloudA, storage: localStorage }));
+    const observedViews: Array<string | undefined> = [tabA.getState().cacheView];
+    let sawCachedMessages = false;
+    const unsub = tabA.subscribe(() => {
+      const s = tabA.getState();
+      observedViews.push(s.cacheView);
+      if (s.sessions.some((sess) => sess.messages.some((m) => m.id === "m_secret"))) {
+        sawCachedMessages = true;
+      }
+    });
+
+    expect(tabA.getState().cacheView).toBe("hydrating");
+
+    // Tab B clears while Tab A's IDB hydration is still in flight.
+    await tabB.clearLocalCache();
+
+    // Wait long enough for the slow IDB hydration transaction to settle.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    unsub();
+
+    expect(sawCachedMessages).toBe(false);
+    expect(observedViews).not.toContain("preview");
+    expect(observedViews).not.toContain("offline");
+    expect(tabA.getState().cacheView).toBe("none");
+    expect(tabA.getState().hydratedScope).toBeNull();
+    expect(tabA.getState().cacheSuspended).toBe(true);
+    expect(tabA.getState().bots).toEqual([]);
+    expect(tabA.getState().sessions).toEqual([]);
+
+    releaseNetwork();
+    await waitFor(() => tabA.getState().auth === "ready");
+    expect(tabA.getState().cacheSuspended).toBe(true);
+  });
+
+  it("simulated BroadcastChannel clear during slow hydration cancels hydrating even without shared store call (F363-3)", async () => {
+    await seedCache(
+      cachedServer({
+        title: "Broadcast cached chat",
+        messages: [cloudMessage("m_bc", "assistant", "Cleared via BroadcastChannel", 1)],
+      }),
+    );
+    reloadPage();
+
+    fake.latencyMs = 80;
+    const cloudA = cachedServer({ title: "Cloud A", messages: [] });
+    let releaseNetwork!: () => void;
+    const networkGate = new Promise<void>((resolve) => {
+      releaseNetwork = resolve;
+    });
+    const origGetBots = cloudA.getBots.bind(cloudA);
+    cloudA.getBots = async () => {
+      await networkGate;
+      return origGetBots();
+    };
+
+    const tabA = track(createAppStore({ transport: cloudA, storage: localStorage }));
+    const observedViews: Array<string | undefined> = [tabA.getState().cacheView];
+    const unsub = tabA.subscribe(() => observedViews.push(tabA.getState().cacheView));
+    expect(tabA.getState().cacheView).toBe("hydrating");
+
+    const peerChannel = new BroadcastChannel("tinybots-cache");
+    peerChannel.postMessage({ type: "cleared", reason: "user_clear" });
+    await waitFor(() => tabA.getState().cacheView === "none" && tabA.getState().cacheSuspended === true);
+
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    peerChannel.close();
+    unsub();
+
+    expect(observedViews).not.toContain("preview");
+    expect(observedViews).not.toContain("offline");
+    expect(tabA.getState().cacheView).toBe("none");
+    expect(tabA.getState().hydratedScope).toBeNull();
+    expect(tabA.getState().cacheSuspended).toBe(true);
+
+    releaseNetwork();
+    await waitFor(() => tabA.getState().auth === "ready");
+  });
+
+  it("clearing with includeDrafts wipes drafts in other tabs so later typing never writes old drafts back (F363-4)", async () => {
+    const serverA = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    const secondSession = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Chat 2",
+      lastOpenedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    serverA.sessions.get("bot_1")!.push(secondSession);
+    serverA.messages.set("sess_2", []);
+
+    const serverB = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    serverB.sessions.get("bot_1")!.push({ ...secondSession });
+    serverB.messages.set("sess_2", []);
+
+    const tabA = await seedCache(serverA);
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    tabA.setDraft("sess_1", "Tab A draft 1");
+    tabB.setDraft("sess_1", "Tab B secret draft 1");
+    tabB.setDraft("sess_2", "Tab B secret draft 2");
+    tabB.setDeckDraft("bot_1", "Tab B deck draft");
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Tab B secret draft 1");
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("Tab B secret draft 2");
+    expect(tabB.getState().deckDrafts?.bot_1).toBe("Tab B deck draft");
+
+    // Tab A clears cache WITH includeDrafts: true.
+    await tabA.clearLocalCache({ includeDrafts: true });
+
+    expect(localStorage.getItem(CACHE_DRAFTS_KEY)).toBeNull();
+    expect(tabA.getState().sessions.every((s) => s.draft === "")).toBe(true);
+    expect(tabB.getState().sessions.every((s) => s.draft === "")).toBe(true);
+    expect(tabB.getState().deckDrafts).toBeUndefined();
+
+    // Tab B now types in sess_2: localStorage must only contain the new draft, never the deleted ones.
+    tabB.setDraft("sess_2", "Brand new draft");
+    const persisted = JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}") as Record<string, string>;
+    expect(persisted).toEqual({ sess_2: "Brand new draft" });
+    expect(JSON.stringify(persisted)).not.toContain("Tab B secret draft 1");
+    expect(JSON.stringify(persisted)).not.toContain("Tab B secret draft 2");
+    expect(JSON.stringify(persisted)).not.toContain("Tab A draft 1");
+  });
+
+  it("clearing without includeDrafts keeps drafts intact in other tabs (F363-4)", async () => {
+    const serverA = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+    const serverB = cachedServer({
+      title: "Chat 1",
+      messages: [cloudMessage("m1", "assistant", "Hello", 1)],
+    });
+
+    const tabA = await seedCache(serverA);
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    tabB.setDraft("sess_1", "Keep this unsent draft");
+    tabB.setDeckDraft("bot_1", "Keep this deck draft");
+
+    // Default clear (includeDrafts omitted / false) must NOT clear drafts in Tab A or Tab B.
+    await tabA.clearLocalCache();
+
+    expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Keep this unsent draft");
+    expect(tabB.getState().deckDrafts?.bot_1).toBe("Keep this deck draft");
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "Keep this unsent draft",
+    });
+
+    // A BroadcastChannel cleared message with includeDrafts: true from another tab wipes drafts too.
+    const peerChannel = new BroadcastChannel("tinybots-cache");
+    localStorage.removeItem(CACHE_DRAFTS_KEY);
+    peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true });
+    await waitFor(
+      () =>
+        tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft === "" &&
+        tabB.getState().deckDrafts === undefined,
+    );
+    peerChannel.close();
+    tabB.setDraft("sess_1", "After peer broadcast");
+    expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
+      sess_1: "After peer broadcast",
+    });
+  });
 });

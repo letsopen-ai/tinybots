@@ -88,11 +88,19 @@ afterEach(async () => {
 });
 
 describe("local cache whitelist projections", () => {
+  const validCardSpec = {
+    root: "card",
+    elements: {
+      card: { type: "Card", props: { title: "Summary" }, children: ["body"] },
+      body: { type: "Text", props: { text: "Safe card text" }, children: [] },
+    },
+  };
+
   it("keeps only allowed message fields and drops form values, fallback raw text and local delivery state", () => {
     const projected = projectCachedMessage(
       message("m1", "Confirmed reply", {
-        blocks: [{ kind: "text", text: "Confirmed reply" }] as never,
-        rich: { root: "card" },
+        blocks: [{ id: "b1", type: "text", markdown: "Confirmed reply" }],
+        rich: validCardSpec,
         via: "form",
         formRef: { messageId: "m0", elementId: "form1", values: { secretInput: "do-not-store" } } as never,
         richFallback: { raw: "raw model fallback that must not be cached" } as never,
@@ -136,8 +144,8 @@ describe("local cache whitelist projections", () => {
       via: "form",
       createdAt: 10,
     });
-    expect(projected.blocks).toBeTruthy();
-    expect(projected.rich).toEqual({ root: "card" });
+    expect(projected.blocks).toEqual([{ id: "b1", type: "text", markdown: "Confirmed reply" }]);
+    expect(projected.rich).toEqual(validCardSpec);
     expect(projected.images?.[0]).toMatchObject({ id: "img1", width: 10, height: 20, sourceLabel: "Mac" });
     expect(projected.attachments?.[0]).toMatchObject({ id: "att1", size: 12, name: "notes.txt" });
     const serialized = JSON.stringify(projected);
@@ -155,6 +163,144 @@ describe("local cache whitelist projections", () => {
       "deliveryError",
     ]) {
       expect(serialized).not.toContain(forbidden);
+    }
+  });
+
+  it("rebuilds blocks and rich via explicit whitelists and keeps broken.raw and forbidden fields out of IDB", async () => {
+    const withBrokenAndForbidden = message("m_privacy", "Safe summary", {
+      blocks: [
+        { id: "b_text", type: "text", markdown: "Visible markdown", raw: "EXTRA_TEXT_RAW", secret: "TEXT_SECRET" },
+        { id: "b_ui", type: "ui", spec: validCardSpec, repaired: true, raw: "EXTRA_UI_RAW" },
+        {
+          id: "b_bad_ui",
+          type: "ui",
+          spec: { root: "evil", elements: { evil: { type: "EvilWidget", props: { raw: "UNVETTED_UI_SECRET" } } } },
+        },
+        {
+          id: "b_art",
+          type: "artifact",
+          artifactId: "art_1",
+          title: "Flowchart",
+          kind: "mermaid",
+          height: 360,
+          content: "ARTIFACT_RAW_CONTENT_MUST_NOT_CACHE",
+          raw: "ARTIFACT_EXTRA_RAW",
+        },
+        {
+          id: "b_broken_card",
+          type: "broken",
+          raw: "BROKEN_CARD_UNRENDERED_RAW_64K_SECRET",
+          reason: "invalid spec",
+        },
+        {
+          id: "b_broken_art",
+          type: "broken",
+          raw: "BROKEN_ARTIFACT_UNRENDERED_RAW_SECRET",
+          reason: "too large",
+          source: "artifact",
+        },
+        {
+          id: "b_unknown",
+          type: "unrecognized_block",
+          raw: "UNKNOWN_BLOCK_RAW_SECRET",
+          payload: "UNKNOWN_BLOCK_PAYLOAD",
+        },
+      ] as never,
+      rich: { raw: "UNVETTED_RICH_RAW_SECRET", secret: "UNVETTED_RICH_PAYLOAD" } as never,
+      richFallback: { raw: "RICH_FALLBACK_RAW_SECRET", reason: "parse error" } as never,
+      formRef: {
+        messageId: "m0",
+        blockId: "b0",
+        elementId: "f1",
+        submissionId: "sub1",
+        values: { apiKey: "FORM_REF_SECRET_VALUE" },
+      } as never,
+      memoryReceipts: [{ text: "MEMORY_RECEIPT_SECRET" }],
+      soulReceipts: [{ text: "SOUL_RECEIPT_SECRET" }],
+      memoryBatches: [{ summary: "MEMORY_BATCH_SECRET" }],
+      memoryUses: [{ snippet: "MEMORY_USE_SECRET" }],
+      taskReceipts: [{ title: "TASK_RECEIPT_SECRET" }],
+      approvals: [{ id: "app_1", secret: "APPROVAL_SECRET" }],
+      secretRequests: [{ id: "sec_1", value: "SECRET_REQUEST_VALUE" }],
+      approvalProof: { signature: "APPROVAL_PROOF_SECRET" },
+      token: "BEARER_TOKEN_SECRET",
+    } as never);
+
+    const withValidRich = message("m_valid_rich", "Card reply", {
+      rich: validCardSpec,
+    });
+
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope_privacy",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [bot],
+      sessions: [session],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Privacy check",
+        lastOpenedAt: 10,
+        coveredSeq: 10,
+        snapshotSeq: 10,
+        messages: [
+          projectCachedMessage(withBrokenAndForbidden),
+          projectCachedMessage(withValidRich),
+        ],
+      },
+    });
+
+    const stored = await readCachedHistory("sess_1");
+    expect(stored?.messages).toHaveLength(2);
+    expect(stored?.messages[0]?.blocks).toEqual([
+      { id: "b_text", type: "text", markdown: "Visible markdown" },
+      { id: "b_ui", type: "ui", spec: validCardSpec, repaired: true },
+      { id: "b_art", type: "artifact", artifactId: "art_1", title: "Flowchart", kind: "mermaid", height: 360 },
+      { id: "b_broken_card", type: "broken", reason: "invalid spec" },
+      { id: "b_broken_art", type: "broken", reason: "too large", source: "artifact" },
+    ]);
+    expect(stored?.messages[0]?.rich).toBeUndefined();
+    expect(stored?.messages[1]?.rich).toEqual(validCardSpec);
+
+    const idbDump = JSON.stringify(fake.allRecords());
+    expect(idbDump).not.toMatch(/"raw"\s*:/);
+    for (const forbidden of [
+      "EXTRA_TEXT_RAW",
+      "TEXT_SECRET",
+      "EXTRA_UI_RAW",
+      "UNVETTED_UI_SECRET",
+      "ARTIFACT_RAW_CONTENT_MUST_NOT_CACHE",
+      "ARTIFACT_EXTRA_RAW",
+      "BROKEN_CARD_UNRENDERED_RAW_64K_SECRET",
+      "BROKEN_ARTIFACT_UNRENDERED_RAW_SECRET",
+      "UNKNOWN_BLOCK_RAW_SECRET",
+      "UNKNOWN_BLOCK_PAYLOAD",
+      "unrecognized_block",
+      "UNVETTED_RICH_RAW_SECRET",
+      "UNVETTED_RICH_PAYLOAD",
+      "RICH_FALLBACK_RAW_SECRET",
+      "richFallback",
+      "FORM_REF_SECRET_VALUE",
+      "formRef",
+      "MEMORY_RECEIPT_SECRET",
+      "memoryReceipts",
+      "SOUL_RECEIPT_SECRET",
+      "soulReceipts",
+      "MEMORY_BATCH_SECRET",
+      "memoryBatches",
+      "MEMORY_USE_SECRET",
+      "memoryUses",
+      "TASK_RECEIPT_SECRET",
+      "taskReceipts",
+      "APPROVAL_SECRET",
+      "approvals",
+      "SECRET_REQUEST_VALUE",
+      "secretRequests",
+      "APPROVAL_PROOF_SECRET",
+      "approvalProof",
+      "BEARER_TOKEN_SECRET",
+    ]) {
+      expect(idbDump).not.toContain(forbidden);
     }
   });
 

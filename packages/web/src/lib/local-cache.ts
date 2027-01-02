@@ -6,7 +6,16 @@
  * Every operation is best-effort: private mode, blocked storage, quota or
  * corrupt records degrade to a cache miss and the app uses the network path.
  */
-import type { ApiAttachment, ApiImage, ApiMessage, ApiSession, SessionKind } from "@tinybots/protocol";
+import type { Spec } from "@json-render/core";
+import {
+  validateReplyPayload,
+  type ApiAttachment,
+  type ApiImage,
+  type ApiMessage,
+  type ApiSession,
+  type ArtifactKind,
+  type SessionKind,
+} from "@tinybots/protocol";
 
 export const CACHE_DB_NAME = "tinybots-cache-v1";
 const CACHE_DB_VERSION = 1;
@@ -59,12 +68,26 @@ export interface CachedImage {
   removed?: true;
 }
 
+/** Whitelisted cached reply block. Drops `broken.raw`, artifact content, and unknown block types/fields. */
+export type CachedReplyBlock =
+  | { id: string; type: "text"; markdown: string }
+  | { id: string; type: "ui"; spec: Spec; repaired?: boolean }
+  | {
+      id: string;
+      type: "artifact";
+      artifactId: string;
+      title: string;
+      kind: ArtifactKind;
+      height?: number;
+    }
+  | { id: string; type: "broken"; reason: string; source?: "artifact" };
+
 export interface CachedMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
-  blocks?: unknown;
-  rich?: unknown;
+  blocks?: CachedReplyBlock[];
+  rich?: Spec;
   via?: "button" | "form";
   images?: CachedImage[];
   attachments?: ApiAttachment[];
@@ -134,8 +157,8 @@ export interface LocalCacheStatus {
 }
 
 export type CacheControlMessage =
-  | { type: "cleared"; reason: string }
-  | { type: "suspended"; reason: string }
+  | { type: "cleared"; reason: string; includeDrafts?: boolean; epoch?: number }
+  | { type: "suspended"; reason: string; includeDrafts?: boolean; epoch?: number }
   | { type: "scope-changed"; reason: string };
 
 export interface CacheRefreshBot extends CachedBot {}
@@ -646,7 +669,72 @@ function projectAttachments(attachments: ApiAttachment[] | undefined): ApiAttach
   }));
 }
 
-/** Copies only whitelisted confirmed-message fields; drops form values, fallback raw text, delivery and retry data. */
+function projectCachedRich(rich: unknown): Spec | undefined {
+  if (rich === undefined || rich === null) return undefined;
+  // Legacy `rich` is only ever a single validated json-render card Spec; reject raw/unvetted payloads.
+  if (typeof rich !== "object" || Array.isArray(rich)) return undefined;
+  const validation = validateReplyPayload(rich, { repair: true });
+  if (!validation.ok) return undefined;
+  return cloneJson(validation.spec);
+}
+
+function projectCachedBlocks(blocks: unknown): CachedReplyBlock[] | undefined {
+  if (!Array.isArray(blocks) || blocks.length === 0) return undefined;
+  const projected: CachedReplyBlock[] = [];
+  for (const candidate of blocks) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+    const block = candidate as Record<string, unknown>;
+    const id = typeof block.id === "string" && block.id.length > 0 ? block.id : null;
+    const type = typeof block.type === "string" ? block.type : null;
+    if (!id || !type) continue;
+    if (type === "text") {
+      if (typeof block.markdown !== "string") continue;
+      projected.push({ id, type: "text", markdown: block.markdown });
+    } else if (type === "ui") {
+      const spec = projectCachedRich(block.spec);
+      if (!spec) continue;
+      projected.push({
+        id,
+        type: "ui",
+        spec,
+        ...(block.repaired === true ? { repaired: true } : {}),
+      });
+    } else if (type === "artifact") {
+      const artifactId = typeof block.artifactId === "string" ? block.artifactId : null;
+      const title = typeof block.title === "string" ? block.title : null;
+      const kind = block.kind === "html" || block.kind === "mermaid" ? block.kind : null;
+      if (!artifactId || title === null || !kind) continue;
+      const height =
+        typeof block.height === "number" && Number.isFinite(block.height) ? block.height : undefined;
+      projected.push({
+        id,
+        type: "artifact",
+        artifactId,
+        title,
+        kind,
+        ...(height !== undefined ? { height } : {}),
+      });
+    } else if (type === "broken") {
+      // Drop `raw` (unrendered model fence up to 64 KB) just like `richFallback.raw`.
+      projected.push({
+        id,
+        type: "broken",
+        reason: stringField(block.reason),
+        ...(block.source === "artifact" ? { source: "artifact" as const } : {}),
+      });
+    }
+    // Unknown block types are dropped by default.
+  }
+  return projected.length > 0 ? projected : undefined;
+}
+
+/**
+ * Rebuilds only whitelisted confirmed-message display fields.
+ * Rebuilds `blocks` per `ReplyBlock` variant (dropping `broken.raw`, artifact content,
+ * unvalidated UI specs, and unknown block types/fields), validates legacy `rich` specs
+ * via `validateReplyPayload`, and drops `formRef`, `richFallback`, memory/task/soul
+ * receipts, approvals, secret requests, delivery, and retry data.
+ */
 export function projectCachedMessage(message: ApiMessage): CachedMessage {
   const projected: CachedMessage = {
     id: message.id,
@@ -654,8 +742,10 @@ export function projectCachedMessage(message: ApiMessage): CachedMessage {
     text: outputText(message.text),
     createdAt: finiteField(message.createdAt),
   };
-  if (message.blocks !== undefined) projected.blocks = cloneJson(message.blocks);
-  if (message.rich !== undefined) projected.rich = cloneJson(message.rich);
+  const blocks = projectCachedBlocks(message.blocks);
+  if (blocks) projected.blocks = blocks;
+  const rich = projectCachedRich(message.rich);
+  if (rich) projected.rich = rich;
   if (message.via === "button" || message.via === "form") projected.via = message.via;
   const images = projectImages(message.images);
   if (images) projected.images = images;
@@ -1280,21 +1370,34 @@ async function clearAllStores(): Promise<void> {
 }
 
 /** Explicit/local purge: suspend this page, bump epoch, clear cookie, broadcast, then clear stores. */
-export async function purgeLocalCache(reason: string): Promise<void> {
+export async function purgeLocalCache(
+  reason: string,
+  options: { includeDrafts?: boolean } = {},
+): Promise<void> {
+  const includeDrafts = options.includeDrafts === true;
+  if (includeDrafts) {
+    localRemove(DRAFTS_KEY);
+  }
   suspendLocalCache(reason);
   const epoch = bumpCacheEpoch();
   clearCacheScopeHint();
   botHistoryEpoch.clear();
-  announce({ type: "suspended", reason });
-  notifyLocal({ type: "suspended", reason });
+  const suspendedMessage: CacheControlMessage = includeDrafts
+    ? { type: "suspended", reason, includeDrafts: true, epoch }
+    : { type: "suspended", reason, epoch };
+  announce(suspendedMessage);
+  notifyLocal(suspendedMessage);
   try {
     await enqueue(async () => {
       // Clear regardless of epoch/suspension; it already happened after bump.
       if (getCacheEpoch() !== epoch) return;
       await clearAllStores();
     });
-    announce({ type: "cleared", reason });
-    notifyLocal({ type: "cleared", reason });
+    const clearedMessage: CacheControlMessage = includeDrafts
+      ? { type: "cleared", reason, includeDrafts: true, epoch }
+      : { type: "cleared", reason, epoch };
+    announce(clearedMessage);
+    notifyLocal(clearedMessage);
   } catch {
     // Storage already unusable; best effort.
   }
@@ -1318,10 +1421,7 @@ export async function discardUntrustedCache(reason: string): Promise<void> {
 
 /** Manual clear from settings: optionally also remove unsent drafts. Preserves memory chat on the caller side. */
 export async function clearLocalCacheData(options: { includeDrafts?: boolean } = {}): Promise<void> {
-  await purgeLocalCache("user_clear");
-  if (options.includeDrafts) {
-    localRemove(DRAFTS_KEY);
-  }
+  await purgeLocalCache("user_clear", { includeDrafts: options.includeDrafts === true });
 }
 
 export const CACHE_DRAFTS_KEY = DRAFTS_KEY;
