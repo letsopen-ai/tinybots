@@ -87,7 +87,53 @@ describe("clipboardImageFiles", () => {
       items: [{ kind: "file", type: "image/png", getAsFile: () => fromItems }],
       files: [fromFiles],
     });
-    expect(equivalent).toEqual([fromItems]);
+    expect(equivalent).toHaveLength(1);
+    expect(equivalent[0]).toBe(fromFiles);
+  });
+
+  it("keeps every files image when items only exposes one of two same-looking images", () => {
+    const first = png("shot.png", [1, 2]);
+    const second = png("shot.png", [1, 2]);
+    const firstReadable = clipboardImageFiles({
+      items: [{ kind: "file", type: "image/png", getAsFile: () => first }],
+      files: [first, second],
+    });
+    expect(firstReadable).toEqual([first, second]);
+    expect(firstReadable[0]).toBe(first);
+    expect(firstReadable[1]).toBe(second);
+
+    // Items can expose only the second image while files still holds both, in
+    // clipboard order; neither may be dropped or swapped.
+    const a = png("same.png", [4, 5]);
+    const b = png("same.png", [4, 5]);
+    const secondReadable = clipboardImageFiles({
+      items: [{ kind: "file", type: "image/png", getAsFile: () => b }],
+      files: [a, b],
+    });
+    expect(secondReadable).toEqual([a, b]);
+    expect(secondReadable[0]).toBe(a);
+    expect(secondReadable[1]).toBe(b);
+
+    // An image only readable through getAsFile() is appended, not lost.
+    const listed = png("listed.png", [6]);
+    const itemsOnly = png("items-only.png", [7, 8]);
+    const mixed = clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => listed },
+        { kind: "file", type: "image/png", getAsFile: () => itemsOnly },
+      ],
+      files: [listed],
+    });
+    expect(mixed).toEqual([listed, itemsOnly]);
+  });
+
+  it("does not treat inherited object keys as image extensions", () => {
+    for (const name of ["sample.constructor", "sample.toString", "sample.__proto__"]) {
+      const file = fileOf([1, 2, 3], name, "");
+      expect(clipboardImageFiles({ files: [file] })).toEqual([]);
+      const octet = fileOf([1, 2, 3], name, "application/octet-stream");
+      expect(clipboardImageFiles({ files: [octet] })).toEqual([]);
+    }
   });
 
   it("gives unnamed images numbered fallback names that match their MIME type", async () => {

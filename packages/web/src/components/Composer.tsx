@@ -118,7 +118,7 @@ export function ComposerBox({
     // Keep the existing text paste-length accounting first. We never cancel
     // the event: text in a mixed text+image clipboard still pastes normally.
     pasteProps.onPaste(event);
-    if (!allowAttachments || !onAddFiles) return;
+    if (disabled || !allowAttachments || !onAddFiles) return;
     const images = clipboardImageFiles(event.clipboardData);
     if (images.length > 0) onAddFiles(images);
   }

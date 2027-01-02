@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
 import App from "../src/App";
+import { ComposerBox } from "../src/components/Composer";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { serverWithBot } from "./fake-live";
 
@@ -292,6 +293,25 @@ describe("pasting clipboard images into the chat composer", () => {
     expect(pasted(server)).toHaveLength(0);
   });
 
+  it("keeps a batch validation error visible while another pasted image finishes uploading", async () => {
+    const { server, input } = await setup();
+    stubAttachmentsFetch();
+    const good = pngFile("good.png");
+    const bitmap = new File([Uint8Array.from([1, 2, 3])], "bad.bmp", { type: "image/bmp" });
+
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [good, bitmap] }) });
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("good.png")).toBeTruthy();
+    expect(within(tray).queryByText("bad.bmp")).toBeNull();
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(screen.getByRole("alert").textContent).toMatch(
+      /Only PNG, JPEG, WebP and GIF images are accepted\./,
+    );
+    expect(pasted(server)).toHaveLength(1);
+    expect(pasted(server)[0]?.args[1]).toMatchObject({ name: "good.png", kind: "image" });
+  });
+
   it("retries a failed upload of a pasted image just like a picked one", async () => {
     const { server, user, input } = await setup();
     stubAttachmentsFetch();
@@ -312,6 +332,25 @@ describe("pasting clipboard images into the chat composer", () => {
 
     await user.click(screen.getByRole("button", { name: "Remove attachment: retry.png" }));
     await waitFor(() => expect(screen.queryByLabelText("Pending attachments")).toBeNull());
+  });
+
+  it("does not attach pasted images while the composer's attachments are disabled", () => {
+    const onAddFiles = vi.fn();
+    render(
+      <ComposerBox
+        botName="Sunny"
+        placeholder="Message Sunny…"
+        value=""
+        disabled
+        allowAttachments
+        onChange={() => {}}
+        onSubmit={() => {}}
+        onAddFiles={onAddFiles}
+      />,
+    );
+    const input = screen.getByLabelText("Message");
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [pngFile("offline.png")] }) });
+    expect(onAddFiles).not.toHaveBeenCalled();
   });
 
   it("attaches a pasted image on the mobile layout as well", async () => {
