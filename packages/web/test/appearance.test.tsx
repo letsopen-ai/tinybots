@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import App from "../src/App";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import {
+  APPLE_STATUS_BAR_STYLES,
   APPEARANCE_STORAGE_KEY,
   applyAppearance,
   parseAppearance,
@@ -32,6 +33,11 @@ beforeEach(() => {
   meta.name = "theme-color";
   meta.content = THEME_COLORS.light;
   document.head.appendChild(meta);
+  document.head.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.remove();
+  const statusBarMeta = document.createElement("meta");
+  statusBarMeta.name = "apple-mobile-web-app-status-bar-style";
+  statusBarMeta.content = APPLE_STATUS_BAR_STYLES.dark;
+  document.head.appendChild(statusBarMeta);
   Object.defineProperty(window, "matchMedia", {
     writable: true,
     configurable: true,
@@ -90,6 +96,14 @@ function metaContent(): string | null {
   return document.head.querySelector('meta[name="theme-color"]')?.getAttribute("content") ?? null;
 }
 
+function statusBarMetaContent(): string | null {
+  return (
+    document.head
+      .querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
+      ?.getAttribute("content") ?? null
+  );
+}
+
 function settingsIconSrc(): string | null {
   return (
     screen
@@ -128,17 +142,23 @@ describe("appearance preference logic", () => {
     expect(resolveScheme("dark", false)).toBe("dark");
   });
 
-  it("applies the resolved scheme to the document, native controls and browser theme-color", () => {
+  it("maps light and dark schemes to opaque Apple status-bar styles", () => {
+    expect(APPLE_STATUS_BAR_STYLES).toEqual({ light: "default", dark: "black" });
+  });
+
+  it("applies the resolved scheme to the document, native controls, browser theme-color and Apple status-bar style", () => {
     applyAppearance("dark", "dark", document);
     expect(document.documentElement.getAttribute("data-appearance")).toBe("dark");
     expect(document.documentElement.getAttribute("data-scheme")).toBe("dark");
     expect(document.documentElement.style.colorScheme).toBe("dark");
     expect(metaContent()).toBe(THEME_COLORS.dark);
+    expect(statusBarMetaContent()).toBe("black");
 
     applyAppearance("light", "light", document);
     expect(document.documentElement.getAttribute("data-scheme")).toBe("light");
     expect(document.documentElement.style.colorScheme).toBe("light");
     expect(metaContent()).toBe(THEME_COLORS.light);
+    expect(statusBarMetaContent()).toBe("default");
   });
 
   it("pre-paint theme-init script applies the stored choice before React and respects CSP", () => {
@@ -163,6 +183,12 @@ describe("appearance preference logic", () => {
           (this as Record<string, string>)[name] = value;
         },
       };
+      const statusBarMeta = {
+        content: "",
+        setAttribute(name: string, value: string) {
+          (this as Record<string, string>)[name] = value;
+        },
+      };
       const win = {
         localStorage: { getItem: () => stored },
         matchMedia: () => ({
@@ -174,11 +200,14 @@ describe("appearance preference logic", () => {
       };
       const doc = {
         documentElement: root,
-        querySelector: (selector: string) =>
-          selector.includes("theme-color") ? meta : null,
+        querySelector: (selector: string) => {
+          if (selector.includes("theme-color")) return meta;
+          if (selector.includes("apple-mobile-web-app-status-bar-style")) return statusBarMeta;
+          return null;
+        },
       };
       new Function("window", "document", script)(win, doc);
-      return { attrs, root, meta };
+      return { attrs, root, meta, statusBarMeta };
     }
 
     const darkStoredOnLightOs = run("dark", false);
@@ -186,11 +215,26 @@ describe("appearance preference logic", () => {
     expect(darkStoredOnLightOs.attrs["data-scheme"]).toBe("dark");
     expect(darkStoredOnLightOs.root.style.colorScheme).toBe("dark");
     expect(darkStoredOnLightOs.meta.content).toBe(THEME_COLORS.dark);
+    expect(darkStoredOnLightOs.statusBarMeta.content).toBe("black");
 
     const invalidStoredOnDarkOs = run("sepia", true);
     expect(invalidStoredOnDarkOs.attrs["data-appearance"]).toBe("system");
     expect(invalidStoredOnDarkOs.attrs["data-scheme"]).toBe("dark");
     expect(invalidStoredOnDarkOs.meta.content).toBe(THEME_COLORS.dark);
+    expect(invalidStoredOnDarkOs.statusBarMeta.content).toBe("black");
+
+    const lightStoredOnDarkOs = run("light", true);
+    expect(lightStoredOnDarkOs.attrs["data-appearance"]).toBe("light");
+    expect(lightStoredOnDarkOs.attrs["data-scheme"]).toBe("light");
+    expect(lightStoredOnDarkOs.root.style.colorScheme).toBe("light");
+    expect(lightStoredOnDarkOs.meta.content).toBe(THEME_COLORS.light);
+    expect(lightStoredOnDarkOs.statusBarMeta.content).toBe("default");
+
+    const defaultOnLightOs = run(null, false);
+    expect(defaultOnLightOs.attrs["data-appearance"]).toBe("system");
+    expect(defaultOnLightOs.attrs["data-scheme"]).toBe("light");
+    expect(defaultOnLightOs.meta.content).toBe(THEME_COLORS.light);
+    expect(defaultOnLightOs.statusBarMeta.content).toBe("default");
   });
 });
 
@@ -201,6 +245,7 @@ describe("Appearance setting", () => {
     expect(document.documentElement.getAttribute("data-scheme")).toBe("light");
     expect(document.documentElement.style.colorScheme).toBe("light");
     expect(metaContent()).toBe(THEME_COLORS.light);
+    expect(statusBarMetaContent()).toBe(APPLE_STATUS_BAR_STYLES.light);
     expect(settingsIconSrc()).toContain("/assets/icons/chrome-light/settings.webp");
 
     changeSystemDark(true);
@@ -208,11 +253,13 @@ describe("Appearance setting", () => {
     expect(document.documentElement.getAttribute("data-scheme")).toBe("dark");
     expect(document.documentElement.style.colorScheme).toBe("dark");
     expect(metaContent()).toBe(THEME_COLORS.dark);
+    expect(statusBarMetaContent()).toBe(APPLE_STATUS_BAR_STYLES.dark);
     expect(settingsIconSrc()).toContain("/assets/icons/chrome-dark/settings.webp");
 
     changeSystemDark(false);
     expect(document.documentElement.getAttribute("data-scheme")).toBe("light");
     expect(metaContent()).toBe(THEME_COLORS.light);
+    expect(statusBarMetaContent()).toBe(APPLE_STATUS_BAR_STYLES.light);
     expect(settingsIconSrc()).toContain("/assets/icons/chrome-light/settings.webp");
   });
 

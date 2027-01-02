@@ -13,6 +13,10 @@ export const THEME_COLORS = {
   light: "#05CA47",
   dark: "#0B0B0D",
 } as const;
+export const APPLE_STATUS_BAR_STYLES = {
+  light: "default",
+  dark: "black",
+} as const;
 
 const APPEARANCE_EVENT = "tinybots:appearance-change";
 
@@ -93,6 +97,13 @@ export function applyAppearance(
   const meta = doc.querySelector('meta[name="theme-color"]');
   if (meta) {
     meta.setAttribute("content", scheme === "dark" ? THEME_COLORS.dark : THEME_COLORS.light);
+  }
+  const statusBarMeta = doc.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+  if (statusBarMeta) {
+    statusBarMeta.setAttribute(
+      "content",
+      scheme === "dark" ? APPLE_STATUS_BAR_STYLES.dark : APPLE_STATUS_BAR_STYLES.light,
+    );
   }
 }
 

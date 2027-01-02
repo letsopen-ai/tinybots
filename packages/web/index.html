@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <!-- Opaque status bar only; never translucent (iOS 26/27 translucent blurs the bar and forces light glyphs). theme-init.js and appearance sync "black" (dark) and "default" (light); iOS may cache this at install time so installed PWAs may need re-adding. -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
     <meta name="apple-mobile-web-app-title" content="tinybots" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <meta name="theme-color" content="#05CA47" />
@@ -16,6 +17,7 @@
     <title>tinybots — Your bots. Your machines.</title>
   </head>
   <body>
+    <div class="pwaStatusBar" aria-hidden="true"></div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
