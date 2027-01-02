@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 // Captures issue #359 clipboard-image paste states from the built web app
 // (packages/web/dist) against a tiny local mock API. No network access.
-// The paste itself is a real ClipboardEvent/DataTransfer carrying image bytes,
-// dispatched on the focused composer textarea.
+// Sequence: dispatches a synthetic image-only ClipboardEvent (with a PNG File
+// in DataTransfer) on the focused composer textarea, waits for the mock upload
+// to finish ("Ready"), and on desktop fills the draft text separately before
+// screenshotting and clicking Send.
+// Screenshots demonstrate layout and attachment flow against a local mock API
+// only; native mobile clipboard behavior and mixed text insertion remain unverified.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -372,7 +376,9 @@ async function main() {
       log(`captured ${path.relative(ROOT, file)}`);
     };
 
-    // Desktop: paste an image with the composer focused, then send it with text.
+    // Desktop: dispatch a synthetic image-only ClipboardEvent on the focused
+    // composer, wait for the mock upload to reach "Ready", then fill the draft
+    // text separately before screenshotting the pending state.
     const desktop = await openPage({ width: 1440, height: 1000, mobile: false });
     const h = clickableHelpers(desktop);
     await pasteImage(desktop, DESKTOP_SAMPLE, "tokyo-confirmation.png");
@@ -395,7 +401,8 @@ async function main() {
     assert(pendingState.draft.includes("check the dates"), `composer text missing: ${JSON.stringify(pendingState)}`);
     await snap(desktop, "pending-pasted-image-desktop");
 
-    // Mobile (390x844): the same paste event path attaches the image.
+    // Mobile (390x844): dispatch the same synthetic image-only ClipboardEvent
+    // and wait for "Ready" (verifies mobile layout only, not native mobile clipboard).
     const mobile = await openPage({ width: 390, height: 844, mobile: true });
     await pasteImage(mobile, MOBILE_SAMPLE, "tokyo-confirmation.png");
     await waitPendingReady(mobile, "tokyo-confirmation.png");
@@ -415,7 +422,8 @@ async function main() {
     await snap(mobile, "pending-pasted-image-mobile");
     await mobile.send("Page.close", {}, mobile.sessionId).catch(() => undefined);
 
-    // Send from desktop and wait for the persisted image bubble to render.
+    // Click Send from desktop (upload already finished before Send) and wait
+    // for the persisted image bubble to render.
     await h.clickAria("Send message");
     await desktop.waitFor(
       `(() => {

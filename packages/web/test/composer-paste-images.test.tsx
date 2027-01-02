@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
 import App from "../src/App";
 import { ComposerBox } from "../src/components/Composer";
+import { pendingClipboardPastes } from "../src/lib/paste-queue";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { serverWithBot } from "./fake-live";
 
@@ -319,21 +320,30 @@ describe("pasting clipboard images into the chat composer", () => {
     expect(pasted(server)).toHaveLength(0);
   });
 
-  it("keeps a batch validation error visible while another pasted image finishes uploading", async () => {
+  it("keeps a batch validation error visible without duplicating it for fresh wrappers", async () => {
     const { server, input } = await setup();
     stubAttachmentsFetch();
-    const good = pngFile("good.png");
-    const bitmap = new File([Uint8Array.from([1, 2, 3])], "bad.bmp", { type: "image/bmp" });
+    const goodFile = pngFile("good.png");
+    const goodItem = pngFile("good.png");
+    const bitmapFile = new File([Uint8Array.from([1, 2, 3])], "bad.bmp", { type: "image/bmp" });
+    const bitmapItem = new File([Uint8Array.from([1, 2, 3])], "bad.bmp", { type: "image/bmp" });
 
-    fireEvent.paste(input, { clipboardData: clipboardData({ files: [good, bitmap] }) });
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [goodFile, bitmapFile],
+        items: [
+          { kind: "file", type: "image/png", getAsFile: () => goodItem },
+          { kind: "file", type: "image/bmp", getAsFile: () => bitmapItem },
+        ],
+      }),
+    });
 
     const tray = await screen.findByLabelText("Pending attachments");
     expect(within(tray).getByText("good.png")).toBeTruthy();
     expect(within(tray).queryByText("bad.bmp")).toBeNull();
     await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
-    expect(screen.getByRole("alert").textContent).toMatch(
-      /Only PNG, JPEG, WebP and GIF images are accepted\./,
-    );
+    const alertText = screen.getByRole("alert").textContent ?? "";
+    expect(alertText).toBe("Only PNG, JPEG, WebP and GIF images are accepted.");
     expect(pasted(server)).toHaveLength(1);
     expect(pasted(server)[0]?.args[1]).toMatchObject({ name: "good.png", kind: "image" });
   });
@@ -360,7 +370,7 @@ describe("pasting clipboard images into the chat composer", () => {
     await waitFor(() => expect(screen.queryByLabelText("Pending attachments")).toBeNull());
   });
 
-  it("does not attach pasted images while the composer's attachments are disabled", () => {
+  it("does not attach pasted images while the composer's attachments are disabled", async () => {
     const onAddFiles = vi.fn();
     render(
       <ComposerBox
@@ -369,6 +379,7 @@ describe("pasting clipboard images into the chat composer", () => {
         value=""
         disabled
         allowAttachments
+        pasteSessionId="disabled-composer-session"
         onChange={() => {}}
         onSubmit={() => {}}
         onAddFiles={onAddFiles}
@@ -376,7 +387,111 @@ describe("pasting clipboard images into the chat composer", () => {
     );
     const input = screen.getByLabelText("Message");
     fireEvent.paste(input, { clipboardData: clipboardData({ files: [pngFile("offline.png")] }) });
+    expect(pendingClipboardPastes("disabled-composer-session")).toBe(0);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(pendingClipboardPastes("disabled-composer-session")).toBe(0);
     expect(onAddFiles).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Deck composer text-only on mixed text and image paste", async () => {
+    const { server } = await setup();
+    stubAttachmentsFetch();
+    act(() => store!.openDeck("bot_1"));
+
+    const deckInput = (await screen.findByLabelText(/Message .+ in a new chat/)) as HTMLTextAreaElement;
+    expect(screen.queryByRole("button", { name: "Add attachment" })).toBeNull();
+
+    const text = "Start a new chat without attachments";
+    const photo = pngFile("deck-ignored.png");
+    const notCancelled = fireEvent.paste(deckInput, {
+      clipboardData: clipboardData({
+        text,
+        files: [photo],
+        items: [
+          { kind: "string", type: "text/plain" },
+          { kind: "file", type: "image/png", getAsFile: () => photo },
+        ],
+      }),
+    });
+    expect(notCancelled).toBe(true);
+    fireEvent.change(deckInput, { target: { value: text } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(deckInput.value).toBe(text);
+    expect(screen.queryByLabelText("Pending attachments")).toBeNull();
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+    expect(pasted(server)).toHaveLength(0);
+  });
+
+  it("does not duplicate fresh wrappers when pending attachments are removed during an async read", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+
+    const initial = [1, 2, 3, 4, 5].map((index) => pngFile(`existing-${index}.png`));
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: initial, items: [] }) });
+    const tray = await screen.findByLabelText("Pending attachments");
+    await waitFor(() => expect(within(tray).getAllByText(/Ready/)).toHaveLength(5));
+    expect(pasted(server)).toHaveLength(5);
+
+    const gateA = deferred<void>();
+    const { itemFile: aItem, listedFile: aFile, itemRead: aItemRead } = slowWrappers(
+      "a.png",
+      gateA.promise,
+    );
+    const bItem = pngFile("b.png");
+    const bFile = pngFile("b.png");
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [aFile, bFile],
+        items: [
+          { kind: "file", type: "image/png", getAsFile: () => aItem },
+          { kind: "file", type: "image/png", getAsFile: () => bItem },
+        ],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(aItemRead).toHaveBeenCalledTimes(1);
+
+    // Remove two existing attachments while A's byte read is still pending.
+    await user.click(screen.getByRole("button", { name: "Remove attachment: existing-1.png" }));
+    await user.click(screen.getByRole("button", { name: "Remove attachment: existing-2.png" }));
+    await waitFor(() =>
+      expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+        "existing-3.png",
+        "existing-4.png",
+        "existing-5.png",
+      ]),
+    );
+
+    gateA.resolve();
+    await waitFor(() =>
+      expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+        "existing-3.png",
+        "existing-4.png",
+        "existing-5.png",
+        "a.png",
+        "b.png",
+      ]),
+    );
+    await waitFor(() => expect(within(tray).getAllByText(/Ready/)).toHaveLength(5));
+    const uploadedNames = pasted(server).map((call) => (call.args[1] as { name: string }).name);
+    expect(uploadedNames).toHaveLength(7);
+    expect(uploadedNames.slice(0, 5)).toEqual([
+      "existing-1.png",
+      "existing-2.png",
+      "existing-3.png",
+      "existing-4.png",
+      "existing-5.png",
+    ]);
+    expect(uploadedNames.slice(5).sort()).toEqual(["a.png", "b.png"]);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("waits for a pending pasted-image read before sending the message", async () => {
@@ -426,7 +541,7 @@ describe("pasting clipboard images into the chat composer", () => {
     });
   });
 
-  it("computes comparison candidates from the draft after earlier queued pastes land", async () => {
+  it("keeps queued pastes ordered and deduped after earlier pastes land", async () => {
     const { input } = await setup();
     stubAttachmentsFetch();
     const gate = deferred<void>();

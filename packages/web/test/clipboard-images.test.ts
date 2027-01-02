@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
-import { clipboardImageFiles } from "../src/lib/clipboard-images";
+import { attachmentProblem } from "../src/lib/attachments";
+import { clipboardImageFiles, MAX_BYTE_COMPARE_PER_SIDE } from "../src/lib/clipboard-images";
 
 function fileOf(bytes: number[] | Uint8Array, name: string, type: string): File {
   return new File([Uint8Array.from(bytes)], name, { type });
@@ -249,7 +250,7 @@ describe("clipboardImageFiles", () => {
     expect(result[2]).toBe(c);
   });
 
-  it("does not read oversized wrappers just to compare them", async () => {
+  it("collapses oversized and empty fresh wrappers by metadata without reading bytes", async () => {
     const itemFile = png("huge.png", [1, 2]);
     const fileFile = png("huge.png", [1, 2]);
     const itemRead = vi.fn(async () => new ArrayBuffer(0));
@@ -260,13 +261,28 @@ describe("clipboardImageFiles", () => {
     Object.defineProperty(itemFile, "arrayBuffer", { value: itemRead });
     Object.defineProperty(fileFile, "arrayBuffer", { value: fileRead });
 
-    const result = await clipboardImageFiles({
+    const oversized = await clipboardImageFiles({
       items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
       files: [fileFile],
     });
-    expect(result).toEqual([itemFile, fileFile]);
+    expect(oversized).toEqual([fileFile]);
     expect(itemRead).not.toHaveBeenCalled();
     expect(fileRead).not.toHaveBeenCalled();
+
+    const emptyItem = fileOf([], "empty.png", "image/png");
+    const emptyFile = fileOf([], "empty.png", "image/png");
+    const emptyItemRead = vi.fn(async () => new ArrayBuffer(0));
+    const emptyFileRead = vi.fn(async () => new ArrayBuffer(0));
+    Object.defineProperty(emptyItem, "arrayBuffer", { value: emptyItemRead });
+    Object.defineProperty(emptyFile, "arrayBuffer", { value: emptyFileRead });
+
+    const empty = await clipboardImageFiles({
+      items: [item(emptyItem)],
+      files: [emptyFile],
+    });
+    expect(empty).toEqual([emptyFile]);
+    expect(emptyItemRead).not.toHaveBeenCalled();
+    expect(emptyFileRead).not.toHaveBeenCalled();
   });
 
   it("dedupes every valid large image within the bounded byte comparison budget", async () => {
@@ -294,7 +310,7 @@ describe("clipboardImageFiles", () => {
     }
   });
 
-  it("bounds comparison work for huge lists of identical images", async () => {
+  it("bounds comparison work for huge lists of identical images without duplicating entries", async () => {
     const reads: ReturnType<typeof vi.fn>[] = [];
     const make = () => {
       const file = png("shot.png", [1, 2, 3]);
@@ -310,17 +326,48 @@ describe("clipboardImageFiles", () => {
       items: itemFiles.map((file) => item(file)),
       files: fileFiles,
     });
-    // Only the first six per side (the per-message limit) are reconciled; the
-    // rest are passed through untouched for the normal count validation.
+    // At most MAX_BYTE_COMPARE_PER_SIDE entries per side are byte-compared;
+    // the rest collapse one-to-one via the metadata-only fallback class.
     const totalReads = reads.reduce((sum, read) => sum + read.mock.calls.length, 0);
-    expect(totalReads).toBe(12);
-    for (const read of [...reads.slice(0, 6), ...reads.slice(100, 106)]) {
+    expect(totalReads).toBe(2 * MAX_BYTE_COMPARE_PER_SIDE);
+    for (const read of [
+      ...reads.slice(0, MAX_BYTE_COMPARE_PER_SIDE),
+      ...reads.slice(100, 100 + MAX_BYTE_COMPARE_PER_SIDE),
+    ]) {
       expect(read).toHaveBeenCalledTimes(1);
     }
-    for (const read of [...reads.slice(6, 100), ...reads.slice(106)]) {
+    for (const read of [
+      ...reads.slice(MAX_BYTE_COMPARE_PER_SIDE, 100),
+      ...reads.slice(100 + MAX_BYTE_COMPARE_PER_SIDE),
+    ]) {
       expect(read).not.toHaveBeenCalled();
     }
-    expect(result).toHaveLength(6 + 94 + 94);
+    expect(result).toHaveLength(100);
+    expect(result).toEqual(fileFiles);
+  });
+
+  it("collapses overlapping unsupported images exposed through fresh wrappers alongside valid images", async () => {
+    const itemBmp = fileOf([1, 2, 3], "scan.bmp", "image/bmp");
+    const fileBmp = fileOf([1, 2, 3], "scan.bmp", "image/bmp");
+    const itemPng = png("good.png", [4, 5, 6]);
+    const filePng = png("good.png", [4, 5, 6]);
+
+    const result = await clipboardImageFiles({
+      items: [item(itemBmp), item(itemPng)],
+      files: [fileBmp, filePng],
+    });
+    expect(result).toEqual([fileBmp, filePng]);
+    expect(result[0]).toBe(fileBmp);
+    expect(result[1]).toBe(filePng);
+
+    // Unsupported small images are still byte-compared, so distinct bitmaps
+    // with the same metadata are not collapsed together.
+    const otherBmp = fileOf([1, 2, 9], "scan.bmp", "image/bmp");
+    const distinct = await clipboardImageFiles({
+      items: [item(itemBmp)],
+      files: [otherBmp],
+    });
+    expect(distinct).toEqual([itemBmp, otherBmp]);
   });
 
   it("keeps rejected entries for validation without letting them crowd out eligible images", async () => {
@@ -475,29 +522,45 @@ describe("clipboardImageFiles", () => {
     }
   });
 
-  it("accounts for pending draft attachments when choosing comparison candidates", async () => {
+  it("reconciles overlapping entries in order independently of draft attachment budget", async () => {
     const makeLarge = () =>
-      [1, 2, 3, 4].map((index) => {
+      [1, 2, 3].map((index) => {
         const file = png(`large-${index}.png`, [index]);
         Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES });
         return file;
       });
     const itemLarge = makeLarge();
     const fileLarge = makeLarge();
+    const leading = png("leading.png", [9]);
+    Object.defineProperty(leading, "size", { value: 1024 * 1024 });
     const itemTiny = png("tiny.png", [7]);
     const fileTiny = png("tiny.png", [7]);
 
-    const result = await clipboardImageFiles(
-      {
-        items: [...itemLarge, itemTiny].map((file) => item(file)),
-        files: [...fileLarge, fileTiny],
-      },
-      { existing: { count: 1, bytes: 1024 * 1024 } },
-    );
-    expect(result.filter((file) => file.name === "tiny.png")).toEqual([fileTiny]);
-    for (let index = 1; index <= 3; index += 1) {
-      expect(result.filter((file) => file.name === `large-${index}.png`)).toHaveLength(1);
+    const result = await clipboardImageFiles({
+      items: [leading, ...itemLarge, itemTiny].map((file) => item(file)),
+      files: [...fileLarge, fileTiny],
+    });
+    expect(result.map((file) => file.name)).toEqual([
+      "leading.png",
+      "large-1.png",
+      "large-2.png",
+      "large-3.png",
+      "tiny.png",
+    ]);
+    expect(result).toEqual([leading, ...fileLarge, fileTiny]);
+
+    // Applying normal validation on top of a draft that already has three
+    // 6 MiB attachments accepts leading.png and tiny.png once each.
+    const accepted: File[] = [];
+    const budget = { count: 3, bytes: 3 * MAX_ATTACHMENT_BYTES };
+    for (const file of result) {
+      if (attachmentProblem(file, budget) === null) {
+        accepted.push(file);
+        budget.count += 1;
+        budget.bytes += file.size;
+      }
     }
+    expect(accepted.map((file) => file.name)).toEqual(["leading.png", "tiny.png"]);
   });
 
   it("uses the complete item order when items cover every listed file", async () => {
