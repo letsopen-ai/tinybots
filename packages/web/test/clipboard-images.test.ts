@@ -87,8 +87,7 @@ describe("clipboardImageFiles", () => {
       items: [{ kind: "file", type: "image/png", getAsFile: () => fromItems }],
       files: [fromFiles],
     });
-    expect(equivalent).toHaveLength(1);
-    expect(equivalent[0]).toBe(fromFiles);
+    expect(equivalent).toEqual([fromItems]);
   });
 
   it("keeps every files image when items only exposes one of two same-looking images", () => {
@@ -125,6 +124,51 @@ describe("clipboardImageFiles", () => {
       files: [listed],
     });
     expect(mixed).toEqual([listed, itemsOnly]);
+  });
+
+  it("preserves images when an unreadable item slot hides which file is listed", () => {
+    const a = png("same.png", [1, 2]);
+    const b = png("same.png", [1, 2]);
+    const result = clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => b },
+      ],
+      files: [a],
+    });
+    expect(result).toEqual([a, b]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(b);
+
+    // If files has both images, the readable item matches its own file only.
+    const listed = clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        { kind: "file", type: "image/png", getAsFile: () => b },
+      ],
+      files: [a, b],
+    });
+    expect(listed).toEqual([a, b]);
+  });
+
+  it("uses the complete item order when items cover every listed file", () => {
+    const a = png("same.png", [3, 4]);
+    const b = png("same.png", [3, 4]);
+    const items = [
+      { kind: "file", type: "image/png", getAsFile: () => a },
+      { kind: "file", type: "image/png", getAsFile: () => b },
+    ];
+    const partialFiles = clipboardImageFiles({ items, files: [b] });
+    expect(partialFiles).toEqual([a, b]);
+    expect(partialFiles[0]).toBe(a);
+    expect(partialFiles[1]).toBe(b);
+
+    // A fresh File wrapper for the same listed file still dedupes via metadata.
+    const wrappedFiles = clipboardImageFiles({
+      items,
+      files: [png("same.png", [3, 4])],
+    });
+    expect(wrappedFiles).toEqual([a, b]);
   });
 
   it("does not treat inherited object keys as image extensions", () => {
