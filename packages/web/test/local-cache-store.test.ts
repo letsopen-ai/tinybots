@@ -3016,4 +3016,337 @@ describe("local cache in the live store", () => {
       else delete (navigator as { locks?: unknown }).locks;
     }
   });
+
+  it("issue #374 regression (round 4, finding 1): failed queue request restores draft only when generation and chat have not advanced", async () => {
+    await withControllableBroadcastChannel(async () => {
+      let tabC: AppStore | null = null;
+      let resetFreshCache: (() => void) | null = null;
+      try {
+        // 1) Normal single-tab queue failure still restores draft to composer and storage.
+        const serverSingle = cachedServer({
+          title: "Single Queue Fail",
+          messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+        });
+        const singleTab = await seedCache(serverSingle);
+        singleTab.setDraft("sess_1", "Keep me on queue error");
+        serverSingle.config.failSend = true;
+        singleTab.sendMessage("Keep me on queue error", "sess_1", "queue");
+        await waitFor(() => singleTab.getState().toast !== null);
+        expect(singleTab.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Keep me on queue error",
+        );
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 0,
+          drafts: { sess_1: "Keep me on queue error" },
+        });
+        serverSingle.config.failSend = false;
+
+        // Clean state for multi-tab scenarios.
+        singleTab.destroy();
+        reloadPage();
+        localStorage.clear();
+
+        const serverA = cachedServer({
+          title: "Queue Restore",
+          messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+        });
+        const serverB = cachedServer({
+          title: "Queue Restore",
+          messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+        });
+        const serverC = cachedServer({
+          title: "Queue Restore",
+          messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+        });
+
+        const tabA = await seedCache(serverA);
+        const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+        await waitFor(() => tabB.getState().auth === "ready");
+
+        const channelsBeforeC = ControllableBroadcastChannel.created.length;
+        vi.resetModules();
+        const freshStoreMod = await import("../src/lib/store");
+        const freshCacheMod = await import("../src/lib/local-cache");
+        resetFreshCache = freshCacheMod.resetLocalCacheForTests;
+        tabC = freshStoreMod.createAppStore({ transport: serverC, storage: localStorage });
+        await waitFor(() => tabC!.getState().auth === "ready");
+        const channelC = ControllableBroadcastChannel.created[channelsBeforeC]!;
+        channelC.paused = true;
+
+        // 2) Missed-broadcast / stale tab C queues old text at gen 0; meanwhile Tab A clears
+        // to gen 1 and Tab B writes a newer gen-1 draft; then C's queue request fails.
+        tabC.setDraft("sess_1", "Stale C queued draft");
+        let releaseQueueFail1!: () => void;
+        serverC.config.sendWait = new Promise<void>((resolve) => {
+          releaseQueueFail1 = resolve;
+        });
+        serverC.config.failSend = true;
+        tabC.sendMessage("Stale C queued draft", "sess_1", "queue");
+        await waitFor(() => serverC.calls.some((call) => call.method === "sendMessage"));
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+        await tabA.clearLocalCache({ includeDrafts: true });
+        tabB.setDraft("sess_1", "Tab B newer gen-1 draft");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B newer gen-1 draft" },
+        });
+
+        // Reject C's pending queue request -> must NOT restore stale text over gen-1 draft.
+        releaseQueueFail1();
+        await waitFor(() => tabC!.getState().toast !== null);
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B newer gen-1 draft" },
+        });
+
+        const reloadedAfterGenFail = track(
+          createAppStore({
+            transport: cachedServer({ title: "Reload", messages: [] }),
+            storage: localStorage,
+          }),
+        );
+        await waitFor(() => reloadedAfterGenFail.getState().auth === "ready");
+        expect(reloadedAfterGenFail.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B newer gen-1 draft",
+        );
+
+        // 3) Same-generation scenario: Tab C advances to gen 1, queues text, Tab B replaces
+        // the same chat's draft at gen 1, then Tab C's queue request fails -> Tab B's replacement
+        // survives in storage and Tab C's composer syncs to it.
+        channelC.deliverAll();
+        tabC.setDraft("sess_1", "Tab C gen-1 queued text");
+        let releaseQueueFail2!: () => void;
+        serverC.config.sendWait = new Promise<void>((resolve) => {
+          releaseQueueFail2 = resolve;
+        });
+        serverC.config.failSend = true;
+        const callsBeforeSameGen = serverC.calls.filter((call) => call.method === "sendMessage").length;
+        tabC.sendMessage("Tab C gen-1 queued text", "sess_1", "queue");
+        await waitFor(
+          () => serverC.calls.filter((call) => call.method === "sendMessage").length > callsBeforeSameGen,
+        );
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+        tabB.setDraft("sess_1", "Tab B same-gen replacement");
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B same-gen replacement" },
+        });
+
+        releaseQueueFail2();
+        await waitFor(
+          () => (tabC!.getState().sessions.find((s) => s.id === "sess_1")?.queuedMessages ?? []).length === 0,
+        );
+        expect(storedDraftsEnvelope()).toEqual({
+          v: 2,
+          epoch: 1,
+          drafts: { sess_1: "Tab B same-gen replacement" },
+        });
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe(
+          "Tab B same-gen replacement",
+        );
+
+        // 4) Newer clear broadcast arrives at Tab C (advancing draftsEpoch 1 -> 2) BEFORE
+        // Tab C's pending queue request fails -> old text is NOT restored.
+        channelC.paused = false;
+        tabC.setDraft("sess_1", "Tab C pre-gen2 clear text");
+        let releaseQueueFail3!: () => void;
+        serverC.config.sendWait = new Promise<void>((resolve) => {
+          releaseQueueFail3 = resolve;
+        });
+        serverC.config.failSend = true;
+        const callsBeforeClear = serverC.calls.filter((call) => call.method === "sendMessage").length;
+        tabC.sendMessage("Tab C pre-gen2 clear text", "sess_1", "queue");
+        await waitFor(
+          () => serverC.calls.filter((call) => call.method === "sendMessage").length > callsBeforeClear,
+        );
+
+        await tabA.clearLocalCache({ includeDrafts: true });
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 2, drafts: {} });
+
+        releaseQueueFail3();
+        await waitFor(
+          () => (tabC!.getState().sessions.find((s) => s.id === "sess_1")?.queuedMessages ?? []).length === 0,
+        );
+        expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+        expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 2, drafts: {} });
+      } finally {
+        tabC?.destroy();
+        resetFreshCache?.();
+      }
+    });
+  });
+
+  it("issue #374 regression (round 4, finding 3): failed draft save preserves unsaved local edits across same-tab edits until persistence succeeds or a newer clear supersedes", async () => {
+    const backing = new Map<string, string>();
+    let failWrites = false;
+    const flakyStorage: DraftStorage = {
+      get length() {
+        return backing.size;
+      },
+      key: (index: number) => Array.from(backing.keys())[index] ?? null,
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (failWrites) {
+          const err = new Error("QuotaExceededError");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+    };
+
+    const server = cachedServer({
+      title: "Flaky Storage",
+      messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+    });
+    const secondSession = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Chat 2",
+      lastOpenedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    server.sessions.get("bot_1")!.push(secondSession);
+    server.messages.set("sess_2", []);
+
+    const store = track(createAppStore({ transport: server, storage: flakyStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+
+    // 1) Initial write succeeds.
+    store.setDraft("sess_1", "initial");
+    expect(readDraftsSnapshot(flakyStorage)).toEqual({ epoch: 0, drafts: { sess_1: "initial" } });
+
+    // 2) Subsequent writes fail: chat 1 keeps "unsaved latest" in memory while storage holds "initial".
+    failWrites = true;
+    store.setDraft("sess_1", "unsaved latest");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("unsaved latest");
+    expect(readDraftsSnapshot(flakyStorage)).toEqual({ epoch: 0, drafts: { sess_1: "initial" } });
+
+    // 3) Editing chat 2 while storage still fails must NOT revert chat 1 back to "initial".
+    store.setDraft("sess_2", "chat2 unsaved");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("unsaved latest");
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("chat2 unsaved");
+    expect(readDraftsSnapshot(flakyStorage)).toEqual({ epoch: 0, drafts: { sess_1: "initial" } });
+
+    // 4) Unsaved deletion of chat 1 is also preserved when editing chat 2.
+    store.setDraft("sess_1", "");
+    store.setDraft("sess_2", "chat2 after erase");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("chat2 after erase");
+
+    // Restore unsaved edit on chat 1, then let storage recover: next write persists BOTH latest values.
+    store.setDraft("sess_1", "unsaved latest v2");
+    failWrites = false;
+    store.setDraft("sess_2", "chat2 saved");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("unsaved latest v2");
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("chat2 saved");
+    expect(readDraftsSnapshot(flakyStorage)).toEqual({
+      epoch: 0,
+      drafts: { sess_1: "unsaved latest v2", sess_2: "chat2 saved" },
+    });
+
+    // 5) A newer generation clear supersedes older unsaved edits.
+    failWrites = true;
+    store.setDraft("sess_1", "unsaved before clear");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("unsaved before clear");
+
+    failWrites = false;
+    expect(await beginDraftClear(flakyStorage, 0)).toBe(1);
+    store.setDraft("sess_2", "fresh gen-1 draft");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("fresh gen-1 draft");
+    expect(readDraftsSnapshot(flakyStorage)).toEqual({
+      epoch: 1,
+      drafts: { sess_2: "fresh gen-1 draft" },
+    });
+  });
+
+  it("issue #374 regression (round 4, finding 5): sending suggested reply, programmatic different text, or plain-text retry preserves unrelated composer draft and pending attachments", async () => {
+    const server = cachedServer({
+      title: "Preserve Composer",
+      messages: [
+        cloudMessage("m_user_old", "user", "Earlier prompt", 1),
+        cloudMessage("m_assistant", "assistant", "Choose an option", 2),
+      ],
+    });
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+
+    // Seed composer draft + uploaded pending attachment.
+    store.setDraft("sess_1", "my draft");
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "note.png", { type: "image/png" });
+    store.attachFiles("sess_1", [file]);
+    await waitFor(() => {
+      const pending = store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments ?? [];
+      return pending.length === 1 && pending[0]?.status === "uploaded";
+    });
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: { sess_1: "my draft" } });
+
+    // 1) Suggested reply / programmatic different text send leaves composer draft + attachments intact.
+    store.sendMessage("suggested different text", "sess_1");
+    await waitFor(() => server.calls.some((call) => call.method === "sendMessage"));
+    const suggestedBody = server.calls.find((call) => call.method === "sendMessage")!.args[2] as {
+      text: string;
+      attachmentIds?: string[];
+    };
+    expect(suggestedBody.text).toBe("suggested different text");
+    expect(suggestedBody.attachmentIds).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("my draft");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toHaveLength(1);
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: { sess_1: "my draft" } });
+
+    // 2) Queueing different text also leaves composer draft + attachments intact.
+    const callsBeforeQueue = server.calls.filter((call) => call.method === "sendMessage").length;
+    store.sendMessage("different queued text", "sess_1", "queue");
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "sendMessage").length > callsBeforeQueue,
+    );
+    const queuedBody = server.calls
+      .filter((call) => call.method === "sendMessage")
+      .at(-1)!.args[2] as { text: string; mode?: string; attachmentIds?: string[] };
+    expect(queuedBody.text).toBe("different queued text");
+    expect(queuedBody.mode).toBe("queue");
+    expect(queuedBody.attachmentIds).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("my draft");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toHaveLength(1);
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: { sess_1: "my draft" } });
+
+    // 3) Plain-text "Try again" on an earlier delivered message preserves composer draft + attachments.
+    await waitFor(() => !store.getState().sessions.find((s) => s.id === "sess_1")?.sending);
+    const callsBeforeRetry = server.calls.filter((call) => call.method === "sendMessage").length;
+    store.retryMessage("sess_1", "m_user_old");
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "sendMessage").length > callsBeforeRetry,
+    );
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("my draft");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toHaveLength(1);
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: { sess_1: "my draft" } });
+
+    // 4) Submitting the actual composer draft sends its attachment and clears composer + storage.
+    await waitFor(() => !store.getState().sessions.find((s) => s.id === "sess_1")?.sending);
+    const callsBeforeComposer = server.calls.filter((call) => call.method === "sendMessage").length;
+    store.sendMessage("my draft", "sess_1");
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "sendMessage").length > callsBeforeComposer,
+    );
+    const composerBody = server.calls
+      .filter((call) => call.method === "sendMessage")
+      .at(-1)!.args[2] as { text: string; attachmentIds?: string[] };
+    expect(composerBody.text).toBe("my draft");
+    expect(composerBody.attachmentIds).toHaveLength(1);
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toEqual([]);
+    expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: {} });
+  });
 });
