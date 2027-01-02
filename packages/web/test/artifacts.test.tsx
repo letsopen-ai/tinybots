@@ -160,17 +160,67 @@ describe("artifact viewer", () => {
   it("shows source as text, and full screen keeps the running frame", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<script>x</script>")));
     show(html);
+    expect(document.querySelector(".artifactTools")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
     const running = frame();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    expect(screen.getByRole("dialog")).toBeTruthy();
+    const expandBtn = screen.getByRole("button", { name: "Fullscreen preview: Counter" });
+    expect(expandBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(expandBtn.getAttribute("title")).toBe("Fullscreen preview");
+    fireEvent.click(expandBtn);
+    const dialog = screen.getByRole("dialog", { name: "Counter" });
+    expect(dialog).toBeTruthy();
+    expect(dialog.querySelector(".resourceFullscreenBar")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Close Counter preview" })).toBeTruthy();
     expect(frame()).toBe(running);
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(frame()).toBe(running);
-    fireEvent.click(screen.getByRole("button", { name: "View source" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Fullscreen preview: Counter" }));
+    const sourceBtn = screen.getByRole("button", { name: "View source" });
+    expect(sourceBtn.getAttribute("title")).toBe("View source");
+    expect(sourceBtn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(sourceBtn);
     await waitFor(() => expect(screen.getByLabelText("Source").textContent).toBe("<script>x</script>"));
+    const hideSourceBtn = screen.getByRole("button", { name: "Hide source" });
+    expect(hideSourceBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(hideSourceBtn.classList.contains("isActive")).toBe(true);
     expect(fetch).toHaveBeenCalledWith("/api/bots/bot%201/artifacts/artifact_1/source", expect.anything());
+  });
+
+  it("supports top-right Run icon, un-run fullscreen with Run + safety note, and hides fullscreen on failure", () => {
+    vi.useFakeTimers();
+    show(html);
+    // Top-right cluster has Run icon, View source icon, Fullscreen icon.
+    const runIcon = screen.getByRole("button", { name: "Run Counter" });
+    expect(runIcon.getAttribute("title")).toBe("Run");
+    const expandBtn = screen.getByRole("button", { name: "Fullscreen preview: Counter" });
+    fireEvent.click(expandBtn);
+
+    // Un-run fullscreen shows Run button and safety note (never a blank shell).
+    const dialog = screen.getByRole("dialog", { name: "Counter" });
+    expect(dialog).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Run" })).toBeTruthy();
+    expect(screen.getByText(/Don't type passwords or keys/)).toBeTruthy();
+
+    // Close via X returns focus to expand trigger.
+    fireEvent.click(screen.getByRole("button", { name: "Close Counter preview" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Fullscreen preview: Counter" }));
+
+    // Starting via header Run icon swaps to Stop icon and times out to failed state without fullscreen.
+    fireEvent.click(screen.getByRole("button", { name: "Run Counter" }));
+    expect(screen.getByRole("button", { name: "Stop Counter" }).getAttribute("title")).toBe("Stop");
+    act(() => void vi.advanceTimersByTime(4000));
+    expect(screen.getByText("Couldn't load this. It may no longer be stored.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Fullscreen preview: Counter" })).toBeNull();
+  });
+
+  it("shows only source and fullscreen icon controls on diagram artifacts", () => {
+    show({ ...html, kind: "mermaid", title: "Plan" });
+    expect(screen.queryByRole("button", { name: "Run Plan" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Stop Plan" })).toBeNull();
+    expect(screen.getByRole("button", { name: "View source" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fullscreen preview: Plan" })).toBeTruthy();
   });
 
   it("names a failed artifact and still draws older blocks beside it", () => {

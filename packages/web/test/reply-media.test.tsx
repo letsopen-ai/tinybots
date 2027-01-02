@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { parseReplyText, type SharedFileKind } from "@tinybots/protocol";
 import { ReplyBlocks } from "../src/components/ReplyContent";
@@ -284,7 +284,10 @@ describe("ReplyFile", () => {
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_html1", name: "report.html", kind: "html", size: 12_000 }),
     );
-    const previewBtn = await screen.findByRole("button", { name: "Preview" });
+    const previewBtn = await screen.findByRole("button", { name: "Expand report.html" });
+    expect(previewBtn.getAttribute("title")).toBe("Expand preview");
+    expect(previewBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".replyMediaActions")).toBeNull();
     // MIME parameters are stripped in the displayed badge.
     expect(container.querySelector(".replyMediaMime")?.textContent).toBe("text/html");
     expect(container.querySelector("iframe")).toBeNull();
@@ -300,11 +303,14 @@ describe("ReplyFile", () => {
     expect(frame.getAttribute("sandbox")).not.toContain("allow-same-origin");
     expect(frame.getAttribute("referrerpolicy")).toBe("no-referrer");
     expect(frame.getAttribute("src")).toBe(`/api/bots/${BOT_ID}/files/fl_html1/preview`);
-    expect(screen.getByRole("button", { name: "Hide" })).toBeTruthy();
+    expect(container.querySelector(".replyMediaPreviewBar")).toBeNull();
+    const collapseBtn = screen.getByRole("button", { name: "Collapse report.html" });
+    expect(collapseBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(collapseBtn.classList.contains("isExpanded")).toBe(true);
     expect(container.textContent).toContain("If the preview looks blank, download it.");
 
     // Escape closes when focus is inside the card chrome (not inside an iframe).
-    fireEvent.keyDown(screen.getByRole("button", { name: "Hide" }), { key: "Escape" });
+    fireEvent.keyDown(collapseBtn, { key: "Escape" });
     expect(container.querySelector("iframe")).toBeNull();
   });
 
@@ -324,12 +330,12 @@ describe("ReplyFile", () => {
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_html2", name: "report.html", kind: "html", size: 12_000 }),
     );
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand report.html" }));
     expect(await screen.findByText("Computer offline — come back when online")).toBeTruthy();
     expect(container.querySelector("iframe")).toBeNull();
   });
 
-  it("shows download fallback instead of mounting iframe for HTML files larger than 4 MB", async () => {
+  it("shows download fallback instead of mounting iframe for HTML files larger than 4 MB and hides fullscreen", async () => {
     const user = userEvent.setup();
     const hugeHtml = MAX_HTML_PREVIEW_BYTES + 1;
     fetchMock.mockResolvedValueOnce(
@@ -347,7 +353,9 @@ describe("ReplyFile", () => {
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_htmlbig", name: "huge.html", kind: "html", size: hugeHtml }),
     );
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    const expandBtn = await screen.findByRole("button", { name: "Expand huge.html" });
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    await user.click(expandBtn);
     expect(
       await screen.findByText("This HTML file is too large to preview here. Download it to view."),
     ).toBeTruthy();
@@ -377,15 +385,16 @@ describe("ReplyFile", () => {
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_md1", name: "notes.md", kind: "markdown", size: 120 }),
     );
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand notes.md" }));
     expect(await screen.findByText("Launch Plan")).toBeTruthy();
+    expect(container.querySelector(".replyMediaPreviewBar")).toBeNull();
     expect(container.querySelector(".replyMediaMarkdown strong")?.textContent).toBe("Ready");
     expect(container.querySelector(".replyMediaMarkdown script")).toBeNull();
     expect(container.querySelector(".replyMediaMarkdown img")).toBeNull();
     expect(container.textContent).toContain("<script>alert(1)</script>");
   });
 
-  it("handles huge Markdown, 413, and 5xx text previews cleanly", async () => {
+  it("handles huge Markdown, 413, and 5xx text previews cleanly and hides fullscreen", async () => {
     const user = userEvent.setup();
     const hugeSize = MAX_TEXT_PREVIEW_BYTES + 1024;
     const hugeMeta = makeMeta({
@@ -402,7 +411,9 @@ describe("ReplyFile", () => {
     const hugeView = renderMedia(
       specReply("File", { fileId: "fl_huge", name: "huge.md", kind: "markdown", size: hugeSize }),
     );
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    const hugeExpand = await screen.findByRole("button", { name: "Expand huge.md" });
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    await user.click(hugeExpand);
     expect(
       await screen.findByText("This file is too large to preview here. Download it to view."),
     ).toBeTruthy();
@@ -422,22 +433,24 @@ describe("ReplyFile", () => {
       .mockResolvedValueOnce(Response.json(smallMeta))
       .mockResolvedValueOnce(new Response("too large", { status: 413 }));
     const view413 = renderMedia(specReply("File", { fileId: "fl_413", kind: "text" }));
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand big-body.txt" }));
     expect(
       await screen.findByText("This file is too large to preview here. Download it to view."),
     ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
     view413.unmount();
 
     fetchMock
-      .mockResolvedValueOnce(Response.json({ ...smallMeta, fileId: "fl_500" }))
-      .mockResolvedValueOnce(Response.json({ ...smallMeta, fileId: "fl_500" }))
+      .mockResolvedValueOnce(Response.json({ ...smallMeta, fileId: "fl_500", name: "broken.txt" }))
+      .mockResolvedValueOnce(Response.json({ ...smallMeta, fileId: "fl_500", name: "broken.txt" }))
       .mockResolvedValueOnce(new Response("boom", { status: 500 }));
     renderMedia(specReply("File", { fileId: "fl_500", kind: "text" }));
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand broken.txt" }));
     expect(await screen.findByText("Couldn't load the preview. Download it instead.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
   });
 
-  it("renders PDF preview with always-visible Open and Download links", async () => {
+  it("renders PDF preview with always-visible Open and Download icon links and no fullscreen button", async () => {
     const user = userEvent.setup();
     const pdfMeta = makeMeta({
       fileId: "fl_pdf1",
@@ -453,15 +466,18 @@ describe("ReplyFile", () => {
     const { container } = renderMedia(
       specReply("File", { fileId: "fl_pdf1", name: "deck.pdf", kind: "pdf", size: 250_000 }),
     );
-    const openLink = await screen.findByRole("link", { name: "Open" });
+    const openLink = await screen.findByRole("link", { name: "Open deck.pdf in new tab" });
     expect(openLink.getAttribute("href")).toBe(`/api/bots/${BOT_ID}/files/fl_pdf1`);
     expect(openLink.getAttribute("target")).toBe("_blank");
     expect(openLink.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(openLink.getAttribute("title")).toBe("Open in new tab");
 
-    const downloadLink = screen.getByRole("link", { name: "Download" });
+    const downloadLink = screen.getByRole("link", { name: "Download deck.pdf" });
     expect(downloadLink.getAttribute("href")).toBe(`/api/bots/${BOT_ID}/files/fl_pdf1?download=1`);
+    expect(downloadLink.getAttribute("title")).toBe("Download");
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await user.click(screen.getByRole("button", { name: "Expand deck.pdf" }));
     const frame = await waitFor(() => {
       const el = container.querySelector("iframe");
       expect(el).toBeTruthy();
@@ -483,7 +499,7 @@ describe("ReplyFile", () => {
       .mockResolvedValueOnce(Response.json(vidMeta))
       .mockResolvedValueOnce(Response.json(vidMeta));
     const videoView = renderMedia(specReply("File", { fileId: "fl_vid1", kind: "video" }));
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand clip.mp4" }));
     const video = await waitFor(() => {
       const el = videoView.container.querySelector("video");
       expect(el).toBeTruthy();
@@ -504,7 +520,7 @@ describe("ReplyFile", () => {
       .mockResolvedValueOnce(Response.json(imgMeta))
       .mockResolvedValueOnce(Response.json(imgMeta));
     const imgView = renderMedia(specReply("File", { fileId: "fl_img1", kind: "image" }));
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(await screen.findByRole("button", { name: "Expand photo.png" }));
     const img = await waitFor(() => {
       const el = imgView.container.querySelector("img");
       expect(el).toBeTruthy();
@@ -520,7 +536,8 @@ describe("ReplyFile", () => {
       .mockResolvedValueOnce(Response.json(audMeta))
       .mockResolvedValueOnce(Response.json(audMeta));
     const audView = renderMedia(specReply("File", { fileId: "fl_aud2", kind: "audio" }));
-    await user.click(await screen.findByRole("button", { name: "Play" }));
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    await user.click(await screen.findByRole("button", { name: "Expand voice.mp3" }));
     await waitFor(() =>
       expect(audView.container.querySelector("audio")?.getAttribute("src")).toBe(
         `/api/bots/${BOT_ID}/files/fl_aud2`,
@@ -530,27 +547,274 @@ describe("ReplyFile", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("opens markdown fullscreen from collapsed, preserves collapsed state on Esc, and restores focus", async () => {
+    const user = userEvent.setup();
+    const mdMeta = makeMeta({
+      fileId: "fl_mdfull",
+      name: "release-notes.md",
+      mime: "text/markdown",
+      size: 240,
+      kind: "markdown",
+      durationMs: null,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(new Response("# Release 2.0\n\nAll systems green.", { status: 200 }));
+    const { container } = renderMedia(
+      specReply("File", { fileId: "fl_mdfull", name: "release-notes.md", kind: "markdown", size: 240 }),
+    );
+
+    const expandTrigger = await screen.findByRole("button", { name: "Fullscreen preview: release-notes.md" });
+    const collapseToggle = screen.getByRole("button", { name: "Expand release-notes.md" });
+    expect(expandTrigger.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(expandTrigger.getAttribute("title")).toBe("Fullscreen preview");
+    expect(collapseToggle.getAttribute("aria-expanded")).toBe("false");
+
+    // Simulate unfocused click (Safari behavior) from collapsed state.
+    expect(document.activeElement).not.toBe(expandTrigger);
+    fireEvent.click(expandTrigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "release-notes.md" });
+    expect(await within(dialog).findByText("Release 2.0")).toBeTruthy();
+    expect(within(dialog).getByText("All systems green.")).toBeTruthy();
+    expect(dialog.querySelector(".resourceFullscreenMarkdown")).toBeTruthy();
+
+    // Esc closes fullscreen, returns focus to trigger, and leaves inline card collapsed.
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(expandTrigger));
+    expect(collapseToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".replyMediaPreview")).toBeNull();
+
+    // When expanded inline, opening & closing fullscreen preserves expanded state without re-fetching text.
+    fetchMock.mockResolvedValueOnce(Response.json(mdMeta));
+    await user.click(collapseToggle);
+    expect(await screen.findByText("Release 2.0")).toBeTruthy();
+    await user.click(expandTrigger);
+    const expandedDialog = await screen.findByRole("dialog", { name: "release-notes.md" });
+    expect(within(expandedDialog).getByText("Release 2.0")).toBeTruthy();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(expandTrigger));
+    expect(screen.getByRole("button", { name: "Collapse release-notes.md" }).getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".replyMediaPreview")).toBeTruthy();
+    // 1 initial meta + 1 fullscreen-from-collapsed meta + 1 text fetch + 1 inline expand meta = 4 (no duplicate text fetch).
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("opens image fullscreen, closes on backdrop click and X, and hides fullscreen on load error", async () => {
+    const user = userEvent.setup();
+    const imgMeta = makeMeta({
+      fileId: "fl_imgfull",
+      name: "diagram.png",
+      mime: "image/png",
+      size: 64_000,
+      kind: "image",
+      durationMs: null,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(imgMeta))
+      .mockResolvedValueOnce(Response.json(imgMeta));
+    const { container } = renderMedia(
+      specReply("File", { fileId: "fl_imgfull", name: "diagram.png", kind: "image" }),
+    );
+    const trigger = await screen.findByRole("button", { name: "Fullscreen preview: diagram.png" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "diagram.png" });
+    const fullImg = within(dialog).getByRole("img", { name: "diagram.png" });
+    expect(fullImg.getAttribute("src")).toBe(`/api/bots/${BOT_ID}/files/fl_imgfull`);
+
+    // Clicking the image itself keeps fullscreen open; clicking the dark backdrop closes it.
+    fireEvent.click(fullImg);
+    expect(screen.getByRole("dialog", { name: "diagram.png" })).toBeTruthy();
+    const backdrop = dialog.querySelector(".resourceFullscreenBody-image") as HTMLElement;
+    fireEvent.click(backdrop);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    // Inline image load error removes the fullscreen button.
+    fetchMock.mockResolvedValueOnce(Response.json(imgMeta));
+    await user.click(screen.getByRole("button", { name: "Expand diagram.png" }));
+    const inlineImg = await waitFor(() => {
+      const el = container.querySelector("img");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.error(inlineImg);
+    expect(await screen.findByText("Couldn't load this image. Download it instead.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Fullscreen preview: diagram.png" })).toBeNull();
+  });
+
+  it("moves the exact same video element into fullscreen and back without remounting", async () => {
+    const user = userEvent.setup();
+    const vidMeta = makeMeta({
+      fileId: "fl_vidfull",
+      name: "demo.mp4",
+      mime: "video/mp4",
+      size: 1_200_000,
+      kind: "video",
+      durationMs: 12_000,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(vidMeta))
+      .mockResolvedValueOnce(Response.json(vidMeta));
+    const { container } = renderMedia(
+      specReply("File", { fileId: "fl_vidfull", name: "demo.mp4", kind: "video" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Expand demo.mp4" }));
+    const inlineVideo = await waitFor(() => {
+      const el = container.querySelector("video");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const originalSrc = inlineVideo.getAttribute("src");
+    expect(inlineVideo.hasAttribute("controls")).toBe(true);
+
+    const trigger = screen.getByRole("button", { name: "Fullscreen preview: demo.mp4" });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole("dialog", { name: "demo.mp4" });
+    const overlayVideo = dialog.querySelector("video");
+    expect(overlayVideo).toBe(inlineVideo);
+    expect(overlayVideo?.getAttribute("src")).toBe(originalSrc);
+    expect(overlayVideo?.hasAttribute("controls")).toBe(true);
+    expect(container.querySelector("video")).toBeNull();
+
+    await user.click(within(dialog).getByRole("button", { name: "Close demo.mp4 preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    const returnedVideo = container.querySelector("video");
+    expect(returnedVideo).toBe(inlineVideo);
+    expect(returnedVideo?.getAttribute("src")).toBe(originalSrc);
+
+    // Media error hides fullscreen button.
+    fireEvent.error(returnedVideo!);
+    expect(await screen.findByText("Couldn't play this video. Download it instead.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Fullscreen preview: demo.mp4" })).toBeNull();
+  });
+
+  it("opens plain text and sandboxed HTML files in fullscreen", async () => {
+    const user = userEvent.setup();
+    const txtMeta = makeMeta({
+      fileId: "fl_txtfull",
+      name: "server.log",
+      mime: "text/plain",
+      size: 180,
+      kind: "text",
+      durationMs: null,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      .mockResolvedValueOnce(new Response("INFO boot ok\nINFO ready", { status: 200 }));
+    const txtView = renderMedia(
+      specReply("File", { fileId: "fl_txtfull", name: "server.log", kind: "text" }),
+    );
+    await user.click(await screen.findByRole("button", { name: "Fullscreen preview: server.log" }));
+    const txtDialog = await screen.findByRole("dialog", { name: "server.log" });
+    expect(await within(txtDialog).findByText(/INFO boot ok/)).toBeTruthy();
+    expect(txtDialog.querySelector(".resourceFullscreenText")).toBeTruthy();
+    await user.click(within(txtDialog).getByRole("button", { name: "Close server.log preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    txtView.unmount();
+
+    const htmlMeta = makeMeta({
+      fileId: "fl_htmlfull",
+      name: "dashboard.html",
+      mime: "text/html",
+      size: 4_000,
+      kind: "html",
+      durationMs: null,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(htmlMeta))
+      .mockResolvedValueOnce(Response.json(htmlMeta));
+    renderMedia(specReply("File", { fileId: "fl_htmlfull", name: "dashboard.html", kind: "html" }));
+    await user.click(await screen.findByRole("button", { name: "Fullscreen preview: dashboard.html" }));
+    const htmlDialog = await screen.findByRole("dialog", { name: "dashboard.html" });
+    const frame = htmlDialog.querySelector("iframe");
+    expect(frame).toBeTruthy();
+    expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(frame?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(frame?.getAttribute("src")).toBe(`/api/bots/${BOT_ID}/files/fl_htmlfull/preview`);
+  });
+
+  it("hides fullscreen button for non-previewable states and unsupported kinds", async () => {
+    const otherMeta = makeMeta({
+      fileId: "fl_bin",
+      name: "archive.zip",
+      mime: "application/zip",
+      size: 500_000,
+      kind: "other",
+      durationMs: null,
+    });
+    fetchMock.mockResolvedValueOnce(Response.json(otherMeta));
+    const otherView = renderMedia(specReply("File", { fileId: "fl_bin", name: "archive.zip", kind: "other" }));
+    expect(await screen.findByRole("link", { name: "Download archive.zip" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Expand/ })).toBeNull();
+    otherView.unmount();
+
+    const noHostView = renderMedia(
+      specReply("File", { fileId: "fl_nohost", name: "notes.md", kind: "markdown" }),
+      { withHost: false },
+    );
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    noHostView.unmount();
+
+    const liveView = renderMedia(
+      specReply("File", { fileId: "fl_live", name: "notes.md", kind: "markdown" }),
+      { live: true },
+    );
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+    liveView.unmount();
+
+    // Offline recheck when opening fullscreen from collapsed must not open an empty shell.
+    const mdMeta = makeMeta({
+      fileId: "fl_mdoff",
+      name: "notes.md",
+      mime: "text/markdown",
+      size: 200,
+      kind: "markdown",
+      durationMs: null,
+    });
+    fetchMock
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(Response.json({ ...mdMeta, online: false, fileRelay: false }));
+    renderMedia(specReply("File", { fileId: "fl_mdoff", name: "notes.md", kind: "markdown" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Fullscreen preview: notes.md" }));
+    expect(await screen.findByText("Computer offline — come back when online")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
+  });
+
   it("shows offline (with Check again), update-required, and missing states", async () => {
     const user = userEvent.setup();
     fetchMock
-      .mockResolvedValueOnce(Response.json(makeMeta({ online: false, fileRelay: false, kind: "pdf" })))
-      .mockResolvedValueOnce(Response.json(makeMeta({ online: true, fileRelay: true, kind: "pdf" })));
+      .mockResolvedValueOnce(Response.json(makeMeta({ online: false, fileRelay: false, kind: "pdf", name: "spec.pdf" })))
+      .mockResolvedValueOnce(Response.json(makeMeta({ online: true, fileRelay: true, kind: "pdf", name: "spec.pdf" })));
     const offlineView = renderMedia(specReply("File", { fileId: "fl_off", kind: "pdf" }));
     expect(await screen.findByText("Computer offline — come back when online")).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Download" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Download/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Check again" }));
-    expect(await screen.findByRole("link", { name: "Download" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Download spec.pdf" })).toBeTruthy();
     offlineView.unmount();
 
     fetchMock.mockResolvedValueOnce(Response.json(makeMeta({ online: true, fileRelay: false, kind: "pdf" })));
     const oldView = renderMedia(specReply("File", { fileId: "fl_old", kind: "pdf" }));
     expect(await screen.findByText("Update desktop app to access this file")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
     oldView.unmount();
 
     fetchMock.mockResolvedValueOnce(new Response("gone", { status: 404 }));
     renderMedia(specReply("File", { fileId: "fl_missing", kind: "other" }));
     expect(await screen.findByText("This file is no longer available.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
   });
 
   it("recovers cleanly when clicking Try again after a /meta fetch error", async () => {
@@ -560,10 +824,11 @@ describe("ReplyFile", () => {
       .mockResolvedValueOnce(Response.json(makeMeta({ fileId: "fl_fileretry", name: "doc.pdf", kind: "pdf" })));
     renderMedia(specReply("File", { fileId: "fl_fileretry", name: "doc.pdf", kind: "pdf" }));
     expect(await screen.findByText("Couldn't check this file.")).toBeTruthy();
-    expect(screen.queryByRole("link", { name: "Download" })).toBeNull();
+    expect(screen.queryByRole("link", { name: /Download/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Fullscreen preview/ })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("link", { name: "Download" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Download doc.pdf" })).toBeTruthy();
     expect(screen.queryByText("Couldn't check this file.")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -589,7 +854,7 @@ describe("ReplyFile", () => {
         <ReplyBlocks blocks={blocks} artifactHost={HOST} live={false} />
       </AppStoreContext.Provider>,
     );
-    expect(await screen.findByRole("link", { name: "Download" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Download notes.pdf" })).toBeTruthy();
     expect(screen.queryByText("Preparing file…")).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
