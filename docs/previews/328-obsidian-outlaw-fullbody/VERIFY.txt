@@ -1,0 +1,15 @@
+idle-static.webp   still 1 frame   54500 B alpha>0=121267 bbox=[82, 23, 445, 487] srcMAD=1.018
+working-static.webp still 1 frame   61734 B alpha>0=125912 bbox=[48, 17, 475, 490] srcMAD=1.076
+searching-static.webp still 1 frame   58624 B alpha>0=118810 bbox=[57, 19, 463, 478] srcMAD=1.052
+waiting-static.webp still 1 frame   57584 B alpha>0=118511 bbox=[81, 22, 450, 486] srcMAD=1.005
+done-static.webp   still 1 frame   65540 B alpha>0=110742 bbox=[97, 12, 455, 479] srcMAD=0.895
+idle.webp          anim  10 frames 4400 ms rest 4000 (90.9%) loop 0   64480 B alpha_stable=True srcMAD=0.965 driftOutside=0.014
+idle-v2.webp       anim  16 frames 5200 ms rest 4440 (85.4%) loop 0   70780 B alpha_stable=True srcMAD=0.965 driftOutside=0.013
+working.webp       anim  20 frames 4800 ms rest 4040 (84.2%) loop 0  199924 B alpha_stable=True srcMAD=1.052 driftOutside=0.372
+working-v2.webp    anim  22 frames 4800 ms rest 3920 (81.7%) loop 0  305574 B alpha_stable=True srcMAD=1.052 driftOutside=0.377
+searching.webp     anim  23 frames 5600 ms rest 4560 (81.4%) loop 0  171514 B alpha_stable=False srcMAD=0.808 driftOutside=0.053
+searching-v2.webp  anim  20 frames 5600 ms rest 4680 (83.6%) loop 0  280050 B alpha_stable=True srcMAD=0.803 driftOutside=0.266
+waiting.webp       anim  23 frames 6000 ms rest 5120 (85.3%) loop 0  185214 B alpha_stable=True srcMAD=0.970 driftOutside=0.300
+waiting-v2.webp    anim  23 frames 6000 ms rest 5120 (85.3%) loop 0  317190 B alpha_stable=False srcMAD=0.847 driftOutside=0.291
+done.webp          anim  18 frames 5000 ms rest 4200 (84.0%) loop 0  298780 B alpha_stable=True srcMAD=1.748 driftOutside=1.673
+done-v2.webp       anim  13 frames 5400 ms rest 4920 (91.1%) loop 0  389498 B alpha_stable=True srcMAD=1.702 driftOutside=1.674
