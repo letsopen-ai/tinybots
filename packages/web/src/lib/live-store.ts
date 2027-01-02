@@ -114,11 +114,18 @@ import {
 import {
   browserDraftStorage,
   clearLegacyDraftsStorage,
+  draftTokenMatches,
+  draftTokenOf,
   hasStoredDraftGenerations,
   isValidDraftsEpoch,
+  newDraftWriterId,
+  readDraftState,
   readDraftsSnapshot,
+  writeDraftRecord,
   writeDraftsSnapshot,
   type DraftStorage,
+  type DraftStorageState,
+  type DraftToken,
 } from "./draft-storage";
 import { historySnapshotSeq, isWindowedHistory, mergeHistoryWindow } from "./history-window";
 import { getTopSessionForBot } from "./selectors";
@@ -1147,29 +1154,85 @@ export function createLiveStore(
   const initialStoredDrafts = readDraftsSnapshot(storage);
   let drafts: Record<string, string> = initialStoredDrafts ? initialStoredDrafts.drafts : {};
   let draftsEpoch = initialStoredDrafts ? initialStoredDrafts.epoch : 0;
-  const unsavedDrafts = new Map<string, { epoch: number; value: string }>();
+  const draftWriterId = newDraftWriterId();
+  const dirtyDrafts = new Map<string, { epoch: number; base: DraftToken; value: string }>();
 
-  function applyUnsavedDrafts(target: Record<string, string>, epoch: number): void {
-    for (const [sid, entry] of unsavedDrafts) {
-      if (entry.epoch !== epoch) continue;
-      if (entry.value) target[sid] = entry.value;
-      else delete target[sid];
-    }
+  function setLocalDraft(target: Record<string, string>, sessionId: string, value: string): void {
+    if (value) target[sessionId] = value;
+    else delete target[sessionId];
   }
 
-  function persistDrafts(epoch: number, snapshotDrafts: Record<string, string>): boolean {
-    if (!storage) return true;
-    const ok = writeDraftsSnapshot(storage, { epoch, drafts: snapshotDrafts });
-    if (ok) {
-      for (const [sid, entry] of unsavedDrafts) {
-        if (entry.epoch <= epoch) unsavedDrafts.delete(sid);
+  function applyEligibleDirty(
+    target: Record<string, string>,
+    state: DraftStorageState,
+    epoch: number,
+  ): void {
+    for (const [sessionId, entry] of Array.from(dirtyDrafts.entries())) {
+      if (entry.epoch !== epoch) {
+        dirtyDrafts.delete(sessionId);
+        continue;
       }
+      if (state.epoch !== epoch) continue;
+      const current = state.records[sessionId];
+      if (!draftTokenMatches(draftTokenOf(current), entry.base)) {
+        // A peer wrote a newer same-chat revision; its draft supersedes the
+        // stale local overlay instead of being overwritten by it.
+        dirtyDrafts.delete(sessionId);
+        continue;
+      }
+      setLocalDraft(target, sessionId, entry.value);
     }
-    return ok;
   }
 
-  function writeDrafts(): boolean {
-    return persistDrafts(draftsEpoch, drafts);
+  function flushDirtyDrafts(): boolean {
+    let adoptedNewer = false;
+    for (const sessionId of Array.from(dirtyDrafts.keys())) {
+      const entry = dirtyDrafts.get(sessionId);
+      if (!entry) continue;
+      if (entry.epoch !== draftsEpoch) {
+        dirtyDrafts.delete(sessionId);
+        continue;
+      }
+      const state = readDraftState(storage);
+      if (state && state.epoch > draftsEpoch) {
+        draftsEpoch = state.epoch;
+        dirtyDrafts.clear();
+        drafts = { ...state.drafts };
+        adoptedNewer = true;
+        break;
+      }
+      const stateAt = state && state.epoch === draftsEpoch ? state : null;
+      const current = stateAt?.records[sessionId];
+      if (stateAt && !draftTokenMatches(draftTokenOf(current), entry.base)) {
+        dirtyDrafts.delete(sessionId);
+        setLocalDraft(drafts, sessionId, stateAt.drafts[sessionId] ?? "");
+        continue;
+      }
+      const result = writeDraftRecord(storage, {
+        epoch: draftsEpoch,
+        sessionId,
+        text: entry.value,
+        writer: draftWriterId,
+        expected: entry.base,
+        preferPeerOnTie: true,
+      });
+      if (result.staleGeneration) {
+        const newer = result.state ?? readDraftState(storage);
+        if (newer && newer.epoch > draftsEpoch) {
+          draftsEpoch = newer.epoch;
+          dirtyDrafts.clear();
+          drafts = { ...newer.drafts };
+          adoptedNewer = true;
+        } else {
+          dirtyDrafts.delete(sessionId);
+        }
+        break;
+      }
+      if (result.writeFailed) continue;
+      dirtyDrafts.delete(sessionId);
+      setLocalDraft(drafts, sessionId, result.text ?? entry.value);
+    }
+    return adoptedNewer;
   }
 
   function draftsMapsEqual(
@@ -1205,7 +1268,7 @@ export function createLiveStore(
     if (!stored || stored.epoch <= draftsEpoch) return false;
     draftsEpoch = stored.epoch;
     drafts = { ...stored.drafts };
-    unsavedDrafts.clear();
+    dirtyDrafts.clear();
     syncDraftsToState({ clearDeckDrafts: true });
     return true;
   }
@@ -1215,39 +1278,62 @@ export function createLiveStore(
   }
 
   function setDraftValue(sessionId: string, value: string): boolean {
-    const stored = readDraftsSnapshot(storage);
     const prevDrafts = drafts;
-    const adoptedNewerGeneration = Boolean(stored && stored.epoch > draftsEpoch);
-    const mergedSameGeneration = Boolean(stored && stored.epoch === draftsEpoch);
+    let adoptedNewer = false;
 
-    if (adoptedNewerGeneration && stored) {
-      draftsEpoch = stored.epoch;
-      unsavedDrafts.clear();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const state = readDraftState(storage);
+      if (state && state.epoch > draftsEpoch) {
+        draftsEpoch = state.epoch;
+        dirtyDrafts.clear();
+        drafts = { ...state.drafts };
+        adoptedNewer = true;
+      }
+      let base: Record<string, string>;
+      let stateAt: DraftStorageState | null = null;
+      if (state && state.epoch === draftsEpoch) {
+        stateAt = state;
+        base = { ...state.drafts };
+        applyEligibleDirty(base, state, draftsEpoch);
+      } else {
+        base = { ...drafts };
+        for (const [sid, entry] of Array.from(dirtyDrafts.entries())) {
+          if (entry.epoch !== draftsEpoch) dirtyDrafts.delete(sid);
+        }
+      }
+      const baseToken = draftTokenOf(stateAt?.records[sessionId]);
+      setLocalDraft(base, sessionId, value);
+      drafts = base;
+      dirtyDrafts.delete(sessionId);
+
+      const result = writeDraftRecord(storage, {
+        epoch: draftsEpoch,
+        sessionId,
+        text: value,
+        writer: draftWriterId,
+      });
+      if (result.staleGeneration) {
+        // A clear committed between our read and write; adopt the newer
+        // generation on the next iteration and persist the fresh edit there.
+        continue;
+      }
+      if (result.writeFailed) {
+        dirtyDrafts.set(sessionId, { epoch: draftsEpoch, base: baseToken, value });
+        break;
+      }
+      if (result.conflict && (result.text ?? "") !== value) {
+        setLocalDraft(drafts, sessionId, result.text ?? "");
+      }
+      if (flushDirtyDrafts()) adoptedNewer = true;
+      break;
     }
 
-    const base =
-      adoptedNewerGeneration || mergedSameGeneration
-        ? { ...stored!.drafts }
-        : { ...drafts };
-    if (mergedSameGeneration) {
-      applyUnsavedDrafts(base, draftsEpoch);
-    }
-    if (value) base[sessionId] = value;
-    else delete base[sessionId];
-    drafts = base;
-    if (!writeDrafts()) {
-      unsavedDrafts.set(sessionId, { epoch: draftsEpoch, value });
-    }
-
-    if (adoptedNewerGeneration) {
-      syncDraftsToState({ clearDeckDrafts: true });
-      return true;
-    }
-    if (mergedSameGeneration && !draftsMapsEqual(prevDrafts, drafts, sessionId)) {
-      syncDraftsToState();
-      return true;
-    }
-    return false;
+    const targetText = drafts[sessionId] ?? "";
+    const targetChanged = targetText !== value || (value === "" && sessionId in drafts);
+    const synced =
+      adoptedNewer || targetChanged || !draftsMapsEqual(prevDrafts, drafts, sessionId);
+    if (synced) syncDraftsToState({ clearDeckDrafts: adoptedNewer });
+    return synced;
   }
 
   function clearSubmittedDraft(
@@ -1255,57 +1341,87 @@ export function createLiveStore(
     submittedDraft: string,
     submittedEpoch: number,
   ): void {
-    const stored = readDraftsSnapshot(storage);
-    if (stored && stored.epoch > submittedEpoch) {
+    if (!submittedDraft) return;
+    const prevDrafts = drafts;
+    const dirtyTarget = dirtyDrafts.get(sessionId);
+    const state = readDraftState(storage);
+    if (state && state.epoch > submittedEpoch) {
       // A newer generation exists (missed clear broadcast). Leave storage and
       // draftsEpoch untouched; only drop the submitted local copy.
-      if (submittedDraft && drafts[sessionId] === submittedDraft) {
+      if (drafts[sessionId] === submittedDraft) {
         const next = { ...drafts };
         delete next[sessionId];
         drafts = next;
       }
-      if (unsavedDrafts.get(sessionId)?.epoch === submittedEpoch) {
-        unsavedDrafts.delete(sessionId);
-      }
+      if (dirtyTarget?.epoch === submittedEpoch) dirtyDrafts.delete(sessionId);
       return;
     }
 
-    if (stored && stored.epoch === submittedEpoch) {
-      const prevDrafts = drafts;
-      const base = { ...stored.drafts };
-      applyUnsavedDrafts(base, submittedEpoch);
-      if (submittedDraft && base[sessionId] === submittedDraft) {
+    if (!state || state.epoch < submittedEpoch) {
+      if (drafts[sessionId] === submittedDraft) {
+        const next = { ...drafts };
+        delete next[sessionId];
+        drafts = next;
+      }
+      if (dirtyTarget?.epoch === submittedEpoch) dirtyDrafts.delete(sessionId);
+      return;
+    }
+
+    // state.epoch === submittedEpoch
+    const stateAt = state;
+    const prevRecord = stateAt.records[sessionId];
+    const prevToken = draftTokenOf(prevRecord);
+    let submittedBase: DraftToken | null = null;
+    if (dirtyTarget && dirtyTarget.epoch === submittedEpoch && dirtyTarget.value === submittedDraft) {
+      submittedBase = dirtyTarget.base;
+    } else if (prevRecord && prevRecord.text === submittedDraft) {
+      submittedBase = prevToken;
+    }
+
+    const base: Record<string, string> = { ...stateAt.drafts };
+    applyEligibleDirty(base, stateAt, submittedEpoch);
+    dirtyDrafts.delete(sessionId);
+
+    const canClear = submittedBase !== null && draftTokenMatches(prevToken, submittedBase);
+    if (canClear) {
+      const result = writeDraftRecord(storage, {
+        epoch: submittedEpoch,
+        sessionId,
+        text: "",
+        writer: draftWriterId,
+        expected: submittedBase!,
+        preferPeerOnTie: true,
+      });
+      if (result.staleGeneration) {
+        if (drafts[sessionId] === submittedDraft) {
+          const next = { ...drafts };
+          delete next[sessionId];
+          drafts = next;
+        }
+        return;
+      }
+      if (result.writeFailed) {
         delete base[sessionId];
         drafts = base;
-        if (!persistDrafts(submittedEpoch, base)) {
-          unsavedDrafts.set(sessionId, { epoch: submittedEpoch, value: "" });
-        }
-        if (!draftsMapsEqual(prevDrafts, base, sessionId)) {
-          syncDraftsToState();
-        }
-      } else {
-        // Another tab wrote a newer draft for this chat in the same generation,
-        // or no matching draft was persisted. Preserve stored base without
-        // overwriting storage and sync composer/other sessions from it.
+        dirtyDrafts.set(sessionId, { epoch: submittedEpoch, base: submittedBase!, value: "" });
+      } else if (result.conflict) {
+        setLocalDraft(base, sessionId, result.text ?? "");
         drafts = base;
-        if (base[sessionId] || !draftsMapsEqual(prevDrafts, base, sessionId)) {
-          syncDraftsToState();
-        }
+        flushDirtyDrafts();
+      } else {
+        delete base[sessionId];
+        drafts = base;
+        flushDirtyDrafts();
       }
-      return;
+    } else {
+      // Another tab wrote a newer same-chat draft (or our submitted text was
+      // never persisted): preserve storage and sync this tab to it.
+      setLocalDraft(base, sessionId, stateAt.drafts[sessionId] ?? "");
+      drafts = base;
     }
 
-    if (submittedDraft && drafts[sessionId] === submittedDraft) {
-      const next = { ...drafts };
-      delete next[sessionId];
-      drafts = next;
-    }
-    if (stored) {
-      if (!persistDrafts(submittedEpoch, drafts) && submittedDraft) {
-        unsavedDrafts.set(sessionId, { epoch: submittedEpoch, value: "" });
-      }
-    } else if (unsavedDrafts.get(sessionId)?.epoch === submittedEpoch) {
-      unsavedDrafts.delete(sessionId);
+    if (!draftsMapsEqual(prevDrafts, drafts) || drafts[sessionId] !== prevDrafts[sessionId]) {
+      syncDraftsToState();
     }
   }
 
@@ -1313,51 +1429,67 @@ export function createLiveStore(
     sessionId: string,
     text: string,
     submittedEpoch: number,
-  ): void {
-    if (!text) return;
-    if (draftsEpoch !== submittedEpoch) return;
-    if (drafts[sessionId]) return;
+  ): boolean {
+    if (draftsEpoch !== submittedEpoch) return false;
+    if (drafts[sessionId]) return false;
+    const state = readDraftState(storage);
+    if (state && state.epoch > submittedEpoch) return false;
+    const stateAt = state && state.epoch === submittedEpoch ? state : null;
+    const current = stateAt?.records[sessionId];
+    const currentToken = draftTokenOf(current);
+    const dirtyTarget = dirtyDrafts.get(sessionId);
+    const ourPendingClear = Boolean(
+      dirtyTarget &&
+        dirtyTarget.epoch === submittedEpoch &&
+        dirtyTarget.value === "" &&
+        draftTokenMatches(currentToken, dirtyTarget.base),
+    );
 
-    const stored = readDraftsSnapshot(storage);
-    if (stored && stored.epoch > submittedEpoch) {
-      // A newer generation exists in storage; never overwrite it with stale text.
-      return;
-    }
-
-    if (stored && stored.epoch === submittedEpoch) {
-      const base = { ...stored.drafts };
-      for (const [sid, entry] of unsavedDrafts) {
-        if (entry.epoch !== submittedEpoch) continue;
-        if (sid === sessionId && entry.value === "" && base[sid] && base[sid] !== text) {
-          continue;
-        }
-        if (entry.value) base[sid] = entry.value;
-        else delete base[sid];
-      }
-      if (base[sessionId]) {
-        // Another tab wrote a newer same-generation draft for this chat; keep
-        // storage untouched and sync composer/state to it.
-        drafts = base;
-        syncDraftsToState();
-        return;
-      }
-      base[sessionId] = text;
+    if (current && current.text !== "" && !ourPendingClear) {
+      // Peer wrote a newer draft for this chat after our send cleared it.
+      const base: Record<string, string> = stateAt ? { ...stateAt.drafts } : { ...drafts };
+      if (stateAt) applyEligibleDirty(base, stateAt, submittedEpoch);
+      setLocalDraft(base, sessionId, current.text);
       drafts = base;
-      draftsEpoch = submittedEpoch;
-      if (!persistDrafts(submittedEpoch, base)) {
-        unsavedDrafts.set(sessionId, { epoch: submittedEpoch, value: text });
-      }
       syncDraftsToState();
-      return;
+      return false;
     }
 
-    const base = { ...drafts };
-    base[sessionId] = text;
-    drafts = base;
-    if (!persistDrafts(submittedEpoch, base)) {
-      unsavedDrafts.set(sessionId, { epoch: submittedEpoch, value: text });
+    if (!text) {
+      // Attachment-only queue failure: the slot is free (no peer draft),
+      // caller may restore its pending attachments.
+      return true;
     }
+
+    const base: Record<string, string> = stateAt ? { ...stateAt.drafts } : { ...drafts };
+    if (stateAt) applyEligibleDirty(base, stateAt, submittedEpoch);
+    setLocalDraft(base, sessionId, text);
+    drafts = base;
+    dirtyDrafts.delete(sessionId);
+
+    const result = writeDraftRecord(storage, {
+      epoch: submittedEpoch,
+      sessionId,
+      text,
+      writer: draftWriterId,
+      expected: currentToken,
+      preferPeerOnTie: true,
+    });
+    if (result.staleGeneration) return false;
+    if (result.writeFailed) {
+      dirtyDrafts.set(sessionId, { epoch: submittedEpoch, base: currentToken, value: text });
+      syncDraftsToState();
+      return true;
+    }
+    if (result.conflict) {
+      setLocalDraft(base, sessionId, result.text ?? "");
+      drafts = base;
+      syncDraftsToState();
+      return false;
+    }
+    flushDirtyDrafts();
     syncDraftsToState();
+    return true;
   }
 
   let state: AppState = {
@@ -1427,7 +1559,7 @@ export function createLiveStore(
 
   function clearAllDraftsInMemory(): void {
     drafts = {};
-    unsavedDrafts.clear();
+    dirtyDrafts.clear();
     syncDraftsToState({ clearDeckDrafts: true });
   }
 
@@ -5788,29 +5920,37 @@ export function createLiveStore(
       pendingQueues.get(sessionId)?.delete(clientId);
       if (pendingQueues.get(sessionId)?.size === 0) pendingQueues.delete(sessionId);
       if (handleAuthError(error)) return;
-      let allowRestore = false;
+      let removedQueued = false;
       setState((draft) => {
         const session = draft.sessions.find((candidate) => candidate.id === sessionId);
         if (!session) return;
         const had = session.queuedMessages?.some((item) => item.id === clientId) ?? false;
         if (had) {
+          removedQueued = true;
           session.queuedMessages = (session.queuedMessages ?? []).filter(
             (item) => item.id !== clientId,
           );
-          if (!session.draft && text) {
-            allowRestore = true;
-          }
-          if (clearComposer) {
+        }
+      });
+      if (removedQueued && clearComposer) {
+        const currentSession = state.sessions.find((candidate) => candidate.id === sessionId);
+        const slotEmpty = !(currentSession?.draft ?? "");
+        const restored = slotEmpty
+          ? restoreSubmittedDraft(sessionId, text, submittedEpoch)
+          : false;
+        if (restored) {
+          setState((draft) => {
+            const session = draft.sessions.find((candidate) => candidate.id === sessionId);
+            if (!session) return;
             restoreUploadedAttachments(session, attachments);
             session.queuedRetry = {
               clientId,
               text,
               attachmentIds: (attachments ?? []).map((item) => item.id),
             };
-          }
+          });
         }
-      });
-      if (allowRestore) restoreSubmittedDraft(sessionId, text, submittedEpoch);
+      }
       updateToast(error instanceof Error ? error.message : "Could not queue. Your draft is kept.");
     }
   }
@@ -6196,7 +6336,10 @@ export function createLiveStore(
         : state.sessions.find((candidate) => candidate.id === state.openSessionByBot[bot.id]);
       if (!session) return;
       const currentDraft = drafts[session.id] ?? session.draft ?? "";
-      const submittingComposer = currentDraft === "" || text === currentDraft.trim();
+      // Only a submission of the composer's own contents consumes its pending
+      // attachments and clears it. A suggested/programmatic reply sent while
+      // the composer is empty (or holds different text) leaves them untouched.
+      const submittingComposer = text === currentDraft.trim();
       const pending = submittingComposer ? (session.pendingAttachments ?? []) : [];
       const notReady = pending.filter((item) => item.status !== "uploaded" || !item.attachment);
       if (notReady.length > 0) {

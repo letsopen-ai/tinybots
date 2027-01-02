@@ -28,13 +28,14 @@ import {
   beginDraftClear,
   CACHE_DRAFTS_GENERATION_PREFIX,
   CACHE_DRAFTS_INDEX_KEY,
+  CACHE_DRAFTS_RECORD_PREFIX,
   clearAllDraftsStorage,
   clearLegacyDraftsStorage,
   DRAFT_LOCK_CLAIM_PREFIX,
   hasStoredDraftGenerations,
-  isValidDraftsEpoch,
   nextDraftEpoch,
   readDraftsSnapshot,
+  writeDraftRecord,
   writeDraftsSnapshot,
   type DraftStorage,
 } from "../src/lib/draft-storage";
@@ -100,52 +101,25 @@ function generationKeysInStorage(): string[] {
 }
 
 function storedDraftsEnvelope(): { v?: number; epoch?: number; drafts: Record<string, string> } | null {
-  let best: { v: number; epoch: number; drafts: Record<string, string> } | null = null;
+  const snapshot = readDraftsSnapshot(localStorage);
+  if (!snapshot) return null;
+  return { v: 2, epoch: snapshot.epoch, drafts: snapshot.drafts };
+}
+
+function removeGeneration(epoch: number): void {
+  const keys: string[] = [];
   for (let i = 0; i < localStorage.length; i += 1) {
     const key = localStorage.key(i);
-    if (!key || !key.startsWith(CACHE_DRAFTS_GENERATION_PREFIX)) continue;
-    const suffix = key.slice(CACHE_DRAFTS_GENERATION_PREFIX.length);
-    if (!/^(?:0|[1-9]\d*)$/.test(suffix)) continue;
-    const keyEpoch = Number(suffix);
-    if (!isValidDraftsEpoch(keyEpoch) || String(keyEpoch) !== suffix) continue;
-    const raw = localStorage.getItem(key);
-    if (!raw) continue;
-    try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        parsed.v === 2 &&
-        parsed.epoch === keyEpoch &&
-        parsed.drafts &&
-        typeof parsed.drafts === "object" &&
-        !Array.isArray(parsed.drafts)
-      ) {
-        if (!best || keyEpoch > best.epoch) {
-          best = {
-            v: 2,
-            epoch: keyEpoch,
-            drafts: parsed.drafts as Record<string, string>,
-          };
-        }
-      }
-    } catch {
-      // Ignore malformed generation keys.
+    if (key) keys.push(key);
+  }
+  for (const key of keys) {
+    if (
+      key === `${CACHE_DRAFTS_GENERATION_PREFIX}${epoch}` ||
+      key.startsWith(`${CACHE_DRAFTS_RECORD_PREFIX}${epoch}.`)
+    ) {
+      localStorage.removeItem(key);
     }
   }
-  if (best) return best;
-  const raw = localStorage.getItem(CACHE_DRAFTS_KEY);
-  if (raw === null) return null;
-  const parsed = JSON.parse(raw) as Record<string, unknown>;
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.v === 2) {
-    return {
-      v: parsed.v as number,
-      epoch: parsed.epoch as number,
-      drafts: (parsed.drafts ?? {}) as Record<string, string>,
-    };
-  }
-  return { drafts: parsed as Record<string, string> };
 }
 
 function storedDrafts(): Record<string, string> {
@@ -1608,7 +1582,7 @@ describe("local cache in the live store", () => {
 
       // If this generation's entry vanished, a late older frame must not
       // lower the stored marker below the generation this tab already knows.
-      localStorage.removeItem(`${CACHE_DRAFTS_GENERATION_PREFIX}50`);
+      removeGeneration(50);
       peerChannel.postMessage({ type: "cleared", reason: "user_clear", includeDrafts: true, draftsEpoch: 40, epoch: 40 });
       expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 50, drafts: {} });
       expect(tabB.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Epoch 50 draft");
@@ -3349,4 +3323,497 @@ describe("local cache in the live store", () => {
     expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toEqual([]);
     expect(storedDraftsEnvelope()).toEqual({ v: 2, epoch: 0, drafts: {} });
   });
-});
+
+  it("issue #374 regression (round 5, high 1): concurrent same-generation edits to different chats both survive", async () => {
+    const secondSession = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Chat 2",
+      lastOpenedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const serverA = cachedServer({ title: "Concurrent", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    serverA.sessions.get("bot_1")!.push({ ...secondSession });
+    serverA.messages.set("sess_2", []);
+    const serverB = cachedServer({ title: "Concurrent", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    serverB.sessions.get("bot_1")!.push({ ...secondSession });
+    serverB.messages.set("sess_2", []);
+
+    let pauseNextRecordSet = false;
+    let pendingSet: { key: string; value: string } | null = null;
+    const pausableA: DraftStorage = {
+      get length() {
+        return localStorage.length;
+      },
+      key: (index: number) => localStorage.key(index),
+      getItem: (key: string) => localStorage.getItem(key),
+      removeItem: (key: string) => localStorage.removeItem(key),
+      setItem: (key: string, value: string) => {
+        if (pauseNextRecordSet && key.startsWith(CACHE_DRAFTS_RECORD_PREFIX)) {
+          pauseNextRecordSet = false;
+          pendingSet = { key, value };
+          return;
+        }
+        localStorage.setItem(key, value);
+      },
+    };
+
+    const tabA = track(createAppStore({ transport: serverA, storage: pausableA }));
+    await waitFor(() => tabA.getState().auth === "ready");
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    // Tab A pauses right at its per-chat record write; Tab B edits another chat.
+    pauseNextRecordSet = true;
+    tabA.setDraft("sess_1", "Tab A edit");
+    expect(pendingSet).not.toBeNull();
+    expect(pendingSet!.key.startsWith(CACHE_DRAFTS_RECORD_PREFIX)).toBe(true);
+    tabB.setDraft("sess_2", "Tab B edit");
+    localStorage.setItem(pendingSet!.key, pendingSet!.value);
+
+    expect(readDraftsSnapshot(localStorage)).toEqual({
+      epoch: 0,
+      drafts: { sess_1: "Tab A edit", sess_2: "Tab B edit" },
+    });
+    expect(storedDraftsEnvelope()).toEqual({
+      v: 2,
+      epoch: 0,
+      drafts: { sess_1: "Tab A edit", sess_2: "Tab B edit" },
+    });
+
+    reloadPage();
+    const reloadedServer = cachedServer({ title: "Concurrent", messages: [] });
+    reloadedServer.sessions.get("bot_1")!.push({ ...secondSession });
+    reloadedServer.messages.set("sess_2", []);
+    const reloaded = track(createAppStore({ transport: reloadedServer, storage: localStorage }));
+    await waitFor(() => reloaded.getState().auth === "ready");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("Tab A edit");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("Tab B edit");
+  });
+
+  it("issue #374 regression (round 5, high 1): stale same-chat revision and equal-revision concurrent records cannot overwrite a newer peer draft", async () => {
+    const serverA = cachedServer({ title: "Revisions", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    const serverB = cachedServer({ title: "Revisions", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    let pauseNextRecordSet = false;
+    let pendingSet: { key: string; value: string } | null = null;
+    const pausable: DraftStorage = {
+      get length() {
+        return localStorage.length;
+      },
+      key: (index: number) => localStorage.key(index),
+      getItem: (key: string) => localStorage.getItem(key),
+      removeItem: (key: string) => localStorage.removeItem(key),
+      setItem: (key: string, value: string) => {
+        if (pauseNextRecordSet && key.startsWith(CACHE_DRAFTS_RECORD_PREFIX)) {
+          pauseNextRecordSet = false;
+          pendingSet = { key, value };
+          return;
+        }
+        localStorage.setItem(key, value);
+      },
+    };
+    const tabA = track(createAppStore({ transport: serverA, storage: pausable }));
+    await waitFor(() => tabA.getState().auth === "ready");
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    tabA.setDraft("sess_1", "Base draft");
+    expect(readDraftsSnapshot(localStorage)).toEqual({
+      epoch: 0,
+      drafts: { sess_1: "Base draft" },
+    });
+
+    pauseNextRecordSet = true;
+    tabA.setDraft("sess_1", "Tab A stale edit");
+    expect(pendingSet).not.toBeNull();
+    tabB.setDraft("sess_1", "Tab B newer edit");
+    tabB.setDraft("sess_1", "Tab B newest edit");
+    // The stale rev-2 record lands after Tab B's rev-3 record; it stays stored
+    // but cannot win as the visible draft.
+    localStorage.setItem(pendingSet!.key, pendingSet!.value);
+    expect(readDraftsSnapshot(localStorage)).toEqual({
+      epoch: 0,
+      drafts: { sess_1: "Tab B newest edit" },
+    });
+
+    // Low-level equal-revision contention: the deterministic writer tie-break
+    // picks the lexicographically greater writer, and conditional writes with
+    // preferPeerOnTie withdraw instead of replacing a concurrent peer record.
+    localStorage.clear();
+    resetLocalCacheForTests();
+    expect(writeDraftRecord(localStorage, { epoch: 0, sessionId: "sess_1", text: "base", writer: "w-base" }).ok).toBe(true);
+    expect(pendingSet).not.toBeNull();
+    const pendingBefore = pendingSet;
+    let pauseTie = true;
+    let pendingTie: { key: string; value: string } | null = null;
+    const tieStorage: DraftStorage = {
+      get length() {
+        return localStorage.length;
+      },
+      key: (index: number) => localStorage.key(index),
+      getItem: (key: string) => localStorage.getItem(key),
+      removeItem: (key: string) => localStorage.removeItem(key),
+      setItem: (key: string, value: string) => {
+        if (pauseTie && key.startsWith(CACHE_DRAFTS_RECORD_PREFIX) && key.includes(".2.")) {
+          pauseTie = false;
+          pendingTie = { key, value };
+          return;
+        }
+        localStorage.setItem(key, value);
+      },
+    };
+    expect(writeDraftRecord(tieStorage, { epoch: 0, sessionId: "sess_1", text: "alpha", writer: "w-aaa" }).ok).toBe(true);
+    expect(pendingTie).not.toBeNull();
+    expect(writeDraftRecord(localStorage, { epoch: 0, sessionId: "sess_1", text: "zeta", writer: "w-zzz" }).text).toBe("zeta");
+    localStorage.setItem(pendingTie!.key, pendingTie!.value);
+    expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: 0, drafts: { sess_1: "zeta" } });
+    expect(pendingBefore).not.toBeNull();
+
+    // Current winner is rev 2 / w-zzz. A conditional stale overlay (higher
+    // writer id w-zzz2) races a concurrent peer rev-3 write (w-peer) landing
+    // first; preferPeerOnTie withdraws the conditional record.
+    let injectedPeer = false;
+    const peerKey = `${CACHE_DRAFTS_RECORD_PREFIX}0.sess_1.3.w-peer`;
+    const peerValue = JSON.stringify({
+      v: 3,
+      epoch: 0,
+      sessionId: "sess_1",
+      rev: 3,
+      writer: "w-peer",
+      text: "peer replacement",
+    });
+    const racingStorage: DraftStorage = {
+      get length() {
+        return localStorage.length;
+      },
+      key: (index: number) => localStorage.key(index),
+      getItem: (key: string) => localStorage.getItem(key),
+      removeItem: (key: string) => localStorage.removeItem(key),
+      setItem: (key: string, value: string) => {
+        if (!injectedPeer && key.startsWith(CACHE_DRAFTS_RECORD_PREFIX) && key.includes(".3.")) {
+          injectedPeer = true;
+          localStorage.setItem(peerKey, peerValue);
+        }
+        localStorage.setItem(key, value);
+      },
+    };
+    const conditional = writeDraftRecord(racingStorage, {
+      epoch: 0,
+      sessionId: "sess_1",
+      text: "stale conditional overlay",
+      writer: "w-zzz2",
+      expected: { rev: 2, writer: "w-zzz", text: "zeta" },
+      preferPeerOnTie: true,
+    });
+    expect(injectedPeer).toBe(true);
+    expect(conditional.ok).toBe(true);
+    expect(conditional.conflict).toBe(true);
+    expect(conditional.text).toBe("peer replacement");
+    expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: 0, drafts: { sess_1: "peer replacement" } });
+
+    reloadPage();
+    const reloaded = track(createAppStore({ transport: cachedServer({ title: "Revisions", messages: [] }), storage: localStorage }));
+    await waitFor(() => reloaded.getState().auth === "ready");
+    expect(reloaded.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("peer replacement");
+  });
+
+  it("issue #374 regression (round 5, high 2): an unsaved local overlay never overwrites a peer's newer same-chat draft on send, failed queue, or flush", async () => {
+    const backing = new Map<string, string>();
+    let failC = false;
+    const makeStorage = (shouldFail: () => boolean): DraftStorage => ({
+      get length() {
+        return backing.size;
+      },
+      key: (index: number) => Array.from(backing.keys())[index] ?? null,
+      getItem: (key: string) => backing.get(key) ?? null,
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+      setItem: (key: string, value: string) => {
+        if (shouldFail()) {
+          const err = new Error("QuotaExceededError");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        backing.set(key, value);
+      },
+    });
+    const storageC = makeStorage(() => failC);
+    const storageB = makeStorage(() => false);
+    const addSession = (server: FakeLiveServer, id: string) => {
+      server.sessions.get("bot_1")!.push({
+        id,
+        botId: "bot_1",
+        title: id,
+        lastOpenedAt: 2,
+        createdAt: 1,
+        updatedAt: 2,
+      });
+      server.messages.set(id, []);
+    };
+    const serverC = cachedServer({ title: "Overlay", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    const serverB = cachedServer({ title: "Overlay", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    addSession(serverC, "sess_2");
+    addSession(serverC, "sess_3");
+    addSession(serverB, "sess_2");
+    addSession(serverB, "sess_3");
+
+    const tabC = track(createAppStore({ transport: serverC, storage: storageC }));
+    await waitFor(() => tabC.getState().auth === "ready");
+    const tabB = track(createAppStore({ transport: serverB, storage: storageB }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    // 1) Send with a dirty local overlay while peer wrote a newer same-chat draft.
+    tabC.setDraft("sess_1", "C persisted base");
+    expect(readDraftsSnapshot(storageC)).toEqual({ epoch: 0, drafts: { sess_1: "C persisted base" } });
+    failC = true;
+    tabC.setDraft("sess_1", "C unsaved newer");
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("C unsaved newer");
+    expect(readDraftsSnapshot(storageC)).toEqual({ epoch: 0, drafts: { sess_1: "C persisted base" } });
+    tabB.setDraft("sess_1", "B peer newer");
+    failC = false;
+    tabC.sendMessage("C unsaved newer", "sess_1");
+    await waitFor(() => serverC.calls.some((call) => call.method === "sendMessage"));
+    expect(readDraftsSnapshot(storageC)).toEqual({ epoch: 0, drafts: { sess_1: "B peer newer" } });
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("B peer newer");
+
+    // 2) Failed queue with a dirty local overlay preserves the peer replacement.
+    tabC.setDraft("sess_2", "C queue base");
+    failC = true;
+    tabC.setDraft("sess_2", "C unsaved queued");
+    failC = false;
+    tabB.setDraft("sess_2", "B peer queued replacement");
+    serverC.config.failSend = true;
+    const callsBeforeQueue = serverC.calls.filter((call) => call.method === "sendMessage").length;
+    tabC.sendMessage("C unsaved queued", "sess_2", "queue");
+    await waitFor(
+      () => serverC.calls.filter((call) => call.method === "sendMessage").length > callsBeforeQueue,
+    );
+    await waitFor(() => tabC.getState().toast !== null);
+    serverC.config.failSend = false;
+    expect(readDraftsSnapshot(storageC)).toEqual({
+      epoch: 0,
+      drafts: {
+        sess_1: "B peer newer",
+        sess_2: "B peer queued replacement",
+      },
+    });
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("B peer queued replacement");
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_2")?.queuedMessages ?? []).toEqual([]);
+
+    // 3) A later successful edit flushes dirty overlays; a stale same-chat
+    // overlay is dropped and synced to the peer instead of overwriting it.
+    tabC.setDraft("sess_3", "C stale base");
+    failC = true;
+    tabC.setDraft("sess_3", "C stale overlay");
+    tabB.setDraft("sess_3", "B fresh peer");
+    failC = false;
+    tabC.setDraft("sess_2", "C fresh unrelated");
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_3")?.draft).toBe("B fresh peer");
+    expect(tabC.getState().sessions.find((s) => s.id === "sess_2")?.draft).toBe("C fresh unrelated");
+    expect(readDraftsSnapshot(storageC)).toEqual({
+      epoch: 0,
+      drafts: {
+        sess_1: "B peer newer",
+        sess_2: "C fresh unrelated",
+        sess_3: "B fresh peer",
+      },
+    });
+  });
+
+  it("issue #374 regression (round 5, high 3): a suggested reply with an empty composer preserves pending attachments, while an attachment-only composer send still consumes them", async () => {
+    const server = cachedServer({ title: "Suggested attachments", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "note.png", { type: "image/png" });
+    store.attachFiles("sess_1", [file]);
+    await waitFor(() => {
+      const pending = store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments ?? [];
+      return pending.length === 1 && pending[0]?.status === "uploaded";
+    });
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+
+    // Suggested reply while the composer is empty must not grab the unrelated
+    // pending attachment or clear it.
+    store.sendMessage("Suggested reply", "sess_1");
+    await waitFor(() => server.calls.some((call) => call.method === "sendMessage"));
+    const suggested = server.calls.find((call) => call.method === "sendMessage")!.args[2] as {
+      text: string;
+      attachmentIds?: string[];
+    };
+    expect(suggested.text).toBe("Suggested reply");
+    expect(suggested.attachmentIds).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.draft).toBe("");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toHaveLength(1);
+    expect(storedDraftsEnvelope()).toBeNull();
+
+    // Queueing a suggested reply does not consume them either.
+    await waitFor(() => !store.getState().sessions.find((s) => s.id === "sess_1")?.sending);
+    const callsBeforeQueue = server.calls.filter((call) => call.method === "sendMessage").length;
+    store.sendMessage("Suggested queue", "sess_1", "queue");
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "sendMessage").length > callsBeforeQueue,
+    );
+    const suggestedQueue = server.calls
+      .filter((call) => call.method === "sendMessage")
+      .at(-1)!.args[2] as { text: string; mode?: string; attachmentIds?: string[] };
+    expect(suggestedQueue.text).toBe("Suggested queue");
+    expect(suggestedQueue.mode).toBe("queue");
+    expect(suggestedQueue.attachmentIds).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toHaveLength(1);
+
+    // Submitting the composer itself (empty text plus the attachment) still
+    // includes and clears the pending attachment.
+    await waitFor(() => !store.getState().sessions.find((s) => s.id === "sess_1")?.sending);
+    const callsBeforeComposer = server.calls.filter((call) => call.method === "sendMessage").length;
+    store.sendMessage("", "sess_1");
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "sendMessage").length > callsBeforeComposer,
+    );
+    const attachmentOnly = server.calls
+      .filter((call) => call.method === "sendMessage")
+      .at(-1)!.args[2] as { text: string; attachmentIds?: string[] };
+    expect(attachmentOnly.text).toBe("");
+    expect(attachmentOnly.attachmentIds).toHaveLength(1);
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments).toEqual([]);
+  });
+
+  it("issue #374 regression (round 5, medium): failed queue recovery never restores old attachments beside a peer replacement draft or into a newer generation", async () => {
+    const serverC = cachedServer({
+      title: "Queue attachments",
+      messages: [cloudMessage("m1", "assistant", "Hi", 1)],
+    });
+    serverC.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Chat 2",
+      lastOpenedAt: 2,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    serverC.messages.set("sess_2", []);
+    const serverB = cachedServer({ title: "Queue attachments", messages: [cloudMessage("m1", "assistant", "Hi", 1)] });
+    const tabC = track(createAppStore({ transport: serverC, storage: localStorage }));
+    await waitFor(() => tabC.getState().auth === "ready");
+    const tabB = track(createAppStore({ transport: serverB, storage: localStorage }));
+    await waitFor(() => tabB.getState().auth === "ready");
+
+    // 1) Same-generation peer replacement draft: old queued attachment must not be restored beside it.
+    tabC.setDraft("sess_1", "Old queue with attachment");
+    tabC.attachFiles("sess_1", [new File([new Uint8Array([137, 80, 78, 71])], "old.png", { type: "image/png" })]);
+    await waitFor(() => {
+      const pending = tabC.getState().sessions.find((s) => s.id === "sess_1")?.pendingAttachments ?? [];
+      return pending.length === 1 && pending[0]?.status === "uploaded";
+    });
+    let releaseFirst!: () => void;
+    serverC.config.sendWait = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    serverC.config.failSend = true;
+    const callsBeforeFirst = serverC.calls.filter((call) => call.method === "sendMessage").length;
+    tabC.sendMessage("Old queue with attachment", "sess_1", "queue");
+    await waitFor(
+      () => serverC.calls.filter((call) => call.method === "sendMessage").length > callsBeforeFirst,
+    );
+    tabB.setDraft("sess_1", "Peer replacement draft");
+    releaseFirst();
+    await waitFor(() => tabC.getState().toast !== null);
+    serverC.config.failSend = false;
+    expect(readDraftsSnapshot(localStorage)).toEqual({
+      epoch: 0,
+      drafts: { sess_1: "Peer replacement draft" },
+    });
+    const sessionAfterPeer = tabC.getState().sessions.find((s) => s.id === "sess_1");
+    expect(sessionAfterPeer?.draft).toBe("Peer replacement draft");
+    expect(sessionAfterPeer?.pendingAttachments ?? []).toEqual([]);
+    expect(sessionAfterPeer?.queuedRetry).toBeUndefined();
+
+    // 2) Newer generation clear while the queue request is in flight: old attachment is not restored either.
+    tabC.setDraft("sess_2", "Old queue before clear");
+    tabC.attachFiles("sess_2", [new File([new Uint8Array([137, 80, 78, 71])], "old2.png", { type: "image/png" })]);
+    await waitFor(() => {
+      const pending = tabC.getState().sessions.find((s) => s.id === "sess_2")?.pendingAttachments ?? [];
+      return pending.length === 1 && pending[0]?.status === "uploaded";
+    });
+    let releaseSecond!: () => void;
+    serverC.config.sendWait = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    serverC.config.failSend = true;
+    const callsBeforeSecond = serverC.calls.filter((call) => call.method === "sendMessage").length;
+    tabC.sendMessage("Old queue before clear", "sess_2", "queue");
+    await waitFor(
+      () => serverC.calls.filter((call) => call.method === "sendMessage").length > callsBeforeSecond,
+    );
+    await tabB.clearLocalCache({ includeDrafts: true });
+    releaseSecond();
+    await waitFor(() =>
+      (tabC.getState().sessions.find((s) => s.id === "sess_2")?.queuedMessages ?? []).length === 0,
+    );
+    serverC.config.failSend = false;
+    expect(readDraftsSnapshot(localStorage)).toEqual({ epoch: 1, drafts: {} });
+    const sessionAfterClear = tabC.getState().sessions.find((s) => s.id === "sess_2");
+    expect(sessionAfterClear?.draft).toBe("");
+    expect(sessionAfterClear?.pendingAttachments ?? []).toEqual([]);
+  });
+
+  it("issue #374 regression (round 5, medium): an expired bakery-lock owner is fenced after eviction and cannot publish a stale clear over a newer generation", async () => {
+    const originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
+    try {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
+      const backing = new Map<string, string>();
+      let injectedCompetitor = false;
+      const storage: DraftStorage = {
+        get length() {
+          return backing.size;
+        },
+        key: (index: number) => Array.from(backing.keys())[index] ?? null,
+        getItem: (key: string) => backing.get(key) ?? null,
+        removeItem: (key: string) => {
+          backing.delete(key);
+        },
+        setItem: (key: string, value: string) => {
+          // Simulate a frozen owner whose claim expired and was evicted: while
+          // it is stalled writing its gen-1 tombstone, a rival clear commits
+          // gen 1 and another tab writes a gen-1 draft.
+          if (!injectedCompetitor && key === `${CACHE_DRAFTS_GENERATION_PREFIX}1`) {
+            injectedCompetitor = true;
+            for (const claimKey of Array.from(backing.keys())) {
+              if (claimKey.startsWith(DRAFT_LOCK_CLAIM_PREFIX)) backing.delete(claimKey);
+            }
+            backing.set(`${CACHE_DRAFTS_GENERATION_PREFIX}1`, JSON.stringify({ v: 2, epoch: 1, drafts: {} }));
+            backing.set(
+              `${CACHE_DRAFTS_RECORD_PREFIX}1.sess_1.1.w-b`,
+              JSON.stringify({
+                v: 3,
+                epoch: 1,
+                sessionId: "sess_1",
+                rev: 1,
+                writer: "w-b",
+                text: "Tab B gen-1 draft",
+              }),
+            );
+          }
+          backing.set(key, value);
+        },
+      };
+
+      const epoch = await beginDraftClear(storage, 0);
+      expect(injectedCompetitor).toBe(true);
+      // The evicted owner detected the lost fence, reacquired the lock, and
+      // serialized its clear after the rival's generation instead of treating
+      // the stale gen-1 attempt as its published result.
+      expect(epoch).toBe(2);
+      expect(readDraftsSnapshot(storage)).toEqual({ epoch: 2, drafts: {} });
+      expect(Array.from(backing.keys()).filter((key) => key.startsWith(DRAFT_LOCK_CLAIM_PREFIX))).toEqual([]);
+      expect(
+        Array.from(backing.keys()).filter((key) => key.startsWith(CACHE_DRAFTS_GENERATION_PREFIX)),
+      ).toEqual([`${CACHE_DRAFTS_GENERATION_PREFIX}2`]);
+    } finally {
+      if (originalLocks) Object.defineProperty(navigator, "locks", originalLocks);
+      else delete (navigator as { locks?: unknown }).locks;
+    }
+  });
+})
