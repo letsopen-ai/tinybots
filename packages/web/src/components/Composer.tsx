@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ClipboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Button as AriaButton,
   Menu,
@@ -9,6 +9,7 @@ import {
 import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
+import { clipboardImageFiles } from "@/lib/clipboard-images";
 import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import {
   FILE_ACCEPT,
@@ -111,6 +112,15 @@ export function ComposerBox({
     event.target.value = "";
     if (files.length > 0) onAddFiles?.(files);
     void input;
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
+    // Keep the existing text paste-length accounting first. We never cancel
+    // the event: text in a mixed text+image clipboard still pastes normally.
+    pasteProps.onPaste(event);
+    if (!allowAttachments || !onAddFiles) return;
+    const images = clipboardImageFiles(event.clipboardData);
+    if (images.length > 0) onAddFiles(images);
   }
 
   return (
@@ -227,6 +237,7 @@ export function ComposerBox({
           id="message"
           rows={1}
           {...pasteProps}
+          onPaste={handlePaste}
           aria-label={label}
           autoComplete="off"
           value={value}

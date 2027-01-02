@@ -1,0 +1,335 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
+import App from "../src/App";
+import { createAppStore, type AppStore } from "../src/lib/store";
+import { serverWithBot } from "./fake-live";
+
+const PNG_BYTES = Uint8Array.from(
+  atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/l8K0WQAAAABJRU5ErkJggg=="),
+  (char) => char.charCodeAt(0),
+);
+
+let store: AppStore | null = null;
+
+afterEach(() => {
+  store?.destroy();
+  store = null;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+function stubAttachmentsFetch() {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/attachments/")) {
+      return Promise.resolve(
+        new Response(PNG_BYTES, { status: 200, headers: { "content-type": "image/png" } }),
+      );
+    }
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+async function setup({ mobile = false }: { mobile?: boolean } = {}) {
+  if (mobile) {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("max-width: 800px"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    }));
+  }
+  const { server, session } = serverWithBot();
+  server.config.autoReply = false;
+  store = createAppStore({ transport: server, storage: null });
+  const user = userEvent.setup();
+  render(<App store={store} />);
+  const input = (await screen.findByLabelText("Message")) as HTMLTextAreaElement;
+  return { server, session, user, input };
+}
+
+function pngFile(name = "photo.png"): File {
+  return new File([PNG_BYTES], name, { type: "image/png" });
+}
+
+interface FakeClipboardItem {
+  kind: string;
+  type: string;
+  getAsFile?: () => File | null;
+}
+
+function clipboardData({
+  text = "",
+  files = [],
+  items,
+}: {
+  text?: string;
+  files?: File[];
+  items?: FakeClipboardItem[];
+}) {
+  return {
+    getData: (type: string) => (type === "text" ? text : ""),
+    files,
+    items: items ?? files.map((file) => ({ kind: "file", type: file.type, getAsFile: () => file })),
+  };
+}
+
+function pasted(server: ReturnType<typeof serverWithBot>["server"]) {
+  return server.calls.filter((call) => call.method === "uploadAttachment");
+}
+
+function sends(server: ReturnType<typeof serverWithBot>["server"]) {
+  return server.calls.filter((call) => call.method === "sendMessage");
+}
+
+describe("pasting clipboard images into the chat composer", () => {
+  it("attaches an image-only paste from clipboardData.files, previews it, and sends it alone", async () => {
+    const { server, session, user, input } = await setup();
+    stubAttachmentsFetch();
+    const photo = pngFile("photo.png");
+
+    const notCancelled = fireEvent.paste(input, {
+      clipboardData: clipboardData({ files: [photo], items: [] }),
+    });
+    expect(notCancelled).toBe(true);
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("photo.png")).toBeTruthy();
+    const preview = within(tray).getByAltText("photo.png") as HTMLImageElement;
+    expect(preview.getAttribute("src")).toMatch(/^blob:tinybot-test-/);
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+
+    expect(pasted(server)).toHaveLength(1);
+    expect(pasted(server)[0]?.args[1]).toMatchObject({
+      sessionId: session.id,
+      name: "photo.png",
+      mimeType: "image/png",
+      kind: "image",
+    });
+
+    // An image alone is enough to send.
+    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(false);
+    await user.click(send);
+    await waitFor(() => expect(sends(server)).toHaveLength(1));
+    expect(sends(server)[0]?.args[2]).toMatchObject({
+      text: "",
+      attachmentIds: [expect.stringMatching(/^att_/)],
+    });
+    await screen.findByRole("button", { name: "Open image: photo.png" });
+    expect(screen.queryByLabelText("Pending attachments")).toBeNull();
+  });
+
+  it("reads images from clipboardData.items when clipboardData.files is empty", async () => {
+    const { server, input } = await setup();
+    stubAttachmentsFetch();
+    const image = pngFile("items-only.png");
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [],
+        items: [
+          { kind: "string", type: "text/plain" },
+          { kind: "file", type: "image/png", getAsFile: () => image },
+        ],
+      }),
+    });
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("items-only.png")).toBeTruthy();
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(pasted(server)).toHaveLength(1);
+    expect(pasted(server)[0]?.args[1]).toMatchObject({
+      name: "items-only.png",
+      mimeType: "image/png",
+      kind: "image",
+    });
+    expect(store!.getState().sessions[0]?.pendingAttachments?.[0]?.size).toBe(image.size);
+  });
+
+  it("attaches every pasted image once, in order, and lets one be removed", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    const first = pngFile("first.png");
+    const second = new File([PNG_BYTES], "", { type: "image/png" });
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [],
+        items: [
+          { kind: "file", type: "image/png", getAsFile: () => first },
+          { kind: "file", type: "image/png", getAsFile: () => second },
+        ],
+      }),
+    });
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("first.png")).toBeTruthy();
+    expect(within(tray).getByText("pasted-image-1.png")).toBeTruthy();
+    expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+      "first.png",
+      "pasted-image-1.png",
+    ]);
+    await waitFor(() => expect(within(tray).getAllByText(/Ready/)).toHaveLength(2));
+    expect(pasted(server).map((call) => (call.args[1] as { name: string }).name)).toEqual([
+      "first.png",
+      "pasted-image-1.png",
+    ]);
+
+    await user.click(screen.getByRole("button", { name: "Remove attachment: first.png" }));
+    await waitFor(() => expect(within(tray).queryByText("first.png")).toBeNull());
+    expect(within(tray).getByText("pasted-image-1.png")).toBeTruthy();
+    expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+      "pasted-image-1.png",
+    ]);
+  });
+
+  it("attaches an image only once when the clipboard exposes it through both items and files", async () => {
+    const { server, input } = await setup();
+    stubAttachmentsFetch();
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [pngFile("duplicate.png")],
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => pngFile("duplicate.png"),
+          },
+        ],
+      }),
+    });
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(store!.getState().sessions[0]?.pendingAttachments).toHaveLength(1);
+    expect(pasted(server)).toHaveLength(1);
+  });
+
+  it("keeps pasting mixed text and image together without cancelling the text", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    const text = "Look at this screenshot";
+    const photo = pngFile("screen.png");
+
+    const notCancelled = fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        text,
+        files: [photo],
+        items: [
+          { kind: "string", type: "text/plain" },
+          { kind: "file", type: "image/png", getAsFile: () => photo },
+        ],
+      }),
+    });
+    expect(notCancelled).toBe(true);
+    // Browsers insert the pasted text themselves once the event is not cancelled.
+    fireEvent.change(input, { target: { value: text } });
+    expect(input.value).toBe(text);
+    expect(store!.getState().sessions[0]?.draft).toBe(text);
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("screen.png")).toBeTruthy();
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sends(server)).toHaveLength(1));
+    expect(sends(server)[0]?.args[2]).toMatchObject({
+      text,
+      attachmentIds: [expect.stringMatching(/^att_/)],
+    });
+    await screen.findByText(text);
+    await screen.findByRole("button", { name: "Open image: screen.png" });
+  });
+
+  it("keeps plain text paste and the paste-length warning unchanged", async () => {
+    const { user, input } = await setup();
+
+    await user.click(input);
+    await user.paste("hello from the clipboard");
+    expect(input.value).toBe("hello from the clipboard");
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+    expect(screen.queryByLabelText("Pending attachments")).toBeNull();
+
+    // Clipboard data without files/items (as in the existing limit test) is a clean no-op.
+    fireEvent.paste(input, { clipboardData: { getData: () => "a".repeat(100_001) } });
+    fireEvent.change(input, { target: { value: "a".repeat(100_000) } });
+    expect(screen.getByText(/part of it was left out/)).toBeTruthy();
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+
+    fireEvent.change(input, { target: { value: "short" } });
+    expect(screen.queryByText(/part of it was left out/)).toBeNull();
+  });
+
+  it("shows the normal attachment errors for unsupported and oversized pasted images", async () => {
+    const { server, input } = await setup();
+    stubAttachmentsFetch();
+
+    const bitmap = new File([Uint8Array.from([1, 2, 3])], "scan.bmp", { type: "image/bmp" });
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [bitmap] }) });
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /Only PNG, JPEG, WebP and GIF images are accepted\./,
+    );
+    expect(screen.queryByLabelText("Pending attachments")).toBeNull();
+    expect(pasted(server)).toHaveLength(0);
+
+    const huge = new File([new Uint8Array(MAX_ATTACHMENT_BYTES + 1)], "huge.png", {
+      type: "image/png",
+    });
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [huge] }) });
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toMatch(/"huge\.png" is larger than 6 MiB\./),
+    );
+    expect(screen.queryByLabelText("Pending attachments")).toBeNull();
+    expect(pasted(server)).toHaveLength(0);
+  });
+
+  it("retries a failed upload of a pasted image just like a picked one", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    const uploadSpy = vi
+      .spyOn(server, "uploadAttachment")
+      .mockRejectedValueOnce(new Error("Upload boom"));
+
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [pngFile("retry.png")] }) });
+    const tray = await screen.findByLabelText("Pending attachments");
+    await waitFor(() => expect(within(tray).getByText(/Upload failed/)).toBeTruthy());
+    expect(within(tray).getByRole("alert").textContent).toBe("Upload boom");
+    expect(within(tray).getByAltText("retry.png")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Retry upload: retry.png" }));
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(uploadSpy).toHaveBeenCalledTimes(2);
+    expect(within(tray).queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Remove attachment: retry.png" }));
+    await waitFor(() => expect(screen.queryByLabelText("Pending attachments")).toBeNull());
+  });
+
+  it("attaches a pasted image on the mobile layout as well", async () => {
+    const { server, input } = await setup({ mobile: true });
+    stubAttachmentsFetch();
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({ files: [pngFile("mobile-paste.png")] }),
+    });
+
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("mobile-paste.png")).toBeTruthy();
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(pasted(server)).toHaveLength(1);
+    expect(pasted(server)[0]?.args[1]).toMatchObject({
+      name: "mobile-paste.png",
+      mimeType: "image/png",
+      kind: "image",
+    });
+  });
+});
