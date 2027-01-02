@@ -17,7 +17,11 @@ import {
 import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
-import { clipboardImageFiles } from "@/lib/clipboard-images";
+import {
+  clipboardImageFiles,
+  snapshotClipboardImageData,
+  type ExistingAttachmentBytes,
+} from "@/lib/clipboard-images";
 import { enqueueClipboardPaste, pendingClipboardPastes, subscribePasteQueue } from "@/lib/paste-queue";
 import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import {
@@ -47,6 +51,7 @@ export function ComposerBox({
   attachmentError = null,
   allowAttachments = false,
   pasteSessionId,
+  getExistingAttachmentBytes,
   onAddFiles,
   onRemoveAttachment,
   onRetryAttachment,
@@ -68,11 +73,15 @@ export function ComposerBox({
   allowAttachments?: boolean;
   /** Session owning pasted images; pending reads block only this chat's composer. */
   pasteSessionId?: string;
+  /** Reads the current pending-attachment budget when a queued paste runs. */
+  getExistingAttachmentBytes?: () => ExistingAttachmentBytes;
   onAddFiles?: (files: File[]) => void;
   onRemoveAttachment?: (localId: string) => void;
   onRetryAttachment?: (localId: string) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
   const attachButtonRef = useRef<HTMLButtonElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
@@ -138,14 +147,17 @@ export function ComposerBox({
     pasteProps.onPaste(event);
     if (disabled || !allowAttachments || !onAddFiles) return;
     const addFiles = onAddFiles;
-    const existing = {
-      count: attachments.length,
-      bytes: attachments.reduce((sum, item) => sum + item.size, 0),
-    };
-    const extraction = clipboardImageFiles(event.clipboardData, { existing });
+    // Capture the File references before the event returns; the budget is read
+    // only when this paste's turn in the session queue arrives.
+    const snapshot = snapshotClipboardImageData(event.clipboardData);
     enqueueClipboardPaste(pasteScope, async () => {
       try {
-        const images = await extraction;
+        const pending = attachmentsRef.current;
+        const existing = getExistingAttachmentBytes?.() ?? {
+          count: pending.length,
+          bytes: pending.reduce((sum, item) => sum + item.size, 0),
+        };
+        const images = await clipboardImageFiles(snapshot, { existing });
         if (images.length > 0) addFiles(images);
       } catch {
         // A failed clipboard read leaves text pasting untouched.
@@ -414,6 +426,16 @@ export function Composer() {
       botName={bot.name}
       allowAttachments
       pasteSessionId={session.id}
+      getExistingAttachmentBytes={() => {
+        const current = store
+          .getState()
+          .sessions.find((candidate) => candidate.id === session.id);
+        const pending = current?.pendingAttachments ?? [];
+        return {
+          count: pending.length,
+          bytes: pending.reduce((sum, item) => sum + item.size, 0),
+        };
+      }}
       attachments={session.pendingAttachments ?? []}
       attachmentError={session.attachmentError ?? null}
       onAddFiles={(files) => store.attachFiles(session.id, files)}

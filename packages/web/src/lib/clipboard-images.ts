@@ -169,11 +169,13 @@ interface MatchedClipboardPair {
 }
 
 /**
- * Each side can contribute at most MAX_ATTACHMENTS_TOTAL_BYTES of accepted
- * images, so reading both representations never exceeds twice that. The
- * equivalence matrix is also at most 6 x 6 (the per-message count cap).
+ * Each side may offer up to six count-only candidates plus six total-aware
+ * candidates. Reading both representations of all of them is bounded by this
+ * constant, and the equivalence matrix is at most 12 x 12.
  */
-const MAX_COMPARISON_BYTES = 2 * MAX_ATTACHMENTS_TOTAL_BYTES;
+const MAX_RECONCILE_CANDIDATES = 2 * MAX_ATTACHMENTS_PER_MESSAGE;
+const MAX_COMPARISON_BYTES =
+  2 * MAX_RECONCILE_CANDIDATES * MAX_ATTACHMENT_BYTES;
 
 async function readFileBytes(file: File): Promise<Uint8Array | null> {
   try {
@@ -265,7 +267,9 @@ function matchIdenticalEntries(
       if (low === tails.length) {
         tails.push(sourceIndex);
         tailNodes.push(node);
-      } else {
+      } else if (sourceIndex < tails[low]!) {
+        // Equal tails keep the earlier target: it leaves at least as much room
+        // for later matches and gives content pairs a better chance to align.
         tails[low] = sourceIndex;
         tailNodes[low] = node;
       }
@@ -302,28 +306,45 @@ function anchorGaps(length: number, anchorIndexes: readonly number[]): number[] 
  * in the output for validation, and larger entries that would push the batch
  * over 24 MiB do not consume a comparison slot meant for a later small image.
  */
-interface ExistingAttachmentBytes {
+export interface ExistingAttachmentBytes {
   count: number;
   bytes: number;
 }
 
-function acceptedBatchIndexes(
+/**
+ * Candidate indexes union two bounded views per side:
+ * - the first eligible images that fit the remaining count, ignoring total
+ *   bytes (so a later small image is considered even if earlier large ones
+ *   might move the total-size cutoff);
+ * - the images a straightforward validator pass from this side would accept,
+ *   including the running 24 MiB total budget.
+ * Both views start from the real pending attachments captured when queued.
+ */
+function candidateIndexes(
   entries: readonly ClipboardFileEntry[],
   existing: ExistingAttachmentBytes,
-): boolean[] {
-  const accepted = new Array<boolean>(entries.length).fill(false);
-  let count = existing.count;
-  let bytes = existing.bytes;
+): Set<number> {
+  const eligible = entries.map(isEligibleClipboardImage);
+  const selected = new Set<number>();
+  let totalCount = existing.count;
+  let totalBytes = existing.bytes;
   for (let index = 0; index < entries.length; index += 1) {
-    if (count >= MAX_ATTACHMENTS_PER_MESSAGE) break;
-    const entry = entries[index]!;
-    if (!isEligibleClipboardImage(entry)) continue;
-    if (bytes + entry.file.size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
-    accepted[index] = true;
-    count += 1;
-    bytes += entry.file.size;
+    if (totalCount >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+    if (!eligible[index]) continue;
+    const size = entries[index]!.file.size;
+    if (totalBytes + size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
+    selected.add(index);
+    totalCount += 1;
+    totalBytes += size;
   }
-  return accepted;
+  let countOnly = existing.count;
+  for (let index = 0; index < entries.length; index += 1) {
+    if (countOnly >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+    if (!eligible[index]) continue;
+    selected.add(index);
+    countOnly += 1;
+  }
+  return selected;
 }
 
 function reconciliationCandidates(
@@ -332,10 +353,10 @@ function reconciliationCandidates(
   gaps: readonly number[],
   existing: ExistingAttachmentBytes,
 ): ReconcileCandidate[] {
-  const accepted = acceptedBatchIndexes(entries, existing);
+  const selected = candidateIndexes(entries, existing);
   const candidates: ReconcileCandidate[] = [];
   entries.forEach((entry, index) => {
-    if (!accepted[index] || pairedIndexes.has(index)) return;
+    if (!selected.has(index) || pairedIndexes.has(index)) return;
     candidates.push({ index, entry, gap: gaps[index]! });
   });
   return candidates;
@@ -445,6 +466,33 @@ function mergeClipboardEntries(
  * `attachFiles`. Non-image files and plain-text items are ignored. An image
  * exposed through both `items` and `files` is included only once.
  */
+/**
+ * Reads clipboardData synchronously before a queued paste task runs. Later
+ * event objects may no longer be readable, so capture the File references
+ * (and unreadable positions) up front.
+ */
+export function snapshotClipboardImageData(
+  clipboardData: ClipboardImageData | null | undefined,
+): ClipboardImageData {
+  if (!clipboardData) return { files: [], items: [] };
+  const items: ClipboardImageItem[] = listFrom(clipboardData.items).map((item) => {
+    if (!item || item.kind !== "file") return item;
+    let file: File | null = null;
+    try {
+      file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+    } catch {
+      file = null;
+    }
+    return {
+      kind: "file",
+      type: typeof item.type === "string" ? item.type : "",
+      getAsFile: () => file,
+    };
+  });
+  const files = listFrom(clipboardData.files).filter((file): file is File => Boolean(file));
+  return { items, files };
+}
+
 export interface ClipboardImageOptions {
   /** Pending attachments already in the composer, counted by the batch cap. */
   existing?: ExistingAttachmentBytes;

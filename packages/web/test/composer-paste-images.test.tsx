@@ -426,6 +426,66 @@ describe("pasting clipboard images into the chat composer", () => {
     });
   });
 
+  it("computes comparison candidates from the draft after earlier queued pastes land", async () => {
+    const { input } = await setup();
+    stubAttachmentsFetch();
+    const gate = deferred<void>();
+    const { itemFile, listedFile } = slowWrappers("held.png", gate.promise);
+    for (const file of [itemFile, listedFile]) {
+      Object.defineProperty(file, "size", { value: 1024 * 1024 });
+    }
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [listedFile],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const freshBatch = () => {
+      const large = [1, 2, 3, 4].map((index) => {
+        const file = new File([Uint8Array.of(index)], `large-${index}.png`, {
+          type: "image/png",
+        });
+        Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES });
+        return file;
+      });
+      return [...large, new File([PNG_BYTES], "tiny.png", { type: "image/png" })];
+    };
+    const fileBatch = freshBatch();
+    const itemBatch = freshBatch();
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: fileBatch,
+        items: itemBatch.map((file) => ({
+          kind: "file",
+          type: "image/png",
+          getAsFile: () => file,
+        })),
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+
+    gate.resolve();
+    await screen.findByLabelText("Pending attachments");
+    await waitFor(() =>
+      expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+        "held.png",
+        "large-1.png",
+        "large-2.png",
+        "large-3.png",
+        "tiny.png",
+      ]),
+    );
+  });
+
   it("applies rapid pastes in event order even when the first read resolves later", async () => {
     const { server, input } = await setup();
     stubAttachmentsFetch();
@@ -521,6 +581,52 @@ describe("pasting clipboard images into the chat composer", () => {
     expect(
       (screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled,
     ).toBe(false);
+  });
+
+  it("does not let retrying an earlier failed message clear the draft while a paste is pending", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    server.config.failSend = true;
+    await user.type(input, "Old text");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(
+        store!.getState().sessions[0]?.messages.some((message) => message.delivery === "failed"),
+      ).toBe(true),
+    );
+    const failed = store!
+      .getState()
+      .sessions[0]!.messages.find((message) => message.delivery === "failed")!;
+    expect(sends(server)).toHaveLength(1);
+    server.config.failSend = false;
+
+    await user.clear(input);
+    await user.type(input, "New draft");
+    const gate = deferred<void>();
+    const { itemFile, listedFile, itemRead } = slowWrappers("slow-retry.png", gate.promise);
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [listedFile],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(itemRead).toHaveBeenCalledTimes(1);
+
+    act(() => store!.retryMessage(store!.getState().sessions[0]!.id, failed.id));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("New draft");
+    expect(sends(server)).toHaveLength(1);
+
+    gate.resolve();
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("slow-retry.png")).toBeTruthy();
+    expect(input.value).toBe("New draft");
   });
 
   it("attaches a pasted image on the mobile layout as well", async () => {

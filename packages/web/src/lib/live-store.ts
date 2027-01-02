@@ -6206,6 +6206,9 @@ export function createLiveStore(
     },
 
     retryMessage(sessionId, messageId) {
+      // Retrying an old message must not clear the draft while a clipboard
+      // image extraction for this session is still pending.
+      if (pendingClipboardPastes(sessionId) > 0) return;
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message || message.role !== "user") return;

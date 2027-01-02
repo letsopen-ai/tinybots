@@ -434,6 +434,47 @@ describe("clipboardImageFiles", () => {
     expect(result[2]).toBe(a);
   });
 
+  it("breaks equal identity-anchor ties using the fresh wrappers they preserve", async () => {
+    const a = png("a.png", [1]);
+    const b = png("b.png", [2]);
+    const bp = png("b.png", [2]);
+    const ap = png("a.png", [1]);
+    const result = await clipboardImageFiles({
+      items: [item(a), item(bp), item(ap)],
+      files: [a, b, a],
+    });
+    expect(result).toEqual([a, b, a]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(b);
+    expect(result[2]).toBe(a);
+  });
+
+  it("reconciles a tiny image when the other list adds a leading image", async () => {
+    const largeSize = MAX_ATTACHMENT_BYTES;
+    const freshLarge = () =>
+      [1, 2, 3, 4].map((index) => {
+        const file = png(`large-${index}.png`, [index]);
+        Object.defineProperty(file, "size", { value: largeSize });
+        return file;
+      });
+    const fileLarge = freshLarge();
+    const itemLarge = freshLarge();
+    const leading = png("leading.png", [9]);
+    Object.defineProperty(leading, "size", { value: 1024 * 1024 });
+    const itemTiny = png("tiny.png", [7]);
+    const fileTiny = png("tiny.png", [7]);
+
+    const result = await clipboardImageFiles({
+      items: [leading, ...itemLarge, itemTiny].map((file) => item(file)),
+      files: [...fileLarge, fileTiny],
+    });
+    expect(result.filter((file) => file.name === "tiny.png")).toEqual([fileTiny]);
+    expect(result.filter((file) => file.name === "leading.png")).toHaveLength(1);
+    for (let index = 1; index <= 3; index += 1) {
+      expect(result.filter((file) => file.name === `large-${index}.png`)).toHaveLength(1);
+    }
+  });
+
   it("accounts for pending draft attachments when choosing comparison candidates", async () => {
     const makeLarge = () =>
       [1, 2, 3, 4].map((index) => {
