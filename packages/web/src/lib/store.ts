@@ -64,6 +64,7 @@ import {
   demoMemoryBatch,
 } from "./demo-deck";
 import type { InboxCallDetails, UnknownAnswer } from "./live-deck";
+import type { DraftStorage } from "./draft-storage";
 import { createLiveStore } from "./live-store";
 import {
   LiveClient,
@@ -144,7 +145,7 @@ export interface CreateAppStoreOptions {
   timing?: Partial<TaskTiming>;
   scheduler?: Scheduler;
   snapshot?: AppSnapshot;
-  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
+  storage?: DraftStorage | null;
   /** Watchdog interval (ms) while a visible chat still shows a running run. */
   runWatchdogIntervalMs?: number;
 }

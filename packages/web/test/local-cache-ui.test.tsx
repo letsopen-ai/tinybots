@@ -14,6 +14,7 @@ import {
   writeCacheScopeHint,
   writeRefreshSnapshot,
 } from "../src/lib/local-cache";
+import { readDraftsSnapshot } from "../src/lib/draft-storage";
 
 const SCOPE = "dev_scope_ui";
 const stores: AppStore[] = [];
@@ -199,7 +200,7 @@ describe("local cache UI", () => {
     expect(store.getState().cacheSuspended).toBe(true);
     expect(store.getState().sessions[0]!.messages.some((message) => message.text === "Chat stays")).toBe(true);
     expect(store.getState().sessions[0]!.draft).toBe("keep my draft");
-    expect(localStorage.getItem("tinybot.drafts.v1")).toContain("keep my draft");
+    expect(readDraftsSnapshot(localStorage)?.drafts.sess_1).toBe("keep my draft");
     expect(cloud.calls.some((call) => call.method === "logout" || call.method === "deleteSession")).toBe(false);
   });
 
