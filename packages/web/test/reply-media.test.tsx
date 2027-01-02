@@ -595,8 +595,11 @@ describe("ReplyFile", () => {
     expect(collapseToggle.getAttribute("aria-expanded")).toBe("false");
     expect(container.querySelector(".replyMediaPreview")).toBeNull();
 
-    // When expanded inline, opening & closing fullscreen preserves expanded state without re-fetching text.
-    fetchMock.mockResolvedValueOnce(Response.json(mdMeta));
+    // Expanding inline from collapsed starts a new preview session (fresh fetch),
+    // and then opening & closing fullscreen reuses it without re-fetching text.
+    fetchMock
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(new Response("# Release 2.0\n\nAll systems green.", { status: 200 }));
     await user.click(collapseToggle);
     expect(await screen.findByText("Release 2.0")).toBeTruthy();
     await user.click(expandTrigger);
@@ -607,8 +610,143 @@ describe("ReplyFile", () => {
     await waitFor(() => expect(document.activeElement).toBe(expandTrigger));
     expect(screen.getByRole("button", { name: "Collapse release-notes.md" }).getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".replyMediaPreview")).toBeTruthy();
-    // 1 initial meta + 1 fullscreen-from-collapsed meta + 1 text fetch + 1 inline expand meta = 4 (no duplicate text fetch).
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    // 1 initial meta + 1 fullscreen-from-collapsed meta + 1 fullscreen text + 1 inline expand meta + 1 fresh inline text = 5 (no duplicate text fetch on inline -> fullscreen).
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("refreshes cached markdown/text content when collapsing and reopening a preview", async () => {
+    const user = userEvent.setup();
+    const mdMeta = makeMeta({
+      fileId: "fl_mdrefresh",
+      name: "changelog.md",
+      mime: "text/markdown",
+      size: 160,
+      kind: "markdown",
+      durationMs: null,
+    });
+    const textUrl = `/api/bots/${BOT_ID}/files/fl_mdrefresh`;
+    fetchMock
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(new Response("# Version 1\n\nInitial draft.", { status: 200 }))
+      .mockResolvedValueOnce(Response.json({ ...mdMeta, size: 190 }))
+      .mockResolvedValueOnce(new Response("# Version 2\n\nUpdated on desktop.", { status: 200 }));
+
+    renderMedia(
+      specReply("File", { fileId: "fl_mdrefresh", name: "changelog.md", kind: "markdown", size: 160 }),
+    );
+
+    await user.click(await screen.findByRole("button", { name: "Expand changelog.md" }));
+    expect(await screen.findByText("Version 1")).toBeTruthy();
+    expect(screen.getByText("Initial draft.")).toBeTruthy();
+    const textFetchCount = () =>
+      fetchMock.mock.calls.filter(([url]) => url === textUrl).length;
+    expect(textFetchCount()).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "Collapse changelog.md" }));
+    expect(screen.queryByText("Version 1")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Expand changelog.md" }));
+    expect(await screen.findByText("Version 2")).toBeTruthy();
+    expect(screen.getByText("Updated on desktop.")).toBeTruthy();
+    expect(screen.queryByText("Version 1")).toBeNull();
+    expect(textFetchCount()).toBe(2);
+  });
+
+  it("re-attempts text fetch on reopen after previous 413/404 failure and respects fresh meta size limit", async () => {
+    const user = userEvent.setup();
+    const txtMeta = makeMeta({
+      fileId: "fl_txtrecover",
+      name: "status.txt",
+      mime: "text/plain",
+      size: 120,
+      kind: "text",
+      durationMs: null,
+    });
+    const textUrl = `/api/bots/${BOT_ID}/files/fl_txtrecover`;
+    fetchMock
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      // Session 1: 413 too_large
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      .mockResolvedValueOnce(new Response("too large", { status: 413 }))
+      // Session 2: 404 not_found
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      .mockResolvedValueOnce(new Response("missing", { status: 404 }))
+      // Session 3: recovered 200
+      .mockResolvedValueOnce(Response.json(txtMeta))
+      .mockResolvedValueOnce(new Response("Recovered body", { status: 200 }))
+      // Session 4: fresh meta reports size over limit -> too_large without fetching body
+      .mockResolvedValueOnce(Response.json({ ...txtMeta, size: MAX_TEXT_PREVIEW_BYTES + 1 }));
+
+    renderMedia(specReply("File", { fileId: "fl_txtrecover", name: "status.txt", kind: "text" }));
+    const textFetchCount = () =>
+      fetchMock.mock.calls.filter(([url]) => url === textUrl).length;
+
+    await user.click(await screen.findByRole("button", { name: "Expand status.txt" }));
+    expect(
+      await screen.findByText("This file is too large to preview here. Download it to view."),
+    ).toBeTruthy();
+    expect(textFetchCount()).toBe(1);
+
+    await user.click(screen.getByRole("button", { name: "Collapse status.txt" }));
+    await user.click(screen.getByRole("button", { name: "Expand status.txt" }));
+    expect(await screen.findByText("This file is no longer available.")).toBeTruthy();
+    expect(textFetchCount()).toBe(2);
+
+    await user.click(screen.getByRole("button", { name: "Collapse status.txt" }));
+    await user.click(screen.getByRole("button", { name: "Expand status.txt" }));
+    expect(await screen.findByText("Recovered body")).toBeTruthy();
+    expect(textFetchCount()).toBe(3);
+
+    await user.click(screen.getByRole("button", { name: "Collapse status.txt" }));
+    await user.click(screen.getByRole("button", { name: "Expand status.txt" }));
+    expect(
+      await screen.findByText("This file is too large to preview here. Download it to view."),
+    ).toBeTruthy();
+    expect(textFetchCount()).toBe(3);
+  });
+
+  it("reuses already-fetched text when opening fullscreen from an expanded card and keeps inline preview on close", async () => {
+    const user = userEvent.setup();
+    const mdMeta = makeMeta({
+      fileId: "fl_mdreuse",
+      name: "guide.md",
+      mime: "text/markdown",
+      size: 180,
+      kind: "markdown",
+      durationMs: null,
+    });
+    const textUrl = `/api/bots/${BOT_ID}/files/fl_mdreuse`;
+    fetchMock
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(Response.json(mdMeta))
+      .mockResolvedValueOnce(new Response("# Quickstart\n\nStep one.", { status: 200 }));
+
+    const { container } = renderMedia(
+      specReply("File", { fileId: "fl_mdreuse", name: "guide.md", kind: "markdown", size: 180 }),
+    );
+    const textFetchCount = () =>
+      fetchMock.mock.calls.filter(([url]) => url === textUrl).length;
+
+    await user.click(await screen.findByRole("button", { name: "Expand guide.md" }));
+    expect(await screen.findByText("Quickstart")).toBeTruthy();
+    expect(textFetchCount()).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await user.click(screen.getByRole("button", { name: "Fullscreen preview: guide.md" }));
+    const dialog = await screen.findByRole("dialog", { name: "guide.md" });
+    expect(within(dialog).getByText("Quickstart")).toBeTruthy();
+    expect(within(dialog).getByText("Step one.")).toBeTruthy();
+    expect(textFetchCount()).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await user.click(within(dialog).getByRole("button", { name: "Close guide.md preview" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("button", { name: "Collapse guide.md" }).getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector(".replyMediaPreview")).toBeTruthy();
+    expect(screen.getByText("Quickstart")).toBeTruthy();
+    expect(textFetchCount()).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("opens image fullscreen, closes on backdrop click and X, and hides fullscreen on load error", async () => {

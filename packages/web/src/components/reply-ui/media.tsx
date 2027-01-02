@@ -428,21 +428,17 @@ function useSharedFileText(
   enabled: boolean,
   sizeHint: number | null,
 ): PreviewTextState {
-  const [textState, setTextState] = useState<PreviewTextState>(() =>
-    sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES
-      ? { status: "too_large" }
-      : { status: "idle" },
-  );
-  const statusRef = useRef(textState.status);
-  statusRef.current = textState.status;
+  const [textState, setTextState] = useState<PreviewTextState>({ status: "idle" });
+  const sizeHintRef = useRef(sizeHint);
+  sizeHintRef.current = sizeHint;
 
   useEffect(() => {
-    if (!enabled || !botId) return;
-    if (statusRef.current === "ready" || statusRef.current === "too_large" || statusRef.current === "not_found") {
+    if (!enabled || !botId) {
+      setTextState((prev) => (prev.status === "idle" ? prev : { status: "idle" }));
       return;
     }
-    if (sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES) {
-      setTextState({ status: "too_large" });
+    if (sizeHintRef.current !== null && sizeHintRef.current > MAX_TEXT_PREVIEW_BYTES) {
+      setTextState((prev) => (prev.status === "too_large" ? prev : { status: "too_large" }));
       return;
     }
     const controller = new AbortController();
@@ -486,8 +482,11 @@ function useSharedFileText(
         setTextState({ status: "error" });
       });
     return () => controller.abort();
-  }, [botId, fileId, enabled, sizeHint]);
+  }, [botId, fileId, enabled]);
 
+  if (enabled && sizeHint !== null && sizeHint > MAX_TEXT_PREVIEW_BYTES) {
+    return { status: "too_large" };
+  }
   return textState;
 }
 
