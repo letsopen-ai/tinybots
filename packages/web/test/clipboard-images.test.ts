@@ -417,6 +417,48 @@ describe("clipboardImageFiles", () => {
     }
   });
 
+  it("handles repeated File references and an unreadable first slot without replaying images", async () => {
+    const a = png("a.png", [1]);
+    const b = png("b.png", [2]);
+    const result = await clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        item(b),
+        item(a),
+      ],
+      files: [a, b, a],
+    });
+    expect(result).toEqual([a, b, a]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(b);
+    expect(result[2]).toBe(a);
+  });
+
+  it("accounts for pending draft attachments when choosing comparison candidates", async () => {
+    const makeLarge = () =>
+      [1, 2, 3, 4].map((index) => {
+        const file = png(`large-${index}.png`, [index]);
+        Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES });
+        return file;
+      });
+    const itemLarge = makeLarge();
+    const fileLarge = makeLarge();
+    const itemTiny = png("tiny.png", [7]);
+    const fileTiny = png("tiny.png", [7]);
+
+    const result = await clipboardImageFiles(
+      {
+        items: [...itemLarge, itemTiny].map((file) => item(file)),
+        files: [...fileLarge, fileTiny],
+      },
+      { existing: { count: 1, bytes: 1024 * 1024 } },
+    );
+    expect(result.filter((file) => file.name === "tiny.png")).toEqual([fileTiny]);
+    for (let index = 1; index <= 3; index += 1) {
+      expect(result.filter((file) => file.name === `large-${index}.png`)).toHaveLength(1);
+    }
+  });
+
   it("uses the complete item order when items cover every listed file", async () => {
     const a = png("same.png", [3, 4]);
     const b = png("same.png", [5, 6]);

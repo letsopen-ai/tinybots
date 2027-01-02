@@ -138,7 +138,11 @@ export function ComposerBox({
     pasteProps.onPaste(event);
     if (disabled || !allowAttachments || !onAddFiles) return;
     const addFiles = onAddFiles;
-    const extraction = clipboardImageFiles(event.clipboardData);
+    const existing = {
+      count: attachments.length,
+      bytes: attachments.reduce((sum, item) => sum + item.size, 0),
+    };
+    const extraction = clipboardImageFiles(event.clipboardData, { existing });
     enqueueClipboardPaste(pasteScope, async () => {
       try {
         const images = await extraction;

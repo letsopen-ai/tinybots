@@ -222,10 +222,10 @@ function isEligibleClipboardImage(entry: ClipboardFileEntry): boolean {
 }
 
 /**
- * Greedily pairs identical File references across the whole lists in order.
- * Object identity is free to check, so this is linear-ish and never reads
- * bytes. Matching each target to the earliest still-available source position
- * after the previous match gives a maximum order-preserving pairing.
+ * Maximum order-preserving matching of identical File references across the
+ * whole lists (Hunt-Szymanski / LIS over occurrence lists). Object identity is
+ * free to check, never reads bytes, and handles repeated references correctly
+ * without allocating a full quadratic score table.
  */
 function matchIdenticalEntries(
   target: readonly ClipboardFileEntry[],
@@ -237,24 +237,51 @@ function matchIdenticalEntries(
     if (list) list.push(index);
     else positions.set(entry.file, [index]);
   });
-  const cursors = new Map<File, number>();
-  const pairs: MatchedClipboardPair[] = [];
-  let lastSourceIndex = -1;
+  interface IdentityNode {
+    targetIndex: number;
+    sourceIndex: number;
+    previous: IdentityNode | null;
+  }
+  const tails: number[] = [];
+  const tailNodes: IdentityNode[] = [];
   target.forEach((entry, targetIndex) => {
-    const list = positions.get(entry.file);
-    if (!list) return;
-    let cursor = cursors.get(entry.file) ?? 0;
-    while (cursor < list.length && list[cursor]! <= lastSourceIndex) cursor += 1;
-    if (cursor >= list.length) {
-      cursors.set(entry.file, cursor);
-      return;
+    const matches = positions.get(entry.file);
+    if (!matches) return;
+    // Descending source positions keep one target entry from extending itself.
+    for (let cursor = matches.length - 1; cursor >= 0; cursor -= 1) {
+      const sourceIndex = matches[cursor]!;
+      let low = 0;
+      let high = tails.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (tails[middle]! < sourceIndex) low = middle + 1;
+        else high = middle;
+      }
+      const node: IdentityNode = {
+        targetIndex,
+        sourceIndex,
+        previous: low > 0 ? tailNodes[low - 1]! : null,
+      };
+      if (low === tails.length) {
+        tails.push(sourceIndex);
+        tailNodes.push(node);
+      } else {
+        tails[low] = sourceIndex;
+        tailNodes[low] = node;
+      }
     }
-    const sourceIndex = list[cursor]!;
-    cursors.set(entry.file, cursor + 1);
-    lastSourceIndex = sourceIndex;
-    pairs.push({ targetIndex, sourceIndex, source: source[sourceIndex]! });
   });
-  return pairs;
+  const pairs: MatchedClipboardPair[] = [];
+  let node: IdentityNode | null = tailNodes[tails.length - 1] ?? null;
+  while (node) {
+    pairs.push({
+      targetIndex: node.targetIndex,
+      sourceIndex: node.sourceIndex,
+      source: source[node.sourceIndex]!,
+    });
+    node = node.previous;
+  }
+  return pairs.reverse();
 }
 
 /** Number of identity anchors strictly before each position. */
@@ -275,10 +302,18 @@ function anchorGaps(length: number, anchorIndexes: readonly number[]): number[] 
  * in the output for validation, and larger entries that would push the batch
  * over 24 MiB do not consume a comparison slot meant for a later small image.
  */
-function acceptedBatchIndexes(entries: readonly ClipboardFileEntry[]): boolean[] {
+interface ExistingAttachmentBytes {
+  count: number;
+  bytes: number;
+}
+
+function acceptedBatchIndexes(
+  entries: readonly ClipboardFileEntry[],
+  existing: ExistingAttachmentBytes,
+): boolean[] {
   const accepted = new Array<boolean>(entries.length).fill(false);
-  let count = 0;
-  let bytes = 0;
+  let count = existing.count;
+  let bytes = existing.bytes;
   for (let index = 0; index < entries.length; index += 1) {
     if (count >= MAX_ATTACHMENTS_PER_MESSAGE) break;
     const entry = entries[index]!;
@@ -295,8 +330,9 @@ function reconciliationCandidates(
   entries: readonly ClipboardFileEntry[],
   pairedIndexes: ReadonlySet<number>,
   gaps: readonly number[],
+  existing: ExistingAttachmentBytes,
 ): ReconcileCandidate[] {
-  const accepted = acceptedBatchIndexes(entries);
+  const accepted = acceptedBatchIndexes(entries, existing);
   const candidates: ReconcileCandidate[] = [];
   entries.forEach((entry, index) => {
     if (!accepted[index] || pairedIndexes.has(index)) return;
@@ -409,10 +445,17 @@ function mergeClipboardEntries(
  * `attachFiles`. Non-image files and plain-text items are ignored. An image
  * exposed through both `items` and `files` is included only once.
  */
+export interface ClipboardImageOptions {
+  /** Pending attachments already in the composer, counted by the batch cap. */
+  existing?: ExistingAttachmentBytes;
+}
+
 export async function clipboardImageFiles(
   clipboardData: ClipboardImageData | null | undefined,
+  options: ClipboardImageOptions = {},
 ): Promise<File[]> {
   if (!clipboardData) return [];
+  const existing = options.existing ?? { count: 0, bytes: 0 };
 
   const itemSlots: (ClipboardFileEntry | null)[] = [];
   for (const item of listFrom(clipboardData.items)) {
@@ -465,8 +508,18 @@ export async function clipboardImageFiles(
       itemEntries.length,
       identityPairs.map((pair) => pair.sourceIndex),
     );
-    const fileCandidates = reconciliationCandidates(fileEntries, pairedTargets, targetGaps);
-    const itemCandidates = reconciliationCandidates(itemEntries, pairedSources, sourceGaps);
+    const fileCandidates = reconciliationCandidates(
+      fileEntries,
+      pairedTargets,
+      targetGaps,
+      existing,
+    );
+    const itemCandidates = reconciliationCandidates(
+      itemEntries,
+      pairedSources,
+      sourceGaps,
+      existing,
+    );
 
     let contentPairs: MatchedClipboardPair[] = [];
     if (fileCandidates.length > 0 && itemCandidates.length > 0) {
