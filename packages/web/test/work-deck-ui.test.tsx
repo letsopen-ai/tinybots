@@ -410,6 +410,46 @@ describe("Deck Redesign & Real Work UI", () => {
     expect(within(dialog).getByLabelText("Guidance for Verify invoices")).toBeTruthy();
   });
 
+  it("renders all completed Works for the active chat on desktop and excludes other chats' completed Works", async () => {
+    const server = workServer();
+    const now = Date.now();
+    server.works = [
+      makeWork("w_done_a", {
+        title: "Verify invoices",
+        state: "done",
+        originSessionId: "s_a",
+        finishedAt: now - 5_000,
+      }),
+      makeWork("w_failed_a", {
+        title: "Sync ledger entries",
+        state: "failed",
+        originSessionId: "s_a",
+        finishedAt: now - 2_000,
+      }),
+      makeWork("w_stopped_a", {
+        title: "Export quarterly CSV",
+        state: "stopped",
+        originSessionId: "s_a",
+        finishedAt: now - 10_000,
+      }),
+      makeWork("w_done_other", {
+        title: "Summarize daily brief",
+        state: "done",
+        originSessionId: "s_b",
+        finishedAt: now - 1_000,
+      }),
+    ];
+
+    const store = createAppStore({ transport: server, storage: null });
+    stores.push(store);
+    render(<App store={store} />);
+
+    expect(await screen.findByRole("article", { name: "Work: Verify invoices" })).toBeTruthy();
+    expect(screen.getByRole("article", { name: "Work: Sync ledger entries" })).toBeTruthy();
+    expect(screen.getByRole("article", { name: "Work: Export quarterly CSV" })).toBeTruthy();
+    expect(screen.queryByRole("article", { name: "Work: Summarize daily brief" })).toBeNull();
+  });
+
   it("shows a Work's target computer on its chat card, Deck row, and Work thread", async () => {
     const server = workServer();
     server.machines = [

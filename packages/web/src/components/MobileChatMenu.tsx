@@ -4,9 +4,15 @@ import { sessionAwaitingSecret } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
 import { selectOutputs, selectWorksV2, serverNow } from "@/lib/deck";
 import { getActiveBot, getActiveSession } from "@/lib/store";
+import { cn } from "@/lib/utils";
 import { agoLabel } from "@/lib/when";
 import { useNow } from "./deck/parts";
-import { workDurationLabel, workStallText, workStateLabel } from "./deck/work-format";
+import {
+  workDurationLabel,
+  workFinishedLabel,
+  workStallText,
+  workStateLabel,
+} from "./deck/work-format";
 import { Icon } from "./Icon";
 
 export function MobileChatMenu({ onClose }: { onClose: () => void }) {
@@ -18,6 +24,8 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
   const works = selectWorksV2(state, bot.id);
   const outputs = selectOutputs(state, bot.id);
   const active = works.active.filter((work) => work.originSessionId === session.id);
+  const finished = works.finished.filter((work) => work.originSessionId === session.id);
+  const hasWorks = active.length > 0 || finished.length > 0;
   const artifacts = outputs.items
     .filter((item) => item.sessionId === session.id)
     .filter((item) => item.type === "artifact")
@@ -48,7 +56,7 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
           <span className="wkStateBadge is-needs_you">Needs you</span>
         ) : null}
       </div>
-      {active.length > 0 ? (
+      {hasWorks ? (
         <section>
           <h3>Work in this chat</h3>
           {active.map((work) => {
@@ -69,6 +77,35 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
                 <span className="mh-title">{work.title}</span>
                 <small>{stall?.label ?? workStateLabel(work.state, work.needs)}</small>
                 {duration ? <small>{duration}</small> : null}
+              </button>
+            );
+          })}
+          {finished.map((work) => {
+            const duration = workDurationLabel(work, now);
+            const completed = workFinishedLabel(work, now);
+            const meta = [completed, duration].filter(Boolean).join(" · ");
+            return (
+              <button
+                key={work.id}
+                type="button"
+                onClick={() => {
+                  onClose();
+                  store.openWorkThread(bot.id, work.id);
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className={work.state === "failed" ? "mh-warning" : "mh-muted"}
+                />
+                <span className="grow">
+                  <span className="mh-title">{work.title}</span>
+                  <small className="mh-meta">
+                    <span className={cn("wkStateBadge", `is-${work.state}`)}>
+                      {workStateLabel(work.state, work.needs)}
+                    </span>
+                    {meta ? <span>{meta}</span> : null}
+                  </small>
+                </span>
               </button>
             );
           })}

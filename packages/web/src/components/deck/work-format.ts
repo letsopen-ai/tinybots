@@ -1,5 +1,5 @@
 import type { ApiWorkV2, WorkExecutor, WorkNeeds, WorkState } from "@tinybots/protocol";
-import { agoLabel } from "@/lib/when";
+import { agoLabel, finishedLabel, validTimestamp } from "@/lib/when";
 import { formatElapsed } from "../ActivityPanel";
 
 export function workStateLabel(state: WorkState, needs: WorkNeeds | null): string {
@@ -93,8 +93,19 @@ export function workDurationLabel(
   work: Pick<ApiWorkV2, "startedAt" | "finishedAt" | "state">,
   now: number,
 ): string | null {
-  if (!work.startedAt) return null;
-  const end = work.finishedAt ?? (work.state === "running" ? now : null);
+  const startedAt = validTimestamp(work.startedAt);
+  if (startedAt === null) return null;
+  const end =
+    validTimestamp(work.finishedAt) ?? (work.state === "running" ? validTimestamp(now) : null);
   if (end === null) return null;
-  return formatElapsed(Math.max(0, end - work.startedAt));
+  return formatElapsed(Math.max(0, end - startedAt));
+}
+
+export function workFinishedLabel(
+  work: Pick<ApiWorkV2, "finishedAt">,
+  now: number,
+): string | null {
+  const at = validTimestamp(work.finishedAt);
+  if (at === null) return null;
+  return finishedLabel(at, now) || null;
 }

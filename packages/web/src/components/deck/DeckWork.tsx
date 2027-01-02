@@ -3,7 +3,6 @@ import type { ApiWorkV2 } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot } from "@/lib/api";
 import { selectDeckRead, selectWorksV2, serverNow } from "@/lib/deck";
-import { finishedLabel } from "@/lib/when";
 import { cn } from "@/lib/utils";
 import { Icon } from "../Icon";
 import { StalledWorkActions } from "./StalledWorkActions";
@@ -11,6 +10,7 @@ import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } f
 import {
   executorLabel,
   workDurationLabel,
+  workFinishedLabel,
   workMachineLabel,
   workNeedsInbox,
   workRoundsText,
@@ -199,6 +199,7 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
           <div className="dkRows isPlain">
             {shown.map((item) => {
               const duration = workDurationLabel(item, now);
+              const completed = workFinishedLabel(item, now);
               const machine = workMachineLabel(item, state.machines);
               return (
                 <button
@@ -238,9 +239,7 @@ export function DeckWork({ bot, announce }: { bot: Bot; announce: (text: string)
                       </small>
                     ) : null}
                     {duration ? <small className="dkWhen dkNum">{duration}</small> : null}
-                    {item.finishedAt ? (
-                      <small className="dkWhen">{finishedLabel(item.finishedAt, now)}</small>
-                    ) : null}
+                    {completed ? <small className="dkWhen">{completed}</small> : null}
                   </span>
                 </button>
               );
