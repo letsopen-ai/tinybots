@@ -931,38 +931,56 @@ function timeZone(): string {
 
 function memoryReceiptFromEvent(
   event: Extract<ApiEvent, { type: "memory.changed" }>,
-  session: Session,
 ): MemoryReceipt {
-  // User actions from Settings have an empty run id and no message id; keep
-  // those receipts as standalone entries at the end of the open chat.
-  const afterMessageId =
-    event.messageId ?? (event.runId ? session.messages.at(-1)?.id : undefined) ?? "";
+  // Keep the anchor the server recorded. When it only names a run, placement
+  // resolves the visible message by run id once it is on screen. User actions
+  // from Settings have neither and stay as standalone notices at the end of
+  // the open chat until reload.
+  const standalone = !event.runId && !event.messageId;
   return {
     id: `mr-${event.seq}`,
     memoryId: event.memory.id,
-    afterMessageId,
+    afterMessageId: event.messageId ?? "",
+    ...(event.runId ? { runId: event.runId } : {}),
+    ...(standalone ? { standalone: true } : {}),
+    live: true,
     createdAt: event.at,
     action: event.action,
     memoryText: event.memory.text,
   };
 }
 
-function memoryReceiptFromHistory(
-  receipt: ApiMemoryReceipt,
-  index: number,
-  session: Session,
-): MemoryReceipt {
-  const at = receipt.at ?? receipt.memory.updatedAt;
-  const afterMessageId =
-    receipt.messageId ?? (receipt.runId ? session.messages.at(-1)?.id : undefined) ?? "";
-  return {
-    id: `mr-hist-${index}-${receipt.memory.id}-${receipt.action}`,
-    memoryId: receipt.memory.id,
-    afterMessageId,
-    createdAt: at,
-    action: receipt.action,
-    memoryText: receipt.memory.text,
-  };
+/**
+ * Maps stored receipts and folds owner-side forgotten/restored changes into
+ * the receipt of the memory they acted on, as the live handler does. Without
+ * this a reload would restore the old action and add a second, anchorless row
+ * at the bottom.
+ */
+function memoryReceiptsFromHistory(receipts: readonly ApiMemoryReceipt[]): MemoryReceipt[] {
+  const mapped: MemoryReceipt[] = [];
+  for (const [index, receipt] of receipts.entries()) {
+    const at = receipt.at ?? receipt.memory.updatedAt;
+    if (receipt.action === "forgotten" || receipt.action === "restored") {
+      const existing = mapped.filter((candidate) => candidate.memoryId === receipt.memory.id);
+      if (existing.length > 0) {
+        for (const candidate of existing) {
+          candidate.action = receipt.action;
+          candidate.memoryText = receipt.memory.text;
+        }
+        continue;
+      }
+    }
+    mapped.push({
+      id: `mr-hist-${index}-${receipt.memory.id}-${receipt.action}`,
+      memoryId: receipt.memory.id,
+      afterMessageId: receipt.messageId ?? "",
+      ...(receipt.runId ? { runId: receipt.runId } : {}),
+      createdAt: at,
+      action: receipt.action,
+      memoryText: receipt.memory.text,
+    });
+  }
+  return mapped;
 }
 
 function messageMatches(a: Message, b: Message): boolean {
@@ -2239,10 +2257,7 @@ export function createLiveStore(
     const pending = pendingSends.get(session.id);
     if (pending) markSending(session, pending);
     session.sending = pending !== undefined;
-    const receipts = (history.memoryReceipts ?? []).map((receipt, index) =>
-      memoryReceiptFromHistory(receipt, index, session),
-    );
-    session.memoryReceipts = receipts;
+    session.memoryReceipts = memoryReceiptsFromHistory(history.memoryReceipts ?? []);
     // Merged: a change made after this history was read must not disappear.
     for (const receipt of history.soulReceipts ?? []) putSoulReceipt(session, receipt);
     for (const receipt of history.memoryBatches ?? []) putMemoryBatch(session, receipt);
@@ -2476,7 +2491,7 @@ export function createLiveStore(
             draft.sessions.find((candidate) => candidate.botId === botId)?.id;
           if (targetSessionId) {
             const session = ensureSession(draft, botId, targetSessionId);
-            session.memoryReceipts.push(memoryReceiptFromEvent(event, session));
+            session.memoryReceipts.push(memoryReceiptFromEvent(event));
           }
         }
         const mapped = mapApiMemory(event.memory);

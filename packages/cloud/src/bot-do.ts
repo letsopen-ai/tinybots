@@ -6123,6 +6123,39 @@ export class BotDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * Keeps a stored receipt anchored to the visible message of the run that
+   * caused it. Older events may predate the stored messageId, or name a
+   * message that is gone; the run's owner message (or, for a continuation,
+   * its reply) is still the right place in the chat.
+   */
+  #anchorMemoryReceipt(receipt: ApiMemoryReceipt): ApiMemoryReceipt {
+    if (!receipt.runId) return receipt;
+    if (
+      receipt.messageId &&
+      this.ctx.storage.sql
+        .exec(
+          "SELECT 1 AS present FROM bot_messages WHERE id = ? AND session_id = ? LIMIT 1",
+          receipt.messageId,
+          receipt.sessionId,
+        )
+        .toArray().length > 0
+    ) {
+      return receipt;
+    }
+    const row = this.ctx.storage.sql
+      .exec<{ id: string }>(
+        `SELECT id FROM bot_messages
+          WHERE session_id = ? AND run_id = ?
+          ORDER BY CASE role WHEN 'user' THEN 0 ELSE 1 END, created_at ASC, id ASC
+          LIMIT 1`,
+        receipt.sessionId,
+        receipt.runId,
+      )
+      .toArray()[0];
+    return row ? { ...receipt, messageId: row.id } : receipt;
+  }
+
   #memoryReceiptsForSession(sessionId: string): ApiMemoryReceipt[] {
     return this.ctx.storage.sql
       .exec<EventRow & { created_at: number }>(
@@ -6138,7 +6171,8 @@ export class BotDO extends DurableObject<Env> {
         }
       })
       .filter((receipt): receipt is ApiMemoryReceipt => receipt !== null)
-      .filter((receipt) => receipt.sessionId === sessionId);
+      .filter((receipt) => receipt.sessionId === sessionId)
+      .map((receipt) => this.#anchorMemoryReceipt(receipt));
   }
 
   async recordMemoryEvent(input: {

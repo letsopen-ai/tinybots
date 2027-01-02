@@ -27,6 +27,11 @@ interface BotRpc {
   }): Promise<any>;
   listEvents(botId: string, after?: number): Promise<ApiEvent[]>;
   getHistory(botId: string, session: unknown): Promise<ApiHistory>;
+  getHistoryPage(
+    botId: string,
+    session: unknown,
+    query?: { limit?: number; before?: string | null; after?: string | null },
+  ): Promise<ApiHistory>;
   getToolCalls(
     botId: string,
     runId?: string,
@@ -1173,5 +1178,141 @@ describe("memory update notes across a boundary refresh", () => {
     expect(body).toContain("Remembered notes changed since this conversation started");
     expect(body).toContain(`Updated remembered note id=${memory.id}`);
     expect(body).not.toContain("User likes tea");
+  });
+});
+
+describe("memory receipt anchors across history pages", () => {
+  async function seedMessage(
+    s: Setup,
+    id: string,
+    role: "user" | "assistant",
+    runId: string | null,
+    createdAt: number,
+  ): Promise<void> {
+    await runInDurableObject(s.stub as never, (_bot, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO bot_messages
+           (id, session_id, role, text, source_kind, run_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        id,
+        s.sessionId,
+        role,
+        `Message ${id}`,
+        role === "user" ? "owner_chat" : null,
+        runId,
+        createdAt,
+      );
+    });
+  }
+
+  async function seedReceipt(
+    s: Setup,
+    data: Record<string, unknown>,
+    createdAt: number,
+  ): Promise<void> {
+    await runInDurableObject(s.stub as never, (_bot, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO bot_events (event_type, run_id, data_json, call_id, created_at) VALUES ('memory.changed', ?, ?, NULL, ?)",
+        typeof data.runId === "string" ? data.runId : null,
+        JSON.stringify({ type: "memory.changed", ...data }),
+        createdAt,
+      );
+    });
+  }
+
+  it("keeps an in-chat receipt anchored to its user message when the newest page no longer holds that turn", async () => {
+    setModelFetchForTests(mockFetch);
+    const s = await setupBot("receipt-window");
+    scenario = {
+      kind: "tool",
+      name: "memory_save",
+      args: { text: "User prefers aisle seats", kind: "preference", scope: "bot" },
+      afterText: "Noted.",
+    };
+    const first = await send(s, "I prefer aisle seats.");
+    const session = await s.hub.getSession(s.sessionId);
+    const before = await s.stub.getHistory(s.botId, session);
+    expect(before.memoryReceipts).toHaveLength(1);
+    expect(before.memoryReceipts[0]).toMatchObject({
+      messageId: first.message.id,
+      runId: first.run.id,
+      action: "saved",
+    });
+    const base = before.messages.at(-1)!.createdAt;
+    for (let i = 0; i < 55; i += 1) {
+      await seedMessage(s, `filler_${i}`, i % 2 === 0 ? "assistant" : "user", null, base + 1 + i);
+    }
+
+    const newest = await s.stub.getHistoryPage(s.botId, session, { limit: 50 });
+    expect(newest.hasOlder).toBe(true);
+    expect(newest.messages).toHaveLength(50);
+    expect(newest.messages.some((message) => message.id === first.message.id)).toBe(false);
+    // The receipt still names the real message even while that message sits on an older page.
+    expect(newest.memoryReceipts).toHaveLength(1);
+    expect(newest.memoryReceipts[0]).toMatchObject({
+      messageId: first.message.id,
+      runId: first.run.id,
+      action: "saved",
+    });
+
+    const older = await s.stub.getHistoryPage(s.botId, session, {
+      limit: 50,
+      before: newest.oldestCursor,
+    });
+    expect(older.messages.some((message) => message.id === first.message.id)).toBe(true);
+    expect(older.memoryReceipts[0]?.messageId).toBe(first.message.id);
+  });
+
+  it("resolves legacy receipts without a messageId, or with a stale one, to the visible message of their run", async () => {
+    const s = await setupBot("receipt-legacy");
+    await seedMessage(s, "u_legacy", "user", "run_legacy", 100);
+    await seedMessage(s, "a_legacy", "assistant", "run_legacy", 110);
+    await seedMessage(s, "u_other", "user", "run_other", 200);
+    // A continuation turn has no owner message, only its visible reply.
+    await seedMessage(s, "a_cont", "assistant", "run_continuation", 210);
+    const baseMemory = {
+      botId: s.botId,
+      scope: "bot",
+      kind: "fact",
+      sourceSessionId: s.sessionId,
+      createdAt: 100,
+      updatedAt: 100,
+    };
+    // Older event written before memory.changed stored messageId at all.
+    await seedReceipt(
+      s,
+      {
+        sessionId: s.sessionId,
+        runId: "run_legacy",
+        action: "saved",
+        memory: { ...baseMemory, id: "mem_legacy", text: "Legacy note" },
+      },
+      105,
+    );
+    // An event naming a message that is no longer in the chat falls back to its run's reply.
+    await seedReceipt(
+      s,
+      {
+        sessionId: s.sessionId,
+        runId: "run_continuation",
+        messageId: "gone_message",
+        action: "saved",
+        memory: { ...baseMemory, id: "mem_cont", text: "Continuation note" },
+      },
+      215,
+    );
+
+    const history = await s.stub.getHistory(s.botId, await s.hub.getSession(s.sessionId));
+    expect(history.memoryReceipts).toHaveLength(2);
+    expect(history.memoryReceipts[0]).toMatchObject({
+      runId: "run_legacy",
+      messageId: "u_legacy",
+      memory: { id: "mem_legacy" },
+    });
+    expect(history.memoryReceipts[1]).toMatchObject({
+      runId: "run_continuation",
+      messageId: "a_cont",
+      memory: { id: "mem_cont" },
+    });
   });
 });

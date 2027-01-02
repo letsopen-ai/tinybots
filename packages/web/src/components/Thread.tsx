@@ -20,6 +20,7 @@ import {
 import { createDraftSuggester } from "@/lib/artifact-bridge";
 import { selectWorksV2 } from "@/lib/deck";
 import { getActiveBot, getActiveSession, getPinnedMachine, memoryById } from "@/lib/store";
+import { placeMemoryReceipts } from "@/lib/memory-receipts";
 import { ActivityPanel } from "./ActivityPanel";
 import { Markdown } from "./Markdown";
 import { ReplyBlocks, ReplyContent } from "./ReplyContent";
@@ -50,7 +51,7 @@ function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const store = useAppStore();
   if (state.mode === "live" && state.memoriesAvailable === false) return null;
   const memory = memoryById(state, receipt.memoryId);
-  const memoryText = receipt.memoryText ?? memory?.text ?? "";
+  const memoryText = memory?.text ?? receipt.memoryText ?? "";
   if (!receipt.action && !memory) return null;
   const forgotten = receipt.action === "forgotten" || (!receipt.action && memory?.deleted);
   const restored = receipt.action === "restored";
@@ -497,10 +498,14 @@ export function Thread() {
       element.scrollHeight - element.scrollTop - element.clientHeight <= 80;
   };
 
-  const orphanReceipts = session.memoryReceipts.filter(
-    (receipt) => !session.messages.some((message) => message.id === receipt.afterMessageId),
-  );
   const showMemoryReceipts = !(state.mode === "live" && state.memoriesAvailable === false);
+  // Receipts sit under the visible message that anchors them. A receipt whose
+  // anchor is on an older, not-yet-loaded page stays hidden until that page
+  // arrives; only live notices from outside this chat trail the thread.
+  const { byMessageId: receiptsByMessageId, trailing: trailingReceipts } = placeMemoryReceipts(
+    showMemoryReceipts ? session.memoryReceipts : [],
+    session.messages,
+  );
   // Keep messages in their authoritative array order even when a client clock
   // is behind the server. Only approval cards are inserted by timestamp.
   // The newest reply the history came with. Server times only, so a wrong clock
@@ -709,9 +714,7 @@ export function Thread() {
         ...orderedEntries.map((entry) => {
           if (entry.kind === "message") {
             const { message, index } = entry;
-            const receipts = showMemoryReceipts
-              ? session.memoryReceipts.filter((receipt) => receipt.afterMessageId === message.id)
-              : [];
+            const receipts = receiptsByMessageId.get(message.id) ?? [];
             return (
               <MessageEntry
                 key={replyKeys.get(message.id) ?? message.id}
@@ -830,13 +833,11 @@ export function Thread() {
         ) : null,
       ]}
 
-      {showMemoryReceipts
-        ? orphanReceipts.map((receipt) => (
-            <div className="entry receiptEntry" key={receipt.id}>
-              <MemoryReceiptStrip receipt={receipt} />
-            </div>
-          ))
-        : null}
+      {trailingReceipts.map((receipt) => (
+        <div className="entry receiptEntry" key={receipt.id}>
+          <MemoryReceiptStrip receipt={receipt} />
+        </div>
+      ))}
 
       {session.taskReceipts.map((receipt) => (
         <div className="entry receiptEntry" key={receipt.id}>
