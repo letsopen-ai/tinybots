@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
 import App from "../src/App";
@@ -58,6 +58,32 @@ async function setup({ mobile = false }: { mobile?: boolean } = {}) {
 
 function pngFile(name = "photo.png"): File {
   return new File([PNG_BYTES], name, { type: "image/png" });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function slowWrappers(name: string, gate: Promise<void>) {
+  const itemFile = pngFile(name);
+  const listedFile = pngFile(name);
+  const readItem = itemFile.arrayBuffer.bind(itemFile);
+  const readListed = listedFile.arrayBuffer.bind(listedFile);
+  const itemRead = vi.fn(async () => {
+    await gate;
+    return readItem();
+  });
+  const listedRead = vi.fn(async () => {
+    await gate;
+    return readListed();
+  });
+  Object.defineProperty(itemFile, "arrayBuffer", { value: itemRead });
+  Object.defineProperty(listedFile, "arrayBuffer", { value: listedRead });
+  return { itemFile, listedFile, itemRead, listedRead };
 }
 
 interface FakeClipboardItem {
@@ -351,6 +377,94 @@ describe("pasting clipboard images into the chat composer", () => {
     const input = screen.getByLabelText("Message");
     fireEvent.paste(input, { clipboardData: clipboardData({ files: [pngFile("offline.png")] }) });
     expect(onAddFiles).not.toHaveBeenCalled();
+  });
+
+  it("waits for a pending pasted-image read before sending the message", async () => {
+    const { server, user, input } = await setup();
+    stubAttachmentsFetch();
+    const gate = deferred<void>();
+    const { itemFile, listedFile, itemRead, listedRead } = slowWrappers("slow.png", gate.promise);
+
+    await user.type(input, "Send with image");
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [listedFile],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(itemRead).toHaveBeenCalledTimes(1);
+    expect(listedRead).toHaveBeenCalledTimes(1);
+
+    const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(sends(server)).toHaveLength(0);
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+
+    gate.resolve();
+    const tray = await screen.findByLabelText("Pending attachments");
+    expect(within(tray).getByText("slow.png")).toBeTruthy();
+    await waitFor(() => expect(within(tray).getByText(/Ready/)).toBeTruthy());
+    expect(
+      (screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sends(server)).toHaveLength(1));
+    expect(sends(server)[0]?.args[2]).toMatchObject({
+      text: "Send with image",
+      attachmentIds: [expect.stringMatching(/^att_/)],
+    });
+  });
+
+  it("applies rapid pastes in event order even when the first read resolves later", async () => {
+    const { server, input } = await setup();
+    stubAttachmentsFetch();
+    const gate = deferred<void>();
+    const { itemFile, listedFile, itemRead } = slowWrappers("first-slow.png", gate.promise);
+
+    fireEvent.paste(input, {
+      clipboardData: clipboardData({
+        files: [listedFile],
+        items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      }),
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(itemRead).toHaveBeenCalledTimes(1);
+
+    const second = pngFile("second-fast.png");
+    fireEvent.paste(input, { clipboardData: clipboardData({ files: [second] }) });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // The faster second paste may not overtake the still-reading first one.
+    expect(store!.getState().sessions[0]?.pendingAttachments ?? []).toHaveLength(0);
+
+    gate.resolve();
+    const tray = await screen.findByLabelText("Pending attachments");
+    await waitFor(() =>
+      expect(store!.getState().sessions[0]?.pendingAttachments?.map((item) => item.name)).toEqual([
+        "first-slow.png",
+        "second-fast.png",
+      ]),
+    );
+    await waitFor(() => expect(within(tray).getAllByText(/Ready/)).toHaveLength(2));
+    expect(pasted(server).map((call) => (call.args[1] as { name: string }).name)).toEqual([
+      "first-slow.png",
+      "second-fast.png",
+    ]);
   });
 
   it("attaches a pasted image on the mobile layout as well", async () => {

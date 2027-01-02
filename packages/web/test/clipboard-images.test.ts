@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
 import { clipboardImageFiles } from "../src/lib/clipboard-images";
 
 function fileOf(bytes: number[] | Uint8Array, name: string, type: string): File {
@@ -103,8 +104,8 @@ describe("clipboardImageFiles", () => {
       files: [fromFiles],
     });
     expect(result).toHaveLength(2);
-    expect(result[0]).toBe(fromFiles);
-    expect(result[1]).toBe(fromItems);
+    expect(result[0]).toBe(fromItems);
+    expect(result[1]).toBe(fromFiles);
   });
 
   it("keeps every files image when items only exposes one of two same-looking images", async () => {
@@ -208,6 +209,74 @@ describe("clipboardImageFiles", () => {
     expect(result).toEqual([a, bWrapper]);
     expect(result[0]).toBe(a);
     expect(result[1]).toBe(bWrapper);
+  });
+
+  it("keeps clipboard order when an unreadable item slot sits between readable images", async () => {
+    const a = png("same.png", [1, 2]);
+    const b = png("same.png", [3, 4]);
+    const c = png("third.png", [5, 6]);
+    const result = await clipboardImageFiles({
+      items: [
+        item(a),
+        { kind: "file", type: "image/png", getAsFile: () => null },
+        item(c),
+      ],
+      files: [b, c],
+    });
+    expect(result).toEqual([a, b, c]);
+    expect(result[0]).toBe(a);
+    expect(result[1]).toBe(b);
+    expect(result[2]).toBe(c);
+  });
+
+  it("does not read oversized wrappers just to compare them", async () => {
+    const itemFile = png("huge.png", [1, 2]);
+    const fileFile = png("huge.png", [1, 2]);
+    const itemRead = vi.fn(async () => new ArrayBuffer(0));
+    const fileRead = vi.fn(async () => new ArrayBuffer(0));
+    for (const file of [itemFile, fileFile]) {
+      Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES + 1 });
+    }
+    Object.defineProperty(itemFile, "arrayBuffer", { value: itemRead });
+    Object.defineProperty(fileFile, "arrayBuffer", { value: fileRead });
+
+    const result = await clipboardImageFiles({
+      items: [{ kind: "file", type: "image/png", getAsFile: () => itemFile }],
+      files: [fileFile],
+    });
+    expect(result).toEqual([itemFile, fileFile]);
+    expect(itemRead).not.toHaveBeenCalled();
+    expect(fileRead).not.toHaveBeenCalled();
+  });
+
+  it("bounds total byte comparison work for large multi-image clips", async () => {
+    const names = ["one.png", "two.png", "three.png"];
+    const spies = new Map<string, ReturnType<typeof vi.fn>>();
+    const make = (name: string, side: string) => {
+      const file = png(name, [1, 2, 3]);
+      Object.defineProperty(file, "size", { value: MAX_ATTACHMENT_BYTES });
+      const read = vi.fn(async () => new Uint8Array([1, 2, 3]).buffer as ArrayBuffer);
+      spies.set(`${side}:${name}`, read);
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      return file;
+    };
+    const itemFiles = names.map((name) => make(name, "item"));
+    const fileFiles = names.map((name) => make(name, "file"));
+
+    const result = await clipboardImageFiles({
+      items: itemFiles.map((file) => item(file)),
+      files: fileFiles,
+    });
+    // The first two pairs fit the 24 MiB budget and dedupe; the third is kept.
+    expect(result).toHaveLength(4);
+    expect(result).toContain(itemFiles[2]);
+    expect(result).toContain(fileFiles[2]);
+    for (const name of ["one.png", "two.png"]) {
+      expect(spies.get(`item:${name}`)).toHaveBeenCalledTimes(1);
+      expect(spies.get(`file:${name}`)).toHaveBeenCalledTimes(1);
+    }
+    expect(spies.get("item:three.png")).not.toHaveBeenCalled();
+    expect(spies.get("file:three.png")).not.toHaveBeenCalled();
   });
 
   it("uses the complete item order when items cover every listed file", async () => {

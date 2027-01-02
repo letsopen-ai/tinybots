@@ -37,6 +37,7 @@ export function ComposerBox({
   attachments = [],
   attachmentError = null,
   allowAttachments = false,
+  pasteSessionId,
   onAddFiles,
   onRemoveAttachment,
   onRetryAttachment,
@@ -56,6 +57,8 @@ export function ComposerBox({
   attachmentError?: string | null;
   /** Chat composer shows the attachment chooser (Deck omits it). */
   allowAttachments?: boolean;
+  /** Session owning pasted images; pending reads block only this chat's composer. */
+  pasteSessionId?: string;
   onAddFiles?: (files: File[]) => void;
   onRemoveAttachment?: (localId: string) => void;
   onRetryAttachment?: (localId: string) => void;
@@ -66,16 +69,30 @@ export function ComposerBox({
   const videoInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const pasteQueuesRef = useRef(new Map<string, Promise<void>>());
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [pendingPastes, setPendingPastes] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
   const restoreAttachFocusRef = useRef(false);
   const pastedKey = useMemo(() => findKeyInText(value), [value]);
   const hasText = value.trim().length > 0;
   const readyAttachments = hasReadyAttachments(attachments);
   const attachmentsBlocked = attachments.length > 0 && !readyAttachments;
-  const sendDisabled = disabled || attachmentsBlocked;
+  const pasteScope = pasteSessionId ?? "";
+  const pastePending = (pendingPastes.get(pasteScope) ?? 0) > 0;
+  const sendDisabled = disabled || attachmentsBlocked || pastePending;
   const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
   const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (attachMenuOpen || !restoreAttachFocusRef.current) return;
@@ -114,17 +131,43 @@ export function ComposerBox({
     void input;
   }
 
+  function updatePendingPastes(scope: string, delta: number): void {
+    if (!mountedRef.current) return;
+    setPendingPastes((current) => {
+      const nextCount = (current.get(scope) ?? 0) + delta;
+      if (nextCount <= 0 && !current.has(scope)) return current;
+      const next = new Map(current);
+      if (nextCount > 0) next.set(scope, nextCount);
+      else next.delete(scope);
+      return next;
+    });
+  }
+
   function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
     // Keep the existing text paste-length accounting first. We never cancel
     // the event: text in a mixed text+image clipboard still pastes normally.
     pasteProps.onPaste(event);
     if (disabled || !allowAttachments || !onAddFiles) return;
     const addFiles = onAddFiles;
-    void clipboardImageFiles(event.clipboardData)
-      .then((images) => {
+    const scope = pasteScope;
+    updatePendingPastes(scope, 1);
+    const extraction = clipboardImageFiles(event.clipboardData);
+    const queues = pasteQueuesRef.current;
+    const previous = queues.get(scope) ?? Promise.resolve();
+    const run = previous.then(async () => {
+      try {
+        const images = await extraction;
         if (images.length > 0) addFiles(images);
-      })
-      .catch(() => undefined);
+      } catch {
+        // A failed clipboard read leaves text pasting untouched.
+      }
+    });
+    let queued: Promise<void> = Promise.resolve();
+    queued = run.finally(() => {
+      if (queues.get(scope) === queued) queues.delete(scope);
+      updatePendingPastes(scope, -1);
+    });
+    queues.set(scope, queued);
   }
 
   return (
@@ -387,6 +430,7 @@ export function Composer() {
       botId={bot.id}
       botName={bot.name}
       allowAttachments
+      pasteSessionId={session.id}
       attachments={session.pendingAttachments ?? []}
       attachmentError={session.attachmentError ?? null}
       onAddFiles={(files) => store.attachFiles(session.id, files)}

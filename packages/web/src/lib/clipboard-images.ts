@@ -1,3 +1,5 @@
+import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_TOTAL_BYTES } from "@tinybots/protocol";
+
 /**
  * Extracts image files from a paste event's clipboard data.
  *
@@ -12,7 +14,9 @@
  * wrappers with identical metadata the bytes themselves are compared before
  * treating them as the same image. That avoids dropping distinct screenshots
  * that merely happen to share a name and size. Unmatched images from both
- * sides are kept.
+ * sides are kept, and unreadable item positions are preserved as slots so
+ * files from those positions stay in clipboard order. Byte comparison skips
+ * items the server will reject as empty/oversized and has a total budget.
  *
  * Nothing here validates size/type; the caller passes the result to the
  * normal attachment picker flow so unsupported or oversized images get the
@@ -154,6 +158,9 @@ interface MatchedClipboardPair {
   source: ClipboardFileEntry;
 }
 
+/** Upper bound on bytes read just to prove two clipboard wrappers are equal. */
+const MAX_COMPARISON_BYTES = MAX_ATTACHMENTS_TOTAL_BYTES;
+
 async function readFileBytes(file: File): Promise<Uint8Array | null> {
   try {
     if (typeof file.arrayBuffer === "function") {
@@ -238,18 +245,37 @@ function matchClipboardEntries(
   return pairs;
 }
 
-/** Order-preserving union of the two lists with each matched pair collapsed once. */
+/**
+ * Order-preserving union with each matched pair collapsed once. `sourceSlots`
+ * keeps unreadable item positions as null holes; unmatched file entries fill
+ * those holes in order so the original clipboard sequence is respected.
+ */
 function mergeClipboardEntries(
   target: readonly ClipboardFileEntry[],
-  source: readonly ClipboardFileEntry[],
+  sourceSlots: readonly (ClipboardFileEntry | null)[],
+  itemSlotForEntry: readonly number[],
   pairs: readonly MatchedClipboardPair[],
 ): ClipboardFileEntry[] {
   const merged: ClipboardFileEntry[] = [];
   let targetIndex = 0;
-  let sourceIndex = 0;
+  let sourceSlotIndex = 0;
+  const appendGap = (nextTargetIndex: number, nextSourceSlotIndex: number): void => {
+    const targetGap = target.slice(targetIndex, nextTargetIndex);
+    let targetGapIndex = 0;
+    while (sourceSlotIndex < nextSourceSlotIndex) {
+      const slot = sourceSlots[sourceSlotIndex++]!;
+      if (slot === null) {
+        if (targetGapIndex < targetGap.length) merged.push(targetGap[targetGapIndex++]!);
+      } else {
+        merged.push(slot);
+      }
+    }
+    while (targetGapIndex < targetGap.length) merged.push(targetGap[targetGapIndex++]!);
+    targetIndex = nextTargetIndex;
+  };
   for (const pair of pairs) {
-    while (targetIndex < pair.targetIndex) merged.push(target[targetIndex++]!);
-    while (sourceIndex < pair.sourceIndex) merged.push(source[sourceIndex++]!);
+    const slotIndex = itemSlotForEntry[pair.sourceIndex]!;
+    appendGap(pair.targetIndex, slotIndex);
     const entry = target[pair.targetIndex]!;
     const matched = pair.source;
     merged.push({
@@ -257,10 +283,9 @@ function mergeClipboardEntries(
       hintType: matched.hintType || matched.file.type || entry.hintType,
     });
     targetIndex = pair.targetIndex + 1;
-    sourceIndex = pair.sourceIndex + 1;
+    sourceSlotIndex = slotIndex + 1;
   }
-  while (targetIndex < target.length) merged.push(target[targetIndex++]!);
-  while (sourceIndex < source.length) merged.push(source[sourceIndex++]!);
+  appendGap(target.length, sourceSlots.length);
   return merged;
 }
 
@@ -274,7 +299,7 @@ export async function clipboardImageFiles(
 ): Promise<File[]> {
   if (!clipboardData) return [];
 
-  const itemEntries: ClipboardFileEntry[] = [];
+  const itemSlots: (ClipboardFileEntry | null)[] = [];
   for (const item of listFrom(clipboardData.items)) {
     if (!item || item.kind !== "file") continue;
     const hintType = typeof item.type === "string" ? item.type : "";
@@ -284,9 +309,21 @@ export async function clipboardImageFiles(
     } catch {
       file = null;
     }
-    if (!file) continue;
-    if (isImageCandidate(file, hintType)) itemEntries.push({ file, hintType });
+    if (!file) {
+      // Keep the position so a file still present in clipboardData.files from
+      // this unreadable slot stays in clipboard order during the merge.
+      itemSlots.push(null);
+      continue;
+    }
+    if (isImageCandidate(file, hintType)) itemSlots.push({ file, hintType });
   }
+  const itemEntries: ClipboardFileEntry[] = [];
+  const itemSlotForEntry: number[] = [];
+  itemSlots.forEach((slot, slotIndex) => {
+    if (!slot) return;
+    itemEntries.push(slot);
+    itemSlotForEntry.push(slotIndex);
+  });
 
   const fileEntries: ClipboardFileEntry[] = [];
   for (const file of listFrom(clipboardData.files)) {
@@ -301,12 +338,18 @@ export async function clipboardImageFiles(
     selected = fileEntries;
   } else {
     const bytesCache = new Map<File, Promise<Uint8Array | null>>();
-    const bytesFor = (file: File): Promise<Uint8Array | null> => {
-      let bytes = bytesCache.get(file);
-      if (!bytes) {
-        bytes = readFileBytes(file);
-        bytesCache.set(file, bytes);
-      }
+    let comparisonBytes = 0;
+    const bytesFor = (file: File): Promise<Uint8Array | null> | null => {
+      // Empty and oversized files are rejected by attachment validation; never
+      // read them just to compare wrappers. The total budget also bounds work
+      // for unusually large multi-image clipboards before validation runs.
+      if (file.size <= 0 || file.size > MAX_ATTACHMENT_BYTES) return null;
+      const cached = bytesCache.get(file);
+      if (cached) return cached;
+      if (comparisonBytes + file.size > MAX_COMPARISON_BYTES) return null;
+      comparisonBytes += file.size;
+      const bytes = readFileBytes(file);
+      bytesCache.set(file, bytes);
       return bytes;
     };
     const equivalent = await Promise.all(
@@ -316,17 +359,17 @@ export async function clipboardImageFiles(
           itemEntries.map(async (itemEntry) => {
             if (fileEntry.file === itemEntry.file) return true;
             if (fileKey !== fingerprint(itemEntry.file, itemEntry.hintType)) return false;
-            const [left, right] = await Promise.all([
-              bytesFor(fileEntry.file),
-              bytesFor(itemEntry.file),
-            ]);
+            const leftPromise = bytesFor(fileEntry.file);
+            const rightPromise = bytesFor(itemEntry.file);
+            if (!leftPromise || !rightPromise) return false;
+            const [left, right] = await Promise.all([leftPromise, rightPromise]);
             return left !== null && right !== null && bytesEqual(left, right);
           }),
         );
       }),
     );
     const pairs = matchClipboardEntries(fileEntries, itemEntries, equivalent);
-    selected = mergeClipboardEntries(fileEntries, itemEntries, pairs);
+    selected = mergeClipboardEntries(fileEntries, itemSlots, itemSlotForEntry, pairs);
   }
 
   const results: File[] = [];
