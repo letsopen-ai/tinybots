@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { MAX_ATTACHMENT_BYTES } from "@tinybots/protocol";
 import { attachmentProblem } from "../src/lib/attachments";
-import { clipboardImageFiles, MAX_BYTE_COMPARE_PER_SIDE } from "../src/lib/clipboard-images";
+import { clipboardImageFiles, MAX_BYTE_COMPARED_FILES } from "../src/lib/clipboard-images";
 
 function fileOf(bytes: number[] | Uint8Array, name: string, type: string): File {
   return new File([Uint8Array.from(bytes)], name, { type });
@@ -326,24 +326,165 @@ describe("clipboardImageFiles", () => {
       items: itemFiles.map((file) => item(file)),
       files: fileFiles,
     });
-    // At most MAX_BYTE_COMPARE_PER_SIDE entries per side are byte-compared;
-    // the rest collapse one-to-one via the metadata-only fallback class.
+    // The shared fingerprint group (200 unique wrappers) exceeds the global
+    // all-or-nothing byte-comparison budget, so it skips byte reads completely
+    // and aligns in linear time via the metadata-only fallback class.
     const totalReads = reads.reduce((sum, read) => sum + read.mock.calls.length, 0);
-    expect(totalReads).toBe(2 * MAX_BYTE_COMPARE_PER_SIDE);
-    for (const read of [
-      ...reads.slice(0, MAX_BYTE_COMPARE_PER_SIDE),
-      ...reads.slice(100, 100 + MAX_BYTE_COMPARE_PER_SIDE),
-    ]) {
-      expect(read).toHaveBeenCalledTimes(1);
-    }
-    for (const read of [
-      ...reads.slice(MAX_BYTE_COMPARE_PER_SIDE, 100),
-      ...reads.slice(100 + MAX_BYTE_COMPARE_PER_SIDE),
-    ]) {
-      expect(read).not.toHaveBeenCalled();
-    }
+    expect(totalReads).toBe(0);
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
     expect(result).toHaveLength(100);
     expect(result).toEqual(fileFiles);
+
+    // Constant-label lists of different lengths also collapse cleanly with zero reads.
+    const shorter = await clipboardImageFiles({
+      items: itemFiles.slice(0, 95).map((file) => item(file)),
+      files: fileFiles,
+    });
+    expect(shorter).toHaveLength(100);
+    expect(shorter).toEqual(fileFiles);
+    expect(reads.reduce((sum, read) => sum + read.mock.calls.length, 0)).toBe(0);
+  });
+
+  it("allocates byte-comparison budget per fingerprint group so uneven lists cannot duplicate a valid image", async () => {
+    const bmpReads: ReturnType<typeof vi.fn>[] = [];
+    const makeBmp = (byte: number) => {
+      const file = fileOf([1, byte], "scan.bmp", "image/bmp");
+      const read = vi.fn(async () => new Uint8Array([1, byte]).buffer as ArrayBuffer);
+      bmpReads.push(read);
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      return file;
+    };
+    const fileBmps = Array.from({ length: 12 }, (_, index) => makeBmp(index));
+    const itemBmps = Array.from({ length: 11 }, (_, index) => makeBmp(index + 1));
+
+    const fileTiny = png("tiny.png", [7, 8, 9]);
+    const itemTiny = png("tiny.png", [7, 8, 9]);
+    const fileTinyRead = vi.fn(async () => new Uint8Array([7, 8, 9]).buffer as ArrayBuffer);
+    const itemTinyRead = vi.fn(async () => new Uint8Array([7, 8, 9]).buffer as ArrayBuffer);
+    Object.defineProperty(fileTiny, "arrayBuffer", { value: fileTinyRead });
+    Object.defineProperty(itemTiny, "arrayBuffer", { value: itemTinyRead });
+
+    const result = await clipboardImageFiles({
+      items: [
+        { kind: "file", type: "image/bmp", getAsFile: () => null },
+        ...itemBmps.map((file) => item(file)),
+        item(itemTiny),
+      ],
+      files: [...fileBmps, fileTiny],
+    });
+    // The 23 BMP wrappers fit within MAX_BYTE_COMPARED_FILES (24), leaving 1
+    // slot — too small for the 2-wrapper tiny.png group, so tiny.png skips byte
+    // reads on both sides together and matches via metadata fallback.
+    expect(bmpReads.reduce((sum, read) => sum + read.mock.calls.length, 0)).toBe(23);
+    expect(23).toBeLessThanOrEqual(MAX_BYTE_COMPARED_FILES);
+    expect(fileTinyRead).not.toHaveBeenCalled();
+    expect(itemTinyRead).not.toHaveBeenCalled();
+    expect(result).toEqual([...fileBmps, fileTiny]);
+    expect(result.filter((file) => file.name === "tiny.png")).toEqual([fileTiny]);
+
+    const accepted: File[] = [];
+    const budget = { count: 0, bytes: 0 };
+    for (const file of result) {
+      if (attachmentProblem(file, budget) === null) {
+        accepted.push(file);
+        budget.count += 1;
+        budget.bytes += file.size;
+      }
+    }
+    expect(accepted).toEqual([fileTiny]);
+  });
+
+  it("pairs a readable wrapper with an unreadable fresh wrapper and keeps the readable file in either direction", async () => {
+    const makeReadable = (name: string) => {
+      const file = png(name, [4, 5, 6]);
+      const read = vi.fn(async () => new Uint8Array([4, 5, 6]).buffer as ArrayBuffer);
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      return { file, read };
+    };
+    const makeUnreadable = (name: string) => {
+      const file = png(name, [4, 5, 6]);
+      const read = vi.fn(async () => {
+        throw new Error("clipboard read failed");
+      });
+      Object.defineProperty(file, "arrayBuffer", { value: read });
+      return { file, read };
+    };
+
+    // Direction 1: files wrapper readable, items wrapper fails to read.
+    const readableFile = makeReadable("photo.png");
+    const unreadableItem = makeUnreadable("photo.png");
+    const fromTarget = await clipboardImageFiles({
+      items: [item(unreadableItem.file)],
+      files: [readableFile.file],
+    });
+    expect(fromTarget).toEqual([readableFile.file]);
+    expect(fromTarget[0]).toBe(readableFile.file);
+    expect(readableFile.read).toHaveBeenCalledTimes(1);
+    expect(unreadableItem.read).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(await fromTarget[0]!.arrayBuffer())).toEqual(Uint8Array.from([4, 5, 6]));
+
+    // Direction 2: files wrapper fails to read, items wrapper readable.
+    const unreadableFile = makeUnreadable("photo.png");
+    const readableItem = makeReadable("photo.png");
+    const fromSource = await clipboardImageFiles({
+      items: [item(readableItem.file)],
+      files: [unreadableFile.file],
+    });
+    expect(fromSource).toEqual([readableItem.file]);
+    expect(fromSource[0]).toBe(readableItem.file);
+    expect(unreadableFile.read).toHaveBeenCalledTimes(1);
+    expect(readableItem.read).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(await fromSource[0]!.arrayBuffer())).toEqual(Uint8Array.from([4, 5, 6]));
+  });
+
+  it("aligns repeated references with fresh wrappers without creating a third copy", async () => {
+    const a = png("a.png", [1, 2, 3]);
+    const freshCopy = png("a.png", [1, 2, 3]);
+
+    const filesDouble = await clipboardImageFiles({
+      items: [item(freshCopy), item(a)],
+      files: [a, a],
+    });
+    expect(filesDouble).toEqual([a, a]);
+
+    const itemsDouble = await clipboardImageFiles({
+      items: [item(a), item(a)],
+      files: [freshCopy, a],
+    });
+    expect(itemsDouble).toEqual([freshCopy, a]);
+
+    const filesDoubleSwapped = await clipboardImageFiles({
+      items: [item(a), item(freshCopy)],
+      files: [a, a],
+    });
+    expect(filesDoubleSwapped).toEqual([a, a]);
+
+    const itemsDoubleSwapped = await clipboardImageFiles({
+      items: [item(a), item(a)],
+      files: [a, freshCopy],
+    });
+    expect(itemsDoubleSwapped).toEqual([a, freshCopy]);
+
+    for (const batch of [filesDouble, itemsDouble, filesDoubleSwapped, itemsDoubleSwapped]) {
+      const accepted: File[] = [];
+      const budget = { count: 0, bytes: 0 };
+      for (const file of batch) {
+        if (attachmentProblem(file, budget) === null) {
+          accepted.push(file);
+          budget.count += 1;
+          budget.bytes += file.size;
+        }
+      }
+      expect(accepted).toHaveLength(2);
+    }
+
+    // Distinct bytes sharing the same metadata still remain separate.
+    const distinct = png("a.png", [9, 9, 9]);
+    const distinctResult = await clipboardImageFiles({
+      items: [item(distinct), item(a)],
+      files: [a, a],
+    });
+    expect(distinctResult).toEqual([distinct, a, a]);
   });
 
   it("collapses overlapping unsupported images exposed through fresh wrappers alongside valid images", async () => {

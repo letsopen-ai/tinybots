@@ -15,26 +15,29 @@ import {
  * a file item's getAsFile() may return null. Reconciliation is completely
  * independent of the composer's current draft/pending attachments and
  * validation rules:
- * 1. Exact `File` object identity is matched across the full lists first
- *    (maximum order-preserving matching).
- * 2. Within each gap between identity anchors, remaining entries whose
- *    fingerprint `(name, effective MIME, size)` appears on both sides are
- *    reconciled:
- *    - Entries with `0 < size <= MAX_ATTACHMENT_BYTES` are byte-compared
- *      within a fixed global read budget (`MAX_BYTE_COMPARE_PER_SIDE` entries
- *      per side and `MAX_COMPARISON_BYTES` total), so distinct same-metadata
- *      images stay distinct.
- *    - Oversized (`size > MAX_ATTACHMENT_BYTES`) and empty (`size <= 0`)
- *      entries are never read and fall back to a metadata-only equivalence
- *      class, collapsing duplicate fresh wrappers deterministically without
- *      byte reads.
- *    - Over-budget or unreadable entries also use the metadata-only fallback
- *      class, pairing repeated same-fingerprint entries one-to-one in order so
- *      very large identical clipboard lists stay bounded in reads without
- *      exploding into duplicates.
- *
- * Unmatched images from both sides are kept, and unreadable item positions are
- * preserved as slots so files from those positions stay in clipboard order.
+ * 1. Unique `File` wrappers across `files` and readable `items` are grouped by
+ *    canonical fingerprint `(name, effective MIME, size)` so the same `File`
+ *    object always receives one label.
+ * 2. For each fingerprint group that appears on both sides with multiple unique
+ *    wrappers, byte comparison is decided all-or-nothing under a fixed global
+ *    budget (`MAX_BYTE_COMPARED_FILES` unique wrappers and
+ *    `MAX_COMPARISON_BYTES` total bytes) for readable sizes
+ *    (`0 < size <= MAX_ATTACHMENT_BYTES`):
+ *    - Within budget, every unique wrapper in the group is read once and
+ *      labeled by exact byte content (`b:<fpId>:<variant>`), keeping distinct
+ *      same-metadata images separate while matching identical wrappers.
+ *    - If any wrapper in the group fails to read, the whole group falls back
+ *      to a metadata-only equivalence class (`m:<fpId>`) so readable and
+ *      unreadable wrappers still pair and merge keeps the readable wrapper.
+ *    - Oversized (`size > MAX_ATTACHMENT_BYTES`), empty (`size <= 0`), and
+ *      over-budget groups skip byte reads entirely and use the same
+ *      metadata-only fallback class (`m:<fpId>`), bounding work for very large
+ *      or oversized clipboard lists without creating asymmetric labels or
+ *      duplicates.
+ * 3. A single order-preserving maximum matching over entry labels aligns both
+ *    lists in one pass (handling exact references, fresh wrappers, repeats, and
+ *    partial overlaps uniformly), and merge preserves clipboard order around
+ *    unreadable item slots.
  * Nothing here validates size/type; the caller passes the result to the normal
  * attachment flow so unsupported or oversized images get the same visible
  * error as picked files.
@@ -182,13 +185,13 @@ interface MatchedClipboardPair {
 
 /**
  * Fixed global byte-comparison budget independent of draft/pending state:
- * at most 12 entries read per side (2x the per-message cap) and at most
- * `2 * 12 * MAX_ATTACHMENT_BYTES` bytes read in total. Entries beyond this
- * budget fall back to a metadata-only equivalence class.
+ * at most 24 unique File wrappers total (4x the per-message cap) and at most
+ * `MAX_BYTE_COMPARED_FILES * MAX_ATTACHMENT_BYTES` bytes total. Budget is
+ * allocated all-or-nothing per shared fingerprint group; groups that exceed it
+ * fall back to a metadata-only equivalence class with zero reads.
  */
-export const MAX_BYTE_COMPARE_PER_SIDE = 2 * MAX_ATTACHMENTS_PER_MESSAGE;
-const MAX_COMPARISON_BYTES =
-  2 * MAX_BYTE_COMPARE_PER_SIDE * MAX_ATTACHMENT_BYTES;
+export const MAX_BYTE_COMPARED_FILES = 4 * MAX_ATTACHMENTS_PER_MESSAGE;
+const MAX_COMPARISON_BYTES = MAX_BYTE_COMPARED_FILES * MAX_ATTACHMENT_BYTES;
 
 async function readFileBytes(file: File): Promise<Uint8Array | null> {
   try {
@@ -220,22 +223,68 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 }
 
 /**
- * Maximum order-preserving matching by key (Hunt-Szymanski / LIS over source
- * occurrence lists). `null` keys never match. Equal-tail ties keep the earlier
- * target index, leaving at least as much room for later matches and helping
- * fresh wrappers align in subsequent gap reconciliation.
+ * Maximum order-preserving matching by key. `null` keys never match.
+ * Matching non-null prefixes and suffixes are peeled in O(n) first (covering
+ * identical lists, constant-label lists of any length, and single-gap diffs
+ * without quadratic work), and any remaining core uses Hunt-Szymanski / LIS.
  */
 function matchByKey<K>(
   targetKeys: readonly (K | null)[],
   sourceKeys: readonly (K | null)[],
 ): { targetIndex: number; sourceIndex: number }[] {
+  const target: { index: number; key: K }[] = [];
+  for (let index = 0; index < targetKeys.length; index += 1) {
+    const key = targetKeys[index];
+    if (key !== null && key !== undefined) target.push({ index, key });
+  }
+  const source: { index: number; key: K }[] = [];
+  for (let index = 0; index < sourceKeys.length; index += 1) {
+    const key = sourceKeys[index];
+    if (key !== null && key !== undefined) source.push({ index, key });
+  }
+  if (target.length === 0 || source.length === 0) return [];
+
+  const prefix: { targetIndex: number; sourceIndex: number }[] = [];
+  let targetStart = 0;
+  let sourceStart = 0;
+  let targetEnd = target.length;
+  let sourceEnd = source.length;
+  while (
+    targetStart < targetEnd &&
+    sourceStart < sourceEnd &&
+    target[targetStart]!.key === source[sourceStart]!.key
+  ) {
+    prefix.push({
+      targetIndex: target[targetStart]!.index,
+      sourceIndex: source[sourceStart]!.index,
+    });
+    targetStart += 1;
+    sourceStart += 1;
+  }
+  const suffix: { targetIndex: number; sourceIndex: number }[] = [];
+  while (
+    targetStart < targetEnd &&
+    sourceStart < sourceEnd &&
+    target[targetEnd - 1]!.key === source[sourceEnd - 1]!.key
+  ) {
+    suffix.push({
+      targetIndex: target[targetEnd - 1]!.index,
+      sourceIndex: source[sourceEnd - 1]!.index,
+    });
+    targetEnd -= 1;
+    sourceEnd -= 1;
+  }
+  if (targetStart === targetEnd || sourceStart === sourceEnd) {
+    return suffix.length === 0 ? prefix : [...prefix, ...suffix.reverse()];
+  }
+
   const positions = new Map<K, number[]>();
-  sourceKeys.forEach((key, index) => {
-    if (key === null) return;
-    const list = positions.get(key);
-    if (list) list.push(index);
-    else positions.set(key, [index]);
-  });
+  for (let cursor = sourceStart; cursor < sourceEnd; cursor += 1) {
+    const entry = source[cursor]!;
+    const list = positions.get(entry.key);
+    if (list) list.push(entry.index);
+    else positions.set(entry.key, [entry.index]);
+  }
   interface MatchNode {
     targetIndex: number;
     sourceIndex: number;
@@ -243,13 +292,13 @@ function matchByKey<K>(
   }
   const tails: number[] = [];
   const tailNodes: MatchNode[] = [];
-  targetKeys.forEach((key, targetIndex) => {
-    if (key === null) return;
-    const matches = positions.get(key);
-    if (!matches) return;
+  for (let cursor = targetStart; cursor < targetEnd; cursor += 1) {
+    const entry = target[cursor]!;
+    const matches = positions.get(entry.key);
+    if (!matches) continue;
     // Descending source positions keep one target entry from extending itself.
-    for (let cursor = matches.length - 1; cursor >= 0; cursor -= 1) {
-      const sourceIndex = matches[cursor]!;
+    for (let pos = matches.length - 1; pos >= 0; pos -= 1) {
+      const sourceIndex = matches[pos]!;
       let low = 0;
       let high = tails.length;
       while (low < high) {
@@ -258,7 +307,7 @@ function matchByKey<K>(
         else high = middle;
       }
       const node: MatchNode = {
-        targetIndex,
+        targetIndex: entry.index,
         sourceIndex,
         previous: low > 0 ? tailNodes[low - 1]! : null,
       };
@@ -270,199 +319,158 @@ function matchByKey<K>(
         tailNodes[low] = node;
       }
     }
-  });
-  const pairs: { targetIndex: number; sourceIndex: number }[] = [];
+  }
+  const middlePairs: { targetIndex: number; sourceIndex: number }[] = [];
   let node: MatchNode | null = tailNodes[tails.length - 1] ?? null;
   while (node) {
-    pairs.push({ targetIndex: node.targetIndex, sourceIndex: node.sourceIndex });
+    middlePairs.push({ targetIndex: node.targetIndex, sourceIndex: node.sourceIndex });
     node = node.previous;
   }
-  return pairs.reverse();
+  return [...prefix, ...middlePairs.reverse(), ...suffix.reverse()];
 }
 
-interface GapSlice {
-  targetStart: number;
-  targetEnd: number;
-  sourceStart: number;
-  sourceEnd: number;
-}
-
-function anchorGapSlices(
-  targetLength: number,
-  sourceLength: number,
-  anchors: readonly MatchedClipboardPair[],
-): GapSlice[] {
-  const gaps: GapSlice[] = [];
-  let targetStart = 0;
-  let sourceStart = 0;
-  for (const anchor of anchors) {
-    if (targetStart < anchor.targetIndex && sourceStart < anchor.sourceIndex) {
-      gaps.push({
-        targetStart,
-        targetEnd: anchor.targetIndex,
-        sourceStart,
-        sourceEnd: anchor.sourceIndex,
-      });
-    }
-    targetStart = anchor.targetIndex + 1;
-    sourceStart = anchor.sourceIndex + 1;
-  }
-  if (targetStart < targetLength && sourceStart < sourceLength) {
-    gaps.push({
-      targetStart,
-      targetEnd: targetLength,
-      sourceStart,
-      sourceEnd: sourceLength,
-    });
-  }
-  return gaps;
-}
+type ReadOutcome = "ok" | "failed";
 
 /**
- * Reconciles entries inside every gap between exact-identity anchors.
- * Entries whose fingerprint appears on both sides of a gap are assigned either
- * a byte-verified class (`b:<fpId>:<variant>`) when within the fixed global
- * read budget and size bounds, or a metadata-only fallback class (`m:<fpId>`)
- * when oversized, empty, unreadable, or beyond the read budget.
+ * Assigns each unique `File` wrapper across both lists a deterministic match
+ * label in one pass. Groups appearing on only one side get `null`; shared
+ * groups either byte-verify every wrapper together within the global budget or
+ * fall back together to `m:<groupId>`.
  */
-async function reconcileGaps(
+async function classifyClipboardFiles(
   fileEntries: readonly ClipboardFileEntry[],
   itemEntries: readonly ClipboardFileEntry[],
-  identityPairs: readonly MatchedClipboardPair[],
-): Promise<MatchedClipboardPair[]> {
-  const gaps = anchorGapSlices(fileEntries.length, itemEntries.length, identityPairs);
-  if (gaps.length === 0) return [];
-
-  const fileFps = fileEntries.map((entry) => fingerprint(entry.file, entry.hintType));
-  const itemFps = itemEntries.map((entry) => fingerprint(entry.file, entry.hintType));
-
-  const fpIds = new Map<string, number>();
-  const fpIdFor = (fp: string): number => {
-    const existing = fpIds.get(fp);
-    if (existing !== undefined) return existing;
-    const next = fpIds.size;
-    fpIds.set(fp, next);
-    return next;
-  };
-
-  const bytesCache = new Map<File, Promise<Uint8Array | null>>();
-  let targetReads = 0;
-  let sourceReads = 0;
-  let comparisonBytes = 0;
-
-  const scheduleRead = (file: File, side: "target" | "source"): Promise<Uint8Array | null> | null => {
-    if (file.size <= 0 || file.size > MAX_ATTACHMENT_BYTES) return null;
-    const cached = bytesCache.get(file);
-    if (cached) return cached;
-    const sideCount = side === "target" ? targetReads : sourceReads;
-    if (sideCount >= MAX_BYTE_COMPARE_PER_SIDE) return null;
-    if (comparisonBytes + file.size > MAX_COMPARISON_BYTES) return null;
-    if (side === "target") targetReads += 1;
-    else sourceReads += 1;
-    comparisonBytes += file.size;
-    const promise = readFileBytes(file);
-    bytesCache.set(file, promise);
-    return promise;
-  };
-
-  interface PreparedGap {
-    slice: GapSlice;
-    targetPending: ({ fpId: number; bytes: Promise<Uint8Array | null> | null } | null)[];
-    sourcePending: ({ fpId: number; bytes: Promise<Uint8Array | null> | null } | null)[];
+): Promise<{
+  labels: Map<File, string | null>;
+  readStatus: Map<File, ReadOutcome>;
+}> {
+  interface UniqueFileMeta {
+    file: File;
+    inTarget: boolean;
+    inSource: boolean;
+    hintType: string;
   }
 
-  const prepared: PreparedGap[] = [];
-  for (const slice of gaps) {
-    const targetFps = new Set<string>();
-    for (let index = slice.targetStart; index < slice.targetEnd; index += 1) {
-      targetFps.add(fileFps[index]!);
+  const uniqueByFile = new Map<File, UniqueFileMeta>();
+  const recordEntry = (entry: ClipboardFileEntry, side: "target" | "source"): void => {
+    const hinted = normalizedMime(entry.hintType);
+    const usableHint = hinted && hinted !== OCTET_STREAM ? hinted : "";
+    let meta = uniqueByFile.get(entry.file);
+    if (!meta) {
+      meta = {
+        file: entry.file,
+        inTarget: side === "target",
+        inSource: side === "source",
+        hintType: usableHint,
+      };
+      uniqueByFile.set(entry.file, meta);
+    } else {
+      if (side === "target") meta.inTarget = true;
+      else meta.inSource = true;
+      if (!meta.hintType && usableHint) meta.hintType = usableHint;
     }
-    const sharedFps = new Set<string>();
-    for (let index = slice.sourceStart; index < slice.sourceEnd; index += 1) {
-      const fp = itemFps[index]!;
-      if (targetFps.has(fp)) sharedFps.add(fp);
-    }
-    if (sharedFps.size === 0) continue;
+  };
+  for (const entry of fileEntries) recordEntry(entry, "target");
+  for (const entry of itemEntries) recordEntry(entry, "source");
 
-    const targetPending: ({ fpId: number; bytes: Promise<Uint8Array | null> | null } | null)[] = [];
-    for (let index = slice.targetStart; index < slice.targetEnd; index += 1) {
-      const fp = fileFps[index]!;
-      if (!sharedFps.has(fp)) {
-        targetPending.push(null);
-        continue;
-      }
-      targetPending.push({
-        fpId: fpIdFor(fp),
-        bytes: scheduleRead(fileEntries[index]!.file, "target"),
-      });
-    }
-
-    const sourcePending: ({ fpId: number; bytes: Promise<Uint8Array | null> | null } | null)[] = [];
-    for (let index = slice.sourceStart; index < slice.sourceEnd; index += 1) {
-      const fp = itemFps[index]!;
-      if (!sharedFps.has(fp)) {
-        sourcePending.push(null);
-        continue;
-      }
-      sourcePending.push({
-        fpId: fpIdFor(fp),
-        bytes: scheduleRead(itemEntries[index]!.file, "source"),
-      });
-    }
-
-    prepared.push({ slice, targetPending, sourcePending });
+  interface FingerprintGroup {
+    id: number;
+    size: number;
+    inTarget: boolean;
+    inSource: boolean;
+    files: File[];
   }
 
-  if (prepared.length === 0) return [];
+  const groups = new Map<string, FingerprintGroup>();
+  for (const meta of uniqueByFile.values()) {
+    const fp = fingerprint(meta.file, meta.hintType);
+    let group = groups.get(fp);
+    if (!group) {
+      group = {
+        id: groups.size,
+        size: meta.file.size,
+        inTarget: meta.inTarget,
+        inSource: meta.inSource,
+        files: [meta.file],
+      };
+      groups.set(fp, group);
+    } else {
+      if (meta.inTarget) group.inTarget = true;
+      if (meta.inSource) group.inSource = true;
+      group.files.push(meta.file);
+    }
+  }
 
-  const resolvedBytes = new Map<File, Uint8Array | null>();
+  const labels = new Map<File, string | null>();
+  const readStatus = new Map<File, ReadOutcome>();
+  const groupsToRead: FingerprintGroup[] = [];
+  let comparedFiles = 0;
+  let comparedBytes = 0;
+
+  for (const group of groups.values()) {
+    if (!group.inTarget || !group.inSource) {
+      for (const file of group.files) labels.set(file, null);
+      continue;
+    }
+    if (group.files.length === 1) {
+      labels.set(group.files[0]!, `m:${group.id}`);
+      continue;
+    }
+    const groupFileCount = group.files.length;
+    const groupBytes = groupFileCount * group.size;
+    const readableSize = group.size > 0 && group.size <= MAX_ATTACHMENT_BYTES;
+    if (
+      readableSize &&
+      comparedFiles + groupFileCount <= MAX_BYTE_COMPARED_FILES &&
+      comparedBytes + groupBytes <= MAX_COMPARISON_BYTES
+    ) {
+      comparedFiles += groupFileCount;
+      comparedBytes += groupBytes;
+      groupsToRead.push(group);
+    } else {
+      for (const file of group.files) labels.set(file, `m:${group.id}`);
+    }
+  }
+
   await Promise.all(
-    Array.from(bytesCache.entries(), async ([file, promise]) => {
-      resolvedBytes.set(file, await promise);
+    groupsToRead.map(async (group) => {
+      const buffers = await Promise.all(group.files.map((file) => readFileBytes(file)));
+      let anyFailed = false;
+      for (let index = 0; index < group.files.length; index += 1) {
+        const file = group.files[index]!;
+        const bytes = buffers[index] ?? null;
+        if (bytes === null) {
+          readStatus.set(file, "failed");
+          anyFailed = true;
+        } else {
+          readStatus.set(file, "ok");
+        }
+      }
+      if (anyFailed) {
+        for (const file of group.files) labels.set(file, `m:${group.id}`);
+        return;
+      }
+      const variants: Uint8Array[] = [];
+      for (let index = 0; index < group.files.length; index += 1) {
+        const file = group.files[index]!;
+        const bytes = buffers[index]!;
+        let variantIndex = -1;
+        for (let cursor = 0; cursor < variants.length; cursor += 1) {
+          if (bytesEqual(variants[cursor]!, bytes)) {
+            variantIndex = cursor;
+            break;
+          }
+        }
+        if (variantIndex < 0) {
+          variantIndex = variants.length;
+          variants.push(bytes);
+        }
+        labels.set(file, `b:${group.id}:${variantIndex}`);
+      }
     }),
   );
 
-  const distinctBytesByFp = new Map<number, Uint8Array[]>();
-  const labelFor = (
-    item: { fpId: number; bytes: Promise<Uint8Array | null> | null } | null,
-    file: File,
-  ): string | null => {
-    if (!item) return null;
-    if (!item.bytes) return `m:${item.fpId}`;
-    const bytes = resolvedBytes.get(file) ?? null;
-    if (!bytes) return `m:${item.fpId}`;
-    let variants = distinctBytesByFp.get(item.fpId);
-    if (!variants) {
-      variants = [];
-      distinctBytesByFp.set(item.fpId, variants);
-    }
-    for (let index = 0; index < variants.length; index += 1) {
-      if (bytesEqual(variants[index]!, bytes)) return `b:${item.fpId}:${index}`;
-    }
-    const id = variants.length;
-    variants.push(bytes);
-    return `b:${item.fpId}:${id}`;
-  };
-
-  const contentPairs: MatchedClipboardPair[] = [];
-  for (const { slice, targetPending, sourcePending } of prepared) {
-    const targetLabels = targetPending.map((item, offset) =>
-      labelFor(item, fileEntries[slice.targetStart + offset]!.file),
-    );
-    const sourceLabels = sourcePending.map((item, offset) =>
-      labelFor(item, itemEntries[slice.sourceStart + offset]!.file),
-    );
-    for (const pair of matchByKey(targetLabels, sourceLabels)) {
-      const targetIndex = slice.targetStart + pair.targetIndex;
-      const sourceIndex = slice.sourceStart + pair.sourceIndex;
-      contentPairs.push({
-        targetIndex,
-        sourceIndex,
-        source: itemEntries[sourceIndex]!,
-      });
-    }
-  }
-  return contentPairs;
+  return { labels, readStatus };
 }
 
 /**
@@ -475,6 +483,7 @@ function mergeClipboardEntries(
   sourceSlots: readonly (ClipboardFileEntry | null)[],
   itemSlotForEntry: readonly number[],
   pairs: readonly MatchedClipboardPair[],
+  readStatus: ReadonlyMap<File, ReadOutcome>,
 ): ClipboardFileEntry[] {
   const merged: ClipboardFileEntry[] = [];
   let targetIndex = 0;
@@ -498,9 +507,14 @@ function mergeClipboardEntries(
     appendGap(pair.targetIndex, slotIndex);
     const entry = target[pair.targetIndex]!;
     const matched = pair.source;
+    const preferSource =
+      readStatus.get(entry.file) === "failed" && readStatus.get(matched.file) === "ok";
+    const matchedMime = effectiveImageMime(matched.file, matched.hintType);
     merged.push({
-      file: entry.file,
-      hintType: matched.hintType || matched.file.type || entry.hintType,
+      file: preferSource ? matched.file : entry.file,
+      hintType: preferSource
+        ? matchedMime || effectiveImageMime(entry.file, entry.hintType)
+        : matchedMime || entry.hintType,
     });
     targetIndex = pair.targetIndex + 1;
     sourceSlotIndex = slotIndex + 1;
@@ -586,19 +600,21 @@ export async function clipboardImageFiles(
   } else if (itemEntries.length === 0) {
     selected = fileEntries;
   } else {
-    const identityPairs: MatchedClipboardPair[] = matchByKey(
-      fileEntries.map((entry) => entry.file),
-      itemEntries.map((entry) => entry.file),
-    ).map((pair) => ({
+    const { labels, readStatus } = await classifyClipboardFiles(fileEntries, itemEntries);
+    const targetLabels = fileEntries.map((entry) => labels.get(entry.file) ?? null);
+    const sourceLabels = itemEntries.map((entry) => labels.get(entry.file) ?? null);
+    const pairs: MatchedClipboardPair[] = matchByKey(targetLabels, sourceLabels).map((pair) => ({
       targetIndex: pair.targetIndex,
       sourceIndex: pair.sourceIndex,
       source: itemEntries[pair.sourceIndex]!,
     }));
-    const contentPairs = await reconcileGaps(fileEntries, itemEntries, identityPairs);
-    const pairs = [...identityPairs, ...contentPairs].sort(
-      (left, right) => left.targetIndex - right.targetIndex,
+    selected = mergeClipboardEntries(
+      fileEntries,
+      itemSlots,
+      itemSlotForEntry,
+      pairs,
+      readStatus,
     );
-    selected = mergeClipboardEntries(fileEntries, itemSlots, itemSlotForEntry, pairs);
   }
 
   const results: File[] = [];
