@@ -5,6 +5,7 @@ import type { Session } from "../src/lib/api";
 import { FakeIndexedDB } from "./fake-indexeddb";
 import { FakeLiveServer } from "./fake-live";
 import {
+  CACHE_HISTORY_SCHEMA_VERSION,
   clearCacheScopeHint,
   hydrateCache,
   projectCachedBot,
@@ -481,7 +482,7 @@ describe("P1-3 web history paging with the local cache", () => {
     await waitFor(async () => {
       const stored = await readCachedHistory("sess_1");
       return (
-        stored?.schemaVersion === 2 &&
+        stored?.schemaVersion === CACHE_HISTORY_SCHEMA_VERSION &&
         stored.messages.length === 200 &&
         stored.messages.some((message) => message.id === "m201") &&
         !stored.messages.some((message) => message.id === "m175")

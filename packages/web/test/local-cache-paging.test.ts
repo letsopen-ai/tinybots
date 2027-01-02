@@ -4,6 +4,7 @@ import { encodeHistoryCursor } from "@tinybots/protocol";
 import { FakeIndexedDB } from "./fake-indexeddb";
 import {
   CACHE_DB_NAME,
+  CACHE_HISTORY_SCHEMA_VERSION,
   clearCacheScopeHint,
   hydrateCache,
   projectCachedMessage,
@@ -133,7 +134,7 @@ describe("P1-3 local cache: windowed history merge", () => {
 
     const stored = await readCachedHistory("sess_1");
     expect(stored).not.toBeNull();
-    expect(stored!.schemaVersion).toBe(2);
+    expect(stored!.schemaVersion).toBe(CACHE_HISTORY_SCHEMA_VERSION);
     expect(stored!.messages).toHaveLength(200);
     expect(stored!.messages.map((message) => message.id)).toEqual(
       cachedRange(1, 200).map((message) => message.id),
@@ -359,7 +360,7 @@ describe("P1-3 local cache: windowed history merge", () => {
       }),
     ).toBe("written");
     const stored = await readCachedHistory("sess_1");
-    expect(stored!.schemaVersion).toBe(2);
+    expect(stored!.schemaVersion).toBe(CACHE_HISTORY_SCHEMA_VERSION);
     expect(stored!.messages.map((message) => message.id)).toEqual(
       cachedRange(151, 200).map((message) => message.id),
     );
