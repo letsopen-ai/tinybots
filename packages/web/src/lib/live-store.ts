@@ -1318,6 +1318,9 @@ export function createLiveStore(
       if (isActiveCached && preview.activeHistory?.truncated) {
         mapped.cacheTruncated = true;
       }
+      if (isActiveCached && preview.activeHistory) {
+        rememberCoveredSeq(preview.activeHistory.sessionId, preview.activeHistory.coveredSeq);
+      }
       if (cached.archivedAt !== null) archivedSessions.push(mapped);
       else sessions.push(mapped);
     }
@@ -1425,15 +1428,18 @@ export function createLiveStore(
     ) {
       return;
     }
+    let applied = false;
     setState((draft) => {
       const target = draft.sessions.find((session) => session.id === sessionId);
       if (!target || !target.fromCache) return;
+      applied = true;
       target.messages = cached.messages.map(previewMessage);
       target.loaded = true;
       target.title = cached.title;
       if (cached.truncated) target.cacheTruncated = true;
       else delete target.cacheTruncated;
     });
+    if (applied) rememberCoveredSeq(sessionId, cached.coveredSeq);
   }
 
   function cacheLiveWritable(): boolean {
@@ -1536,18 +1542,25 @@ export function createLiveStore(
   function cacheWriteAuthoritative(
     botId: string,
     history: ApiHistory,
-    options: { mode?: "latest" | "older" } = {},
+    options: { mode?: "latest" | "older"; authoritativeSnapshot?: boolean } = {},
   ): void {
     if (!cacheLiveWritable()) return;
     if (history.session.kind === "work") return;
     if (history.session.archivedAt != null) return;
     const isOlder = options.mode === "older" || history.coverage === "older";
+    const isAuthoritativeSnapshot = !isOlder && options.authoritativeSnapshot === true;
     const seq = historySnapshotSeq(history);
-    // Only a latest/full read advances the session's covered watermark; an
+    // Only a latest/full read updates the session's covered watermark; an
     // older (`before`) page only verifies its own historical interval and must
     // never claim coverage up to the server's current global high watermark.
+    // An authoritative latest snapshot known not to lag live state may also
+    // lower the watermark when rebasing after a server rollback.
     if (!isOlder) {
-      rememberCoveredSeq(history.session.id, seq);
+      if (isAuthoritativeSnapshot && Number.isFinite(seq) && seq >= 0) {
+        coveredSeqBySession.set(history.session.id, Math.floor(seq));
+      } else {
+        rememberCoveredSeq(history.session.id, seq);
+      }
     }
     const windowed = isWindowedHistory(history);
     if (isOlder && !windowed) return;
@@ -1558,6 +1571,7 @@ export function createLiveStore(
       lastOpenedAt: history.session.lastOpenedAt,
       snapshotSeq: seq,
       coveredSeq: isOlder ? (coveredSeqBySession.get(history.session.id) ?? 0) : seq,
+      ...(isAuthoritativeSnapshot ? { authoritativeSnapshot: true } : {}),
       ...(windowed
         ? {
             window: {
@@ -1597,6 +1611,7 @@ export function createLiveStore(
       state.cacheView === "preview" ||
       state.cacheView === "offline"
     ) {
+      coveredSeqBySession.clear();
       state = {
         ...state,
         bots: [],
@@ -1694,6 +1709,9 @@ export function createLiveStore(
   // Bumped by every refresh() commit: history reads started before it belong
   // to the state it replaced and are dropped when they resolve late.
   let historyRefreshEpoch = 0;
+  // Monotonically increasing sequence for refresh(): only the latest refresh
+  // may commit state, touch streams, write the cache, or surface errors.
+  let refreshRequestSeq = 0;
   const RESET_DUPLICATE_WINDOW_MS = 2_000;
   const finishedRunIds = new Set<string>();
   // Local cache bookkeeping: only canonical confirmed state is ever projected.
@@ -1953,6 +1971,7 @@ export function createLiveStore(
 
   function handleAuthError(error: unknown): boolean {
     if (error instanceof LiveApiError && error.status === 401) {
+      refreshRequestSeq += 1;
       purgeStoreCache("auth_401");
       closeStreams();
       closedChats.clear();
@@ -2098,6 +2117,7 @@ export function createLiveStore(
       initial?: boolean;
       preserveLiveState?: boolean;
       cachedSeed?: readonly Message[];
+      discardExisting?: boolean;
       mode?: "latest" | "older";
     } = {},
   ): void {
@@ -2141,8 +2161,9 @@ export function createLiveStore(
       // seq > historySeq stay (rolled-back/deleted tail messages are dropped);
       // optimistic sends stay. `cachedSeed` restores cached older pages when
       // refresh() rebuilt the session from scratch.
-      const existingMessages =
-        session.messages.length > 0
+      const existingMessages = options.discardExisting
+        ? session.messages.filter((message) => message.delivery !== undefined)
+        : session.messages.length > 0
           ? session.messages
           : options.cachedSeed && options.cachedSeed.length > 0
             ? options.cachedSeed.map((message) => ({ ...message }))
@@ -2180,7 +2201,10 @@ export function createLiveStore(
       // snapshot so rolled-back pre-reset messages are dropped.
       const known = new Set(historyMessages.map((message) => message.id));
       for (const message of session.messages) {
-        if ((keepLiveNewer(message) || message.delivery) && !known.has(message.id)) {
+        if (
+          ((!options.discardExisting && keepLiveNewer(message)) || message.delivery) &&
+          !known.has(message.id)
+        ) {
           historyMessages.push(message);
         }
       }
@@ -2268,9 +2292,11 @@ export function createLiveStore(
     draft.routinesAvailable = true;
   }
 
-  async function loadRoutines(botId?: string): Promise<void> {
+  async function loadRoutines(botId?: string, isCurrent?: () => boolean): Promise<void> {
+    if (isCurrent && !isCurrent()) return;
     try {
       const { routines } = await transport.getRoutines(botId);
+      if (isCurrent && !isCurrent()) return;
       setState((draft) => {
         draft.routinesAvailable = true;
         if (botId) {
@@ -2284,6 +2310,7 @@ export function createLiveStore(
         }
       });
     } catch (error) {
+      if (isCurrent && !isCurrent()) return;
       if (error instanceof LiveApiError && error.status === 404) {
         setState((draft) => {
           draft.routinesAvailable = false;
@@ -2301,9 +2328,14 @@ export function createLiveStore(
     }
   }
 
-  async function loadUsage(options: { silent?: boolean } = {}): Promise<void> {
+  async function loadUsage(
+    options: { silent?: boolean; isCurrent?: () => boolean } = {},
+  ): Promise<void> {
+    const isCurrent = options.isCurrent;
+    if (isCurrent && !isCurrent()) return;
     try {
       const { usage } = await transport.getUsage(timeZone());
+      if (isCurrent && !isCurrent()) return;
       const notices = usage.notices ?? [];
       setState((draft) => {
         draft.usage = usage;
@@ -2313,6 +2345,7 @@ export function createLiveStore(
       if (usage.settings.timeZone !== timeZone()) {
         try {
           const saved = await transport.saveUsageSettings({ timeZone: timeZone() });
+          if (isCurrent && !isCurrent()) return;
           setState((draft) => {
             draft.usage = saved.usage;
           });
@@ -2321,6 +2354,7 @@ export function createLiveStore(
         }
       }
     } catch (error) {
+      if (isCurrent && !isCurrent()) return;
       if (error instanceof LiveApiError && error.status === 404) {
         setState((draft) => {
           draft.usageAvailable = false;
@@ -3568,18 +3602,37 @@ export function createLiveStore(
 
   async function refresh(): Promise<void> {
     if (destroyed) return;
+    const refreshId = ++refreshRequestSeq;
+    const resetGenAtStart = new Map(resetGenerationByBot);
+    const hasResetSinceStart = (): boolean => {
+      if (resetGenerationByBot.size !== resetGenAtStart.size) return true;
+      for (const [botId, gen] of resetGenerationByBot) {
+        if ((resetGenAtStart.get(botId) ?? 0) !== gen) return true;
+      }
+      return false;
+    };
+    const isSupersededRefresh = (): boolean =>
+      destroyed || refreshId !== refreshRequestSeq || hasResetSinceStart();
+    const isCurrentRefresh = (): boolean => !isSupersededRefresh();
+    const lastEventSeqAtStart = new Map(lastEventSeqBySession);
+    const liveMessageSeqAtStart = new Map<string, Map<string, number>>();
+    for (const [sessionId, byMessage] of liveMessageSeqBySession) {
+      liveMessageSeqAtStart.set(sessionId, new Map(byMessage));
+    }
     setState((draft) => {
       draft.auth = draft.auth === "ready" ? "ready" : "loading";
       draft.bootError = null;
     });
     try {
       const { bots: apiBots } = await transport.getBots();
-      const passkeysLoaded = loadPasskeys();
+      if (isSupersededRefresh()) return;
+      const passkeysLoaded = loadPasskeys(isCurrentRefresh);
       const machinesRequestId = ++machineRequestCounter;
       const [connectionsResult, machinesResult] = await Promise.allSettled([
         loadConnectionsIntoState(),
         transport.getMachines(),
       ]);
+      if (isSupersededRefresh()) return;
       let cloud = defaultCloud();
       let aiGateway: { available: boolean; notice?: string; defaultGatewayId?: string } = {
         available: true,
@@ -3614,6 +3667,7 @@ export function createLiveStore(
 
       // Before anything opens: this device may have to add or check a passkey.
       await passkeysLoaded;
+      if (isSupersededRefresh()) return;
       if (state.auth === "signin") return;
 
       if (apiBots.length === 0) {
@@ -3650,12 +3704,14 @@ export function createLiveStore(
           // Archiving the last chat may have succeeded just before a disconnect.
           // On retry or reload, ensure the bot has an openable chat.
           if (sessions.length === 0) {
+            if (isSupersededRefresh()) return { detail: detail.bot, sessions };
             const { session } = await transport.createSession(bot.id, "New chat");
             return { detail: detail.bot, sessions: [session] };
           }
           return { detail: detail.bot, sessions };
         }),
       );
+      if (isSupersededRefresh()) return;
 
       const nextBots = details.map((entry, index) =>
         mapApiBot(entry.detail, state.bots.find((candidate) => candidate.id === entry.detail.id), index),
@@ -3694,6 +3750,7 @@ export function createLiveStore(
           return { ...request, history };
         }),
       );
+      if (isSupersededRefresh()) return;
 
       // Read the pending list and one limited agent-activity snapshot for the
       // actually open chat after the active history above. The history carries
@@ -3708,6 +3765,7 @@ export function createLiveStore(
               .catch(() => null)
           : Promise.resolve(null),
       ]);
+      if (isSupersededRefresh()) return;
 
       let activeBotId = preferredActiveBotId;
 
@@ -3754,10 +3812,38 @@ export function createLiveStore(
         hydratedScope: cacheEnabled ? scopeKey : null,
         cacheSuspended: cacheSuspendedNow,
       };
+      // Preserve only live events that arrived while this refresh was in flight.
+      // Pre-refresh tracking is cleared as before so rolled-back old-generation
+      // messages are still discarded on a real refresh. Any stream reset during
+      // this refresh supersedes it above before reaching this commit.
+      const newlyObservedEventSeq = new Map<string, number>();
+      for (const [sessionId, seq] of lastEventSeqBySession) {
+        if (seq > (lastEventSeqAtStart.get(sessionId) ?? 0)) {
+          newlyObservedEventSeq.set(sessionId, seq);
+        }
+      }
+      const newlyObservedLiveMessages = new Map<string, Map<string, number>>();
+      for (const [sessionId, byMessage] of liveMessageSeqBySession) {
+        const startByMessage = liveMessageSeqAtStart.get(sessionId);
+        let added: Map<string, number> | null = null;
+        for (const [messageId, seq] of byMessage) {
+          if (seq > (startByMessage?.get(messageId) ?? 0)) {
+            if (!added) added = new Map();
+            added.set(messageId, seq);
+          }
+        }
+        if (added) newlyObservedLiveMessages.set(sessionId, added);
+      }
       cursorByBot.clear();
       includedSeqBySession.clear();
       lastEventSeqBySession.clear();
       liveMessageSeqBySession.clear();
+      for (const [sessionId, seq] of newlyObservedEventSeq) {
+        lastEventSeqBySession.set(sessionId, seq);
+      }
+      for (const [sessionId, byMessage] of newlyObservedLiveMessages) {
+        liveMessageSeqBySession.set(sessionId, byMessage);
+      }
       agentActivitySinceByBot.clear();
       staleAfterReset.clear();
       resetRefreshInFlightByBot.clear();
@@ -3783,9 +3869,19 @@ export function createLiveStore(
       for (const { botId, history } of histories) {
         // Build against a temporary state so the shared reducer stays consistent.
         const draft = structuredClone(nextState);
+        const isOlder = history.coverage === "older";
+        const seq = historySnapshotSeq(history);
+        const sessionId = history.session.id;
+        const observedEventSeq = newlyObservedEventSeq.get(sessionId) ?? 0;
+        const observedLiveMsgSeq = maxLiveMessageSeq(sessionId);
+        const liveAhead = observedEventSeq > seq || observedLiveMsgSeq > seq;
+        const priorCoveredSeq = coveredSeqBySession.get(sessionId);
+        const isRollback =
+          !isOlder && !liveAhead && priorCoveredSeq !== undefined && seq < priorCoveredSeq;
         applyHistoryToDraft(draft, botId, history, {
           initial: true,
-          cachedSeed: cachedSeeds.get(history.session.id),
+          cachedSeed: isRollback ? undefined : cachedSeeds.get(sessionId),
+          ...(isRollback ? { discardExisting: true } : {}),
         });
         nextState.bots = draft.bots;
         nextState.sessions = draft.sessions;
@@ -3828,20 +3924,37 @@ export function createLiveStore(
           .map((session) => projectCachedSession(session))
           .filter((session): session is NonNullable<typeof session> => session !== null);
         let activeHistoryInput: import("./local-cache").CacheHistoryInput | null = null;
+        let flushActiveLiveSession: { botId: string; sessionId: string } | null = null;
         if (
           activeHistory &&
           activeHistory.session.kind !== "work" &&
           activeHistory.session.archivedAt == null
         ) {
           const seq = historySnapshotSeq(activeHistory);
-          rememberCoveredSeq(activeHistory.session.id, seq);
+          const sessionId = activeHistory.session.id;
+          const observedEventSeq = newlyObservedEventSeq.get(sessionId) ?? 0;
+          const observedLiveMsgSeq = maxLiveMessageSeq(sessionId);
+          const liveAhead = observedEventSeq > seq || observedLiveMsgSeq > seq;
+          if (liveAhead) {
+            // A live event confirmed while this refresh was in flight is ahead
+            // of the snapshot: keep the higher watermark, withhold rebase
+            // authority from this snapshot write, and flush canonical state.
+            rememberCoveredSeq(sessionId, Math.max(seq, observedEventSeq, observedLiveMsgSeq));
+            flushActiveLiveSession = { botId: activeHistoryEntry!.botId, sessionId };
+          } else if (Number.isFinite(seq) && seq >= 0) {
+            // Refresh replaces canonical state, so an authoritative rollback
+            // snapshot must lower this session's watermark rather than keep the
+            // old generation's max.
+            coveredSeqBySession.set(sessionId, Math.floor(seq));
+          }
           activeHistoryInput = {
             botId: activeHistoryEntry!.botId,
-            sessionId: activeHistory.session.id,
+            sessionId,
             title: activeHistory.session.title,
             lastOpenedAt: activeHistory.session.lastOpenedAt,
             snapshotSeq: seq,
             coveredSeq: seq,
+            ...(liveAhead ? {} : { authoritativeSnapshot: true }),
             // Windowed first page: the cache replaces only this interval and
             // keeps older stored pages as unverified. Legacy full responses
             // (older servers) omit `window` and keep replacing the record.
@@ -3862,11 +3975,14 @@ export function createLiveStore(
         const commitScope = scopeKey;
         void (async () => {
           try {
+            if (isSupersededRefresh()) return;
             const priorHint = readCacheScopeHint();
             if (priorHint && priorHint !== commitScope) {
               await discardUntrustedCache("scope_changed");
+              if (isSupersededRefresh()) return;
             }
             writeCacheScopeHint(commitScope);
+            if (isSupersededRefresh()) return;
             await writeRefreshSnapshot({
               scopeKey: commitScope,
               activeBotId: nextState.activeBotId,
@@ -3875,19 +3991,38 @@ export function createLiveStore(
               sessions: snapshotSessions,
               activeHistory: activeHistoryInput,
             });
+            if (isSupersededRefresh()) return;
+            const postCommitLiveAhead =
+              activeHistoryInput !== null &&
+              ((lastEventSeqBySession.get(activeHistoryInput.sessionId) ?? 0) >
+                (activeHistoryInput.snapshotSeq ?? 0) ||
+                maxLiveMessageSeq(activeHistoryInput.sessionId) >
+                  (activeHistoryInput.snapshotSeq ?? 0));
+            if (flushActiveLiveSession) {
+              scheduleCacheWrite(
+                flushActiveLiveSession.botId,
+                flushActiveLiveSession.sessionId,
+                true,
+              );
+            } else if (postCommitLiveAhead && activeHistoryInput) {
+              scheduleCacheWrite(activeHistoryInput.botId, activeHistoryInput.sessionId, true);
+            }
           } catch {
             // Cache is rebuildable; network state stays live.
           }
         })();
       }
 
-      await loadMemories(activeBotId);
-      await loadConnectors();
+      await loadMemories(activeBotId, isCurrentRefresh);
+      if (isSupersededRefresh()) return;
+      await loadConnectors(isCurrentRefresh);
+      if (isSupersededRefresh()) return;
       applySignInReturn();
       applyPendingPushNavigation();
-      void loadRoutines();
-      void loadUsage({ silent: true });
+      void loadRoutines(undefined, isCurrentRefresh);
+      void loadUsage({ silent: true, isCurrent: isCurrentRefresh });
     } catch (error) {
+      if (isSupersededRefresh()) return;
       if (handleAuthError(error)) return;
       const hasReadOnlyPreview =
         (state.cacheView === "preview" || state.cacheView === "offline") && state.bots.length > 0;
@@ -3965,7 +4100,10 @@ export function createLiveStore(
    * Read the cached copy of a chat as a merge base for its first window.
    * Best-effort: a miss, legacy record or blocked IDB just means no seed.
    */
-  async function readCachedSeed(botId: string, sessionId: string): Promise<Message[] | undefined> {
+  async function readCachedSeed(
+    botId: string,
+    sessionId: string,
+  ): Promise<{ messages: Message[]; coveredSeq: number } | undefined> {
     // Only a page that already holds the cache hint can own cached records;
     // without it there is nothing trustworthy (or even present) to read, and
     // skipping the IDB round trip keeps first paint off storage latency.
@@ -3987,7 +4125,10 @@ export function createLiveStore(
         return undefined;
       }
       if (!cached || cached.botId !== botId || cached.messages.length === 0) return undefined;
-      return cached.messages.map(previewMessage);
+      return {
+        messages: cached.messages.map(previewMessage),
+        coveredSeq: cached.coveredSeq,
+      };
     } catch {
       return undefined;
     }
@@ -4030,7 +4171,7 @@ export function createLiveStore(
     // Only a session with nothing on screen needs the cached older pages as a
     // merge base; an already loaded session keeps its canonical list. The read
     // runs in parallel with the request so it adds no latency to the window.
-    const seedPromise: Promise<Message[] | undefined> =
+    const seedPromise: Promise<{ messages: Message[]; coveredSeq: number } | undefined> =
       current && current.messages.length === 0 && current.loaded === false
         ? readCachedSeed(botId, sessionId)
         : Promise.resolve(undefined);
@@ -4060,24 +4201,37 @@ export function createLiveStore(
       ) {
         return;
       }
-      const cachedSeed = isWindowedHistory(history) ? await seedPromise : undefined;
+      const cachedSeedEntry = isWindowedHistory(history) ? await seedPromise : undefined;
       if (closedChats.has(sessionId)) return;
       if (historyRequestIdBySession.get(sessionId) !== requestId) return;
       if (historyRefreshEpoch !== refreshEpochAtStart) return;
       // Applying this latest page invalidates any older-page read that may have
       // started against the previous base while this request was in flight.
       activeOlderHistoryBySession.delete(sessionId);
+      const snapshotSeq = historySnapshotSeq(history);
+      const liveMsgSeq = maxLiveMessageSeq(sessionId);
+      const liveAhead =
+        (lastEventSeqBySession.get(sessionId) ?? 0) > snapshotSeq ||
+        liveMsgSeq > snapshotSeq;
+      const priorCoveredSeq = Math.max(
+        coveredSeqBySession.get(sessionId) ?? 0,
+        cachedSeedEntry?.coveredSeq ?? 0,
+      );
+      const isRollback = !liveAhead && priorCoveredSeq > snapshotSeq;
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
           preserveLiveState: (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
-          cachedSeed,
+          cachedSeed: isRollback ? undefined : cachedSeedEntry?.messages,
+          ...(isRollback ? { discardExisting: true } : {}),
           mode: "latest",
         });
       });
       staleAfterReset.delete(sessionId);
-      cacheWriteAuthoritative(botId, history, { mode: "latest" });
-      const liveMsgSeq = maxLiveMessageSeq(sessionId);
-      if (liveMsgSeq > historySnapshotSeq(history)) {
+      cacheWriteAuthoritative(botId, history, {
+        mode: "latest",
+        authoritativeSnapshot: !liveAhead,
+      });
+      if (liveMsgSeq > snapshotSeq) {
         rememberCoveredSeq(sessionId, liveMsgSeq);
         scheduleCacheWrite(botId, sessionId, true);
       }
@@ -4172,7 +4326,8 @@ export function createLiveStore(
     }
   }
 
-  async function loadMemories(botId?: string): Promise<void> {
+  async function loadMemories(botId?: string, isCurrent?: () => boolean): Promise<void> {
+    if (isCurrent && !isCurrent()) return;
     if (cacheReadOnlyView()) return;
     const targetBotId = botId ?? state.activeBotId;
     if (!targetBotId) {
@@ -4184,6 +4339,7 @@ export function createLiveStore(
     }
     try {
       const { memories } = await transport.getMemories(targetBotId);
+      if (isCurrent && !isCurrent()) return;
       setState((draft) => {
         draft.memoriesAvailable = true;
         const deleted = draft.memories.filter((memory) => memory.deleted);
@@ -4195,6 +4351,7 @@ export function createLiveStore(
         draft.memories = merged;
       });
     } catch (error) {
+      if (isCurrent && !isCurrent()) return;
       if (error instanceof LiveApiError && error.status === 404) {
         setState((draft) => {
           draft.memoriesAvailable = false;
@@ -4321,11 +4478,13 @@ export function createLiveStore(
   /** The owner left the step; a later reload must not bring it back. */
   let passkeyStepClosed = false;
 
-  async function loadPasskeys(): Promise<boolean> {
+  async function loadPasskeys(isCurrent?: () => boolean): Promise<boolean> {
+    if (isCurrent && !isCurrent()) return true;
     const requestId = ++passkeyRequestCounter;
     const check = beginApprovalDeviceCheck();
     try {
       const result = await transport.listPasskeys();
+      if (isCurrent && !isCurrent()) return true;
       // A newer read is on its way, and this one may miss the latest change.
       if (requestId !== passkeyRequestCounter) return true;
       matchApprovalKey(result.requirePasskey === false ? null : (result.device ?? null), check);
@@ -4357,6 +4516,7 @@ export function createLiveStore(
       });
       return true;
     } catch (error) {
+      if (isCurrent && !isCurrent()) return false;
       if (handleAuthError(error)) return false;
       // Leave the list unknown so the app does not imply there are no passkeys.
       return false;
@@ -4768,6 +4928,7 @@ export function createLiveStore(
 
   /** Clears everything a signed-out browser should not show. */
   function endSession(): void {
+    refreshRequestSeq += 1;
     purgeStoreCache("logout");
     closeStreams();
     closedChats.clear();
@@ -4827,13 +4988,16 @@ export function createLiveStore(
     }
   }
 
-  async function loadConnectors(): Promise<void> {
+  async function loadConnectors(isCurrent?: () => boolean): Promise<void> {
+    if (isCurrent && !isCurrent()) return;
     try {
       const result = await transport.getConnectors();
+      if (isCurrent && !isCurrent()) return;
       setState((draft) => {
         draft.connectors = result.connectors;
       });
     } catch (error) {
+      if (isCurrent && !isCurrent()) return;
       if (handleAuthError(error)) return;
       if (error instanceof LiveApiError && error.status === 404) {
         setState((draft) => {

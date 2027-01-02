@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeHistoryCursor, encodeHistoryCursor, type ApiMessage } from "@tinybots/protocol";
 import { createAppStore, type AppStore } from "../src/lib/store";
+import { LiveApiError } from "../src/lib/live";
 import type { Session } from "../src/lib/api";
 import { FakeIndexedDB } from "./fake-indexeddb";
 import { FakeLiveServer } from "./fake-live";
@@ -1209,5 +1210,766 @@ describe("P1-3 web history paging with the local cache", () => {
     const sess3 = store.getState().sessions.find((item) => item.id === "sess_3")!;
     expect(sess3.messages.at(-1)?.id).toBe("m061_live");
     expect(sess3.messages.length).toBe(51);
+  });
+
+  it("issue #375: server rollback while page is closed rebases IDB on refresh so subsequent reloads do not preview rolled-back messages", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 10));
+    server.historyHighWater = 100;
+
+    // 1) Initial load caches m001..m010 at coveredSeq/snapshotSeq 100.
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 10);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.messages.length === 10 && stored.coveredSeq === 100;
+    });
+
+    // 2) Close page (IDB + localStorage + scope cookie persist).
+    store.destroy();
+    resetLocalCacheForTests();
+
+    // 3) While closed, the server rolls back to m001..m008 at seq 10.
+    server.messages.set("sess_1", range(1, 8));
+    server.historyHighWater = 10;
+
+    // 4) Reload #1: gate getBots so preview is observable, then release.
+    const baseGetBots = server.getBots.bind(server);
+    let releaseReload1!: () => void;
+    const gate1 = new Promise<void>((resolve) => {
+      releaseReload1 = resolve;
+    });
+    let gated1 = true;
+    server.getBots = async () => {
+      if (gated1) {
+        gated1 = false;
+        await gate1;
+      }
+      return baseGetBots();
+    };
+
+    const reload1 = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => reload1.getState().cacheView === "preview");
+    expect(sessionOf(reload1).messages.map((message) => message.id)).toEqual(
+      range(1, 10).map((message) => message.id),
+    );
+    releaseReload1();
+
+    await waitFor(() => reload1.getState().auth === "ready" && reload1.getState().cacheView === "live");
+    await waitFor(() => sessionOf(reload1).loaded === true && sessionOf(reload1).fromCache === undefined);
+    expect(sessionOf(reload1).messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+
+    // IDB must rebase to coveredSeq/snapshotSeq 10 with only m001..m008 (no m009/m010).
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 10 && stored.snapshotSeq === 10 && stored.messages.length === 8;
+    });
+    const rebased = await readCachedHistory("sess_1");
+    expect(rebased!.messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+    expect(rebased!.coveredSeq).toBe(10);
+    expect(rebased!.snapshotSeq).toBe(10);
+    let dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m009");
+    expect(dump).not.toContain("m010");
+
+    // 5) Reload #2: preview MUST show only m001..m008 and NEVER briefly resurrect m009/m010.
+    reload1.destroy();
+    resetLocalCacheForTests();
+    let releaseReload2!: () => void;
+    const gate2 = new Promise<void>((resolve) => {
+      releaseReload2 = resolve;
+    });
+    let gated2 = true;
+    server.getBots = async () => {
+      if (gated2) {
+        gated2 = false;
+        await gate2;
+      }
+      return baseGetBots();
+    };
+
+    const reload2 = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => reload2.getState().cacheView === "preview");
+    expect(sessionOf(reload2).messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+    releaseReload2();
+    await waitFor(() => reload2.getState().auth === "ready" && reload2.getState().cacheView === "live");
+    await waitFor(() => sessionOf(reload2).loaded === true && sessionOf(reload2).fromCache === undefined);
+    expect(sessionOf(reload2).messages.map((message) => message.id)).toEqual(
+      range(1, 8).map((message) => message.id),
+    );
+
+    // 6) Post-rollback live event at seq 11 advances coveredSeq to 11 and excludes m009/m010.
+    const postRollbackMsg = msg(11, { text: "Post-rollback live message" });
+    server.messages.get("sess_1")!.push(postRollbackMsg);
+    server.historyHighWater = 11;
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: postRollbackMsg,
+      at: 11,
+    });
+    await waitFor(() => sessionOf(reload2).messages.some((message) => message.id === "m011"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 11 && stored.messages.some((message) => message.id === "m011");
+    });
+    dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m009");
+    expect(dump).not.toContain("m010");
+
+    // 7) Same-document refresh() after another rollback (to seq 5, m001..m006)
+    // resets in-memory coveredSeqBySession so a following live event at seq 6
+    // writes coveredSeq 6 (not the pre-refresh watermark 11).
+    server.messages.set("sess_1", range(1, 6));
+    server.historyHighWater = 5;
+    reload2.refresh();
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 5 && stored.snapshotSeq === 5 && stored.messages.length === 6;
+    });
+    const postSameDocMsg = msg(7, { id: "m007_fresh", text: "After same-doc refresh" });
+    server.messages.get("sess_1")!.push(postSameDocMsg);
+    server.historyHighWater = 6;
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 6,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: postSameDocMsg,
+      at: 7,
+    });
+    await waitFor(() => sessionOf(reload2).messages.some((message) => message.id === "m007_fresh"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.messages.some((message) => message.id === "m007_fresh") === true;
+    });
+    const afterSameDocLive = await readCachedHistory("sess_1");
+    expect(afterSameDocLive!.coveredSeq).toBe(6);
+    expect(afterSameDocLive!.messages.map((message) => message.id)).toEqual([
+      ...range(1, 6).map((message) => message.id),
+      "m007_fresh",
+    ]);
+  });
+
+  it("issue #375: live-ahead race during loadHistory does not rebase cache or drop live-confirmed messages", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 5));
+    server.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Live-race chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.messages.set(
+      "sess_2",
+      range(1, 8).map((message) => ({ ...message, sessionId: "sess_2" })),
+    );
+    server.historyHighWater = 10;
+
+    // Seed IDB with sess_2 already at coveredSeq 11 (e.g., from a live event
+    // already persisted) containing m001..m008 + m009_live.
+    const liveMsg: ApiMessage = {
+      id: "m009_live",
+      sessionId: "sess_2",
+      role: "assistant",
+      text: "Persisted live message at seq 11",
+      createdAt: 9,
+    };
+    writeCacheScopeHint(SCOPE);
+    await writeRefreshSnapshot({
+      scopeKey: SCOPE,
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [
+        projectCachedBot({
+          id: "bot_1",
+          name: "Sunny",
+          role: "Assistant",
+          personality: "Warm",
+          glyph: "sun",
+          theme: "apricot",
+        })!,
+      ],
+      sessions: [
+        projectCachedSession({
+          id: "sess_1",
+          botId: "bot_1",
+          title: "Long chat",
+          kind: "chat",
+          archivedAt: null,
+          lastOpenedAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        } as never)!,
+        projectCachedSession({
+          id: "sess_2",
+          botId: "bot_1",
+          title: "Live-race chat",
+          kind: "chat",
+          archivedAt: null,
+          lastOpenedAt: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        } as never)!,
+      ],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 1,
+        coveredSeq: 10,
+        snapshotSeq: 10,
+        messages: range(1, 5).map(projectCachedMessage),
+      },
+    });
+    const { writeCachedHistory } = await import("../src/lib/local-cache");
+    await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_2",
+      title: "Live-race chat",
+      lastOpenedAt: 0,
+      coveredSeq: 11,
+      snapshotSeq: 10,
+      messages: [
+        ...range(1, 8).map((message) => projectCachedMessage({ ...message, sessionId: "sess_2" })),
+        projectCachedMessage(liveMsg),
+      ],
+    });
+    resetLocalCacheForTests();
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).loaded === true && sessionOf(store).fromCache === undefined);
+
+    // Hold loadHistory("bot_1", "sess_2") (which returns snapshotSeq 10, m001..m008)
+    // while a live event at seq 11 arrives for sess_2.
+    let releaseSess2!: () => void;
+    const sess2Gate = new Promise<void>((resolve) => {
+      releaseSess2 = resolve;
+    });
+    let held = false;
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (sessionId === "sess_2" && !held) {
+        held = true;
+        await sess2Gate;
+      }
+      return response;
+    };
+
+    store.selectSession("sess_2");
+    await waitFor(() => held === true);
+
+    // Live run.finished at seq 11 arrives while the snapshotSeq 10 history read is in flight.
+    server.deliverDuplicate("bot_1", {
+      type: "run.finished",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_2",
+      runId: "run_live_11",
+      status: "done",
+      at: 11,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Release the older snapshotSeq 10 response: because live state is ahead (seq 11 > 10),
+    // loadHistory must NOT mark authoritativeSnapshot: true, so IDB must NOT rebase down
+    // to coveredSeq 10 or drop m009_live.
+    releaseSess2();
+    await waitFor(
+      () => store.getState().sessions.find((item) => item.id === "sess_2")?.loaded === true,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const stored2 = await readCachedHistory("sess_2");
+    expect(stored2).not.toBeNull();
+    expect(stored2!.coveredSeq).toBe(11);
+    expect(stored2!.messages.map((message) => message.id)).toContain("m009_live");
+  });
+
+  it("issue #375: superseded refresh cannot overwrite newer refresh state or downgrade IDB", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 8));
+    server.historyHighWater = 10;
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 8);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 10 && stored.messages.length === 8;
+    });
+
+    // Hold refresh A at getHistory (seq 10, 8 messages) while refresh B runs and commits seq 11 (9 messages).
+    let releaseRefreshA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseRefreshA = resolve;
+    });
+    let heldA = false;
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (!heldA) {
+        heldA = true;
+        await gateA;
+      }
+      return response;
+    };
+
+    store.refresh();
+    await waitFor(() => heldA === true);
+
+    const newerMsg = msg(9, { text: "Committed by refresh B" });
+    server.messages.get("sess_1")!.push(newerMsg);
+    server.historyHighWater = 11;
+    store.refresh();
+
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m009"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 11 && stored.messages.length === 9;
+    });
+    await waitFor(() => server.calls.filter((call) => call.method === "getMemories").length >= 2);
+    const memoriesBeforeReleaseA = server.calls.filter((call) => call.method === "getMemories").length;
+
+    // Release superseded refresh A: it must be discarded quietly without committing or touching IDB.
+    releaseRefreshA();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(server.calls.filter((call) => call.method === "getMemories")).toHaveLength(
+      memoriesBeforeReleaseA,
+    );
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(
+      range(1, 9).map((message) => message.id),
+    );
+    const stored = await readCachedHistory("sess_1");
+    expect(stored).not.toBeNull();
+    expect(stored!.coveredSeq).toBe(11);
+    expect(stored!.snapshotSeq).toBe(11);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      range(1, 9).map((message) => message.id),
+    );
+  });
+
+  it("issue #375: live session.message arriving during an in-flight refresh survives in UI and IDB without lowering coveredSeq", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 8));
+    server.historyHighWater = 10;
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 8);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 10 && stored.messages.length === 8;
+    });
+
+    // 1) Hold a seq-10 refresh while a seq-11 live message arrives and persists to IDB.
+    let releaseRefresh1!: () => void;
+    const gate1 = new Promise<void>((resolve) => {
+      releaseRefresh1 = resolve;
+    });
+    let held1 = false;
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (!held1) {
+        held1 = true;
+        await gate1;
+      }
+      return response;
+    };
+
+    const memoriesBeforeRefresh1 = server.calls.filter((call) => call.method === "getMemories").length;
+    store.refresh();
+    await waitFor(() => held1 === true);
+
+    const liveMsg11 = msg(9, { id: "m009_live", text: "Live message at seq 11" });
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 11,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: liveMsg11,
+      at: 9,
+    });
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m009_live"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 11 && stored.messages.some((message) => message.id === "m009_live");
+    });
+
+    // Release seq-10 refresh and wait for commit: m009_live must survive in UI and IDB, with coveredSeq >= 11.
+    releaseRefresh1();
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "getMemories").length > memoriesBeforeRefresh1,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m009_live",
+    ]);
+    let stored = await readCachedHistory("sess_1");
+    expect(stored).not.toBeNull();
+    expect(stored!.coveredSeq).toBeGreaterThanOrEqual(11);
+    expect(stored!.messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m009_live",
+    ]);
+
+    // 2) Also cover when a live seq-12 message arrives during a held seq-11 refresh
+    // and the refresh commits before the debounced live cache write fires.
+    server.messages.get("sess_1")!.push(liveMsg11);
+    server.historyHighWater = 11;
+    let releaseRefresh2!: () => void;
+    const gate2 = new Promise<void>((resolve) => {
+      releaseRefresh2 = resolve;
+    });
+    let held2 = false;
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (!held2) {
+        held2 = true;
+        await gate2;
+      }
+      return response;
+    };
+
+    const memoriesBeforeRefresh2 = server.calls.filter((call) => call.method === "getMemories").length;
+    store.refresh();
+    await waitFor(() => held2 === true);
+
+    const liveMsg12 = msg(10, { id: "m010_live", text: "Unflushed live message at seq 12" });
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 12,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: liveMsg12,
+      at: 10,
+    });
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m010_live"));
+
+    // Release immediately (before the 350ms live debounce timer fires).
+    releaseRefresh2();
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "getMemories").length > memoriesBeforeRefresh2,
+    );
+    await waitFor(async () => {
+      const record = await readCachedHistory("sess_1");
+      return (
+        record !== null &&
+        record.coveredSeq >= 12 &&
+        record.messages.some((message) => message.id === "m010_live")
+      );
+    });
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m009_live",
+      "m010_live",
+    ]);
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(12);
+    expect(stored!.messages.map((message) => message.id)).toEqual([
+      ...range(1, 8).map((message) => message.id),
+      "m009_live",
+      "m010_live",
+    ]);
+  });
+
+  it.each(["listPasskeys", "getMemories", "getConnectors", "getRoutines", "getUsage"] as const)(
+    "issue #375: delayed 401 from superseded refresh helper (%s) cannot sign out or purge newer cache",
+    async (helperMethod) => {
+      fake = new FakeIndexedDB();
+      Object.defineProperty(globalThis, "indexedDB", {
+        configurable: true,
+        writable: true,
+        value: fake,
+      });
+      const server = cachedServer(range(1, 8));
+      server.historyHighWater = 10;
+
+      const store = track(createAppStore({ transport: server, storage: localStorage }));
+      await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+      await waitFor(() => sessionOf(store).messages.length === 8);
+      await waitFor(async () => {
+        const stored = await readCachedHistory("sess_1");
+        return stored?.coveredSeq === 10 && stored.messages.length === 8;
+      });
+      // Let initial boot's post-commit helpers settle before intercepting refresh A.
+      await waitFor(
+        () =>
+          server.calls.some((call) => call.method === "getRoutines") &&
+          server.calls.some((call) => call.method === "getUsage"),
+      );
+
+      let release401!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release401 = resolve;
+      });
+      let held = false;
+      const original = (server[helperMethod] as (...args: unknown[]) => Promise<unknown>).bind(
+        server,
+      );
+      (server as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>)[
+        helperMethod
+      ] = async (...args: unknown[]) => {
+        if (!held) {
+          held = true;
+          await gate;
+          throw new LiveApiError(401, "unauthorized", "unauthorized");
+        }
+        return original(...args);
+      };
+
+      // Start refresh A and wait until it enters the intercepted helper.
+      store.refresh();
+      await waitFor(() => held === true);
+
+      // Refresh B supersedes A and commits seq 11 with a 9th message.
+      server.messages.get("sess_1")!.push(msg(9, { text: "Committed by refresh B" }));
+      server.historyHighWater = 11;
+      store.refresh();
+
+      await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m009"));
+      await waitFor(async () => {
+        const stored = await readCachedHistory("sess_1");
+        return stored?.coveredSeq === 11 && stored.messages.length === 9;
+      });
+
+      // Release refresh A's delayed 401: it must be ignored without signing out or purging IDB.
+      release401();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(store.getState().auth).toBe("ready");
+      expect(store.getState().cacheView).toBe("live");
+      expect(sessionOf(store).messages.map((message) => message.id)).toEqual(
+        range(1, 9).map((message) => message.id),
+      );
+      const stored = await readCachedHistory("sess_1");
+      expect(stored).not.toBeNull();
+      expect(stored!.coveredSeq).toBe(11);
+      expect(stored!.snapshotSeq).toBe(11);
+      expect(stored!.messages.map((message) => message.id)).toEqual(
+        range(1, 9).map((message) => message.id),
+      );
+    },
+  );
+
+  it("issue #375: delayed refresh cannot undo a newer stream reset", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+    const server = cachedServer(range(1, 8));
+    server.historyHighWater = 20;
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).messages.length === 8);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 20 && stored.messages.length === 8;
+    });
+
+    // Hold refresh A at seq 20 (8 messages).
+    let releaseRefreshA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseRefreshA = resolve;
+    });
+    let heldA = false;
+    const originalGetHistory = server.getHistory.bind(server);
+    server.getHistory = async (botId, sessionId, options = {}) => {
+      const response = await originalGetHistory(botId, sessionId, options);
+      if (!heldA) {
+        heldA = true;
+        await gateA;
+      }
+      return response;
+    };
+
+    store.refresh();
+    await waitFor(() => heldA === true);
+
+    // While refresh A is in flight, a replay_limit reset advances the bot to seq 30 (9 messages).
+    server.messages.get("sess_1")!.push(msg(9, { id: "m009_reset", text: "Post-reset message" }));
+    server.historyHighWater = 30;
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 30,
+      resetRequired: true,
+      reason: "replay_limit",
+    });
+
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m009_reset"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 30 && stored.messages.length === 9;
+    });
+
+    // Release delayed pre-reset refresh A: UI and IDB must remain at seq 30 with all 9 messages.
+    releaseRefreshA();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const expectedIds = [...range(1, 8).map((message) => message.id), "m009_reset"];
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(expectedIds);
+    const stored = await readCachedHistory("sess_1");
+    expect(stored).not.toBeNull();
+    expect(stored!.coveredSeq).toBe(30);
+    expect(stored!.messages.map((message) => message.id)).toEqual(expectedIds);
+  });
+
+  it("issue #375: first live write after windowed rollback does not restore old cached messages", async () => {
+    fake = new FakeIndexedDB();
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: fake,
+    });
+
+    // Seed IDB with 200 old-generation messages (m001..m200) at coveredSeq 300.
+    writeCacheScopeHint(SCOPE);
+    await writeRefreshSnapshot({
+      scopeKey: SCOPE,
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [
+        projectCachedBot({
+          id: "bot_1",
+          name: "Sunny",
+          role: "Assistant",
+          personality: "Warm",
+          glyph: "sun",
+          theme: "apricot",
+        })!,
+      ],
+      sessions: [
+        projectCachedSession({
+          id: "sess_1",
+          botId: "bot_1",
+          title: "Long chat",
+          kind: "chat",
+          archivedAt: null,
+          lastOpenedAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        } as never)!,
+      ],
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 1,
+        coveredSeq: 300,
+        snapshotSeq: 300,
+        messages: range(1, 200).map(projectCachedMessage),
+      },
+    });
+    resetLocalCacheForTests();
+
+    // Server rolled back to only m100..m180 at seq 100 (latest window = m131..m180, 50 msgs).
+    const server = cachedServer(range(100, 180));
+    server.historyHighWater = 100;
+
+    // Gate getBots so cached preview (m001..m200) hydrates before refresh commits.
+    const baseGetBots = server.getBots.bind(server);
+    let releaseBots!: () => void;
+    const botsGate = new Promise<void>((resolve) => {
+      releaseBots = resolve;
+    });
+    let gated = true;
+    server.getBots = async () => {
+      if (gated) {
+        gated = false;
+        await botsGate;
+      }
+      return baseGetBots();
+    };
+
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+    expect(sessionOf(store).messages).toHaveLength(200);
+    releaseBots();
+
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    await waitFor(() => sessionOf(store).loaded === true && sessionOf(store).fromCache === undefined);
+
+    const expectedWindowIds = range(131, 180).map((message) => message.id);
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(expectedWindowIds);
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return stored?.coveredSeq === 100 && stored.snapshotSeq === 100 && stored.messages.length === 50;
+    });
+
+    // Deliver the first live confirmed message after rollback (seq 101): UI and IDB must
+    // contain only the rolled-back window + the live message, never old m001..m099 / m181..m200.
+    const liveMsg = msg(181, { id: "m181_live", text: "First live after rollback" });
+    server.messages.get("sess_1")!.push(liveMsg);
+    server.historyHighWater = 101;
+    server.deliverDuplicate("bot_1", {
+      type: "session.message",
+      seq: 101,
+      botId: "bot_1",
+      sessionId: "sess_1",
+      message: liveMsg,
+      at: 181,
+    });
+
+    await waitFor(() => sessionOf(store).messages.some((message) => message.id === "m181_live"));
+    await waitFor(async () => {
+      const stored = await readCachedHistory("sess_1");
+      return (
+        stored !== null &&
+        stored.coveredSeq === 101 &&
+        stored.messages.some((message) => message.id === "m181_live")
+      );
+    });
+
+    const expectedAfterLive = [...expectedWindowIds, "m181_live"];
+    expect(sessionOf(store).messages.map((message) => message.id)).toEqual(expectedAfterLive);
+    const stored = await readCachedHistory("sess_1");
+    expect(stored).not.toBeNull();
+    expect(stored!.coveredSeq).toBe(101);
+    expect(stored!.messages.map((message) => message.id)).toEqual(expectedAfterLive);
+    const dump = JSON.stringify(fake.allRecords());
+    expect(dump).not.toContain("m001");
+    expect(dump).not.toContain("m099");
+    expect(dump).not.toContain("m200");
   });
 });
