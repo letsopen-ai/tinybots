@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import type { Bot } from "@/lib/api";
 import { type ScheduledRow, selectDeckRead, selectScheduled, serverNow } from "@/lib/deck";
+import { effectiveRoutineRunIn } from "@/lib/routines";
 import { momentLabel, repeatLabel } from "@/lib/when";
 import { Icon } from "../Icon";
 import { DeckBody, DeckSectionBox, useFocusNext, useMore, useNow, useOffline } from "./parts";
@@ -112,6 +113,10 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
         <div className="dkRows isPlain">
           {shown.map(({ row, isGone }) => {
             const sessionId = row.routine.sessionId;
+            const isOriginChat = effectiveRoutineRunIn(row.routine) === "origin-chat";
+            const boundChat = isOriginChat && sessionId
+              ? state.sessions.find((session) => session.id === sessionId)
+              : undefined;
             const body = (
               <>
                 <b>{isGone ? "Cancelled" : row.title}</b>
@@ -123,6 +128,12 @@ export function DeckScheduled({ bot, announce }: { bot: Bot; announce: (text: st
                       <span className={row.kind === "routine" ? "dkTag" : "dkTag isOnce"}>
                         {row.kind === "routine" ? "Routine" : "One-time"}
                       </span>
+                      {isOriginChat ? (
+                        <span className="dkTag isOrigin">
+                          <Icon name="clock" size={11} />
+                          {boundChat ? `Scheduled · ${boundChat.title}` : "Scheduled · in chat"}
+                        </span>
+                      ) : null}
                       {whenText(row, now)}
                     </>
                   )}

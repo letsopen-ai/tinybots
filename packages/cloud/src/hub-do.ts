@@ -1340,10 +1340,42 @@ export class HubDO extends DurableObject<Env> {
     return this.store.listArchivedSessions(botId);
   }
 
-  async archiveSession(sessionId: string): Promise<SessionRecord> {
-    const session = this.store.archiveSession(sessionId);
+  private async emitRoutinesDeleted(
+    botId: string,
+    routines: readonly RoutineRecord[],
+  ): Promise<void> {
+    if (routines.length === 0) return;
+    const stub = this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
+      recordRoutineEvent(input: Record<string, unknown>): Promise<void>;
+    };
+    for (const routine of routines) {
+      try {
+        await stub.recordRoutineEvent({
+          type: "routine.changed",
+          action: "deleted",
+          routineId: routine.id,
+          routine: null,
+        });
+      } catch {
+        // Best-effort event emission; the store transaction already committed.
+      }
+    }
+  }
+
+  async listActiveBoundRoutinesForSession(sessionId: string): Promise<RoutineRecord[]> {
+    return this.store.listActiveBoundRoutinesForSession(sessionId);
+  }
+
+  async archiveSession(
+    sessionId: string,
+    options?: { confirmDeleteScheduledTasks?: boolean },
+  ): Promise<ReturnType<HubStore["archiveSession"]>> {
+    const result = this.store.archiveSession(sessionId, options);
     await this.refreshAlarm();
-    return session;
+    if (result.deletedRoutines.length > 0) {
+      await this.emitRoutinesDeleted(result.session.botId, result.deletedRoutines);
+    }
+    return result;
   }
 
   async restoreSession(sessionId: string): Promise<SessionRecord> {
@@ -1372,8 +1404,13 @@ export class HubDO extends DurableObject<Env> {
 
   async deleteSession(sessionId: string): Promise<boolean> {
     const botId = this.store.getSession(sessionId)?.botId;
-    const deleted = this.store.deleteSession(sessionId);
-    if (botId) this.broadcastInbox(botId);
+    const { deleted, deletedRoutines } = this.store.deleteSessionWithCleanup(sessionId);
+    if (botId) {
+      this.broadcastInbox(botId);
+      if (deletedRoutines.length > 0) {
+        await this.emitRoutinesDeleted(botId, deletedRoutines);
+      }
+    }
     await this.refreshAlarm();
     return deleted;
   }

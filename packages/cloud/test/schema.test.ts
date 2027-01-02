@@ -26,7 +26,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
     };
     expect(body.ok).toBe(true);
     expect(body.object).toBe("HubDO");
-    expect(body.schemaVersion).toBe(44);
+    expect(body.schemaVersion).toBe(45);
     expect(typeof body.fts5).toBe("boolean");
     expect(body.cachedToolSets).toBe(0);
   });
@@ -43,7 +43,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
       for (const table of SCHEMA_TABLES) {
         expect(tableNames, `missing table ${table}`).toContain(table);
       }
-      expect(getSchemaVersion(sql)).toBe(44);
+      expect(getSchemaVersion(sql)).toBe(45);
 
       const migrations = sql
         .exec<{
@@ -51,7 +51,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
           name: string;
         }>("SELECT version, name FROM schema_migrations ORDER BY version")
         .toArray();
-      expect(migrations.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]);
+      expect(migrations.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]);
       expect(["memories_fts5", "memories_fts5_skipped"]).toContain(migrations[1]!.name);
       expect(migrations[2]!.name).toBe("machine_connection_state");
       expect(["memories_fts5_trigram", "memories_fts5_trigram_skipped"]).toContain(
@@ -103,7 +103,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
     });
 
     expect((await stub.getBot(bot.id))?.name).toBe("Sunny");
@@ -221,7 +221,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         forceFtsFallback: true,
       });
       expect(result.fts5).toBe(false);
-      expect(result.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]);
+      expect(result.appliedVersions).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45]);
       expect(hasMemoriesFts(sql)).toBe(false);
 
       const skipped = sql
@@ -259,7 +259,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([18]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       const machineColumns = sql
         .exec<{ name: string }>("PRAGMA table_info(machines)")
         .toArray()
@@ -293,7 +293,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([7]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       const columns = sql
         .exec<{ name: string }>("PRAGMA table_info(usage_records)")
         .toArray()
@@ -339,7 +339,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([11]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       const tables = sql
         .exec<{ name: string }>(
           "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('push_subscriptions', 'push_deliveries') ORDER BY name",
@@ -449,7 +449,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([13]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       const legacy = sql
         .exec<{
           sign_in_passkey_id: string | null;
@@ -496,7 +496,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([14]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
 
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
@@ -537,7 +537,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([15]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       const store = new HubStore(sql, {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
@@ -640,7 +640,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([19, 20]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       // The real order adds these after the table was rebuilt.
       sql.exec("ALTER TABLE bots ADD COLUMN soul_version INTEGER NOT NULL DEFAULT 1");
       sql.exec("ALTER TABLE bots ADD COLUMN outlaw_mode INTEGER NOT NULL DEFAULT 0 CHECK (outlaw_mode IN (0, 1))");
@@ -720,7 +720,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([4]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
       expect(result.fts5).toBe(true);
       const migrations = sql
         .exec<{ version: number; name: string }>(
@@ -772,6 +772,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         [42, "bot_outlaw_mode"],
         [43, "machine_reports"],
         [44, "drop_work_enabled"],
+        [45, "routine_run_in"],
       ]);
       const ftsSql = sql
         .exec<{ sql: string }>(
@@ -850,7 +851,7 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(result.appliedVersions).toEqual([40]);
-      expect(result.version).toBe(44);
+      expect(result.version).toBe(45);
 
       // Existing row survived migration intact.
       const existing = sql
@@ -883,6 +884,41 @@ describe("Hub DO SQLite schema & versioned migrations", () => {
         { agent_id: "codex", used_tokens: 1234 },
         { agent_id: "grok", used_tokens: 5678 },
       ]);
+    });
+  });
+
+  it("upgrades a Hub at schema version 44 to add routines.run_in defaulting existing rows to own-chat", async () => {
+    const stub = hubStub("schema-upgrade-v44-routine-run-in");
+    await runInDurableObject(stub, (_instance, state) => {
+      const sql = state.storage.sql;
+      sql.exec("DROP INDEX IF EXISTS idx_routines_session");
+      sql.exec("ALTER TABLE routines DROP COLUMN run_in");
+      sql.exec("DELETE FROM schema_migrations WHERE version = 45");
+      sql.exec(
+        `INSERT INTO bots (id, name, theme_color, auto_memory, created_at, updated_at)
+         VALUES ('bot_v44', 'Legacy', 'mint-deep', 1, 1, 1)`,
+      );
+      sql.exec(
+        `INSERT INTO routines
+           (id, bot_id, session_id, name, schedule_cron, schedule_json, timezone, prompt, enabled, next_run_at, created_at)
+         VALUES ('rt_legacy', 'bot_v44', NULL, 'Legacy routine', '0 8 * * *', '{"kind":"daily","time":"08:00"}', 'UTC', 'Hi', 1, 9999999999999, 1)`,
+      );
+
+      const result = initializeSchema(sql, {
+        transactionSync: (fn) => state.storage.transactionSync(fn),
+      });
+      expect(result.appliedVersions).toEqual([45]);
+      expect(result.version).toBe(45);
+
+      const store = new HubStore(sql, {
+        transactionSync: (fn) => state.storage.transactionSync(fn),
+      });
+      expect(store.getRoutine("rt_legacy")?.runIn).toBe("own-chat");
+      expect(() =>
+        sql.exec(
+          `UPDATE routines SET run_in = 'bogus' WHERE id = 'rt_legacy'`,
+        ),
+      ).toThrow();
     });
   });
 });

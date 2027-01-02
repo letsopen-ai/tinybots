@@ -28,6 +28,16 @@ export const API_ROUTINE_ACTIONS = [
 ] as const;
 export type ApiRoutineAction = (typeof API_ROUTINE_ACTIONS)[number];
 
+export const API_ROUTINE_RUN_INS = ["own-chat", "origin-chat"] as const;
+export type ApiRoutineRunIn = (typeof API_ROUTINE_RUN_INS)[number];
+
+/** Normalizes `runIn` so missing values from older servers/caches default to `"own-chat"`. */
+export function routineRunIn(
+  routine: { runIn?: ApiRoutineRunIn | null } | null | undefined,
+): ApiRoutineRunIn {
+  return routine?.runIn === "origin-chat" ? "origin-chat" : "own-chat";
+}
+
 export interface ApiRoutine {
   id: string;
   botId: string;
@@ -38,6 +48,8 @@ export interface ApiRoutine {
   /** The owner's IANA time zone stored with the routine. */
   timeZone: string;
   prompt: string;
+  /** Where the task runs: in its own dedicated chat or in its bound existing chat. */
+  runIn: ApiRoutineRunIn;
   enabled: boolean;
   nextRunAt: number | null;
   lastRunAt: number | null;
@@ -57,6 +69,8 @@ export interface ApiCreateRoutineRequest {
   prompt: string;
   /** Owner IANA time zone; defaults to UTC. */
   timeZone?: string;
+  runIn?: ApiRoutineRunIn;
+  sessionId?: string | null;
 }
 
 export interface ApiUpdateRoutineRequest {
@@ -65,6 +79,8 @@ export interface ApiUpdateRoutineRequest {
   prompt?: string;
   timeZone?: string;
   enabled?: boolean;
+  runIn?: ApiRoutineRunIn;
+  sessionId?: string | null;
 }
 
 export interface ApiRunRoutineResult {

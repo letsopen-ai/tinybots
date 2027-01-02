@@ -41,6 +41,7 @@ import type {
   ApiWorkPage,
   ApiWorkV2,
   ApiAppEvent,
+  ApiArchiveSessionRequest,
   ApiAttachment,
   ApiAttachmentUploadRequest,
   ApiApproval,
@@ -771,9 +772,49 @@ export class FakeLiveServer implements LiveTransport {
     return { session: { ...session } };
   }
 
-  async archiveSession(botId: string, sessionId: string) {
-    this.record("archiveSession", botId, sessionId);
-    return this.setArchivedAt(botId, sessionId, Date.now());
+  async archiveSession(
+    botId: string,
+    sessionId: string,
+    options?: ApiArchiveSessionRequest,
+  ): Promise<{ session: ApiSession; deletedRoutineIds?: string[] }> {
+    this.record("archiveSession", botId, sessionId, ...(options !== undefined ? [options] : []));
+    const activeBound = this.routines.filter(
+      (routine) =>
+        (routine.runIn ?? "own-chat") === "origin-chat" &&
+        routine.sessionId === sessionId &&
+        routine.cancelledAt == null &&
+        routine.enabled &&
+        routine.nextRunAt !== null,
+    );
+    if (activeBound.length > 0 && !options?.confirmDeleteScheduledTasks) {
+      const names = activeBound.map((routine) => `"${routine.name}"`).join(", ");
+      const noun = activeBound.length === 1 ? "task" : "tasks";
+      const pronoun = activeBound.length === 1 ? "it" : "them";
+      throw new LiveApiError(
+        409,
+        "scheduled_tasks_bound",
+        `This chat has ${activeBound.length} active scheduled ${noun} (${names}). Confirm archiving to delete ${pronoun}.`,
+      );
+    }
+    const result = this.setArchivedAt(botId, sessionId, Date.now());
+    const deletedRoutineIds: string[] = [];
+    if (activeBound.length > 0) {
+      const ids = new Set(activeBound.map((routine) => routine.id));
+      this.routines = this.routines.filter((routine) => !ids.has(routine.id));
+      for (const routine of activeBound) {
+        deletedRoutineIds.push(routine.id);
+        this.emit(botId, {
+          type: "routine.changed",
+          action: "deleted",
+          routineId: routine.id,
+          routine: null,
+        });
+      }
+    }
+    return {
+      ...result,
+      ...(deletedRoutineIds.length > 0 ? { deletedRoutineIds } : {}),
+    };
   }
 
   async restoreSession(botId: string, sessionId: string) {
@@ -2892,6 +2933,7 @@ export class FakeLiveServer implements LiveTransport {
           ? schedule.at
           : null
         : now + 3_600_000;
+    const runIn = input.runIn === "origin-chat" ? "origin-chat" : "own-chat";
     const routine: ApiRoutine = {
       id: this.id("rt"),
       botId,
@@ -2900,12 +2942,13 @@ export class FakeLiveServer implements LiveTransport {
       scheduleText: this.scheduleText(schedule, timeZone),
       timeZone,
       prompt: input.prompt,
+      runIn,
       enabled: true,
       nextRunAt,
       lastRunAt: null,
       lastOutcome: null,
       lastReason: null,
-      sessionId: null,
+      sessionId: runIn === "origin-chat" ? (input.sessionId ?? null) : null,
       createdAt: now,
     };
     this.routines.push(routine);
@@ -2929,6 +2972,16 @@ export class FakeLiveServer implements LiveTransport {
     if (patch.name !== undefined) routine.name = patch.name;
     if (patch.prompt !== undefined) routine.prompt = patch.prompt;
     if (patch.timeZone !== undefined) routine.timeZone = patch.timeZone;
+    if (patch.runIn !== undefined) {
+      const prevRunIn = routine.runIn ?? "own-chat";
+      routine.runIn = patch.runIn;
+      if (patch.runIn === "own-chat" && prevRunIn === "origin-chat") {
+        routine.sessionId = null;
+      }
+    }
+    if (patch.sessionId !== undefined && (routine.runIn ?? "own-chat") === "origin-chat") {
+      routine.sessionId = patch.sessionId;
+    }
     if (patch.schedule !== undefined) {
       const schedule =
         patch.schedule.kind === "once" && typeof patch.schedule.at === "string"

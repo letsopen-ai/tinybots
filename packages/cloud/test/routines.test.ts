@@ -2056,4 +2056,333 @@ describe("routines in workerd with the fake model and controlled time", () => {
     await s.hub.deleteRoutine(routine.id);
     expect(await alarmAt()).toBe(baseline);
   });
+
+  it("supports origin-chat via routine_create tool, reuses the bound chat on every run, and defaults to own-chat", async () => {
+    const s = await setupBot("origin_tool");
+    await s.hub.setTestNow(T0);
+    const originSession = await s.hub.createSession({ botId: s.botId, title: "Project chat" });
+
+    // Tool creates an origin-chat routine bound to current session and an own-chat routine by default.
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        id: "call_origin_1",
+        name: "routine_create",
+        args: {
+          name: "Daily standup",
+          prompt: "Post standup update.",
+          schedule: { kind: "daily", time: "08:00" },
+          timeZone: "UTC",
+          runIn: "origin-chat",
+        },
+      },
+      {
+        kind: "toolCall",
+        id: "call_own_1",
+        name: "routine_create",
+        args: {
+          name: "Separate brief",
+          prompt: "Summarize in own chat.",
+          schedule: { kind: "daily", time: "09:00" },
+          timeZone: "UTC",
+        },
+      },
+      { kind: "text", text: "Scheduled both." },
+    ]);
+    const sent = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: originSession.id,
+      sessionTitle: originSession.title,
+      text: "Set up both schedules.",
+      timeZone: "UTC",
+    });
+    expect(sent.accepted).toBe(true);
+    await waitUntil(async () => (await s.hub.listRoutines(s.botId)).length === 2);
+
+    const routines = await s.hub.listRoutines(s.botId);
+    const originRoutine = routines.find((r) => r.name === "Daily standup")!;
+    const ownRoutine = routines.find((r) => r.name === "Separate brief")!;
+    expect(originRoutine.runIn).toBe("origin-chat");
+    expect(originRoutine.sessionId).toBe(originSession.id);
+    expect(ownRoutine.runIn).toBe("own-chat");
+    expect(ownRoutine.sessionId).toBeNull();
+
+    const calls = await s.stub.getToolCalls(s.botId);
+    const originCall = calls.find((c) => c.call_id === "call_origin_1" && c.status === "finished");
+    const ownCall = calls.find((c) => c.call_id === "call_own_1" && c.status === "finished");
+    expect(originCall?.output).toContain("to run in this chat");
+    expect(ownCall?.output).toContain("in its own chat");
+
+    // Replaying the exact same tool call is idempotent and returns the same routine.
+    const replayed = await s.hub.applyRoutineCreate({
+      callId: "call_origin_1",
+      runId: sent.run.id,
+      botId: s.botId,
+      sessionId: originSession.id,
+      name: "Daily standup",
+      prompt: "Post standup update.",
+      schedule: { kind: "daily", time: "08:00" },
+      timeZone: "UTC",
+      runIn: "origin-chat",
+    });
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.routineId).toBe(originRoutine.id);
+
+    // Pause ownRoutine so only originRoutine fires.
+    await s.hub.updateRoutine(ownRoutine.id, { enabled: false, nextRunAt: null });
+
+    // First scheduled fire runs directly in originSession — no new session created.
+    const sessionsBefore = await s.hub.listSessions(s.botId, { includeArchived: true });
+    await s.stub.scriptTurns([{ kind: "text", text: "Standup run 1." }]);
+    await s.hub.setTestNow(Date.parse("2026-12-18T08:00:00Z"));
+    await fireAlarm(s.hub);
+    await waitForRoutineOutcome(s.hub, originRoutine.id, "finished");
+
+    const sessionsAfterFirst = await s.hub.listSessions(s.botId, { includeArchived: true });
+    expect(sessionsAfterFirst.map((sess) => sess.id)).toEqual(sessionsBefore.map((sess) => sess.id));
+
+    const historyAfterFirst = await s.stub.getHistory(s.botId, originSession);
+    expect(historyAfterFirst.messages.some((m) => m.text === "Standup run 1.")).toBe(true);
+
+    const events = await s.stub.listEvents(s.botId, 0);
+    expect(
+      events.some(
+        (e) =>
+          e.type === "routine.fired" &&
+          e.routineId === originRoutine.id &&
+          e.sessionId === originSession.id &&
+          e.status === "started",
+      ),
+    ).toBe(true);
+
+    // Second scheduled fire next day reuses the exact same originSession again.
+    await s.stub.scriptTurns([{ kind: "text", text: "Standup run 2." }]);
+    await s.hub.setTestNow(Date.parse("2026-12-19T08:00:00Z"));
+    await fireAlarm(s.hub);
+    await waitUntil(async () => {
+      const h = await s.stub.getHistory(s.botId, originSession);
+      return h.messages.some((m) => m.text === "Standup run 2.");
+    });
+    const sessionsAfterSecond = await s.hub.listSessions(s.botId, { includeArchived: true });
+    expect(sessionsAfterSecond.map((sess) => sess.id)).toEqual(sessionsBefore.map((sess) => sess.id));
+
+    // runNow also reuses originSession without creating a new session.
+    await s.hub.setTestNow(Date.parse("2026-12-19T08:05:00Z"));
+    await s.stub.scriptTurns([{ kind: "text", text: "Standup manual run." }]);
+    const runRes = await api(`/api/routines/${originRoutine.id}/run`, { method: "POST" });
+    expect(runRes.status).toBe(202);
+    const runBody = await json<{ started: boolean; sessionId?: string }>(runRes);
+    expect(runBody.started).toBe(true);
+    expect(runBody.sessionId).toBe(originSession.id);
+    await waitUntil(async () => {
+      const h = await s.stub.getHistory(s.botId, originSession);
+      return h.messages.some((m) => m.text === "Standup manual run.");
+    });
+    expect((await s.hub.listSessions(s.botId, { includeArchived: true })).map((x) => x.id)).toEqual(
+      sessionsBefore.map((x) => x.id),
+    );
+  });
+
+  it("validates origin-chat bindings on create, update, mode switching, and resume", async () => {
+    const s = await setupBot("origin_validate");
+    const other = await setupBot("origin_other");
+    await s.hub.setTestNow(T0);
+
+    const chat = await s.hub.createSession({ botId: s.botId, title: "Active chat" });
+    const otherChat = await s.hub.createSession({ botId: other.botId, title: "Other bot chat" });
+    const workThread = await s.hub.createSession({ botId: s.botId, kind: "work", title: "Work" });
+    const archivedChat = await s.hub.createSession({ botId: s.botId, title: "Archived chat" });
+    await s.hub.archiveSession(archivedChat.id);
+
+    // Own-chat create ignores any supplied sessionId and returns runIn: "own-chat".
+    const ownRes = await api(`/api/bots/${s.botId}/routines`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Own ignores session",
+        prompt: "Do it.",
+        schedule: { kind: "daily", time: "08:00" },
+        sessionId: chat.id,
+      }),
+    });
+    expect(ownRes.status).toBe(201);
+    const ownRoutine = (await json<{ routine: ApiRoutine }>(ownRes)).routine;
+    expect(ownRoutine.runIn).toBe("own-chat");
+    expect(ownRoutine.sessionId).toBeNull();
+
+    // Invalid origin-chat creations are rejected with 400 routine_invalid.
+    for (const badSessionId of [undefined, null, "", "sess_missing", otherChat.id, workThread.id, archivedChat.id]) {
+      const res = await api(`/api/bots/${s.botId}/routines`, {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Bad origin",
+          prompt: "Do it.",
+          schedule: { kind: "daily", time: "08:00" },
+          runIn: "origin-chat",
+          ...(badSessionId !== undefined ? { sessionId: badSessionId } : {}),
+        }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: "routine_invalid" } });
+    }
+
+    // Valid origin-chat creation succeeds via /api/routines too.
+    const validRes = await api("/api/routines", {
+      method: "POST",
+      body: JSON.stringify({
+        botId: s.botId,
+        name: "Bound task",
+        prompt: "Check status.",
+        schedule: { kind: "daily", time: "08:00" },
+        runIn: "origin-chat",
+        sessionId: chat.id,
+      }),
+    });
+    expect(validRes.status).toBe(201);
+    const bound = (await json<{ routine: ApiRoutine }>(validRes)).routine;
+    expect(bound.runIn).toBe("origin-chat");
+    expect(bound.sessionId).toBe(chat.id);
+
+    // Switching back to own-chat clears sessionId so scheduler creates a fresh own chat.
+    const switchedOwnRes = await api(`/api/routines/${bound.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ runIn: "own-chat" }),
+    });
+    expect(switchedOwnRes.status).toBe(200);
+    const switchedOwn = (await json<{ routine: ApiRoutine }>(switchedOwnRes)).routine;
+    expect(switchedOwn.runIn).toBe("own-chat");
+    expect(switchedOwn.sessionId).toBeNull();
+
+    // Switching back to origin-chat validates and binds sessionId.
+    const switchedOriginRes = await api(`/api/routines/${bound.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ runIn: "origin-chat", sessionId: chat.id }),
+    });
+    expect(switchedOriginRes.status).toBe(200);
+    expect((await json<{ routine: ApiRoutine }>(switchedOriginRes)).routine).toMatchObject({
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+
+    // Pause, then archive chat (allowed because paused), then resuming MUST be rejected with routine_invalid.
+    expect((await api(`/api/routines/${bound.id}/pause`, { method: "POST" })).status).toBe(200);
+    expect((await api(`/api/bots/${s.botId}/sessions/${chat.id}/archive`, { method: "POST" })).status).toBe(200);
+
+    const resumeRes = await api(`/api/routines/${bound.id}/resume`, { method: "POST" });
+    expect(resumeRes.status).toBe(400);
+    expect(await resumeRes.json()).toMatchObject({ error: { code: "routine_invalid" } });
+
+    const patchEnableRes = await api(`/api/routines/${bound.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(patchEnableRes.status).toBe(400);
+    expect(await patchEnableRes.json()).toMatchObject({ error: { code: "routine_invalid" } });
+  });
+
+  it("rejects switching an own-chat routine with a dedicated sessionId to origin-chat without an explicit sessionId", async () => {
+    const s = await setupBot("origin_switch_explicit");
+    await s.hub.setTestNow(T0);
+
+    const createdRes = await api(`/api/bots/${s.botId}/routines`, {
+      method: "POST",
+      body: JSON.stringify({
+        name: "Dedicated own-chat task",
+        prompt: "Run once to allocate dedicated chat.",
+        schedule: { kind: "daily", time: "08:00" },
+        timeZone: "UTC",
+      }),
+    });
+    expect(createdRes.status).toBe(201);
+    const created = (await json<{ routine: ApiRoutine }>(createdRes)).routine;
+    expect(created.runIn).toBe("own-chat");
+    expect(created.sessionId).toBeNull();
+
+    // Run once so the own-chat routine now has its own dedicated sessionId.
+    await s.stub.scriptTurns([{ kind: "text", text: "Dedicated chat reply." }]);
+    const runRes = await api(`/api/routines/${created.id}/run`, { method: "POST" });
+    expect(runRes.status).toBe(202);
+    await waitForRoutineOutcome(s.hub, created.id, "finished");
+
+    const before = (await s.hub.getRoutine(created.id))!;
+    expect(before.runIn).toBe("own-chat");
+    expect(before.sessionId).toBeTruthy();
+
+    // PATCH { runIn: "origin-chat" } without sessionId must be rejected and leave the routine unchanged.
+    const patchRes = await api(`/api/routines/${created.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ runIn: "origin-chat" }),
+    });
+    expect(patchRes.status).toBe(400);
+    expect(await patchRes.json()).toMatchObject({ error: { code: "routine_invalid" } });
+
+    const after = (await s.hub.getRoutine(created.id))!;
+    expect(after.runIn).toBe("own-chat");
+    expect(after.sessionId).toBe(before.sessionId);
+    expect(after.name).toBe(before.name);
+    expect(after.enabled).toBe(before.enabled);
+    expect(after.nextRunAt).toBe(before.nextRunAt);
+  });
+
+  it("never creates a replacement chat when an origin-chat routine's bound chat is archived or missing", async () => {
+    const s = await setupBot("origin_missing");
+    await s.hub.setTestNow(T0);
+    const archivedChat = await s.hub.createSession({ botId: s.botId, title: "Will archive" });
+    const deletedChat = await s.hub.createSession({ botId: s.botId, title: "Will vanish" });
+
+    const archivedRoutine = await s.hub.createRoutine({
+      botId: s.botId,
+      name: "Archived origin task",
+      prompt: "Should skip.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: archivedChat.id,
+    });
+    const missingRoutine = await s.hub.createRoutine({
+      botId: s.botId,
+      name: "Missing origin task",
+      prompt: "Should skip too.",
+      schedule: { kind: "daily", time: "08:00" },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: deletedChat.id,
+    });
+
+    // Simulate the bound sessions becoming archived / missing while routines are still enabled.
+    await runInDurableObject(s.hub as never, (_instance, state) => {
+      state.storage.sql.exec("UPDATE sessions SET archived_at = ? WHERE id = ?", T0, archivedChat.id);
+      state.storage.sql.exec("DELETE FROM sessions WHERE id = ?", deletedChat.id);
+    });
+
+    // runNow refuses both with clear reasons and creates no sessions.
+    const runArchived = await api(`/api/routines/${archivedRoutine.id}/run`, { method: "POST" });
+    expect(runArchived.status).toBe(409);
+    expect(await runArchived.json()).toMatchObject({
+      started: false,
+      reason: expect.stringMatching(/archived/i),
+    });
+
+    const runMissing = await api(`/api/routines/${missingRoutine.id}/run`, { method: "POST" });
+    expect(runMissing.status).toBe(409);
+    expect(await runMissing.json()).toMatchObject({
+      started: false,
+      reason: expect.stringMatching(/no longer exists/i),
+    });
+
+    // Scheduled alarm skips both with clear reasons and creates zero replacement chats.
+    await s.hub.setTestNow(Date.parse("2026-12-18T08:00:00Z"));
+    await fireAlarm(s.hub);
+
+    const afterArchived = (await s.hub.getRoutine(archivedRoutine.id))!;
+    const afterMissing = (await s.hub.getRoutine(missingRoutine.id))!;
+    expect(afterArchived.lastOutcome).toBe("skipped");
+    expect(afterArchived.lastReason).toMatch(/archived/i);
+    expect(afterArchived.sessionId).toBe(archivedChat.id);
+    expect(afterMissing.lastOutcome).toBe("skipped");
+    expect(afterMissing.lastReason).toMatch(/no longer exists/i);
+    expect(afterMissing.sessionId).toBe(deletedChat.id);
+
+    const allSessions = await s.hub.listSessions(s.botId, { includeArchived: true });
+    expect(allSessions.map((sess) => sess.id)).toEqual([archivedChat.id]);
+  });
 });

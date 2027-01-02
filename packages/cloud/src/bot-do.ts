@@ -1404,6 +1404,7 @@ export class BotDO extends DurableObject<Env> {
         prompt: string;
         schedule: unknown;
         timeZone?: string;
+        runIn?: import("@tinybots/protocol").ApiRoutineRunIn;
         ownerTimeZone: string;
       }) => this.#createRoutineFromTool(input),
       listRoutinesFromTool: (input: {
@@ -7230,6 +7231,7 @@ export class BotDO extends DurableObject<Env> {
     prompt: string;
     schedule: unknown;
     timeZone?: string;
+    runIn?: import("@tinybots/protocol").ApiRoutineRunIn;
     ownerTimeZone: string;
   }): Promise<MemoryToolOutcome> {
     const timeZone = input.timeZone ?? input.ownerTimeZone;
@@ -7243,6 +7245,7 @@ export class BotDO extends DurableObject<Env> {
         prompt: input.prompt,
         schedule: input.schedule,
         timeZone,
+        ...(input.runIn ? { runIn: input.runIn } : {}),
       });
       if (!applied.ok) return { ok: false, text: applied.error };
       const result = applied.result;
@@ -8741,7 +8744,8 @@ export class BotDO extends DurableObject<Env> {
         input.occurrenceKey,
       );
     }
-    // Another chat of this bot does not hold a routine up. Its own chat does.
+    // Another chat of this bot does not hold a routine up. Its target chat
+    // (its own chat, or its bound chat for origin-chat runs) does.
     if (this.#activeRunRowForSession(input.sessionId)) {
       return { status: "busy" };
     }

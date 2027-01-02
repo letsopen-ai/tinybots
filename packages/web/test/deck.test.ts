@@ -159,6 +159,7 @@ function routine(id: string, extra: Partial<ApiRoutine> = {}): ApiRoutine {
     scheduleText: "",
     timeZone: "UTC",
     prompt: "",
+    runIn: "own-chat",
     enabled: true,
     nextRunAt: 100,
     lastRunAt: null,

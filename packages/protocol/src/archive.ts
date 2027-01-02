@@ -9,3 +9,8 @@ export interface ApiArchiveRetentionSettings {
 
 /** Both PUT and PATCH require the single retention setting. */
 export type ApiArchiveRetentionPatch = ApiArchiveRetentionSettings;
+
+export interface ApiArchiveSessionRequest {
+  /** Required to archive a chat that still has active origin-chat scheduled tasks. */
+  confirmDeleteScheduledTasks?: boolean;
+}

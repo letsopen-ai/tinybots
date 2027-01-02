@@ -11,6 +11,7 @@ import {
   sortedSessionsForBot,
 } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
+import { ownChatRoutineSessionIds, scheduledOriginChatCounts } from "@/lib/routines";
 import { useResolvedScheme } from "@/lib/appearance";
 import { selectInboxCount, selectWorksV2 } from "@/lib/deck";
 import { getBotComputers } from "@/lib/store";
@@ -127,11 +128,8 @@ function DeckChats({ bot }: { bot: Bot }) {
   const store = useAppStore();
   const works = selectWorksV2(state, bot.id).all;
   const sessions = sortedSessionsForBot(state.sessions, bot.id);
-  const routineSessions = new Set(
-    (state.routines ?? [])
-      .map((routine) => routine.sessionId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const ownRoutineSessions = ownChatRoutineSessionIds(state.routines);
+  const scheduledOriginCounts = scheduledOriginChatCounts(state.routines);
   const { shown, button } = useMore(sessions, CHAT_ROWS);
   return (
     <DeckSectionBox
@@ -157,7 +155,8 @@ function DeckChats({ bot }: { bot: Bot }) {
             const awaitingApproval = sessionAwaitingApproval(session);
             const awaitingSecret = sessionAwaitingSecret(session);
             const awaiting = awaitingApproval || awaitingSecret;
-            const isRoutine = routineSessions.has(session.id);
+            const scheduledCount = scheduledOriginCounts.get(session.id) ?? 0;
+            const isOwnRoutine = ownRoutineSessions.has(session.id);
             return (
               <button
                 type="button"
@@ -180,7 +179,17 @@ function DeckChats({ bot }: { bot: Bot }) {
                     <span className="srOnly">Working</span>
                   </span>
                 ) : null}
-                {isRoutine ? (
+                {scheduledCount > 0 ? (
+                  <span
+                    className="dkChatScheduled"
+                    title={`${scheduledCount} active scheduled ${
+                      scheduledCount === 1 ? "task" : "tasks"
+                    }`}
+                  >
+                    <Icon name="clock" size={12} />
+                    <span>Scheduled</span>
+                  </span>
+                ) : isOwnRoutine ? (
                   <span className="dkChatRoutine" role="img" aria-label="Routine chat">
                     <Icon name="clock" size={14} />
                   </span>

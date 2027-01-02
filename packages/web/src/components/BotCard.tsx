@@ -4,6 +4,7 @@ import { useAppState, useAppStore } from "@/lib/AppContext";
 import { isSessionWorking, sortedSessionsForBot, type Bot } from "@/lib/api";
 import { selectInboxCount, selectWorksV2 } from "@/lib/deck";
 import { sessionAwaitingApproval } from "@/lib/approvals";
+import { ownChatRoutineSessionIds, scheduledOriginChatCounts } from "@/lib/routines";
 import { getBotTheme, onAccentForTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
 import { ChromeIcon } from "./Art";
@@ -25,11 +26,8 @@ export function BotCard({ bot }: { bot: Bot }) {
   const sessions = [...recent].sort(
     (a, b) => Number(isSessionWorking(b, works)) - Number(isSessionWorking(a, works)),
   );
-  const routineSessions = new Set(
-    (state.routines ?? [])
-      .map((routine) => routine.sessionId)
-      .filter((id): id is string => Boolean(id)),
-  );
+  const ownRoutineSessions = ownChatRoutineSessionIds(state.routines);
+  const scheduledOriginCounts = scheduledOriginChatCounts(state.routines);
   const openSessionId =
     selected && !onDeck ? (state.openSessionByBot[bot.id] ?? recent[0]?.id) : undefined;
   // The open chat and chats that wait for the owner stay visible below the top three.
@@ -85,6 +83,8 @@ export function BotCard({ bot }: { bot: Bot }) {
           const awaiting = sessionAwaitingApproval(session);
           const sessionRun = session.run ?? null;
           const working = isSessionWorking(session, works);
+          const scheduledCount = scheduledOriginCounts.get(session.id) ?? 0;
+          const isOwnRoutineChat = ownRoutineSessions.has(session.id);
           const runLabel = sessionRun
             ? sessionRun.retrying
               ? "Retrying…"
@@ -100,7 +100,7 @@ export function BotCard({ bot }: { bot: Bot }) {
                 className="session"
                 aria-label={`Open ${session.title} with ${bot.name}${
                   awaiting ? ", approval needed" : working ? ", working" : ""
-                }`}
+                }${scheduledCount > 0 ? ", scheduled" : ""}`}
                 aria-current={open ? "true" : undefined}
                 onPress={() => store.selectSession(session.id)}
               >
@@ -118,7 +118,17 @@ export function BotCard({ bot }: { bot: Bot }) {
                     <span className="srOnly">Working</span>
                   </span>
                 ) : null}
-                {routineSessions.has(session.id) ? (
+                {scheduledCount > 0 ? (
+                  <span
+                    className="sessionScheduledBadge"
+                    title={`${scheduledCount} active scheduled ${
+                      scheduledCount === 1 ? "task" : "tasks"
+                    }`}
+                  >
+                    <Icon name="clock" size={12} />
+                    <span>Scheduled</span>
+                  </span>
+                ) : isOwnRoutineChat ? (
                   <span className="routineMark" role="img" aria-label="Routine chat">
                     <Icon name="clock" size={14} />
                   </span>

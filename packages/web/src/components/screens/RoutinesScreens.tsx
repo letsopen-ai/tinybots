@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
-import type { ApiRoutine, ApiRoutineSchedule } from "@tinybots/protocol";
+import { useEffect, useRef, useState } from "react";
+import type { ApiRoutine, ApiRoutineRunIn, ApiRoutineSchedule } from "@tinybots/protocol";
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
+import { sortedSessionsForBot } from "@/lib/api";
+import { effectiveRoutineRunIn } from "@/lib/routines";
 import { getActiveBot } from "@/lib/store";
 import { ChromeIcon } from "../Art";
 import { MascotMoment } from "../BotBits";
+import { Icon } from "../Icon";
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
 const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -125,8 +128,8 @@ export function RoutinesScreen({
     <>
       {hideBotTabs ? null : (
         <p>
-          Routines run a prompt on your bot’s schedule without you present. Each routine keeps its
-          own chat.
+          Routines run a prompt on your bot’s schedule without you present, either in their own
+          chat or in an existing chat.
         </p>
       )}
       {!hideBotTabs && state.bots.length > 1 ? (
@@ -208,6 +211,12 @@ export function RoutinesScreen({
               ? `Last run: ${lastRunText}`
               : "Not run yet";
           const confirming = confirmId === routine.id;
+          const isOriginChat = effectiveRoutineRunIn(routine) === "origin-chat";
+          const boundSession =
+            isOriginChat && routine.sessionId
+              ? state.sessions.find((session) => session.id === routine.sessionId)
+              : undefined;
+          const boundTitle = boundSession?.title ?? "archived or removed chat";
           return (
             <div className={`item routineItem${paused ? " routinePaused" : ""}`} key={routine.id}>
               <div className="routineTop">
@@ -219,10 +228,16 @@ export function RoutinesScreen({
                   {done ? "Done" : paused ? "Paused" : "Active"}
                 </span>
               </div>
+              {isOriginChat ? (
+                <small className="routineRunIn">
+                  <Icon name="clock" size={13} />
+                  <span>Scheduled · runs in {boundTitle}</span>
+                </small>
+              ) : null}
               <small className="routineNext">{nextText}</small>
               <small className="routineLast">{lastText}</small>
               <div className="links routineActions">
-                {routine.sessionId ? (
+                {routine.sessionId && (!isOriginChat || boundSession) ? (
                   <button
                     type="button"
                     aria-label={`Open chat for ${routine.name}`}
@@ -272,7 +287,9 @@ export function RoutinesScreen({
               {confirming ? (
                 <div className="routineConfirm" role="group" aria-label={`Confirm delete ${routine.name}`}>
                   <span>
-                    Delete “{routine.name}”? Its chat stays in the Hub.
+                    {isOriginChat
+                      ? `Delete “${routine.name}”? The chat “${boundTitle}” stays.`
+                      : `Delete “${routine.name}”? Its chat stays in the Hub.`}
                   </span>
                   <div className="links">
                     <button type="button" onClick={() => setConfirmId(null)}>
@@ -299,7 +316,11 @@ export function RoutinesScreen({
 
 type ScheduleKind = "once" | "daily" | "weekdays" | "monthly" | "every";
 
-function initialForm(routine: ApiRoutine | undefined, timeZone: string) {
+function initialForm(
+  routine: ApiRoutine | undefined,
+  timeZone: string,
+  defaultSessionId: string,
+) {
   const schedule = routine?.schedule ?? null;
   const now = Date.now();
   const fallback = localInputFromMs(now + 3_600_000, timeZone);
@@ -313,10 +334,13 @@ function initialForm(routine: ApiRoutine | undefined, timeZone: string) {
   }
   const everyMinutes = schedule?.kind === "every" ? schedule.minutes : 60;
   const everyHours = everyMinutes % 60 === 0;
+  const runIn: ApiRoutineRunIn = routine ? effectiveRoutineRunIn(routine) : "own-chat";
   return {
     name: routine?.name ?? "",
     prompt: routine?.prompt ?? "",
     timeZone: routine?.timeZone ?? timeZone,
+    runIn,
+    sessionId: runIn === "origin-chat" ? (routine?.sessionId ?? defaultSessionId) : defaultSessionId,
     kind: (schedule?.kind ?? "daily") as ScheduleKind,
     time: timeText,
     onceDate,
@@ -343,7 +367,12 @@ export function RoutineEditScreen({
   const routine = routineId
     ? (state.routines ?? []).find((candidate) => candidate.id === routineId)
     : undefined;
-  const [form, setForm] = useState(() => initialForm(routine, browserTimeZone()));
+  const availableChats = sortedSessionsForBot(state.sessions, botId);
+  const defaultChatId = state.openSessionByBot[botId] && availableChats.some((c) => c.id === state.openSessionByBot[botId])
+    ? state.openSessionByBot[botId]!
+    : (availableChats[0]?.id ?? "");
+  const [form, setForm] = useState(() => initialForm(routine, browserTimeZone(), defaultChatId));
+  const hydratedRoutineId = useRef<string | undefined>(routine?.id);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -351,13 +380,36 @@ export function RoutineEditScreen({
     if (routineId && !routine) store.loadRoutines(botId);
   }, [botId, routine, routineId, store]);
 
+  useEffect(() => {
+    if (routine && hydratedRoutineId.current !== routine.id) {
+      hydratedRoutineId.current = routine.id;
+      setForm(initialForm(routine, browserTimeZone(), defaultChatId));
+    }
+  }, [defaultChatId, routine]);
+
   if (routineId && !routine) {
     return <p>Loading routine…</p>;
   }
   if (!bot) return <p>Bot not found.</p>;
 
+  const editingOriginChat = routine ? effectiveRoutineRunIn(routine) === "origin-chat" : false;
+  const currentBoundChat =
+    editingOriginChat && routine?.sessionId
+      ? availableChats.find((chat) => chat.id === routine.sessionId)
+      : undefined;
+  const selectedChatExists = availableChats.some((chat) => chat.id === form.sessionId);
+
   function patchForm(patch: Partial<typeof form>): void {
     setForm((current) => ({ ...current, ...patch }));
+  }
+
+  function selectRunIn(runIn: ApiRoutineRunIn): void {
+    setForm((current) => ({
+      ...current,
+      runIn,
+      sessionId:
+        runIn === "origin-chat" && !current.sessionId ? defaultChatId : current.sessionId,
+    }));
   }
 
   function toggleDay(day: number): void {
@@ -425,12 +477,22 @@ export function RoutineEditScreen({
       setError("Enter an IANA time zone, for example Europe/Berlin.");
       return;
     }
+    if (form.runIn === "origin-chat" && !form.sessionId) {
+      setError("Choose an existing chat for this task to run in.");
+      return;
+    }
     setError("");
     setBusy(true);
     const timeZone = form.timeZone.trim();
+    const runInFields =
+      form.runIn === "origin-chat"
+        ? { runIn: "origin-chat" as const, sessionId: form.sessionId }
+        : routineId && editingOriginChat
+          ? { runIn: "own-chat" as const }
+          : {};
     const failure = routineId
-      ? await store.updateRoutine(routineId, { name, prompt, schedule, timeZone })
-      : await store.createRoutine(botId, { name, prompt, schedule, timeZone });
+      ? await store.updateRoutine(routineId, { name, prompt, schedule, timeZone, ...runInFields })
+      : await store.createRoutine(botId, { name, prompt, schedule, timeZone, ...runInFields });
     setBusy(false);
     if (failure) {
       setError(failure);
@@ -448,6 +510,19 @@ export function RoutineEditScreen({
       }}
     >
       <p>{routineId ? `Edit ${routine?.name ?? "routine"} for ${bot.name}.` : `New routine for ${bot.name}.`} It runs without you present.</p>
+      {routine && editingOriginChat ? (
+        <div className="routineStatusBanner" role="status">
+          <span className="badge routineScheduledBadge">
+            <Icon name="clock" size={13} />
+            <span>Scheduled</span>
+          </span>
+          <span className="grow">
+            {currentBoundChat
+              ? `Runs in ${currentBoundChat.title}`
+              : "Bound chat is archived or removed — choose another chat or switch to its own chat."}
+          </span>
+        </div>
+      ) : null}
       <label>
         Routine name
         <input
@@ -467,6 +542,54 @@ export function RoutineEditScreen({
           onChange={(event) => patchForm({ prompt: event.target.value })}
         />
       </label>
+
+      <h3>Where it runs</h3>
+      <div className="choices routineRunInChoices" role="group" aria-label="Where it runs">
+        <button
+          type="button"
+          className={`pill${form.runIn === "own-chat" ? " primary" : ""}`}
+          aria-pressed={form.runIn === "own-chat"}
+          onClick={() => selectRunIn("own-chat")}
+        >
+          Its own new chat
+        </button>
+        <button
+          type="button"
+          className={`pill${form.runIn === "origin-chat" ? " primary" : ""}`}
+          aria-pressed={form.runIn === "origin-chat"}
+          onClick={() => selectRunIn("origin-chat")}
+        >
+          An existing chat
+        </button>
+      </div>
+      <small className="routineRunInHint">
+        {form.runIn === "origin-chat"
+          ? "Runs in place in the selected chat and reuses that same chat on every run."
+          : "Creates and reuses its own dedicated chat separate from your regular chats."}
+      </small>
+      {form.runIn === "origin-chat" ? (
+        <label className="routineChatPicker">
+          Chat
+          <select
+            aria-label="Chat to run in"
+            value={selectedChatExists ? form.sessionId : ""}
+            onChange={(event) => patchForm({ sessionId: event.target.value })}
+          >
+            {!selectedChatExists ? (
+              <option value="">
+                {availableChats.length === 0
+                  ? "No active chats available"
+                  : "Select a chat…"}
+              </option>
+            ) : null}
+            {availableChats.map((chat) => (
+              <option key={chat.id} value={chat.id}>
+                {chat.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
 
       <h3>Schedule</h3>
       <div className="choices routineKindChoices" role="group" aria-label="Schedule kind">

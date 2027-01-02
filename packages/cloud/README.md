@@ -368,14 +368,40 @@ one-off routines do not count toward the limit, while paused routines do.
 Occurrence and routine tool-call bookkeeping older than 30 days is purged with
 old soft-deleted memories on Hub startup.
 
-The first run creates a Hub session and Pi session titled with the routine's
-name; later runs reuse it. The run is an ordinary run with `origin: "routine"`,
+Routines support two run modes via `runIn`:
+
+- **`own-chat` (default)** — the first run creates a dedicated Hub session and
+  Pi session titled with the routine's name, and later runs reuse it (creating a
+  fresh dedicated chat if the previous one was archived or removed).
+- **`origin-chat`** — binds the routine to an existing, non-archived regular
+  chat (`kind: "chat"`, never a Work thread) belonging to the same bot via
+  `sessionId`, and runs every occurrence in that bound chat. Switching from
+  `own-chat` to `origin-chat` requires an explicit `sessionId`; switching back
+  to `own-chat` clears the binding. `origin-chat` routines never create a
+  replacement chat: if the bound chat is archived or no longer exists when a run
+  is due or manually triggered, the run is skipped (`409` on `/run`) with a
+  clear reason, and resuming or enabling a routine bound to an archived or
+  missing chat is rejected with `400 routine_invalid`.
+
+Archiving a chat (`POST /api/bots/:botId/sessions/:sessionId/archive`) that has
+active (enabled, uncancelled, with a scheduled next run) `origin-chat` tasks
+bound to it is refused with `409 scheduled_tasks_bound` without stopping its
+active run or archiving the chat, unless `{ "confirmDeleteScheduledTasks": true }`
+is passed. With confirmation, archiving deletes those active bound tasks
+(returning `deletedRoutineIds` and emitting `routine.changed` `deleted` events)
+while keeping paused or already-finished bound tasks intact. Permanently
+deleting a chat (directly or via the expired-archive sweep) deletes any
+remaining `origin-chat` tasks bound to it.
+
+The run itself is an ordinary run with `origin: "routine"`,
 so history, events, memory, Stop and the tool broker (which receives
 `origin: "routine"`) work as usual. In a routine run the system prompt states
 that nobody is watching, to finish the task, not ask questions, and reply with
 only the useful result. Routine runs cannot create or change routines.
 
-The owner can also manage routines from chat with `routine_create`,
+The owner can also manage routines from chat with `routine_create` (accepting
+optional `runIn: "own-chat" | "origin-chat"`, defaulting to `own-chat` and
+binding `origin-chat` to the current chat),
 `routine_list`, `routine_update` (including `enabled: true/false` to resume or
 pause) and `routine_delete`. Tools only see that bot's routines, return the
 schedule in plain words plus the next run in the owner's time zone, and record

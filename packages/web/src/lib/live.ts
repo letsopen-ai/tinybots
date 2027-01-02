@@ -14,6 +14,7 @@ import {
   type AgentActivitySnapshot,
   type AgentControlActionRequest,
   type ApiArchiveRetentionSettings,
+  type ApiArchiveSessionRequest,
   type ApiStepRule,
   type ApiAppEvent,
   type ApiAppStreamSync,
@@ -263,7 +264,11 @@ export interface LiveTransport {
   createSession(botId: string, title?: string): Promise<{ session: ApiSession }>;
   renameSession(botId: string, sessionId: string, title: string): Promise<{ session: ApiSession }>;
   listArchivedSessions(botId: string): Promise<{ sessions: ApiSession[] }>;
-  archiveSession(botId: string, sessionId: string): Promise<{ session: ApiSession }>;
+  archiveSession(
+    botId: string,
+    sessionId: string,
+    options?: ApiArchiveSessionRequest,
+  ): Promise<{ session: ApiSession; deletedRoutineIds?: string[] }>;
   restoreSession(botId: string, sessionId: string): Promise<{ session: ApiSession }>;
   getArchiveRetention(): Promise<{ settings: ApiArchiveRetentionSettings }>;
   saveArchiveRetention(retentionDays: number | null): Promise<{ settings: ApiArchiveRetentionSettings }>;
@@ -757,9 +762,14 @@ export class LiveClient implements LiveTransport {
     return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions?archived=1`);
   }
 
-  archiveSession(botId: string, sessionId: string): Promise<{ session: ApiSession }> {
+  archiveSession(
+    botId: string,
+    sessionId: string,
+    options?: ApiArchiveSessionRequest,
+  ): Promise<{ session: ApiSession; deletedRoutineIds?: string[] }> {
     return this.request(`/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/archive`, {
       method: "POST",
+      ...(options !== undefined ? { body: this.jsonBody(options) } : {}),
     });
   }
 

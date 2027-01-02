@@ -184,6 +184,7 @@ import type {
   ApiSession,
   ApiUsageSettingsPatch,
 } from "@tinybots/protocol";
+import { activeBoundRoutinesForSession } from "./routines";
 
 export interface LiveStoreOptions {
   now?: () => number;
@@ -6995,13 +6996,20 @@ export function createLiveStore(
         });
     },
 
-    async archiveSession(sessionId) {
+    async archiveSession(sessionId, options) {
       const target = state.sessions.find((item) => item.id === sessionId);
       if (!target || target.kind === "work" || pendingArchives.has(sessionId)) return false;
       const { botId } = target;
       pendingArchives.add(sessionId);
       try {
-        const { session } = await transport.archiveSession(botId, sessionId);
+        const result = await transport.archiveSession(botId, sessionId, options);
+        const { session } = result;
+        const deletedRoutineIds =
+          result.deletedRoutineIds ??
+          (options?.confirmDeleteScheduledTasks
+            ? activeBoundRoutinesForSession(state.routines, sessionId).map((routine) => routine.id)
+            : []);
+        const deletedSet = new Set(deletedRoutineIds);
         if (!state.sessions.some((item) => item.id === sessionId)) return false;
         closedChats.add(sessionId);
         archiveRevision++;
@@ -7016,6 +7024,12 @@ export function createLiveStore(
             if (handleAuthError(error)) return false;
             setState((draft) => {
               draft.sessions = draft.sessions.filter((item) => item.id !== sessionId);
+              if (deletedSet.size > 0) {
+                draft.routines = (draft.routines ?? []).filter((routine) => !deletedSet.has(routine.id));
+                draft.cancelledTasks = (draft.cancelledTasks ?? []).filter(
+                  (routine) => !deletedSet.has(routine.id),
+                );
+              }
               draft.archivedSessions.push(mapApiSession(session, ""));
               delete draft.openSessionByBot[botId];
               draft.auth = "error";
@@ -7028,6 +7042,12 @@ export function createLiveStore(
         const wasOpen = state.openSessionByBot[botId] === sessionId;
         setState((draft) => {
           draft.sessions = draft.sessions.filter((item) => item.id !== sessionId);
+          if (deletedSet.size > 0) {
+            draft.routines = (draft.routines ?? []).filter((routine) => !deletedSet.has(routine.id));
+            draft.cancelledTasks = (draft.cancelledTasks ?? []).filter(
+              (routine) => !deletedSet.has(routine.id),
+            );
+          }
           if (replacement && !draft.sessions.some((item) => item.id === replacement.id)) {
             draft.sessions.push(replacement);
           }
@@ -7041,9 +7061,19 @@ export function createLiveStore(
         coveredSeqBySession.delete(sessionId);
         cacheDirtySessions.delete(sessionId);
         void deleteCachedHistory(sessionId);
-        updateToast("Chat archived", true);
+        updateToast(
+          deletedRoutineIds.length > 0
+            ? `Chat archived · deleted ${deletedRoutineIds.length} scheduled ${
+                deletedRoutineIds.length === 1 ? "task" : "tasks"
+              }`
+            : "Chat archived",
+          true,
+        );
         return true;
       } catch (error) {
+        if (error instanceof LiveApiError && error.code === "scheduled_tasks_bound") {
+          void loadRoutines(botId);
+        }
         updateToast(archiveError(error, "Could not archive this chat."));
         return false;
       } finally {
