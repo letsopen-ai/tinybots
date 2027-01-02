@@ -13,4 +13,10 @@ export type ApiArchiveRetentionPatch = ApiArchiveRetentionSettings;
 export interface ApiArchiveSessionRequest {
   /** Required to archive a chat that still has active origin-chat scheduled tasks. */
   confirmDeleteScheduledTasks?: boolean;
+  /**
+   * Exact IDs of active bound scheduled tasks the owner confirmed deleting.
+   * When active bound tasks exist, every currently active task ID must be included
+   * or the server refuses with 409 `scheduled_tasks_bound`.
+   */
+  confirmedRoutineIds?: string[];
 }

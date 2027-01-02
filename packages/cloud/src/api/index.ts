@@ -1861,20 +1861,42 @@ export async function handleApi(
             400,
           );
         }
+        if (
+          Object.hasOwn(body, "confirmedRoutineIds") &&
+          (!Array.isArray(body.confirmedRoutineIds) ||
+            !body.confirmedRoutineIds.every((item) => typeof item === "string"))
+        ) {
+          return json(
+            errorBody("invalid_setting", "confirmedRoutineIds must be an array of strings"),
+            400,
+          );
+        }
         const confirmDeleteScheduledTasks = body.confirmDeleteScheduledTasks === true;
-        if (!confirmDeleteScheduledTasks && session.archivedAt === null) {
+        const confirmedRoutineIds = Array.isArray(body.confirmedRoutineIds)
+          ? (body.confirmedRoutineIds as string[])
+          : undefined;
+        if (session.archivedAt === null) {
           const bound = await hub.listActiveBoundRoutinesForSession(sessionId);
           if (bound.length > 0) {
-            return json(
-              errorBody("scheduled_tasks_bound", formatBoundScheduledTasksError(bound)),
-              409,
-            );
+            const confirmedSet = new Set(confirmedRoutineIds ?? []);
+            const allConfirmed =
+              confirmDeleteScheduledTasks &&
+              bound.every((routine) => confirmedSet.has(routine.id));
+            if (!allConfirmed) {
+              return json(
+                errorBody("scheduled_tasks_bound", formatBoundScheduledTasksError(bound)),
+                409,
+              );
+            }
           }
         }
         if (!(await stub.stopAndWait(botId, sessionId, "user"))) {
           return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
         }
-        const archived = await hub.archiveSession(sessionId, { confirmDeleteScheduledTasks });
+        const archived = await hub.archiveSession(sessionId, {
+          confirmDeleteScheduledTasks,
+          ...(confirmedRoutineIds !== undefined ? { confirmedRoutineIds } : {}),
+        });
         return json({
           session: toApiSession(archived.session),
           ...(archived.deletedRoutines.length > 0

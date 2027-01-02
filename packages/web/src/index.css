@@ -3994,9 +3994,15 @@ ol.mdList {
   background: color-mix(in srgb, var(--accent) 24%, var(--paper));
   color: var(--ink);
 }
-.routineState.paused {
+.routineState.paused,
+.routineState.cancelled,
+.routineState.inactive {
   background: var(--frost);
   color: var(--ink);
+}
+.routineState.missed {
+  background: color-mix(in srgb, var(--danger) 16%, var(--paper));
+  color: var(--danger);
 }
 .routineSchedule,
 .routineRunIn,
@@ -4010,6 +4016,10 @@ ol.mdList {
   gap: 5px;
   color: var(--ink);
   font-weight: 650;
+}
+.routineRunIn.isInactive {
+  color: var(--secondary);
+  font-weight: 500;
 }
 .routineStatusBanner {
   display: flex;

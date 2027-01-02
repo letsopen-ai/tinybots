@@ -359,21 +359,49 @@ describe("archive retention", () => {
         .length,
     ).toBeGreaterThan(0);
 
-    // Direct store archiveSession enforces the guard itself too.
+    // Invalid confirmedRoutineIds is rejected with 400 invalid_setting.
+    const badIds = await api(`${chat.path}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ confirmDeleteScheduledTasks: true, confirmedRoutineIds: "not-an-array" }),
+    });
+    expect(badIds.status).toBe(400);
+    expect(await badIds.json()).toMatchObject({ error: { code: "invalid_setting" } });
+
+    // Confirm flag without confirmedRoutineIds is still rejected with 409 and does not archive/delete.
+    const missingIds = await api(`${chat.path}/archive`, {
+      method: "POST",
+      body: JSON.stringify({ confirmDeleteScheduledTasks: true }),
+    });
+    expect(missingIds.status).toBe(409);
+    expect(await missingIds.json()).toMatchObject({ error: { code: "scheduled_tasks_bound" } });
+    expect((await hubStub("hub").getSession(chat.id))?.archivedAt).toBeNull();
+    expect(await hubStub("hub").getRoutine(active1.id)).toBeTruthy();
+    expect(await hubStub("hub").getRoutine(active2.id)).toBeTruthy();
+
+    // Direct store archiveSession enforces the guard and exact confirmedRoutineIds itself too.
     await runInDurableObject(hubStub("hub") as never, async (hub: HubDO) => {
-      try {
-        await hub.archiveSession(chat.id);
-        expect.unreachable("expected scheduled_tasks_bound");
-      } catch (error) {
-        expect((error as { code?: string }).code).toBe("scheduled_tasks_bound");
-        expect((error as Error).message).toMatch(/2 active scheduled tasks/);
+      for (const opts of [
+        undefined,
+        { confirmDeleteScheduledTasks: true },
+        { confirmDeleteScheduledTasks: true, confirmedRoutineIds: [active1.id] },
+      ]) {
+        try {
+          await hub.archiveSession(chat.id, opts);
+          expect.unreachable("expected scheduled_tasks_bound");
+        } catch (error) {
+          expect((error as { code?: string }).code).toBe("scheduled_tasks_bound");
+          expect((error as Error).message).toMatch(/2 active scheduled tasks/);
+        }
       }
     });
 
-    // Explicit confirmation stops the run, archives the chat, deletes ONLY active bound tasks, and keeps paused/done ones.
+    // Explicit confirmation with all active IDs stops the run, archives the chat, deletes ONLY active bound tasks, and keeps paused/done ones.
     const confirmed = await api(`${chat.path}/archive`, {
       method: "POST",
-      body: JSON.stringify({ confirmDeleteScheduledTasks: true }),
+      body: JSON.stringify({
+        confirmDeleteScheduledTasks: true,
+        confirmedRoutineIds: [active1.id, active2.id],
+      }),
     });
     expect(confirmed.status).toBe(200);
     const confirmedBody = await json<{ session: ApiSession; deletedRoutineIds?: string[] }>(confirmed);
@@ -429,5 +457,77 @@ describe("archive retention", () => {
     await clock(now + 7 * DAY + 1, true);
     expect(await hubStub("hub").getSession(chat.id)).toBeNull();
     expect(await hubStub("hub").getRoutine(paused.id)).toBeNull();
+  });
+
+  it("refuses stale archive confirmation when another active bound task is added, and deletes only active tasks when confirmed IDs are a superset", async () => {
+    const botId = await createBot("archive-race-confirm", true);
+    const chat = await createChat(botId, "Race chat");
+    const now = Date.parse("2026-12-18T07:00:00Z");
+    await clock(now);
+
+    const active1 = await hubStub("hub").createRoutine({
+      botId,
+      name: "First alert",
+      prompt: "Check 1.",
+      schedule: { kind: "daily", time: "09:00" },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+    const active2 = await hubStub("hub").createRoutine({
+      botId,
+      name: "Second alert",
+      prompt: "Check 2.",
+      schedule: { kind: "daily", time: "10:00" },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+
+    // Client opened dialog seeing [active1, active2], then active3 is created before confirm.
+    const active3 = await hubStub("hub").createRoutine({
+      botId,
+      name: "Third late alert",
+      prompt: "Check 3.",
+      schedule: { kind: "daily", time: "11:00" },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: chat.id,
+    });
+
+    const stale = await api(`${chat.path}/archive`, {
+      method: "POST",
+      body: JSON.stringify({
+        confirmDeleteScheduledTasks: true,
+        confirmedRoutineIds: [active1.id, active2.id],
+      }),
+    });
+    expect(stale.status).toBe(409);
+    const staleBody = await json<{ error: { code: string; message: string } }>(stale);
+    expect(staleBody.error.code).toBe("scheduled_tasks_bound");
+    expect(staleBody.error.message).toContain("3 active scheduled tasks");
+    expect(staleBody.error.message).toContain("Third late alert");
+
+    // Nothing was archived or deleted.
+    expect((await hubStub("hub").getSession(chat.id))?.archivedAt).toBeNull();
+    expect(await hubStub("hub").getRoutine(active1.id)).toBeTruthy();
+    expect(await hubStub("hub").getRoutine(active2.id)).toBeTruthy();
+    expect(await hubStub("hub").getRoutine(active3.id)).toBeTruthy();
+
+    // Confirming with all 3 active IDs (plus an already-gone extra ID) succeeds and deletes all 3.
+    const ok = await api(`${chat.path}/archive`, {
+      method: "POST",
+      body: JSON.stringify({
+        confirmDeleteScheduledTasks: true,
+        confirmedRoutineIds: [active1.id, active2.id, active3.id, "rt_already_gone"],
+      }),
+    });
+    expect(ok.status).toBe(200);
+    const okBody = await json<{ session: ApiSession; deletedRoutineIds?: string[] }>(ok);
+    expect(okBody.session.archivedAt).toEqual(expect.any(Number));
+    expect(okBody.deletedRoutineIds).toEqual([active1.id, active2.id, active3.id]);
+    expect(await hubStub("hub").getRoutine(active1.id)).toBeNull();
+    expect(await hubStub("hub").getRoutine(active2.id)).toBeNull();
+    expect(await hubStub("hub").getRoutine(active3.id)).toBeNull();
   });
 });

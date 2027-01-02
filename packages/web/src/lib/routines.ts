@@ -18,6 +18,31 @@ export function isActiveBoundOriginRoutine(routine: ApiRoutine, sessionId?: stri
   return routine.enabled && routine.nextRunAt !== null;
 }
 
+export type ScheduledStatusLabel =
+  | "Scheduled"
+  | "Paused"
+  | "Done"
+  | "Missed"
+  | "Cancelled"
+  | "Inactive";
+
+/**
+ * Status label for an origin-chat task in detail views.
+ * Only active bound tasks receive the "Scheduled" label.
+ */
+export function scheduledStatusLabel(routine: ApiRoutine): ScheduledStatusLabel {
+  if (routine.cancelledAt != null) return "Cancelled";
+  if (isActiveBoundOriginRoutine(routine)) return "Scheduled";
+  if (routine.schedule?.kind === "once" && routine.missedAt != null && routine.nextRunAt === null) {
+    return "Missed";
+  }
+  if (!routine.enabled) return "Paused";
+  if (routine.schedule?.kind === "once" && routine.nextRunAt === null) {
+    return "Done";
+  }
+  return "Inactive";
+}
+
 export function activeBoundRoutinesForSession(
   routines: readonly ApiRoutine[] | undefined,
   sessionId: string,

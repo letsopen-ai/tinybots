@@ -2449,7 +2449,11 @@ export class HubStore {
 
   archiveSession(
     sessionId: string,
-    options?: { at?: number; confirmDeleteScheduledTasks?: boolean },
+    options?: {
+      at?: number;
+      confirmDeleteScheduledTasks?: boolean;
+      confirmedRoutineIds?: readonly string[];
+    },
   ): ArchiveSessionResult {
     return this.tx(() => {
       const current = this.getSession(sessionId);
@@ -2463,11 +2467,17 @@ export class HubStore {
         return { session: current, deletedRoutines: [] };
       }
       const bound = this.listActiveBoundRoutinesForSession(sessionId);
-      if (bound.length > 0 && !options?.confirmDeleteScheduledTasks) {
-        throw new HubError(
-          "scheduled_tasks_bound",
-          formatBoundScheduledTasksError(bound),
-        );
+      if (bound.length > 0) {
+        const confirmedIds = new Set(options?.confirmedRoutineIds ?? []);
+        const allConfirmed =
+          options?.confirmDeleteScheduledTasks === true &&
+          bound.every((routine) => confirmedIds.has(routine.id));
+        if (!allConfirmed) {
+          throw new HubError(
+            "scheduled_tasks_bound",
+            formatBoundScheduledTasksError(bound),
+          );
+        }
       }
       for (const routine of bound) {
         this.sql.exec("DELETE FROM routine_occurrences WHERE routine_id = ?", routine.id);
@@ -7256,9 +7266,14 @@ export class HubStore {
       const candidateSessionId =
         patch.sessionId !== undefined ? patch.sessionId : current.sessionId;
       const mustValidateBinding =
-        patch.runIn === "origin-chat" ||
+        patch.runIn !== undefined ||
         patch.sessionId !== undefined ||
-        enabled;
+        patch.enabled === true ||
+        (enabled &&
+          (patch.schedule !== undefined ||
+            patch.scheduleCron !== undefined ||
+            patch.timezone !== undefined ||
+            (patch.nextRunAt !== undefined && patch.nextRunAt !== null)));
       sessionId = mustValidateBinding
         ? this.validateOriginChatSession(current.botId, candidateSessionId).id
         : candidateSessionId;
@@ -7651,8 +7666,7 @@ export class HubStore {
         schedule: input.schedule,
         timeZone: input.timeZone ?? null,
         prompt: input.prompt.trim(),
-        runIn,
-        ...(runIn === "origin-chat" ? { sessionId: input.sessionId } : {}),
+        ...(runIn === "origin-chat" ? { runIn, sessionId: input.sessionId } : {}),
       });
       const existing = this.readRoutineToolCall(
         input.runId,

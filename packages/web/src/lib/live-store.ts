@@ -7072,7 +7072,7 @@ export function createLiveStore(
         return true;
       } catch (error) {
         if (error instanceof LiveApiError && error.code === "scheduled_tasks_bound") {
-          void loadRoutines(botId);
+          await loadRoutines(botId);
         }
         updateToast(archiveError(error, "Could not archive this chat."));
         return false;

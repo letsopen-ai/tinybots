@@ -3,7 +3,11 @@ import type { ApiRoutine, ApiRoutineRunIn, ApiRoutineSchedule } from "@tinybots/
 import { Button } from "@/components/ui/button";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { sortedSessionsForBot } from "@/lib/api";
-import { effectiveRoutineRunIn } from "@/lib/routines";
+import {
+  effectiveRoutineRunIn,
+  isActiveBoundOriginRoutine,
+  scheduledStatusLabel,
+} from "@/lib/routines";
 import { getActiveBot } from "@/lib/store";
 import { ChromeIcon } from "../Art";
 import { MascotMoment } from "../BotBits";
@@ -184,21 +188,28 @@ export function RoutinesScreen({
 
       <div className="routineList">
         {routines.map((routine) => {
-          const done =
+          const missed =
             routine.schedule?.kind === "once" &&
-            routine.lastRunAt !== null &&
+            routine.missedAt != null &&
             routine.nextRunAt === null;
+          const done =
+            !missed &&
+            routine.schedule?.kind === "once" &&
+            routine.nextRunAt === null &&
+            (routine.lastRunAt !== null || routine.enabled);
           const paused = !routine.enabled;
           const lastRunText = routine.lastRunAt
             ? formatRoutineDateTime(routine.lastRunAt, routine.timeZone)
             : "";
-          const nextText = done
-            ? "Done"
-            : paused
-              ? "Paused"
-              : routine.nextRunAt
-                ? `Next run: ${formatRoutineDateTime(routine.nextRunAt, routine.timeZone)} (${routine.timeZone})`
-                : "No next run";
+          const nextText = missed
+            ? "Missed"
+            : done
+              ? "Done"
+              : paused
+                ? "Paused"
+                : routine.nextRunAt
+                  ? `Next run: ${formatRoutineDateTime(routine.nextRunAt, routine.timeZone)} (${routine.timeZone})`
+                  : "No next run";
           const lastText = routine.lastOutcome
             ? routine.lastOutcome === "skipped_machine_offline"
               ? `Last result: Finished, but ${routine.lastReason ?? "a computer was offline"}${
@@ -212,6 +223,7 @@ export function RoutinesScreen({
               : "Not run yet";
           const confirming = confirmId === routine.id;
           const isOriginChat = effectiveRoutineRunIn(routine) === "origin-chat";
+          const isActiveOrigin = isActiveBoundOriginRoutine(routine);
           const boundSession =
             isOriginChat && routine.sessionId
               ? state.sessions.find((session) => session.id === routine.sessionId)
@@ -224,14 +236,20 @@ export function RoutinesScreen({
                   <b>{routine.name}</b>
                   <small className="routineSchedule">{routine.scheduleText}</small>
                 </div>
-                <span className={`badge routineState${done ? " done" : paused ? " paused" : ""}`}>
-                  {done ? "Done" : paused ? "Paused" : "Active"}
+                <span
+                  className={`badge routineState${missed ? " missed" : done ? " done" : paused ? " paused" : ""}`}
+                >
+                  {missed ? "Missed" : done ? "Done" : paused ? "Paused" : "Active"}
                 </span>
               </div>
               {isOriginChat ? (
-                <small className="routineRunIn">
-                  <Icon name="clock" size={13} />
-                  <span>Scheduled · runs in {boundTitle}</span>
+                <small className={`routineRunIn${isActiveOrigin ? "" : " isInactive"}`}>
+                  {isActiveOrigin ? <Icon name="clock" size={13} /> : null}
+                  <span>
+                    {isActiveOrigin
+                      ? `Scheduled · runs in ${boundTitle}`
+                      : `Runs in ${boundTitle}`}
+                  </span>
                 </small>
               ) : null}
               <small className="routineNext">{nextText}</small>
@@ -393,6 +411,8 @@ export function RoutineEditScreen({
   if (!bot) return <p>Bot not found.</p>;
 
   const editingOriginChat = routine ? effectiveRoutineRunIn(routine) === "origin-chat" : false;
+  const editingActiveOrigin = routine ? isActiveBoundOriginRoutine(routine) : false;
+  const editingStatusLabel = routine ? scheduledStatusLabel(routine) : null;
   const currentBoundChat =
     editingOriginChat && routine?.sessionId
       ? availableChats.find((chat) => chat.id === routine.sessionId)
@@ -477,8 +497,12 @@ export function RoutineEditScreen({
       setError("Enter an IANA time zone, for example Europe/Berlin.");
       return;
     }
-    if (form.runIn === "origin-chat" && !form.sessionId) {
-      setError("Choose an existing chat for this task to run in.");
+    if (form.runIn === "origin-chat" && (!form.sessionId || !selectedChatExists)) {
+      setError(
+        availableChats.length === 0
+          ? "There are no active chats available. Create a chat first or switch to its own new chat."
+          : "Choose an existing active chat for this task to run in.",
+      );
       return;
     }
     setError("");
@@ -510,11 +534,13 @@ export function RoutineEditScreen({
       }}
     >
       <p>{routineId ? `Edit ${routine?.name ?? "routine"} for ${bot.name}.` : `New routine for ${bot.name}.`} It runs without you present.</p>
-      {routine && editingOriginChat ? (
+      {routine && editingOriginChat && editingStatusLabel ? (
         <div className="routineStatusBanner" role="status">
-          <span className="badge routineScheduledBadge">
-            <Icon name="clock" size={13} />
-            <span>Scheduled</span>
+          <span
+            className={`badge routineScheduledBadge${editingActiveOrigin ? "" : ` routineState ${editingStatusLabel.toLowerCase()}`}`}
+          >
+            {editingActiveOrigin ? <Icon name="clock" size={13} /> : null}
+            <span>{editingStatusLabel}</span>
           </span>
           <span className="grow">
             {currentBoundChat

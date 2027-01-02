@@ -386,12 +386,16 @@ Routines support two run modes via `runIn`:
 Archiving a chat (`POST /api/bots/:botId/sessions/:sessionId/archive`) that has
 active (enabled, uncancelled, with a scheduled next run) `origin-chat` tasks
 bound to it is refused with `409 scheduled_tasks_bound` without stopping its
-active run or archiving the chat, unless `{ "confirmDeleteScheduledTasks": true }`
-is passed. With confirmation, archiving deletes those active bound tasks
-(returning `deletedRoutineIds` and emitting `routine.changed` `deleted` events)
-while keeping paused or already-finished bound tasks intact. Permanently
-deleting a chat (directly or via the expired-archive sweep) deletes any
-remaining `origin-chat` tasks bound to it.
+active run or archiving the chat, unless
+`{ "confirmDeleteScheduledTasks": true, "confirmedRoutineIds": [...] }` is
+passed with every currently active bound task ID included. If another active
+bound task was created after the confirmation list was built, archiving is
+refused with `409 scheduled_tasks_bound` so no task is silently deleted. With
+matching confirmation, archiving deletes those active bound tasks (returning
+`deletedRoutineIds` and emitting `routine.changed` `deleted` events) while
+keeping paused or already-finished bound tasks intact. Permanently deleting a
+chat (directly or via the expired-archive sweep) deletes any remaining
+`origin-chat` tasks bound to it.
 
 The run itself is an ordinary run with `origin: "routine"`,
 so history, events, memory, Stop and the tool broker (which receives

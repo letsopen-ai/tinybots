@@ -1368,7 +1368,7 @@ export class HubDO extends DurableObject<Env> {
 
   async archiveSession(
     sessionId: string,
-    options?: { confirmDeleteScheduledTasks?: boolean },
+    options?: { confirmDeleteScheduledTasks?: boolean; confirmedRoutineIds?: string[] },
   ): Promise<ReturnType<HubStore["archiveSession"]>> {
     const result = this.store.archiveSession(sessionId, options);
     await this.refreshAlarm();

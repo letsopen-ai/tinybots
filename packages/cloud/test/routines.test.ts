@@ -2385,4 +2385,98 @@ describe("routines in workerd with the fake model and controlled time", () => {
     const allSessions = await s.hub.listSessions(s.botId, { includeArchived: true });
     expect(allSessions.map((sess) => sess.id)).toEqual([archivedChat.id]);
   });
+
+  it("allows renaming/updating prompt of a finished one-time origin-chat task whose bound chat is archived, while rejecting schedule or enable updates", async () => {
+    const s = await setupBot("origin_finished_archived");
+    await s.hub.setTestNow(T0);
+    const chat = await s.hub.createSession({ botId: s.botId, title: "Old trip" });
+
+    const finishedOnce = await s.hub.createRoutine({
+      botId: s.botId,
+      name: "Book airport taxi",
+      prompt: "Check taxi.",
+      schedule: { kind: "once", at: T0 + 60_000 },
+      timezone: "UTC",
+      runIn: "origin-chat",
+      sessionId: chat.id,
+      enabled: true,
+      nextRunAt: null,
+    });
+
+    // Archive chat (allowed because finished task has nextRunAt === null).
+    expect((await api(`/api/bots/${s.botId}/sessions/${chat.id}/archive`, { method: "POST" })).status).toBe(200);
+
+    // Rename / prompt-only edit succeeds without failing archived-chat binding validation.
+    const renameRes = await api(`/api/routines/${finishedOnce.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: "Airport taxi (done)", prompt: "Updated archive note." }),
+    });
+    expect(renameRes.status).toBe(200);
+    expect((await json<{ routine: ApiRoutine }>(renameRes)).routine).toMatchObject({
+      name: "Airport taxi (done)",
+      prompt: "Updated archive note.",
+      sessionId: chat.id,
+      nextRunAt: null,
+    });
+
+    // Rescheduling or explicitly enabling on the archived chat is still rejected.
+    const rescheduleRes = await api(`/api/routines/${finishedOnce.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ schedule: { kind: "once", at: T0 + 3_600_000 } }),
+    });
+    expect(rescheduleRes.status).toBe(400);
+    expect(await rescheduleRes.json()).toMatchObject({ error: { code: "routine_invalid" } });
+  });
+
+  it("preserves pre-upgrade own-chat requestKey replay compatibility in applyRoutineCreate", async () => {
+    const s = await setupBot("origin_replay_compat");
+    await s.hub.setTestNow(T0);
+    const chat = await s.hub.createSession({ botId: s.botId, title: "Chat" });
+    const schedule = { kind: "daily", time: "09:00" };
+    const preUpgradeRoutine = await s.hub.createRoutine({
+      botId: s.botId,
+      name: "Legacy own task",
+      prompt: "Say hello.",
+      schedule,
+      timezone: "UTC",
+    });
+
+    // Seed a pre-upgrade routine_tool_calls row whose request_key omits `runIn`.
+    const legacyKey = JSON.stringify({
+      action: "create",
+      name: "Legacy own task",
+      schedule,
+      timeZone: "UTC",
+      prompt: "Say hello.",
+    });
+    await runInDurableObject(s.hub as never, (_instance, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO routine_tool_calls
+           (run_id, bot_id, call_id, session_id, request_key, action, routine_id, outcome_text, created_at)
+         VALUES (?, ?, ?, ?, ?, 'created', ?, 'Legacy outcome', ?)`,
+        "run_legacy",
+        s.botId,
+        "call_legacy",
+        chat.id,
+        legacyKey,
+        preUpgradeRoutine.id,
+        T0,
+      );
+    });
+
+    // Replaying with default own-chat matches the pre-upgrade key and does not create a duplicate.
+    const replayed = await s.hub.applyRoutineCreate({
+      callId: "call_legacy",
+      runId: "run_legacy",
+      botId: s.botId,
+      sessionId: chat.id,
+      name: "Legacy own task",
+      schedule,
+      timeZone: "UTC",
+      prompt: "Say hello.",
+    });
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.routineId).toBe(preUpgradeRoutine.id);
+    expect(await s.hub.listRoutines(s.botId)).toHaveLength(1);
+  });
 });

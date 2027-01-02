@@ -287,7 +287,7 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     ).toBe(false);
     expect(store.getState().sessions.some((s) => s.id === "sess_origin")).toBe(true);
 
-    // Confirming archives with confirmDeleteScheduledTasks: true and removes active bound tasks (keeping paused).
+    // Confirming archives with confirmDeleteScheduledTasks: true and exact confirmedRoutineIds, removing active bound tasks (keeping paused).
     await user.click(within(sidebar).getByRole("button", { name: "Archive chat Tokyo planning" }));
     const confirmAgain = await screen.findByRole("alertdialog");
     await user.click(
@@ -295,13 +295,16 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     );
     await waitFor(() =>
       expect(
-        server.calls.some(
-          (c) =>
-            c.method === "archiveSession" &&
-            c.args[1] === "sess_origin" &&
-            (c.args[2] as { confirmDeleteScheduledTasks?: boolean } | undefined)
-              ?.confirmDeleteScheduledTasks === true,
-        ),
+        server.calls.some((c) => {
+          if (c.method !== "archiveSession" || c.args[1] !== "sess_origin") return false;
+          const opts = c.args[2] as
+            | { confirmDeleteScheduledTasks?: boolean; confirmedRoutineIds?: string[] }
+            | undefined;
+          return (
+            opts?.confirmDeleteScheduledTasks === true &&
+            JSON.stringify(opts.confirmedRoutineIds) === JSON.stringify(["rt_a1", "rt_a2"])
+          );
+        }),
       ).toBe(true),
     );
     await waitFor(() =>
@@ -391,5 +394,186 @@ describe("Origin-chat scheduled tasks UI and archive safety", () => {
     } finally {
       window.matchMedia = originalMatchMedia;
     }
+  });
+
+  it("does not label paused, done, or missed origin-chat tasks as Scheduled in list, detail, or Deck views", async () => {
+    const { server } = serverWithChats();
+    const past = Date.now() - 3_600_000;
+    const activeTask = originRoutine({
+      id: "rt_active",
+      name: "Active flight check",
+    });
+    const pausedTask = originRoutine({
+      id: "rt_paused",
+      name: "Paused hotel check",
+      enabled: false,
+      nextRunAt: null,
+      createdAt: 101,
+    });
+    const doneOnce = originRoutine({
+      id: "rt_done",
+      name: "Done visa check",
+      schedule: { kind: "once", at: past },
+      scheduleText: "once in the past",
+      enabled: true,
+      nextRunAt: null,
+      lastRunAt: past,
+      lastOutcome: "finished",
+      createdAt: 102,
+    });
+    const missedOnce = originRoutine({
+      id: "rt_missed",
+      name: "Missed gate check",
+      schedule: { kind: "once", at: past },
+      scheduleText: "once in the past",
+      enabled: true,
+      nextRunAt: null,
+      lastRunAt: past,
+      missedAt: past,
+      lastOutcome: "skipped",
+      lastReason: "The bot was busy.",
+      createdAt: 103,
+    });
+    server.routines.push(activeTask, pausedTask, doneOnce, missedOnce);
+
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: /App settings/ });
+    await waitFor(() => expect(store.getState().routines?.length).toBe(4));
+
+    // 1. RoutinesScreen list: only active shows "Scheduled · runs in ...".
+    const botsPanel = await openRoutines(user);
+    const items = botsPanel.querySelectorAll(".routineItem");
+    expect(items).toHaveLength(4);
+    const rowByName = (name: string) =>
+      Array.from(items).find((el) => el.textContent?.includes(name)) as HTMLElement;
+
+    expect(rowByName("Active flight check").textContent).toContain("Scheduled · runs in Tokyo planning");
+    expect(rowByName("Paused hotel check").textContent).toContain("Runs in Tokyo planning");
+    expect(rowByName("Paused hotel check").textContent).not.toContain("Scheduled");
+    expect(rowByName("Done visa check").textContent).toContain("Runs in Tokyo planning");
+    expect(rowByName("Done visa check").textContent).not.toContain("Scheduled");
+    expect(rowByName("Missed gate check").textContent).toContain("Runs in Tokyo planning");
+    expect(rowByName("Missed gate check").textContent).not.toContain("Scheduled");
+
+    // 2. RoutineEditScreen detail banners: status matches actual state; never "Scheduled" when inactive.
+    for (const [name, expectedLabel] of [
+      ["Active flight check", "Scheduled"],
+      ["Paused hotel check", "Paused"],
+      ["Done visa check", "Done"],
+      ["Missed gate check", "Missed"],
+    ] as const) {
+      await user.click(within(botsPanel).getByRole("button", { name: `Edit ${name}` }));
+      const editDialog = await screen.findByRole("dialog", { name: "Edit routine" });
+      const banner = within(editDialog).getByRole("status");
+      expect(banner.textContent).toContain(expectedLabel);
+      expect(banner.textContent).toContain("Runs in Tokyo planning");
+      if (expectedLabel !== "Scheduled") {
+        expect(banner.textContent).not.toContain("Scheduled");
+      }
+      await user.click(within(editDialog).getByRole("button", { name: "Cancel" }));
+      await screen.findByRole("dialog", { name: "Bots" });
+    }
+    store.closeModal();
+
+    // 3. DeckScheduled view: active shows "Scheduled · Tokyo planning"; paused/missed show neutral "Runs in Tokyo planning".
+    store.openDeck("bot_1");
+    await waitFor(() => expect(document.querySelector('[data-scheduled-id="rt_active"]')).toBeTruthy());
+    const deckActive = document.querySelector('[data-scheduled-id="rt_active"]')!;
+    const deckPaused = document.querySelector('[data-scheduled-id="rt_paused"]')!;
+    const deckMissed = document.querySelector('[data-scheduled-id="rt_missed"]')!;
+    expect(deckActive.textContent).toContain("Scheduled · Tokyo planning");
+    expect(deckPaused.textContent).toContain("Runs in Tokyo planning");
+    expect(deckPaused.textContent).not.toContain("Scheduled");
+    expect(deckMissed.textContent).toContain("Runs in Tokyo planning");
+    expect(deckMissed.textContent).not.toContain("Scheduled");
+  });
+
+  it("blocks saving an origin-chat routine whose bound chat is archived/missing until another active chat is chosen", async () => {
+    const { server } = serverWithChats();
+    server.routines.push(
+      originRoutine({
+        id: "rt_archived_chat",
+        name: "Orphaned paused check",
+        sessionId: "sess_archived_missing",
+        enabled: false,
+        nextRunAt: null,
+      }),
+    );
+
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: /App settings/ });
+    await waitFor(() => expect(store.getState().routines?.length).toBe(1));
+
+    store.openScreen({ name: "routineEdit", botId: "bot_1", routineId: "rt_archived_chat" });
+    const editDialog = await screen.findByRole("dialog", { name: "Edit routine" });
+    const banner = within(editDialog).getByRole("status");
+    expect(banner.textContent).toContain("Paused");
+    expect(banner.textContent).toContain("Bound chat is archived or removed");
+    expect(banner.textContent).not.toContain("Scheduled");
+
+    await user.click(within(editDialog).getByRole("button", { name: "Save routine" }));
+    expect(within(editDialog).getByRole("alert").textContent).toContain(
+      "Choose an existing active chat",
+    );
+    expect(server.calls.some((call) => call.method === "updateRoutine")).toBe(false);
+  });
+
+  it("reloads routines and opens or updates archive confirmation when local state is stale or a new task appears before confirm", async () => {
+    const { server } = serverWithChats();
+    const { store, user } = renderLive(server);
+    await screen.findByRole("button", { name: /App settings/ });
+
+    // Stale client case: client thinks sess_plain has 0 tasks, but server has a newly added task.
+    const hiddenTask = originRoutine({
+      id: "rt_hidden",
+      name: "Hidden server task",
+      sessionId: "sess_plain",
+    });
+    server.routines.push(hiddenTask);
+
+    const sidebar = screen.getByRole("complementary", { name: "Bots and sessions" });
+    await user.click(within(sidebar).getByRole("button", { name: "Archive chat Random notes" }));
+
+    // Initial unconfirmed archive returns 409, store reloads routines, and confirmation dialog opens with the discovered task.
+    const staleDialog = await screen.findByRole("alertdialog");
+    expect(within(staleDialog).getByText("Hidden server task")).toBeTruthy();
+    expect(store.getState().sessions.some((s) => s.id === "sess_plain")).toBe(true);
+
+    // Concurrent race case: while dialog is open showing rt_hidden, another task is created on the server.
+    const raceTask = originRoutine({
+      id: "rt_race",
+      name: "Late concurrent task",
+      sessionId: "sess_plain",
+      createdAt: 200,
+    });
+    server.routines.push(raceTask);
+
+    // Confirming sends only ["rt_hidden"]; server refuses 409, store reloads, dialog stays open showing BOTH tasks.
+    await user.click(
+      within(staleDialog).getByRole("button", { name: "Archive and delete task" }),
+    );
+    await waitFor(() =>
+      expect(within(screen.getByRole("alertdialog")).getByText("Late concurrent task")).toBeTruthy(),
+    );
+    const updatedDialog = screen.getByRole("alertdialog");
+    expect(within(updatedDialog).getByText(/2 active scheduled tasks/)).toBeTruthy();
+    expect(within(updatedDialog).getByText("Hidden server task")).toBeTruthy();
+    expect(within(updatedDialog).getByText("Late concurrent task")).toBeTruthy();
+    expect(store.getState().sessions.some((s) => s.id === "sess_plain")).toBe(true);
+
+    // Confirming again sends both IDs and succeeds.
+    await user.click(
+      within(updatedDialog).getByRole("button", { name: "Archive and delete 2 tasks" }),
+    );
+    await waitFor(() =>
+      expect(store.getState().sessions.some((s) => s.id === "sess_plain")).toBe(false),
+    );
+    const finalArchiveCall = server.calls
+      .filter((c) => c.method === "archiveSession" && c.args[1] === "sess_plain")
+      .at(-1)!;
+    expect(finalArchiveCall.args[2]).toEqual({
+      confirmDeleteScheduledTasks: true,
+      confirmedRoutineIds: ["rt_hidden", "rt_race"],
+    });
   });
 });

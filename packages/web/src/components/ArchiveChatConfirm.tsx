@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ApiRoutine } from "@tinybots/protocol";
 import { Dialog, Modal, ModalOverlay } from "react-aria-components";
 import { useAppState, useAppStore } from "@/lib/AppContext";
@@ -19,16 +19,36 @@ export function useArchiveChat(options: {
 
   const boundTasks = activeBoundRoutinesForSession(state.routines, options.session.id);
 
-  async function execute(confirmDeleteScheduledTasks: boolean): Promise<boolean> {
+  useEffect(() => {
+    if (confirmOpen && !busy && boundTasks.length === 0) {
+      setConfirmOpen(false);
+    }
+  }, [boundTasks.length, busy, confirmOpen]);
+
+  async function execute(
+    confirmDeleteScheduledTasks: boolean,
+    confirmedRoutineIds?: string[],
+  ): Promise<boolean> {
     setBusy(true);
     const ok = confirmDeleteScheduledTasks
-      ? await store.archiveSession(options.session.id, { confirmDeleteScheduledTasks: true })
+      ? await store.archiveSession(options.session.id, {
+          confirmDeleteScheduledTasks: true,
+          confirmedRoutineIds: confirmedRoutineIds ?? [],
+        })
       : await store.archiveSession(options.session.id);
     setBusy(false);
     if (ok) {
       setConfirmOpen(false);
       options.onArchived?.();
       return true;
+    }
+    const latestBound = activeBoundRoutinesForSession(
+      store.getState().routines,
+      options.session.id,
+    );
+    if (latestBound.length > 0) {
+      setConfirmOpen(true);
+      return false;
     }
     setConfirmOpen(false);
     options.onError?.(store.getState().toast ?? "Could not archive this chat.");
@@ -51,7 +71,12 @@ export function useArchiveChat(options: {
 
   function confirmArchive(): void {
     if (busy) return;
-    void execute(true);
+    const ids = boundTasks.map((task) => task.id);
+    if (ids.length === 0) {
+      setConfirmOpen(false);
+      return;
+    }
+    void execute(true, ids);
   }
 
   return {
@@ -81,8 +106,8 @@ export function ArchiveChatConfirmDialog({
 }) {
   const titleId = useId();
   const descId = useId();
-  if (!isOpen) return null;
   const count = tasks.length;
+  if (!isOpen || count === 0) return null;
   const confirmLabel =
     count === 1 ? "Archive and delete task" : `Archive and delete ${count} tasks`;
 
@@ -134,7 +159,11 @@ export function ArchiveChatConfirmDialog({
               <Button className="pill" autoFocus isDisabled={busy} onPress={onCancel}>
                 Cancel
               </Button>
-              <Button className="pill danger" isDisabled={busy} onPress={onConfirm}>
+              <Button
+                className="pill danger"
+                isDisabled={busy || count === 0}
+                onPress={onConfirm}
+              >
                 {confirmLabel}
               </Button>
             </div>

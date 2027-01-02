@@ -786,15 +786,21 @@ export class FakeLiveServer implements LiveTransport {
         routine.enabled &&
         routine.nextRunAt !== null,
     );
-    if (activeBound.length > 0 && !options?.confirmDeleteScheduledTasks) {
-      const names = activeBound.map((routine) => `"${routine.name}"`).join(", ");
-      const noun = activeBound.length === 1 ? "task" : "tasks";
-      const pronoun = activeBound.length === 1 ? "it" : "them";
-      throw new LiveApiError(
-        409,
-        "scheduled_tasks_bound",
-        `This chat has ${activeBound.length} active scheduled ${noun} (${names}). Confirm archiving to delete ${pronoun}.`,
-      );
+    if (activeBound.length > 0) {
+      const confirmedIds = new Set(options?.confirmedRoutineIds ?? []);
+      const allConfirmed =
+        options?.confirmDeleteScheduledTasks === true &&
+        activeBound.every((routine) => confirmedIds.has(routine.id));
+      if (!allConfirmed) {
+        const names = activeBound.map((routine) => `"${routine.name}"`).join(", ");
+        const noun = activeBound.length === 1 ? "task" : "tasks";
+        const pronoun = activeBound.length === 1 ? "it" : "them";
+        throw new LiveApiError(
+          409,
+          "scheduled_tasks_bound",
+          `This chat has ${activeBound.length} active scheduled ${noun} (${names}). Confirm archiving to delete ${pronoun}.`,
+        );
+      }
     }
     const result = this.setArchivedAt(botId, sessionId, Date.now());
     const deletedRoutineIds: string[] = [];
