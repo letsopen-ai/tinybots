@@ -5,7 +5,7 @@ from electric import *
 ROI = (4, 90, 400, 600); C = np.array([192., 318.])
 st = load_state('done')
 # fist outline from the matte: farthest opaque pixel along each ray that stays on the fist
-al = st.master[..., 3]
+al = st.plate[..., 3]
 def outline(a, rmax=74):
     for r in np.arange(20, rmax, 1.):
         x, y = C + r * np.array([np.cos(a), np.sin(a)])

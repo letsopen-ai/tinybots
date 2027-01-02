@@ -7,7 +7,7 @@ for s in (sys.argv[1:] or STATES):
     st = load_state(s); g = [e.geom for e in st.eyes]; json.dump(dict(state=s, eyes=dict(viewer_left=g[0], viewer_right=g[1])), open(R + f'geom/{s}.json', 'w'), indent=1)
     x0 = EYES[s][0]['box'][0] - 30; x1 = EYES[s][1]['box'][2] + 30; y0 = min(e['box'][1] for e in EYES[s]) - 25; y1 = max(e['box'][3] for e in EYES[s]) + 25
     k = 3
-    ov = cv2.resize(np.uint8(st.master[y0:y1, x0:x1, :3] * 255), None, fx=k, fy=k, interpolation=3).copy()
+    ov = cv2.resize(np.uint8(st.plate[y0:y1, x0:x1, :3] * 255), None, fx=k, fy=k, interpolation=3).copy()
     for e in st.eyes:
         oy, ox = e.sl[0].start - y0, e.sl[1].start - x0
         for f, c in ((e.v - e.r0, (255, 60, 60)), (e.v - e.r1, (60, 220, 60)), ((np.hypot(e.nx, e.ny) - 1) * 60, (0, 220, 255)), (.5 - e.pupil.astype(np.float32), (255, 220, 0))):

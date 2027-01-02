@@ -9,7 +9,7 @@ GX = (138, 250); GY = (524, 646); G = (slice(GY[0], GY[1]), slice(GX[0], GX[1]))
 WICK, TIP = np.array([194., 622.]), 569.; H0 = WICK[1] - TIP
 WIRES = [[(146, 581), (160, 591), (181, 607), (200, 620), (215, 631), (223, 638)], [(157, 631), (163, 622), (172, 614), (181, 607), (190, 601), (200, 595.5), (212, 590), (224, 585), (236, 580.5), (244, 578.5)]]
 OR = np.array([1., .56, .20], np.float32)
-st = load_state('searching'); M = st.master
+st = load_state('searching'); M = st.plate
 yy, xx = np.mgrid[0:1024, 0:1024].astype(np.float32); gy, gx = yy[G], xx[G]
 
 

@@ -6,7 +6,7 @@ from electric import *
 
 GX = (222, 340); GY = (455, 632); G = (slice(GY[0], GY[1]), slice(GX[0], GX[1])); SS3 = 3
 Y_N, Y_P = 533., 589.; SHARED = 22                                # neck, cone apex; ticks before the seam that A and B share
-st = load_state('waiting'); M = st.master; yy, xx = np.mgrid[0:1024, 0:1024].astype(np.float32); gy, gx = yy[G], xx[G]
+st = load_state('waiting'); M = st.plate; yy, xx = np.mgrid[0:1024, 0:1024].astype(np.float32); gy, gx = yy[G], xx[G]
 xc = lambda y: 279.4 + (np.asarray(y, float) - Y_N) * (2.1 / (Y_P - Y_N))             # axis of the baked thread
 # fall: gentle acceleration; TAU(y) = ticks after leaving the neck
 V0, AC = 3.6, .34

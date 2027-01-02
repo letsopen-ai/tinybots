@@ -23,7 +23,7 @@ def poly(p, blur=.7, size=1024):
 
 
 def build():
-    M = load_rgba(R + 'art/working_master.png')
+    M = load_rgba(R + 'art/working_plate.png')
     anv = ((xx < 428) & (yy > 686)).astype(np.float32)
     ham = poly(HAM, .6)
     char_m = np.maximum(1 - anv, ham); char = M * char_m[..., None]
@@ -120,7 +120,7 @@ if __name__ == '__main__':
     build(); r = Rig(); Image.fromarray(np.uint8(r.W * 255)).save(R + 'review/s4_weights.png')
     G = r.glow; g = np.dstack([G, G.max(-1)])
     def pose(d): return over(over(r.anvil(d), g * 1.0), r.arm(r.char, d))
-    M = load_rgba(R + 'art/working_master.png'); e = np.abs(pose(0) - M); print('rest error max/mean', e.max() * 255, e.mean() * 255, np.unravel_index(e.max(-1).argmax(), (1024, 1024)))
+    M = load_rgba(R + 'art/working_plate.png'); e = np.abs(pose(0) - M); print('rest error max/mean', e.max() * 255, e.mean() * 255, np.unravel_index(e.max(-1).argmax(), (1024, 1024)))
     ANG = [int(a) for a in sys.argv[1:]] or [0, 8, 15, 22, 28, 32]
     rows = []; zs = []; zc = []
     t = time.time()

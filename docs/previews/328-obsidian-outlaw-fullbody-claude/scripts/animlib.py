@@ -1,8 +1,8 @@
 """Obsidian Outlaw animation core. Deterministic, local: numpy / OpenCV / Pillow only.
 
 Internal image format: float32 premultiplied RGBA, 0..1, 1024x1024, RGB order.
-  load_state(s)              -> State (master, plate, charm, eye rigs)
-  State.frame(lids, charm)   -> premultiplied frame; lids=(viewer-left, viewer-right) closure 0..1
+  load_state(s)              -> State (plate, eye rigs)
+  State.frame(lids)          -> premultiplied frame; lids=(viewer-left, viewer-right) closure 0..1
   over(dst, src)             -> premultiplied "src over dst"
   light(P)                   -> emissive premultiplied RGBA; straight colour always has max channel 1
   down512(P)                 -> premultiplied Lanczos downsample, returns straight uint8 RGBA
@@ -224,7 +224,7 @@ class Eye:
                       box=list(box), rim_seed=list(rim))
 
     def render(s, m):
-        """Opaque RGB crop at closure m (0 = untouched master pixels)."""
+        """Opaque RGB crop at closure m (0 = untouched plate pixels)."""
         if m <= 0: return s.src
         r = s.r0 + (s.r1 - s.r0) * m
         d = s.v - r
@@ -247,25 +247,15 @@ class Eye:
 
 
 class State:
+    """One state's still art. Base = art/<name>_plate.png: chain, link and ring with nothing hanging from the ring."""
     def __init__(s, name):
         s.name = name
-        s.master = load_rgba(R + f'art/{name}_master.png')
-        s.eyes = [Eye(s.master[..., :3], e['box'], e['rim'], (name, i)) for i, e in enumerate(EYES[name])]
-        s.meta = json.load(open(R + f'art/{name}_charm.json')); s._plate = None
+        s.plate = load_rgba(R + f'art/{name}_plate.png')
+        s.eyes = [Eye(s.plate[..., :3], e['box'], e['rim'], (name, i)) for i, e in enumerate(EYES[name])]
 
-    def _charm(s, deg):
-        """Plate + regenerated shadow + charm rotated about the bail. deg > 0 swings the star to viewer-right."""
-        if s._plate is None:
-            s._plate = load_rgba(R + f'art/{s.name}_plate.png'); s._ch = load_rgba(R + f'art/{s.name}_charm.png')
-        px, py = s.meta['pivot']; sh = s.meta['shadow']
-        M = cv2.getRotationMatrix2D((px, py), deg, 1)
-        ch = s._ch if deg == 0 else np.clip(cv2.warpAffine(s._ch, M, (1024, 1024), flags=cv2.INTER_CUBIC), 0, 1)
-        dx, dy = sh['offset']; a = cv2.GaussianBlur(np.roll(ch[..., 3], (dy, dx), (0, 1)), (0, 0), sh['sigma']) * sh['strength']
-        P = s._plate.copy(); P[..., :3] *= 1 - a[..., None]
-        return over(P, ch)
-
-    def frame(s, lids=(0, 0), charm=None):
-        P = s.master.copy() if charm is None else s._charm(charm)
+    def frame(s, lids=(0, 0)):
+        """The plate with only the eyelids changed; lids 0 = exact plate."""
+        P = s.plate.copy()
         for e, m in zip(s.eyes, lids):
             if m > 0: P[e.sl][..., :3] += e.render(m) - e.src   # delta: the two crops may overlap
         return P

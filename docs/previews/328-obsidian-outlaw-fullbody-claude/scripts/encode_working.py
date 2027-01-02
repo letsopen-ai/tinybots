@@ -10,7 +10,7 @@ else:
     F = [quant_alpha(np.array(S[t]), 30 if t in hot else LEV, 2 if t in hot else LO) for t in T]; D = [40 * (b - a) for a, b in zip(T, T[1:] + [len(S)])]
     # fully moving body frames may be soft; the frame that settles a region stays on screen for seconds, so it is coded well
     lean = set(c['lean']) | set(c['sink'])
-    HQ = {max(lean) + 1, max(c['ang']) + 1, max(c['lids']) + 1, max(t for t, _ in c['charm']) + 38}; HQ -= lean
+    HQ = {max(lean) + 1, max(c['ang']) + 1, max(c['lids']) + 1}; HQ -= lean
     q = [Q0 if i == 0 else Q0 if t in HQ else 46 if n == 'working' and t == 44 else 28 if t in lean else Q for i, t in enumerate(T)]
     b = encode(F, D, R + 'pack/' + n.replace('_', '-') + '.webp', q=q)
     r = dict(bytes=b, frames=len(F), total_ms=sum(D), frames_80ms=D.count(80), q_first=Q0, q_rest=Q, q_lean=28, q_settle=Q0, alpha_levels=LEV, alpha_cut=LO)

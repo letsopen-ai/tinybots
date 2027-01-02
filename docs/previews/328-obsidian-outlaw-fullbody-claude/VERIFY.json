@@ -3,8 +3,8 @@
  "files": [
   {
    "file": "idle.webp",
-   "bytes": 46260,
-   "sha256": "53eb9f38c203cbac384ac5d4c6880a083c4161e04429c91163d287c07e8faf56",
+   "bytes": 46106,
+   "sha256": "e5df5f96be4e448f5a9c2f5f40a66b987b0a94c4c9e1945c80841e8979fcf061",
    "size": [
     512,
     512
@@ -15,6 +15,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -38,6 +41,18 @@
      113113,
      113113
     ],
+    "old_charm_box_xyxy": [
+     302,
+     316,
+     339,
+     359
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.004,
+     0.004
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.61,
     "frame_durations_ms": [
      40,
      2040,
@@ -55,7 +70,7 @@
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
     "codec_error_of_frame0_outside": 3.28,
     "cap_and_feet_shift_px_max": [
-     0.007,
+     0.01,
      0.0
     ],
     "new_silhouette_pixels_max": 0,
@@ -67,14 +82,14 @@
     ],
     "lower_face_MAE_to_frame0_max": 0.0,
     "lower_face_5x5_mean_change_max": 0.0,
-    "codec_error_of_frame0_lower_face": 2.89
+    "codec_error_of_frame0_lower_face": 2.88
    },
    "duration_ms": 4400
   },
   {
    "file": "idle-v2.webp",
-   "bytes": 52022,
-   "sha256": "4283b66fea2a0f01916db8ae43bcd014db8ece6c227e3886268d16ce2c996fa4",
+   "bytes": 51868,
+   "sha256": "6ff1794a53802eff0f263da3921b2e3a83b125fa1b4a092c7bea1b6665f89d77",
    "size": [
     512,
     512
@@ -85,6 +100,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -108,6 +126,18 @@
      113113,
      113113
     ],
+    "old_charm_box_xyxy": [
+     302,
+     316,
+     339,
+     359
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.004,
+     0.004
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.61,
     "frame_durations_ms": [
      40,
      160,
@@ -126,7 +156,7 @@
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
     "codec_error_of_frame0_outside": 3.28,
     "cap_and_feet_shift_px_max": [
-     0.007,
+     0.01,
      0.0
     ],
     "new_silhouette_pixels_max": 0,
@@ -138,14 +168,14 @@
     ],
     "lower_face_MAE_to_frame0_max": 0.0,
     "lower_face_5x5_mean_change_max": 0.0,
-    "codec_error_of_frame0_lower_face": 2.89
+    "codec_error_of_frame0_lower_face": 2.88
    },
    "duration_ms": 5200
   },
   {
    "file": "idle-static.webp",
-   "bytes": 48666,
-   "sha256": "2e91e469e5deecfbb5195c4a9062e18c97c095b06a4d7a49711a9ebd9a73bc8e",
+   "bytes": 48558,
+   "sha256": "4f3e1a1c049634e3f1698c604df30f74d9e2875a3b606562049565a4207bd6c0",
    "size": [
     512,
     512
@@ -156,6 +186,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "single frame": true
    },
    "measured": {
@@ -169,24 +202,39 @@
     "opaque_pixels_min_max": [
      113113,
      113113
-    ]
+    ],
+    "old_charm_box_xyxy": [
+     302,
+     316,
+     339,
+     359
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.002,
+     -0.002
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.14
    },
    "duration_ms": null
   },
   {
    "file": "working.webp",
-   "bytes": 600116,
-   "sha256": "00b5548bfdaa733908b198b5487072c05dfedff48125c2defbaad49f2f25dc7b",
+   "bytes": 528718,
+   "sha256": "5140de6e58a7cd1a69c07354d461105712720cef1629612815c895ad0a07f41b",
    "size": [
     512,
     512
    ],
    "mode": "RGBA",
-   "frames": 98,
+   "frames": 90,
    "checks": {
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -213,24 +261,36 @@
      109592,
      111170
     ],
+    "old_charm_box_xyxy": [
+     357,
+     291,
+     392,
+     331
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.0,
+     0.017
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.97,
     "frame_durations_ms": [
      40,
      80
     ],
     "loop_field": 0,
     "poster_vs_frame0_MAE": 1.58,
-    "last_vs_first_frame_MAE": 2.18,
+    "last_vs_first_frame_MAE": 2.07,
     "seam_step_over_median_step": [
-     2.18,
-     0.41
+     2.07,
+     0.38
     ],
-    "drift_frames_tested": 46,
-    "MAE_to_frame0_whole_max": 8.53,
-    "MAE_to_frame0_outside_moving_regions_max": 4.15,
+    "drift_frames_tested": 66,
+    "MAE_to_frame0_whole_max": 8.49,
+    "MAE_to_frame0_outside_moving_regions_max": 3.88,
     "codec_error_of_frame0_outside": 3.39,
     "cap_and_feet_shift_px_max": [
      0.052,
-     0.018
+     0.077
     ],
     "new_silhouette_pixels_max": 0,
     "lower_face_box_xyxy": [
@@ -239,8 +299,8 @@
      351,
      239
     ],
-    "lower_face_MAE_to_frame0_max": 3.77,
-    "lower_face_5x5_mean_change_max": 5.2,
+    "lower_face_MAE_to_frame0_max": 3.74,
+    "lower_face_5x5_mean_change_max": 6.0,
     "codec_error_of_frame0_lower_face": 3.08,
     "lower_face_renderer_maxdiff": 0,
     "effect_box_xyxy": [
@@ -250,11 +310,11 @@
      434
     ],
     "effect_step_MAE_min_median_max": [
-     11.67,
-     19.61,
-     97.59
+     11.63,
+     20.31,
+     98.37
     ],
-    "effect_pixels_changed_over_10_min": 751,
+    "effect_pixels_changed_over_10_min": 720,
     "effect_renderer_maxchange_min": 95,
     "longest_time_without_effect_change_ms": 80
    },
@@ -262,18 +322,21 @@
   },
   {
    "file": "working-v2.webp",
-   "bytes": 576440,
-   "sha256": "6cd81a69ccbe98aae9985ceb0b090677bfa25eaf5e6478c7e412dfa44efd713d",
+   "bytes": 511216,
+   "sha256": "19866eb9a0e39243a86c7666e8473ebfa9826bc7b712fe66bd9c8346de3e1e6f",
    "size": [
     512,
     512
    ],
    "mode": "RGBA",
-   "frames": 104,
+   "frames": 95,
    "checks": {
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -300,24 +363,36 @@
      110094,
      110959
     ],
+    "old_charm_box_xyxy": [
+     357,
+     291,
+     392,
+     331
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.004,
+     0.017
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.97,
     "frame_durations_ms": [
      40,
      80
     ],
     "loop_field": 0,
     "poster_vs_frame0_MAE": 1.58,
-    "last_vs_first_frame_MAE": 1.87,
+    "last_vs_first_frame_MAE": 1.84,
     "seam_step_over_median_step": [
-     1.87,
-     0.42
+     1.84,
+     0.4
     ],
-    "drift_frames_tested": 49,
-    "MAE_to_frame0_whole_max": 5.95,
-    "MAE_to_frame0_outside_moving_regions_max": 4.46,
+    "drift_frames_tested": 72,
+    "MAE_to_frame0_whole_max": 5.93,
+    "MAE_to_frame0_outside_moving_regions_max": 4.37,
     "codec_error_of_frame0_outside": 3.39,
     "cap_and_feet_shift_px_max": [
      0.03,
-     0.049
+     0.056
     ],
     "new_silhouette_pixels_max": 0,
     "lower_face_box_xyxy": [
@@ -338,10 +413,10 @@
     ],
     "effect_step_MAE_min_median_max": [
      12.77,
-     20.43,
-     56.7
+     20.94,
+     56.31
     ],
-    "effect_pixels_changed_over_10_min": 895,
+    "effect_pixels_changed_over_10_min": 941,
     "effect_renderer_maxchange_min": 67,
     "longest_time_without_effect_change_ms": 80
    },
@@ -349,8 +424,8 @@
   },
   {
    "file": "working-static.webp",
-   "bytes": 53724,
-   "sha256": "f69a2affe85013112909b5d011cbe869b66a9d77f3e12905c330846581ed73b8",
+   "bytes": 53680,
+   "sha256": "86439cb27b8990621a8ef271497c30d7dee51ac4cc92df4907141c7783bf99fd",
    "size": [
     512,
     512
@@ -361,6 +436,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "single frame": true
    },
    "measured": {
@@ -374,14 +452,26 @@
     "opaque_pixels_min_max": [
      110052,
      110052
-    ]
+    ],
+    "old_charm_box_xyxy": [
+     357,
+     291,
+     392,
+     331
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.002,
+     -0.002
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.3
    },
    "duration_ms": null
   },
   {
    "file": "searching.webp",
-   "bytes": 390790,
-   "sha256": "9a475b2c4bb3ef4909958d316fc31f7b46a1ff8e2e22c33fa3f1cd10a6f6a66e",
+   "bytes": 390714,
+   "sha256": "9a63247d6aa42e519b3b0f25c04762e8cb15ee21037634d5550868e56621d3d2",
    "size": [
     512,
     512
@@ -392,6 +482,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -418,6 +511,18 @@
      110973,
      110973
     ],
+    "old_charm_box_xyxy": [
+     313,
+     320,
+     348,
+     361
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.006,
+     -0.006
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 3.11,
     "frame_durations_ms": [
      40
     ],
@@ -431,7 +536,7 @@
     "drift_frames_tested": 135,
     "MAE_to_frame0_whole_max": 1.07,
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
-    "codec_error_of_frame0_outside": 3.4,
+    "codec_error_of_frame0_outside": 3.38,
     "cap_and_feet_shift_px_max": [
      0.005,
      0.0
@@ -445,7 +550,7 @@
     ],
     "lower_face_MAE_to_frame0_max": 0.0,
     "lower_face_5x5_mean_change_max": 0.0,
-    "codec_error_of_frame0_lower_face": 3.13,
+    "codec_error_of_frame0_lower_face": 3.1,
     "lower_face_renderer_maxdiff": 1,
     "effect_box_xyxy": [
      60,
@@ -466,8 +571,8 @@
   },
   {
    "file": "searching-v2.webp",
-   "bytes": 444420,
-   "sha256": "c931b681d76f409066bcdd54d818352f831944d918bfd717b4ae0e9fab053dcd",
+   "bytes": 444344,
+   "sha256": "7cbb6e84d4b41509a03da86c9abcb0df91048396b7550ea83a864dd8dc5a567c",
    "size": [
     512,
     512
@@ -478,6 +583,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -504,6 +612,18 @@
      110973,
      110973
     ],
+    "old_charm_box_xyxy": [
+     313,
+     320,
+     348,
+     361
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.006,
+     -0.006
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 3.11,
     "frame_durations_ms": [
      40
     ],
@@ -517,7 +637,7 @@
     "drift_frames_tested": 140,
     "MAE_to_frame0_whole_max": 1.18,
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
-    "codec_error_of_frame0_outside": 3.4,
+    "codec_error_of_frame0_outside": 3.38,
     "cap_and_feet_shift_px_max": [
      0.004,
      0.0
@@ -531,7 +651,7 @@
     ],
     "lower_face_MAE_to_frame0_max": 0.0,
     "lower_face_5x5_mean_change_max": 0.0,
-    "codec_error_of_frame0_lower_face": 3.13,
+    "codec_error_of_frame0_lower_face": 3.1,
     "lower_face_renderer_maxdiff": 1,
     "effect_box_xyxy": [
      60,
@@ -552,8 +672,8 @@
   },
   {
    "file": "searching-static.webp",
-   "bytes": 53762,
-   "sha256": "2b38d3cd83fa0d6b6aa74eb852a46a1f2da56f824464296811eddf8d6dd5d699",
+   "bytes": 53636,
+   "sha256": "b9e23c0514c61703bbc966bac7bd97c18c672d7584d6532c18afa32ee0a454b5",
    "size": [
     512,
     512
@@ -564,6 +684,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "single frame": true
    },
    "measured": {
@@ -577,14 +700,26 @@
     "opaque_pixels_min_max": [
      110973,
      110973
-    ]
+    ],
+    "old_charm_box_xyxy": [
+     313,
+     320,
+     348,
+     361
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.002,
+     -0.002
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.23
    },
    "duration_ms": null
   },
   {
    "file": "waiting.webp",
-   "bytes": 111712,
-   "sha256": "40f798be1bf62fe59b5e7c616c8f3e0e2237d1b8995f9dd63b9ede236a6afff3",
+   "bytes": 111610,
+   "sha256": "3e45a9baa81a8064da9b90df09f5907d90e063ee2581bffb7d70ccada00a1362",
    "size": [
     512,
     512
@@ -595,6 +730,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -621,11 +759,23 @@
      111820,
      111820
     ],
+    "old_charm_box_xyxy": [
+     303,
+     314,
+     339,
+     355
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.005,
+     0.005
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.68,
     "frame_durations_ms": [
      40
     ],
     "loop_field": 0,
-    "poster_vs_frame0_MAE": 1.44,
+    "poster_vs_frame0_MAE": 1.43,
     "last_vs_first_frame_MAE": 0.15,
     "seam_step_over_median_step": [
      0.15,
@@ -634,7 +784,7 @@
     "drift_frames_tested": 137,
     "MAE_to_frame0_whole_max": 0.87,
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
-    "codec_error_of_frame0_outside": 3.24,
+    "codec_error_of_frame0_outside": 3.23,
     "cap_and_feet_shift_px_max": [
      0.013,
      0.0
@@ -669,8 +819,8 @@
   },
   {
    "file": "waiting-v2.webp",
-   "bytes": 125166,
-   "sha256": "bab20681062a1f3664c0b76dd7349488592f0e34269fa10b5eb015407781710f",
+   "bytes": 125064,
+   "sha256": "4eaef355c416137d323e3c47c1f7bbdae1c1e46a9de2c9052be7aef2e3c099e0",
    "size": [
     512,
     512
@@ -681,6 +831,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -707,11 +860,23 @@
      111820,
      111820
     ],
+    "old_charm_box_xyxy": [
+     303,
+     314,
+     339,
+     355
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.005,
+     0.005
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.68,
     "frame_durations_ms": [
      40
     ],
     "loop_field": 0,
-    "poster_vs_frame0_MAE": 1.44,
+    "poster_vs_frame0_MAE": 1.43,
     "last_vs_first_frame_MAE": 0.18,
     "seam_step_over_median_step": [
      0.18,
@@ -720,7 +885,7 @@
     "drift_frames_tested": 142,
     "MAE_to_frame0_whole_max": 0.88,
     "MAE_to_frame0_outside_moving_regions_max": 0.0,
-    "codec_error_of_frame0_outside": 3.24,
+    "codec_error_of_frame0_outside": 3.23,
     "cap_and_feet_shift_px_max": [
      0.011,
      0.0
@@ -755,8 +920,8 @@
   },
   {
    "file": "waiting-static.webp",
-   "bytes": 46426,
-   "sha256": "e23c5e791dbbfc26e7a5376c06ae2eb0b530778da76dc84fe44d1833be04c58a",
+   "bytes": 46312,
+   "sha256": "a27f8591959bc9054df993fabf55edab73993c7799a694f3491acb98c2b3f4d4",
    "size": [
     512,
     512
@@ -767,6 +932,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "single frame": true
    },
    "measured": {
@@ -780,14 +948,26 @@
     "opaque_pixels_min_max": [
      111820,
      111820
-    ]
+    ],
+    "old_charm_box_xyxy": [
+     303,
+     314,
+     339,
+     355
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     0.0,
+     0.0
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.06
    },
    "duration_ms": null
   },
   {
    "file": "done.webp",
-   "bytes": 373654,
-   "sha256": "011504493c4a5d12cdfb034764848f4c99f6682303f55f21fa1ad8bc49555b56",
+   "bytes": 373552,
+   "sha256": "d52813a926c7687dd32ddb4a8b74d8430463633820553d9db32126e7f44917d8",
    "size": [
     512,
     512
@@ -798,6 +978,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -824,6 +1007,18 @@
      110857,
      111933
     ],
+    "old_charm_box_xyxy": [
+     305,
+     311,
+     340,
+     352
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.001,
+     -0.001
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.92,
     "frame_durations_ms": [
      40,
      80
@@ -838,7 +1033,7 @@
     "drift_frames_tested": 113,
     "MAE_to_frame0_whole_max": 3.06,
     "MAE_to_frame0_outside_moving_regions_max": 0.38,
-    "codec_error_of_frame0_outside": 3.27,
+    "codec_error_of_frame0_outside": 3.25,
     "cap_and_feet_shift_px_max": [
      0.024,
      0.0
@@ -873,8 +1068,8 @@
   },
   {
    "file": "done-v2.webp",
-   "bytes": 420458,
-   "sha256": "f31daf6e1f81bdaa013d824250190886e8ce2900bc48e1d6cbf1ebbe2d8d2f31",
+   "bytes": 420356,
+   "sha256": "17b86353a3d2d6462b5343506716ba9c2f72a229e312b2d4828a550273f74d7f",
    "size": [
     512,
     512
@@ -885,6 +1080,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "loop = 0 (endless)": true,
     "duration as designed": true,
     "durations on the 40 ms grid": true,
@@ -911,6 +1109,18 @@
      110859,
      111767
     ],
+    "old_charm_box_xyxy": [
+     305,
+     311,
+     340,
+     352
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.001,
+     -0.001
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.92,
     "frame_durations_ms": [
      40,
      80
@@ -925,7 +1135,7 @@
     "drift_frames_tested": 115,
     "MAE_to_frame0_whole_max": 2.35,
     "MAE_to_frame0_outside_moving_regions_max": 0.5,
-    "codec_error_of_frame0_outside": 3.27,
+    "codec_error_of_frame0_outside": 3.25,
     "cap_and_feet_shift_px_max": [
      0.061,
      0.0
@@ -960,8 +1170,8 @@
   },
   {
    "file": "done-static.webp",
-   "bytes": 52330,
-   "sha256": "3c5a72d0baef79c7abd7ef84c9151171d0fa07a92f8d6b844652c58bfbbc8fad",
+   "bytes": 52254,
+   "sha256": "63b822f2c70ce2ce2921cd0d85c0806c078340aa0fb03bfa0c84dd0868586f03",
    "size": [
     512,
     512
@@ -972,6 +1182,9 @@
     "512x512 RGBA": true,
     "all four corners alpha 0": true,
     "outermost pixel ring alpha <= 4": true,
+    "no charm: amount within +-0.1 in every frame": true,
+    "no charm: no bright pixel below the ring in any frame": true,
+    "charm area of frame 0 = charm-free plate within codec noise (MAE < 4)": true,
     "single frame": true
    },
    "measured": {
@@ -985,22 +1198,35 @@
     "opaque_pixels_min_max": [
      110297,
      110297
-    ]
+    ],
+    "old_charm_box_xyxy": [
+     305,
+     311,
+     340,
+     352
+    ],
+    "charm_amount_min_max (0 = plate, 1 = old charm)": [
+     -0.002,
+     -0.002
+    ],
+    "bright_pixels_below_ring_max": 0,
+    "charm_box_MAE_to_plate_frame0": 2.22
    },
    "duration_ms": null
   }
  ],
  "totals": {
   "files": 15,
-  "animated_bytes": 3141038,
-  "poster_bytes": 254908,
-  "total_bytes": 3395946
+  "animated_bytes": 3003548,
+  "poster_bytes": 254440,
+  "total_bytes": 3257988
  },
- "checks_run": 174,
+ "checks_run": 219,
  "failed": [],
  "notes": [
   "working: drift, silhouette and lower-face checks use only the frames where the body is at rest; during the strike the body moves on purpose.",
-  "The first run of this script used fixed limits (MAE 3, 5x5 mean 12) and reported 14 failures. 10 came from a test bug (phase correlation returned 0.5 px for an image against itself at an odd FFT size) and 4 from that limit being below the codec error of working frame 0 itself (about 3.1). The crop size was fixed and the limit is now 2x the measured codec error, for every state; the 5x5 value is only reported (worst 13.0, working-v2, during its blink). No pack file was changed in response.",
+  "Drift and lower-face limits are 2x the codec error measured on frame 0 of the same file.",
+  "Charm checks: the old art with the charm serves only as the pattern to search for. Control: the same measurement on the previous pack (fe2d100b) gives amount 0.71 to 1.01 and 116 to 156 bright pixels, so the check does see a charm when there is one.",
   "Tail and mouth absence in the posters themselves was judged by eye (previews/closeups); the numbers only show that no frame adds anything to the poster.",
   "Not tested: real-time playback in a browser."
  ]

@@ -56,8 +56,8 @@ def stills():
             row[30:30 + k, 0:5 * k] = one; row[30:30 + 2 * k, 500:500 + 10 * k] = cv2.resize(one, None, fx=2, fy=2, interpolation=0); rows.append(text(row, f'{k} px, {l}: true size (left), 2x nearest (right)', (8, 5), 16))
     save(np.vstack(rows), 'small_size_check_96_64.png')
     c = 'closeups/'; xy = lambda s, x0, y0, x1, y1: tuple(int(v) for p in ((x0, y0), (x1, y1)) for v in final_xy(s, *p))
-    ch = lambda s: (lambda m: (lambda x, y: (int(x) - 62, int(y) - 95, int(x) + 62, int(y) + 55))(*final_xy(s, m[0] / 2, m[1] / 2)))(json.load(open(R + f'art/{s}_charm.json'))['pivot'])
-    save(grid([cell(poster(s), bg, s, ch(s), 3) for bg in (DARK, LIGHT) for s in STATES], 5), c + 'charm_on_chain_all_states.png')
+    rg = lambda s: (lambda m: (lambda x, y: (int(x) - 62, int(y) - 95, int(x) + 62, int(y) + 55))(*final_xy(s, m[0] / 2, m[1] / 2)))(json.load(open(R + f'art/{s}_charm.json'))['pivot'])     # bottom of the ring
+    save(grid([cell(poster(s), bg, s, rg(s), 3) for bg in (DARK, LIGHT) for s in STATES] + [cell(poster(s), DARK, s + ', lifted', rg(s), 3, lift=3.) for s in STATES], 5), c + 'ring_on_chain_all_states.png')
     eye = (170, 90, 345, 265); save(grid([cell(poster('done'), DARK, 'done poster', eye, 3), cell(poster('done'), DARK, 'done poster, shadows lifted', eye, 3, lift=3.5), cell(at('done', 50), DARK, 'done A: wink, lifted', eye, 3, lift=3.5), cell(at('done-v2', 69), DARK, 'done B: both eyes shut, lifted', eye, 3, lift=3.5)], 2), c + 'done_face_no_mouth.png')
     save(grid([cell(poster(s), DARK, s + ', shadows lifted', None, .8, lift=3.5) for s in STATES], 5), c + 'all_states_lifted_no_tail_no_mouth.png')
     an = (0, 250, 250, 480); save(grid([cell(at(n, t), bg, l, an, 2) for bg in (DARK, LIGHT) for n, t, l in (('working', 48, 'A 1.92 s, downswing'), ('working', 50, 'A 2.00 s, CONTACT'), ('working', 52, 'A 2.08 s, sparks'), ('working-v2', 55, 'B 2.20 s, second tap'))], 4), c + 'working_strike_contact_sparks.png')

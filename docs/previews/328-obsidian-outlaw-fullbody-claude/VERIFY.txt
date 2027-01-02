@@ -1,27 +1,30 @@
-Obsidian Outlaw pack, final verification: 174 checks, 0 failed
+Obsidian Outlaw pack, final verification: 219 checks, 0 failed
 
 file                        bytes     ms  frames  sha256
-idle.webp                   46260   4400       6  53eb9f38c203cbac384ac5d4c6880a083c4161e04429c91163d287c07e8faf56
-idle-v2.webp                52022   5200      11  4283b66fea2a0f01916db8ae43bcd014db8ece6c227e3886268d16ce2c996fa4
-idle-static.webp            48666      -       1  2e91e469e5deecfbb5195c4a9062e18c97c095b06a4d7a49711a9ebd9a73bc8e
-working.webp               600116   5200      98  00b5548bfdaa733908b198b5487072c05dfedff48125c2defbaad49f2f25dc7b
-working-v2.webp            576440   5400     104  6cd81a69ccbe98aae9985ceb0b090677bfa25eaf5e6478c7e412dfa44efd713d
-working-static.webp         53724      -       1  f69a2affe85013112909b5d011cbe869b66a9d77f3e12905c330846581ed73b8
-searching.webp             390790   5400     135  9a475b2c4bb3ef4909958d316fc31f7b46a1ff8e2e22c33fa3f1cd10a6f6a66e
-searching-v2.webp          444420   5600     140  c931b681d76f409066bcdd54d818352f831944d918bfd717b4ae0e9fab053dcd
-searching-static.webp       53762      -       1  2b38d3cd83fa0d6b6aa74eb852a46a1f2da56f824464296811eddf8d6dd5d699
-waiting.webp               111712   5480     137  40f798be1bf62fe59b5e7c616c8f3e0e2237d1b8995f9dd63b9ede236a6afff3
-waiting-v2.webp            125166   5680     142  bab20681062a1f3664c0b76dd7349488592f0e34269fa10b5eb015407781710f
-waiting-static.webp         46426      -       1  e23c5e791dbbfc26e7a5376c06ae2eb0b530778da76dc84fe44d1833be04c58a
-done.webp                  373654   5200     113  011504493c4a5d12cdfb034764848f4c99f6682303f55f21fa1ad8bc49555b56
-done-v2.webp               420458   5400     115  f31daf6e1f81bdaa013d824250190886e8ce2900bc48e1d6cbf1ebbe2d8d2f31
-done-static.webp            52330      -       1  3c5a72d0baef79c7abd7ef84c9151171d0fa07a92f8d6b844652c58bfbbc8fad
-total                     3395946   animated 3141038, posters 254908
+idle.webp                   46106   4400       6  e5df5f96be4e448f5a9c2f5f40a66b987b0a94c4c9e1945c80841e8979fcf061
+idle-v2.webp                51868   5200      11  6ff1794a53802eff0f263da3921b2e3a83b125fa1b4a092c7bea1b6665f89d77
+idle-static.webp            48558      -       1  4f3e1a1c049634e3f1698c604df30f74d9e2875a3b606562049565a4207bd6c0
+working.webp               528718   5200      90  5140de6e58a7cd1a69c07354d461105712720cef1629612815c895ad0a07f41b
+working-v2.webp            511216   5400      95  19866eb9a0e39243a86c7666e8473ebfa9826bc7b712fe66bd9c8346de3e1e6f
+working-static.webp         53680      -       1  86439cb27b8990621a8ef271497c30d7dee51ac4cc92df4907141c7783bf99fd
+searching.webp             390714   5400     135  9a63247d6aa42e519b3b0f25c04762e8cb15ee21037634d5550868e56621d3d2
+searching-v2.webp          444344   5600     140  7cbb6e84d4b41509a03da86c9abcb0df91048396b7550ea83a864dd8dc5a567c
+searching-static.webp       53636      -       1  b9e23c0514c61703bbc966bac7bd97c18c672d7584d6532c18afa32ee0a454b5
+waiting.webp               111610   5480     137  3e45a9baa81a8064da9b90df09f5907d90e063ee2581bffb7d70ccada00a1362
+waiting-v2.webp            125064   5680     142  4eaef355c416137d323e3c47c1f7bbdae1c1e46a9de2c9052be7aef2e3c099e0
+waiting-static.webp         46312      -       1  a27f8591959bc9054df993fabf55edab73993c7799a694f3491acb98c2b3f4d4
+done.webp                  373552   5200     113  d52813a926c7687dd32ddb4a8b74d8430463633820553d9db32126e7f44917d8
+done-v2.webp               420356   5400     115  17b86353a3d2d6462b5343506716ba9c2f72a229e312b2d4828a550273f74d7f
+done-static.webp            52254      -       1  63b822f2c70ce2ce2921cd0d85c0806c078340aa0fb03bfa0c84dd0868586f03
+total                     3257988   animated 3003548, posters 254440
 
 idle.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -35,6 +38,10 @@ idle.webp
         max_border_alpha: 0
         visible_extent_xyxy: [64, 25, 450, 476]
         opaque_pixels_min_max: [113113, 113113]
+        old_charm_box_xyxy: [np.int64(302), np.int64(316), np.int64(339), np.int64(359)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.004, 0.004]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.61
         frame_durations_ms: [40, 2040, 2200]
         loop_field: 0
         poster_vs_frame0_MAE: 1.54
@@ -44,17 +51,20 @@ idle.webp
         MAE_to_frame0_whole_max: 1.33
         MAE_to_frame0_outside_moving_regions_max: 0.0
         codec_error_of_frame0_outside: 3.28
-        cap_and_feet_shift_px_max: [0.007, 0.0]
+        cap_and_feet_shift_px_max: [0.01, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [195, 199, 313, 242]
         lower_face_MAE_to_frame0_max: 0.0
         lower_face_5x5_mean_change_max: 0.0
-        codec_error_of_frame0_lower_face: 2.89
+        codec_error_of_frame0_lower_face: 2.88
 
 idle-v2.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -68,6 +78,10 @@ idle-v2.webp
         max_border_alpha: 0
         visible_extent_xyxy: [64, 25, 450, 476]
         opaque_pixels_min_max: [113113, 113113]
+        old_charm_box_xyxy: [np.int64(302), np.int64(316), np.int64(339), np.int64(359)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.004, 0.004]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.61
         frame_durations_ms: [40, 160, 2320, 2400]
         loop_field: 0
         poster_vs_frame0_MAE: 1.54
@@ -77,26 +91,36 @@ idle-v2.webp
         MAE_to_frame0_whole_max: 1.33
         MAE_to_frame0_outside_moving_regions_max: 0.0
         codec_error_of_frame0_outside: 3.28
-        cap_and_feet_shift_px_max: [0.007, 0.0]
+        cap_and_feet_shift_px_max: [0.01, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [195, 199, 313, 242]
         lower_face_MAE_to_frame0_max: 0.0
         lower_face_5x5_mean_change_max: 0.0
-        codec_error_of_frame0_lower_face: 2.89
+        codec_error_of_frame0_lower_face: 2.88
 
 idle-static.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  single frame
         max_border_alpha: 0
         visible_extent_xyxy: [64, 25, 450, 476]
         opaque_pixels_min_max: [113113, 113113]
+        old_charm_box_xyxy: [np.int64(302), np.int64(316), np.int64(339), np.int64(359)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.002, -0.002]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.14
 
 working.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -113,25 +137,29 @@ working.webp
         max_border_alpha: 3
         visible_extent_xyxy: [12, 20, 505, 473]
         opaque_pixels_min_max: [109592, 111170]
+        old_charm_box_xyxy: [np.int64(357), np.int64(291), np.int64(392), np.int64(331)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.0, 0.017]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.97
         frame_durations_ms: [40, 80]
         loop_field: 0
         poster_vs_frame0_MAE: 1.58
-        last_vs_first_frame_MAE: 2.18
-        seam_step_over_median_step: [2.18, 0.41]
-        drift_frames_tested: 46
-        MAE_to_frame0_whole_max: 8.53
-        MAE_to_frame0_outside_moving_regions_max: 4.15
+        last_vs_first_frame_MAE: 2.07
+        seam_step_over_median_step: [2.07, 0.38]
+        drift_frames_tested: 66
+        MAE_to_frame0_whole_max: 8.49
+        MAE_to_frame0_outside_moving_regions_max: 3.88
         codec_error_of_frame0_outside: 3.39
-        cap_and_feet_shift_px_max: [0.052, 0.018]
+        cap_and_feet_shift_px_max: [0.052, 0.077]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [244, 193, 351, 239]
-        lower_face_MAE_to_frame0_max: 3.77
-        lower_face_5x5_mean_change_max: 5.2
+        lower_face_MAE_to_frame0_max: 3.74
+        lower_face_5x5_mean_change_max: 6.0
         codec_error_of_frame0_lower_face: 3.08
         lower_face_renderer_maxdiff: 0
         effect_box_xyxy: [102, 376, 142, 434]
-        effect_step_MAE_min_median_max: [11.67, 19.61, 97.59]
-        effect_pixels_changed_over_10_min: 751
+        effect_step_MAE_min_median_max: [11.63, 20.31, 98.37]
+        effect_pixels_changed_over_10_min: 720
         effect_renderer_maxchange_min: 95
         longest_time_without_effect_change_ms: 80
 
@@ -139,6 +167,9 @@ working-v2.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -155,16 +186,20 @@ working-v2.webp
         max_border_alpha: 0
         visible_extent_xyxy: [5, 20, 505, 473]
         opaque_pixels_min_max: [110094, 110959]
+        old_charm_box_xyxy: [np.int64(357), np.int64(291), np.int64(392), np.int64(331)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.004, 0.017]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.97
         frame_durations_ms: [40, 80]
         loop_field: 0
         poster_vs_frame0_MAE: 1.58
-        last_vs_first_frame_MAE: 1.87
-        seam_step_over_median_step: [1.87, 0.42]
-        drift_frames_tested: 49
-        MAE_to_frame0_whole_max: 5.95
-        MAE_to_frame0_outside_moving_regions_max: 4.46
+        last_vs_first_frame_MAE: 1.84
+        seam_step_over_median_step: [1.84, 0.4]
+        drift_frames_tested: 72
+        MAE_to_frame0_whole_max: 5.93
+        MAE_to_frame0_outside_moving_regions_max: 4.37
         codec_error_of_frame0_outside: 3.39
-        cap_and_feet_shift_px_max: [0.03, 0.049]
+        cap_and_feet_shift_px_max: [0.03, 0.056]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [244, 193, 351, 239]
         lower_face_MAE_to_frame0_max: 6.05
@@ -172,8 +207,8 @@ working-v2.webp
         codec_error_of_frame0_lower_face: 3.08
         lower_face_renderer_maxdiff: 0
         effect_box_xyxy: [102, 376, 142, 434]
-        effect_step_MAE_min_median_max: [12.77, 20.43, 56.7]
-        effect_pixels_changed_over_10_min: 895
+        effect_step_MAE_min_median_max: [12.77, 20.94, 56.31]
+        effect_pixels_changed_over_10_min: 941
         effect_renderer_maxchange_min: 67
         longest_time_without_effect_change_ms: 80
 
@@ -181,15 +216,25 @@ working-static.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  single frame
         max_border_alpha: 0
         visible_extent_xyxy: [12, 20, 505, 473]
         opaque_pixels_min_max: [110052, 110052]
+        old_charm_box_xyxy: [np.int64(357), np.int64(291), np.int64(392), np.int64(331)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.002, -0.002]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.3
 
 searching.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -206,6 +251,10 @@ searching.webp
         max_border_alpha: 0
         visible_extent_xyxy: [51, 31, 471, 473]
         opaque_pixels_min_max: [110973, 110973]
+        old_charm_box_xyxy: [np.int64(313), np.int64(320), np.int64(348), np.int64(361)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.006, -0.006]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 3.11
         frame_durations_ms: [40]
         loop_field: 0
         poster_vs_frame0_MAE: 1.53
@@ -214,13 +263,13 @@ searching.webp
         drift_frames_tested: 135
         MAE_to_frame0_whole_max: 1.07
         MAE_to_frame0_outside_moving_regions_max: 0.0
-        codec_error_of_frame0_outside: 3.4
+        codec_error_of_frame0_outside: 3.38
         cap_and_feet_shift_px_max: [0.005, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [213, 200, 321, 245]
         lower_face_MAE_to_frame0_max: 0.0
         lower_face_5x5_mean_change_max: 0.0
-        codec_error_of_frame0_lower_face: 3.13
+        codec_error_of_frame0_lower_face: 3.1
         lower_face_renderer_maxdiff: 1
         effect_box_xyxy: [60, 268, 120, 333]
         effect_step_MAE_min_median_max: [2.66, 9.03, 18.39]
@@ -232,6 +281,9 @@ searching-v2.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -248,6 +300,10 @@ searching-v2.webp
         max_border_alpha: 0
         visible_extent_xyxy: [51, 31, 471, 473]
         opaque_pixels_min_max: [110973, 110973]
+        old_charm_box_xyxy: [np.int64(313), np.int64(320), np.int64(348), np.int64(361)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.006, -0.006]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 3.11
         frame_durations_ms: [40]
         loop_field: 0
         poster_vs_frame0_MAE: 1.53
@@ -256,13 +312,13 @@ searching-v2.webp
         drift_frames_tested: 140
         MAE_to_frame0_whole_max: 1.18
         MAE_to_frame0_outside_moving_regions_max: 0.0
-        codec_error_of_frame0_outside: 3.4
+        codec_error_of_frame0_outside: 3.38
         cap_and_feet_shift_px_max: [0.004, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [213, 200, 321, 245]
         lower_face_MAE_to_frame0_max: 0.0
         lower_face_5x5_mean_change_max: 0.0
-        codec_error_of_frame0_lower_face: 3.13
+        codec_error_of_frame0_lower_face: 3.1
         lower_face_renderer_maxdiff: 1
         effect_box_xyxy: [60, 268, 120, 333]
         effect_step_MAE_min_median_max: [2.84, 10.07, 23.9]
@@ -274,15 +330,25 @@ searching-static.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  single frame
         max_border_alpha: 0
         visible_extent_xyxy: [51, 31, 471, 473]
         opaque_pixels_min_max: [110973, 110973]
+        old_charm_box_xyxy: [np.int64(313), np.int64(320), np.int64(348), np.int64(361)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.002, -0.002]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.23
 
 waiting.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -299,15 +365,19 @@ waiting.webp
         max_border_alpha: 0
         visible_extent_xyxy: [65, 24, 448, 473]
         opaque_pixels_min_max: [111820, 111820]
+        old_charm_box_xyxy: [np.int64(303), np.int64(314), np.int64(339), np.int64(355)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.005, 0.005]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.68
         frame_durations_ms: [40]
         loop_field: 0
-        poster_vs_frame0_MAE: 1.44
+        poster_vs_frame0_MAE: 1.43
         last_vs_first_frame_MAE: 0.15
         seam_step_over_median_step: [0.15, 0.03]
         drift_frames_tested: 137
         MAE_to_frame0_whole_max: 0.87
         MAE_to_frame0_outside_moving_regions_max: 0.0
-        codec_error_of_frame0_outside: 3.24
+        codec_error_of_frame0_outside: 3.23
         cap_and_feet_shift_px_max: [0.013, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [197, 192, 315, 236]
@@ -325,6 +395,9 @@ waiting-v2.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -341,15 +414,19 @@ waiting-v2.webp
         max_border_alpha: 0
         visible_extent_xyxy: [65, 24, 448, 473]
         opaque_pixels_min_max: [111820, 111820]
+        old_charm_box_xyxy: [np.int64(303), np.int64(314), np.int64(339), np.int64(355)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.005, 0.005]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.68
         frame_durations_ms: [40]
         loop_field: 0
-        poster_vs_frame0_MAE: 1.44
+        poster_vs_frame0_MAE: 1.43
         last_vs_first_frame_MAE: 0.18
         seam_step_over_median_step: [0.18, 0.04]
         drift_frames_tested: 142
         MAE_to_frame0_whole_max: 0.88
         MAE_to_frame0_outside_moving_regions_max: 0.0
-        codec_error_of_frame0_outside: 3.24
+        codec_error_of_frame0_outside: 3.23
         cap_and_feet_shift_px_max: [0.011, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [197, 192, 315, 236]
@@ -367,15 +444,25 @@ waiting-static.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  single frame
         max_border_alpha: 0
         visible_extent_xyxy: [65, 24, 448, 473]
         opaque_pixels_min_max: [111820, 111820]
+        old_charm_box_xyxy: [np.int64(303), np.int64(314), np.int64(339), np.int64(355)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [0.0, 0.0]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.06
 
 done.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -392,6 +479,10 @@ done.webp
         max_border_alpha: 0
         visible_extent_xyxy: [3, 25, 446, 475]
         opaque_pixels_min_max: [110857, 111933]
+        old_charm_box_xyxy: [np.int64(305), np.int64(311), np.int64(340), np.int64(352)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.001, -0.001]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.92
         frame_durations_ms: [40, 80]
         loop_field: 0
         poster_vs_frame0_MAE: 1.54
@@ -400,7 +491,7 @@ done.webp
         drift_frames_tested: 113
         MAE_to_frame0_whole_max: 3.06
         MAE_to_frame0_outside_moving_regions_max: 0.38
-        codec_error_of_frame0_outside: 3.27
+        codec_error_of_frame0_outside: 3.25
         cap_and_feet_shift_px_max: [0.024, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [200, 194, 315, 237]
@@ -418,6 +509,9 @@ done-v2.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  loop = 0 (endless)
   PASS  duration as designed
   PASS  durations on the 40 ms grid
@@ -434,6 +528,10 @@ done-v2.webp
         max_border_alpha: 0
         visible_extent_xyxy: [4, 25, 446, 475]
         opaque_pixels_min_max: [110859, 111767]
+        old_charm_box_xyxy: [np.int64(305), np.int64(311), np.int64(340), np.int64(352)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.001, -0.001]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.92
         frame_durations_ms: [40, 80]
         loop_field: 0
         poster_vs_frame0_MAE: 1.54
@@ -442,7 +540,7 @@ done-v2.webp
         drift_frames_tested: 115
         MAE_to_frame0_whole_max: 2.35
         MAE_to_frame0_outside_moving_regions_max: 0.5
-        codec_error_of_frame0_outside: 3.27
+        codec_error_of_frame0_outside: 3.25
         cap_and_feet_shift_px_max: [0.061, 0.0]
         new_silhouette_pixels_max: 0
         lower_face_box_xyxy: [200, 194, 315, 237]
@@ -460,13 +558,21 @@ done-static.webp
   PASS  512x512 RGBA
   PASS  all four corners alpha 0
   PASS  outermost pixel ring alpha <= 4
+  PASS  no charm: amount within +-0.1 in every frame
+  PASS  no charm: no bright pixel below the ring in any frame
+  PASS  charm area of frame 0 = charm-free plate within codec noise (MAE < 4)
   PASS  single frame
         max_border_alpha: 0
         visible_extent_xyxy: [40, 25, 446, 475]
         opaque_pixels_min_max: [110297, 110297]
+        old_charm_box_xyxy: [np.int64(305), np.int64(311), np.int64(340), np.int64(352)]
+        charm_amount_min_max (0 = plate, 1 = old charm): [-0.002, -0.002]
+        bright_pixels_below_ring_max: 0
+        charm_box_MAE_to_plate_frame0: 2.22
 
 Notes
 - working: drift, silhouette and lower-face checks use only the frames where the body is at rest; during the strike the body moves on purpose.
-- The first run of this script used fixed limits (MAE 3, 5x5 mean 12) and reported 14 failures. 10 came from a test bug (phase correlation returned 0.5 px for an image against itself at an odd FFT size) and 4 from that limit being below the codec error of working frame 0 itself (about 3.1). The crop size was fixed and the limit is now 2x the measured codec error, for every state; the 5x5 value is only reported (worst 13.0, working-v2, during its blink). No pack file was changed in response.
+- Drift and lower-face limits are 2x the codec error measured on frame 0 of the same file.
+- Charm checks: the old art with the charm serves only as the pattern to search for. Control: the same measurement on the previous pack (fe2d100b) gives amount 0.71 to 1.01 and 116 to 156 bright pixels, so the check does see a charm when there is one.
 - Tail and mouth absence in the posters themselves was judged by eye (previews/closeups); the numbers only show that no frame adds anything to the poster.
 - Not tested: real-time playback in a browser.

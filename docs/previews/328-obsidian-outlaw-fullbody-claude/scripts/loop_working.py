@@ -5,19 +5,19 @@ from electric import *
 from rig_working import Rig, BOLT, PIV
 
 ROI = (0, 400, 560, 960); X0, Y0, X1, Y1 = ROI; SL = (slice(Y0, Y1), slice(X0, X1))
-CON = np.array([222., 699.]); rig = Rig(); st = load_state('working'); CH = np.clip(st.master[..., 3] * 0 + 1, 0, 1)
-CH = load_rgba(R + 'art/working_rig_char.png')[..., 3]; MA = np.maximum(st.master[..., 3], 1e-4); CMASK = np.clip(CH / MA, 0, 1)   # character share of each master pixel
+CON = np.array([222., 699.]); rig = Rig(); st = load_state('working'); CH = np.clip(st.plate[..., 3] * 0 + 1, 0, 1)
+CH = load_rgba(R + 'art/working_rig_char.png')[..., 3]; MA = np.maximum(st.plate[..., 3], 1e-4); CMASK = np.clip(CH / MA, 0, 1)   # character share of each plate pixel
 yy, xx = np.mgrid[0:1024, 0:1024].astype(np.float32); RY, RX = yy[SL], xx[SL]; HGT = np.clip((905 - yy) / 850, 0, 1)**1.35
 GL = rig.glow[SL]; GC = np.array([252., 795.]); BM = cv2.GaussianBlur(cv2.dilate((GL.max(-1) > .12).astype(np.uint8), np.ones((3, 3))).astype(np.float32), (0, 0), .9)[..., None]   # light stays inside the recess
 
 CFG = {
     # 5.2 s: one heavy strike. contact at tick 50 (2.00 s)
-    'working': dict(N=130, hits=[(50, 1.15, 9)], n_sp=[28], charm=[(50, 10)],
+    'working': dict(N=130, hits=[(50, 1.15, 9)], n_sp=[28],
         ang={37: 2, 38: 6.5, 39: 13, 40: 20, 41: 26, 42: 30.5, 43: 33.5, 44: 35.2, 45: 35.9, 46: 36, 47: 35, 48: 28.5, 49: 15, 50: 0, 51: 0, 52: 4.2, 53: 6.6, 54: 7.2, 55: 5.6, 56: 2.4, 57: 0, 58: 1.5, 59: 2.0, 60: 1.1},
         lean={37: .4, 38: 1.2, 39: 2.5, 40: 4, 41: 5.3, 42: 6.3, 43: 7, 44: 7.3, 45: 7.3, 46: 7.3, 47: 6.4, 48: 3, 49: -1.2, 50: -4, 51: -4.4, 52: -3.4, 53: -2, 54: -.9, 55: -.3},
         sink={50: 2, 51: 2.6, 52: 1.9, 53: 1.1, 54: .5}, lids={49: .12, 50: .34, 51: .46, 52: .40, 53: .27, 54: .14, 55: .05}, bounce=[57]),
     # 5.4 s: tap - tap, contacts at ticks 46 and 55 (1.84 / 2.20 s); calm blink later
-    'working_v2': dict(N=135, hits=[(46, .55, 4), (55, .75, 6)], n_sp=[11, 15], charm=[(46, 4.5), (55, 5.5)],
+    'working_v2': dict(N=135, hits=[(46, .55, 4), (55, .75, 6)], n_sp=[11, 15],
         ang={39: 4, 40: 9.5, 41: 14, 42: 16.5, 43: 17, 44: 14, 45: 6, 46: 0, 47: 3.5, 48: 9, 49: 14, 50: 17.5, 51: 19, 52: 19.2, 53: 16, 54: 7, 55: 0, 56: 0, 57: 2.6, 58: 3.6, 59: 2.2, 60: 0, 61: .8},
         lean={46: -1.2, 47: -1, 48: -.4, 55: -1.8, 56: -1.8, 57: -1.2, 58: -.6}, sink={46: .9, 47: .5, 55: 1.3, 56: 1.1, 57: .5}, lids={96: .58, 97: 1., 98: .60, 99: .17}, bounce=[60])}
 
@@ -83,13 +83,6 @@ def build(name):
         for i in range(4):
             s_ = -1 if i % 2 else 1; v = r.uniform(140, 300); e = r.uniform(.3, 1.1); el.sparks.append(Spark(sd(r), t0 - .5, CON + [s_ * 25, 0], (s_ * v * np.cos(e), -v * np.sin(e)), r.uniform(.22, .4), GOLD, .8, g=700.))
 
-    def charm(t):
-        d = 0.
-        for t0, a in c['charm']:
-            u = ((t - t0) % N) * .04
-            if u < 1.5: d += a * np.sin(2 * np.pi * u / .62) * np.exp(-u / .5) * (1 - smooth(.95, 1.5, u)) * 1.25
-        return float(d) if abs(d) > .06 else None
-
     def emblem(t, e):
         """The inlaid bolt: re-lit each tick with a trembling outline, travelling hot spot and flicker."""
         z = t % N == 0; r = rng('emb', 'zero' if z else name, t % N); h, w = GL.shape[:2]
@@ -117,7 +110,7 @@ def build(name):
     def gain(t): return .95 if t % N == 0 else (.93 + .09 * np.sin(2 * np.pi * 4 * t / N + .6)) * rng('g', name, t % N).uniform(.86, 1.1) * (1 + .22 * min(env(t), 1.2))
 
     def frame(t, fx=True):
-        e = min(env(t), 1.3); q = c['charm']; P = st.frame((c['lids'].get(t, 0),) * 2, charm(t)); C = P * CMASK[..., None]
+        e = min(env(t), 1.3); P = st.frame((c['lids'].get(t, 0),) * 2); C = P * CMASK[..., None]
         ln, sk = c['lean'].get(t, 0), c['sink'].get(t, 0)
         if ln or sk:
             k = HGT * (1 - rig.W); C = np.clip(cv2.remap(C, xx - ln * k, yy - sk * k, cv2.INTER_CUBIC), 0, 1); C[..., :3] = np.minimum(C[..., :3], C[..., 3:])
@@ -147,7 +140,7 @@ if __name__ == '__main__':
         c, A, el, env, fr = build(n); N = c['N']
         with get_context('spawn').Pool(W) as p: out = dict(x for ch in p.map(_chunk, [(n, list(range(i, N, W))) for i in range(W)]) for x in ch)
         np.save(R + f'loops/{n}.npy', np.stack([out[t] for t in range(N)]))
-        busy = lambda t: A[t % N] != 0 or t in c['lids'] or t in c['lean'] or env(t) > .1 or any(0 <= (t - t0) * .04 < 1.5 for t0, _ in c['charm']) or any(((u - z.birth) % N) * .04 < z.life for z in el.sparks for u in (t, t + 1))
+        busy = lambda t: A[t % N] != 0 or t in c['lids'] or t in c['lean'] or env(t) > .1 or any(((u - z.birth) % N) * .04 < z.life for z in el.sparks for u in (t, t + 1))
         skip = []
         for t in range(2, N):
             if not busy(t) and not busy(t - 1) and t - 1 not in skip: skip.append(t)
