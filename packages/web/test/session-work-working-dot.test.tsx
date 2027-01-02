@@ -428,7 +428,7 @@ describe("Work card in the open origin chat", () => {
     await waitFor(() => expect(store.getState().decks?.bot_1?.works).toHaveLength(1));
   });
 
-  it("joins the reconnect Works read when chat history retries a failed read", async () => {
+  it("reconnect retries a failed Works read once without reloading chat history", async () => {
     const server = liveServer();
     const store = await openChat(server);
     const failing = vi.spyOn(server, "listWorks").mockRejectedValueOnce(new Error("offline"));
@@ -446,18 +446,16 @@ describe("Work card in the open origin chat", () => {
     };
     const before = server.calls.filter((call) => call.method === "listWorks").length;
     act(() => server.simulateReconnect("bot_1"));
-    await waitFor(() => expect(histories).toBeGreaterThan(0));
-    // Let the history handler resume and see failed.works while the reconnect read is still held.
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await waitFor(
+      () => server.calls.filter((call) => call.method === "listWorks").length - before === 1,
+    );
     await act(async () => {
       release();
       await new Promise((resolve) => setTimeout(resolve, 20));
     });
-    const reads = server.calls.filter((call) => call.method === "listWorks").length - before;
-    expect(reads).toBe(1);
+    // v2 reconnect replays events by cursor: Works are refreshed, history is not.
+    expect(histories).toBe(0);
+    expect(server.calls.filter((call) => call.method === "listWorks").length - before).toBe(1);
     expect(store.getState().decks?.bot_1?.failed.works).toBe(false);
   });
 
@@ -507,7 +505,7 @@ describe("Work card in the open origin chat", () => {
     });
   }
 
-  it("re-reads Works when the active-run safety net reconciles an open chat whose live events stopped", async () => {
+  it("re-reads Works when the lightweight watchdog reconciles an open chat whose live events stopped", async () => {
     const server = liveServer();
     server.config.autoReply = false;
     const store = await openChat(server);
@@ -521,6 +519,29 @@ describe("Work card in the open origin chat", () => {
       });
       expect(store.getState().sessions.find((s) => s.id === "s_new")?.run).not.toBeNull();
       const runId = store.getState().sessions.find((s) => s.id === "s_new")!.run!.id;
+      server.runStatesSnapshot = {
+        at: 1,
+        bots: [
+          {
+            botId: "bot_1",
+            activeRuns: [{ sessionId: "s_new", runId }],
+            worksVersion: "1:aa",
+          },
+        ],
+      };
+      const historiesBefore = server.calls.filter(
+        (call) => call.method === "getHistory" && call.args[1] === "s_new",
+      ).length;
+      // First 30 s watchdog tick is consistent: baseline Works fingerprint only.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(server.calls.some((call) => call.method === "getRunStates")).toBe(true);
+      expect(
+        server.calls.filter((call) => call.method === "getHistory" && call.args[1] === "s_new").length,
+      ).toBe(historiesBefore);
 
       // Live events stop arriving while the socket stays open: server finishes the reply and creates the Work.
       server.activeRuns.delete("s_new");
@@ -536,15 +557,21 @@ describe("Work card in the open origin chat", () => {
         },
       ]);
       server.works.push(cardWork({ originRunId: runId }));
-
+      server.runStatesSnapshot = {
+        at: 2,
+        bots: [{ botId: "bot_1", activeRuns: [], worksVersion: "2:bb" }],
+      };
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(10_500);
+        await vi.advanceTimersByTimeAsync(30_000);
         await Promise.resolve();
         await Promise.resolve();
       });
 
       expect(screen.getByText("I started a Work to audit the checkout flow.")).toBeTruthy();
       expect(card()).not.toBeNull();
+      expect(
+        server.calls.filter((call) => call.method === "getHistory" && call.args[1] === "s_new").length,
+      ).toBe(historiesBefore + 1);
     } finally {
       vi.useRealTimers();
     }

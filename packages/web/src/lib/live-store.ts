@@ -126,6 +126,8 @@ import {
 } from "./push";
 import type {
   ApiAppEvent,
+  ApiAppStreamCaughtUp,
+  ApiRunStatesSnapshot,
   ApiApproval,
   ApiApprovalDevice,
   ApiApprovalDecision,
@@ -156,6 +158,8 @@ import type {
 export interface LiveStoreOptions {
   now?: () => number;
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
+  /** Watchdog interval while a visible chat still claims to be running. */
+  runWatchdogIntervalMs?: number;
 }
 
 interface PendingSend {
@@ -1204,8 +1208,24 @@ export function createLiveStore(
   // race is not applied over newer stream state.
   const lastEventSeqBySession = new Map<string, number>();
   const earlyEventsByBot = new Map<string, ApiEvent[]>();
-  const ACTIVE_RUN_RECONCILE_MS = 10_000;
-  let runReconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  // Lightweight watchdog replaces the old 10 s full-history poll.
+  const RUN_WATCHDOG_DEFAULT_MS = 30_000;
+  const runWatchdogIntervalMs = Math.max(1, options.runWatchdogIntervalMs ?? RUN_WATCHDOG_DEFAULT_MS);
+  let runWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  let runWatchdogInFlight = false;
+  const watchdogWorksVersionByBot = new Map<string, string>();
+  // v2 reset bookkeeping: generation dedupes repeated caught_up frames and
+  // rejects late responses from an older reset generation.
+  const resetGenerationByBot = new Map<string, number>();
+  const resetRefreshInFlightByBot = new Map<string, number>();
+  const lastResetFrameByBot = new Map<string, { key: string; at: number }>();
+  // Sessions whose canonical state predates a server reset. They keep showing
+  // what they have, but opening them (or being active now) triggers history.
+  const staleAfterReset = new Set<string>();
+  // Sequence concurrent history reads per session; only the newest response
+  // may apply.
+  const historyRequestIdBySession = new Map<string, number>();
+  const RESET_DUPLICATE_WINDOW_MS = 2_000;
   const finishedRunIds = new Set<string>();
   // One in-flight send per session, keyed by session id. The entry keeps the
   // optimistic message visible across a history refresh and rejects a second
@@ -1230,52 +1250,132 @@ export function createLiveStore(
   let machineReloadQueued = false;
   let machineReloadInFlight = false;
 
-  function emitChange(): void {
-    for (const listener of listeners) listener();
-    if (hasTrackedActiveState()) scheduleRunReconcile();
-  }
-
-  function hasTrackedActiveState(): boolean {
-    return state.sessions.some(
-      (session) =>
-        session.run !== null ||
-        session.streamRunId !== undefined ||
-        session.streamText !== undefined ||
-        session.streamSpec !== undefined ||
-        (session.liveImages?.length ?? 0) > 0,
+  function hasActiveState(session: Session): boolean {
+    return (
+      session.run !== null ||
+      session.streamRunId !== undefined ||
+      session.streamText !== undefined ||
+      session.streamSpec !== undefined ||
+      (session.liveImages?.length ?? 0) > 0
     );
   }
 
+  function hasTrackedActiveState(): boolean {
+    return state.sessions.some(hasActiveState);
+  }
+
+  function sessionNeedsFreshHistory(session: Session): boolean {
+    return session.loaded === false || staleAfterReset.has(session.id);
+  }
+
+  function isPageVisible(): boolean {
+    return typeof document === "undefined" || document.visibilityState === "visible";
+  }
+
+  function runWatchdogEnabled(): boolean {
+    return (
+      !destroyed &&
+      streamActive &&
+      streamStatus === "open" &&
+      state.auth === "ready" &&
+      hasTrackedActiveState() &&
+      isPageVisible() &&
+      typeof transport.getRunStates === "function"
+    );
+  }
+
+  function clearRunWatchdog(): void {
+    if (runWatchdogTimer !== null) {
+      clearTimeout(runWatchdogTimer);
+      runWatchdogTimer = null;
+    }
+  }
+
+  function emitChange(): void {
+    for (const listener of listeners) listener();
+    syncRunWatchdog();
+  }
+
+  function syncRunWatchdog(delayMs = runWatchdogIntervalMs): void {
+    if (!runWatchdogEnabled()) {
+      clearRunWatchdog();
+      return;
+    }
+    if (runWatchdogTimer !== null || runWatchdogInFlight) return;
+    runWatchdogTimer = setTimeout(() => {
+      runWatchdogTimer = null;
+      void runWatchdogCheck();
+    }, delayMs);
+  }
+
   /**
-   * Safety net for a finish or Work event that never arrives even though the
-   * socket stayed open (for example a lost Bot outbox batch). Poll the open
-   * chats that still claim to be working, along with their bots' Works, until
-   * history shows them settled.
+   * Fallback for a lost terminal event while the socket stayed open. One
+   * aggregated read-only RPC reports active run ids and Works fingerprints;
+   * only a mismatch pulls the affected session's history or the bot's Works.
+   * Runs only while visible, live and ready, and stops as soon as nothing is
+   * shown as running or the page is hidden.
    */
-  function scheduleRunReconcile(): void {
-    if (destroyed || runReconcileTimer !== null) return;
-    runReconcileTimer = setTimeout(() => {
-      runReconcileTimer = null;
-      if (!destroyed && streamActive && state.auth === "ready") {
-        const workBots = new Set<string>();
+  async function runWatchdogCheck(): Promise<void> {
+    if (runWatchdogInFlight || !runWatchdogEnabled()) return;
+    runWatchdogInFlight = true;
+    try {
+      const snapshot = (await transport.getRunStates!()) as ApiRunStatesSnapshot;
+      if (!runWatchdogEnabled()) return;
+      const affectedBotIds = new Set(
+        state.sessions.filter(hasActiveState).map((session) => session.botId),
+      );
+      const mismatches: Array<{ botId: string; sessionId: string }> = [];
+      for (const botState of snapshot.bots ?? []) {
+        const botId = botState.botId;
+        if (!affectedBotIds.has(botId)) continue;
+        const activeBySession = new Map<string, string>();
+        for (const run of botState.activeRuns ?? []) activeBySession.set(run.sessionId, run.runId);
         for (const session of state.sessions) {
-          if (
-            session.run !== null ||
-            session.streamRunId !== undefined ||
-            session.streamText !== undefined ||
-            session.streamSpec !== undefined ||
-            (session.liveImages?.length ?? 0) > 0
-          ) {
-            void loadHistory(session.botId, session.id);
-            workBots.add(session.botId);
+          if (session.botId !== botId || !hasActiveState(session)) continue;
+          const displayedRunId = session.run?.id ?? session.streamRunId ?? null;
+          const serverRunId = activeBySession.get(session.id) ?? null;
+          if (displayedRunId !== serverRunId) {
+            mismatches.push({ botId, sessionId: session.id });
           }
         }
-        for (const botId of workBots) {
-          void deck.loadWorks(botId);
+        if (typeof botState.worksVersion === "string") {
+          const previous = watchdogWorksVersionByBot.get(botId);
+          if (previous === undefined) {
+            watchdogWorksVersionByBot.set(botId, botState.worksVersion);
+          } else if (previous !== botState.worksVersion) {
+            watchdogWorksVersionByBot.set(botId, botState.worksVersion);
+            void deck.loadWorks(botId);
+          }
         }
       }
-      if (!destroyed && hasTrackedActiveState()) scheduleRunReconcile();
-    }, ACTIVE_RUN_RECONCILE_MS);
+      for (const { botId, sessionId } of mismatches) {
+        if (!runWatchdogEnabled()) return;
+        const current = state.sessions.find(
+          (session) => session.id === sessionId && session.botId === botId,
+        );
+        if (!current || !hasActiveState(current)) continue;
+        void loadHistory(botId, sessionId, { reason: "watchdog" });
+      }
+    } catch (error) {
+      if (!destroyed) handleAuthError(error);
+    } finally {
+      runWatchdogInFlight = false;
+      if (!destroyed) syncRunWatchdog();
+    }
+  }
+
+  function onRunWatchdogVisibility(): void {
+    if (typeof document === "undefined") return;
+    if (document.visibilityState === "hidden") {
+      clearRunWatchdog();
+      return;
+    }
+    // Back in the foreground with something still shown as running: at most
+    // one immediate confirmation, then return to the normal interval.
+    if (runWatchdogEnabled()) {
+      clearRunWatchdog();
+      syncRunWatchdog(0);
+    }
   }
 
   function setState(updater: (draft: AppState) => void): void {
@@ -1294,6 +1394,7 @@ export function createLiveStore(
   }
 
   function closeStreams(): void {
+    clearRunWatchdog();
     const close = streamCloser;
     streamCloser = null;
     streamActive = false;
@@ -1361,6 +1462,9 @@ export function createLiveStore(
     if (error instanceof LiveApiError && error.status === 401) {
       closeStreams();
       closedChats.clear();
+      staleAfterReset.clear();
+      resetRefreshInFlightByBot.clear();
+      watchdogWorksVersionByBot.clear();
       forgetPasskeyState();
       setState((draft) => {
         draft.auth = "signin";
@@ -1494,18 +1598,29 @@ export function createLiveStore(
     history: ApiHistory,
     options: { initial?: boolean; preserveLiveState?: boolean } = {},
   ): void {
+    const historySeq =
+      typeof history.snapshotSeq === "number" && Number.isFinite(history.snapshotSeq)
+        ? history.snapshotSeq
+        : history.lastSeq;
+    // While the socket is live, live events drive the outgoing cursor; a
+    // history for one session must not advance the bot cursor past an event
+    // still in flight for another session. Initial/offline loads seed it so a
+    // reconnect never starts from 0 for a chat already loaded.
     if (options.initial || !streamActive) {
-      cursorByBot.set(botId, Math.max(cursorByBot.get(botId) ?? 0, history.lastSeq));
+      cursorByBot.set(botId, Math.max(cursorByBot.get(botId) ?? 0, historySeq));
     }
     includedSeqBySession.set(
       history.session.id,
-      Math.max(includedSeqBySession.get(history.session.id) ?? 0, history.lastSeq),
+      Math.max(includedSeqBySession.get(history.session.id) ?? 0, historySeq),
     );
     const session = ensureSession(draft, botId, history.session.id, history.session.title);
     const existingStreamRunId = session.streamRunId;
     // A live event for this chat that landed while the history request was
-    // in flight is newer than the snapshot: keep it instead of overwriting it.
-    const newerLiveEvent = options.preserveLiveState === true;
+    // in flight, or after the snapshot boundary was taken, is newer than the
+    // snapshot: keep it instead of overwriting it. A snapshot older than an
+    // already-applied live event can never replace that event's messages.
+    const appliedLiveSeq = lastEventSeqBySession.get(history.session.id) ?? 0;
+    const newerLiveEvent = options.preserveLiveState === true || historySeq < appliedLiveSeq;
     session.title = history.session.title;
     if (history.session.kind) session.kind = history.session.kind;
     session.lastOpenedAt = history.session.lastOpenedAt;
@@ -2116,6 +2231,75 @@ export function createLiveStore(
     if (event.type === "run.finished") void loadUsage({ silent: true });
   }
 
+  /**
+   * v2 per-bot control frame. A normal frame just settles the catch-up
+   * bookkeeping. A reset frame synchronously lowers/clears the client cursor
+   * and every session boundary for that bot, marks loaded chats stale, and
+   * fetches each currently open chat once per reset generation.
+   */
+  function handleCaughtUp(frame: ApiAppStreamCaughtUp): void {
+    if (destroyed) return;
+    const botId = frame.botId;
+    const hasLatest =
+      typeof frame.latestSeq === "number" && Number.isFinite(frame.latestSeq) && frame.latestSeq >= 0;
+    if (hasLatest) {
+      cursorByBot.set(botId, Math.floor(frame.latestSeq!));
+    } else {
+      cursorByBot.delete(botId);
+    }
+    if (!frame.resetRequired) {
+      // Normal completion: clear any pending/reset marker for this bot.
+      return;
+    }
+    earlyEventsByBot.delete(botId);
+    const botSessions = state.sessions.filter((session) => session.botId === botId);
+    for (const session of botSessions) {
+      includedSeqBySession.delete(session.id);
+      lastEventSeqBySession.delete(session.id);
+      if (session.loaded !== false) staleAfterReset.add(session.id);
+    }
+    const key = `${hasLatest ? Math.floor(frame.latestSeq!) : "null"}:${frame.reason ?? "reset"}`;
+    const nowMs = Date.now();
+    const previous = lastResetFrameByBot.get(botId);
+    if (
+      previous &&
+      previous.key === key &&
+      (resetRefreshInFlightByBot.has(botId) || nowMs - previous.at < RESET_DUPLICATE_WINDOW_MS)
+    ) {
+      // Duplicate frame for the same reset generation: cursors/seq were
+      // already synchronized above, but do not trigger another full read.
+      return;
+    }
+    const generation = (resetGenerationByBot.get(botId) ?? 0) + 1;
+    resetGenerationByBot.set(botId, generation);
+    lastResetFrameByBot.set(botId, { key, at: nowMs });
+    const targets: string[] = [];
+    const openIds = new Set(Object.values(state.openSessionByBot));
+    const activeOpen = state.openSessionByBot[state.activeBotId];
+    if (activeOpen) openIds.add(activeOpen);
+    for (const session of botSessions) {
+      // Immediate only for chats currently open in a bot (and the active
+      // chat); everything else keeps its stale marker and refreshes on open.
+      if (!openIds.has(session.id)) continue;
+      if (session.loaded === false && !staleAfterReset.has(session.id)) continue;
+      targets.push(session.id);
+    }
+    resetRefreshInFlightByBot.set(botId, generation);
+    if (targets.length === 0) {
+      resetRefreshInFlightByBot.delete(botId);
+      return;
+    }
+    void Promise.all(
+      targets.map((sessionId) =>
+        loadHistory(botId, sessionId, { resetGeneration: generation, reason: "reset" }),
+      ),
+    ).finally(() => {
+      if (resetRefreshInFlightByBot.get(botId) === generation) {
+        resetRefreshInFlightByBot.delete(botId);
+      }
+    });
+  }
+
   function connectAppStream(): void {
     if (streamCloser || destroyed) return;
     streamActive = true;
@@ -2126,6 +2310,7 @@ export function createLiveStore(
       {
         onEvent: (botId, event) => handleEvent(botId, event),
         onAppEvent: (event) => handleAppEvent(event),
+        onCaughtUp: (frame) => handleCaughtUp(frame),
         onStatus: (status) => {
           streamStatus = status;
           if (status === "closed" && !openedOnce) {
@@ -2156,34 +2341,16 @@ export function createLiveStore(
   }
 
   /**
-   * A socket that dropped may have missed finish events (for example, a Bot DO
-   * restart lost or delayed its outbox). Refresh the histories that can carry
-   * stale active-run or streaming state so the UI cannot stay stuck on
-   * Working / card ready. Works are read again too, so a Work that started
-   * while the live event was missed gets its card in the origin chat.
+   * A v2 reconnect replays missed durable events by cursor; it no longer
+   * reloads every open/running history. Works are refreshed, and the
+   * lightweight watchdog will confirm anything that still looks active.
+   * Resets are handled by caught_up.
    */
   function reconcileAfterReconnect(): void {
     if (destroyed) return;
     for (const bot of state.bots) void deck.loadWorks(bot.id);
-    const targets = new Map<string, string>();
-    for (const [botId, sessionId] of Object.entries(state.openSessionByBot)) {
-      const session = state.sessions.find(
-        (candidate) => candidate.id === sessionId && candidate.botId === botId,
-      );
-      if (session && session.loaded !== false) targets.set(session.id, session.botId);
-    }
-    for (const session of state.sessions) {
-      if (
-        session.run !== null ||
-        session.streamRunId !== undefined ||
-        session.streamText !== undefined ||
-        session.streamSpec !== undefined ||
-        (session.liveImages?.length ?? 0) > 0
-      ) {
-        targets.set(session.id, session.botId);
-      }
-    }
-    for (const [sessionId, botId] of targets) void loadHistory(botId, sessionId);
+    watchdogWorksVersionByBot.clear();
+    syncRunWatchdog();
   }
 
   function flushEarlyEvents(botId: string): void {
@@ -2292,7 +2459,9 @@ export function createLiveStore(
     const session = state.sessions.some((candidate) => candidate.botId === state.activeBotId)
       ? getTopSessionForBot(state, state.activeBotId)
       : undefined;
-    if (session && !session.loaded) void loadHistory(session.botId, session.id);
+    if (session) {
+      void openSessionData(session.botId, session.id, sessionNeedsFreshHistory(session));
+    }
     void loadMemories(state.activeBotId);
   }
 
@@ -2529,7 +2698,7 @@ export function createLiveStore(
       const item = draft.sessions.find((candidate) => candidate.id === target.sessionId);
       if (item) item.lastOpenedAt = now();
     });
-    if (!session.loaded) void loadHistory(target.botId, target.sessionId);
+    void openSessionData(target.botId, target.sessionId, sessionNeedsFreshHistory(session));
     removePushParamsFromUrl();
   }
 
@@ -2855,6 +3024,9 @@ export function createLiveStore(
       const nextBots = details.map((entry, index) =>
         mapApiBot(entry.detail, state.bots.find((candidate) => candidate.id === entry.detail.id), index),
       );
+      const preferredActiveBotId = nextBots.some((bot) => bot.id === state.activeBotId)
+        ? state.activeBotId
+        : nextBots[0]!.id;
       const apiSessions: ApiSession[] = [];
       const openSessionByBot: Record<string, string> = {};
       const historyRequests: Array<{ botId: string; sessionId: string }> = [];
@@ -2867,7 +3039,12 @@ export function createLiveStore(
         const chosen = sorted.find((session) => session.id === preferred) ?? sorted[0];
         if (chosen) {
           openSessionByBot[entry.detail.id] = chosen.id;
-          historyRequests.push({ botId: entry.detail.id, sessionId: chosen.id });
+          // First screen loads history only for the active bot's open chat.
+          // Other bots keep lightweight details/sessions metadata (run badges
+          // come from the bot detail) and load history lazily when opened.
+          if (entry.detail.id === preferredActiveBotId) {
+            historyRequests.push({ botId: entry.detail.id, sessionId: chosen.id });
+          }
         }
       }
 
@@ -2878,25 +3055,19 @@ export function createLiveStore(
         }),
       );
 
-      // Read the pending list and the agent activity after the histories above.
-      // The histories carry the event sequence this refresh resumes from, so an
-      // approval answered between the two reads is either absent from this list
-      // (and clears the stale mark) or its resolved event is replayed by the new
-      // stream. Likewise the activity snapshot holds every activity event up to
-      // that sequence, and the new stream replays every later one.
-      const activityByBot = new Map<string, import("@tinybots/protocol").AgentActivitySnapshot[]>();
-      const activityBotIds = [...new Set(historyRequests.map((request) => request.botId))];
-      const [pendingByBot] = await Promise.all([
+      // Read the pending list and one limited agent-activity snapshot for the
+      // actually open chat after the active history above. The history carries
+      // the event sequence this refresh resumes from, so an approval answered
+      // between the two reads is either absent from this list or its resolved
+      // event is replayed by the new stream. Other bots' activity is lazy.
+      const [pendingByBot, activeActivity] = await Promise.all([
         fetchPendingApprovals(apiBots.map((bot) => bot.id)),
-        ...activityBotIds.map(async (botId) => {
-          const result = await transport.getAgentActivity?.(botId).catch(() => null);
-          if (result) activityByBot.set(botId, result.activity);
-        }),
+        typeof transport.getAgentActivity === "function"
+          ? transport.getAgentActivity(preferredActiveBotId).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
-      let activeBotId = nextBots.some((bot) => bot.id === state.activeBotId)
-        ? state.activeBotId
-        : nextBots[0]!.id;
+      let activeBotId = preferredActiveBotId;
 
       // A send can start or fail while the histories are loading. Merge with
       // the latest local messages so a slow refresh cannot undo that transition.
@@ -2923,6 +3094,8 @@ export function createLiveStore(
       cursorByBot.clear();
       includedSeqBySession.clear();
       lastEventSeqBySession.clear();
+      staleAfterReset.clear();
+      watchdogWorksVersionByBot.clear();
       // The bot detail lists every active run, so chats that are not open
       // still know their own run is working. Open histories then confirm it.
       {
@@ -2937,7 +3110,12 @@ export function createLiveStore(
         // Build against a temporary state so the shared reducer stays consistent.
         const draft = structuredClone(nextState);
         applyHistoryToDraft(draft, botId, history, { initial: true });
-        applyAgentActivitySnapshots(draft, botId, activityByBot.get(botId) ?? []);
+        nextState.bots = draft.bots;
+        nextState.sessions = draft.sessions;
+      }
+      if (activeActivity && Array.isArray(activeActivity.activity)) {
+        const draft = structuredClone(nextState);
+        applyAgentActivitySnapshots(draft, preferredActiveBotId, activeActivity.activity);
         nextState.bots = draft.bots;
         nextState.sessions = draft.sessions;
       }
@@ -2978,23 +3156,63 @@ export function createLiveStore(
     }
   }
 
-  async function loadHistory(botId: string, sessionId: string): Promise<void> {
+  /**
+   * Agent activity snapshots are optional and no longer fetched with every
+   * history read. They load once when a chat is actually opened/switched to
+   * or explicitly refreshed; live updates then arrive as agent.activity events.
+   */
+  async function loadAgentActivity(botId: string): Promise<void> {
+    if (destroyed || typeof transport.getAgentActivity !== "function") return;
+    try {
+      const result = await transport.getAgentActivity(botId);
+      if (destroyed || !result) return;
+      setState((draft) => applyAgentActivitySnapshots(draft, botId, result.activity));
+    } catch {
+      // Optional replay; live agent.activity events still update the chat.
+    }
+  }
+
+  /** Opening a chat: authoritative history first (if needed), then one
+   * limited activity snapshot so it reflects everything history covered. */
+  async function openSessionData(
+    botId: string,
+    sessionId: string,
+    needsHistory: boolean,
+  ): Promise<void> {
+    if (needsHistory) await loadHistory(botId, sessionId, { reason: "open" });
+    if (destroyed) return;
+    if (state.activeBotId === botId && state.openSessionByBot[botId] === sessionId) {
+      await loadAgentActivity(botId);
+    }
+  }
+
+  async function loadHistory(
+    botId: string,
+    sessionId: string,
+    options: { resetGeneration?: number; reason?: "watchdog" | "reset" | "open" | "reconnect" } = {},
+  ): Promise<void> {
+    const requestId = (historyRequestIdBySession.get(sessionId) ?? 0) + 1;
+    historyRequestIdBySession.set(sessionId, requestId);
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
     try {
       const history = await transport.getHistory(botId, sessionId);
       if (closedChats.has(sessionId)) return;
+      // A newer read for this session superseded this one (open, reset, watchdog).
+      if (historyRequestIdBySession.get(sessionId) !== requestId) return;
+      if (
+        options.resetGeneration !== undefined &&
+        resetGenerationByBot.get(botId) !== options.resetGeneration
+      ) {
+        return;
+      }
       setState((draft) => {
         applyHistoryToDraft(draft, botId, history, {
-          preserveLiveState:
-            (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
+          preserveLiveState: (lastEventSeqBySession.get(sessionId) ?? 0) > liveSeqAtStart,
         });
       });
-      // Only after the history: live events it already covers are skipped, so an
-      // older activity snapshot could miss one of them for good.
-      const activityResult = await transport.getAgentActivity?.(botId).catch(() => null);
-      if (activityResult && !closedChats.has(sessionId)) {
-        setState((draft) => applyAgentActivitySnapshots(draft, botId, activityResult.activity));
-      }
+      staleAfterReset.delete(sessionId);
+      // Activity is intentionally NOT fetched here. Callers opening a chat use
+      // loadAgentActivity once instead.
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
       const works = state.decks?.[botId];
       if (targetBot && (!works?.loaded.works || works.failed.works)) {
@@ -4708,6 +4926,8 @@ export function createLiveStore(
     selectSession(sessionId) {
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       if (!session) return;
+      const previousActiveBotId = state.activeBotId;
+      const previousOpenId = state.openSessionByBot[session.botId];
       const currentTime = now();
       setState((draft) => {
         const target = draft.sessions.find((candidate) => candidate.id === sessionId);
@@ -4724,10 +4944,17 @@ export function createLiveStore(
           draft.modalStack = [];
         }
       });
-      if (!session.loaded) {
+      // Opening or switching to a chat refreshes its limited agent-activity
+      // snapshot once after any history; live updates then arrive as
+      // agent.activity events.
+      const switched = previousActiveBotId !== session.botId || previousOpenId !== session.id;
+      const needsHistory = sessionNeedsFreshHistory(session);
+      if (switched) {
+        void openSessionData(session.botId, session.id, needsHistory);
+      } else if (needsHistory) {
         void loadHistory(session.botId, session.id);
       }
-      if (state.activeBotId !== session.botId) {
+      if (previousActiveBotId !== session.botId) {
         void loadMemories(session.botId);
       }
     },
@@ -5957,9 +6184,9 @@ export function createLiveStore(
         clearTimeout(machineReloadTimer);
         machineReloadTimer = null;
       }
-      if (runReconcileTimer !== null) {
-        clearTimeout(runReconcileTimer);
-        runReconcileTimer = null;
+      clearRunWatchdog();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onRunWatchdogVisibility);
       }
       machineReloadQueued = false;
       machineReloadInFlight = false;
@@ -6159,7 +6386,7 @@ export function createLiveStore(
           const preferred = next ?? replacement;
           if (preferred && (wasOpen || !next)) draft.openSessionByBot[botId] = preferred.id;
         });
-        if (wasOpen && next && !next.loaded) void loadHistory(botId, next.id);
+        if (wasOpen && next && sessionNeedsFreshHistory(next)) void loadHistory(botId, next.id);
         updateToast("Chat archived", true);
         return true;
       } catch (error) {
@@ -7051,6 +7278,9 @@ export function createLiveStore(
   if (typeof window !== "undefined") {
     window.addEventListener("online", onWindowOnline);
     window.addEventListener("offline", onWindowOffline);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onRunWatchdogVisibility);
   }
 
   void refresh();

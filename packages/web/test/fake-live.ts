@@ -6,6 +6,8 @@ import {
 } from "@tinybots/protocol";
 import type {
   ApiAccessChangeProof,
+  ApiAppStreamCaughtUp,
+  ApiRunStatesSnapshot,
   ApprovalWindowChoice,
   ApiStepRule,
   ApiFormSubmitRequest,
@@ -405,6 +407,9 @@ export class FakeLiveServer implements LiveTransport {
   /** Soul history by bot, newest first. */
   soulVersions = new Map<string, ApiSoulVersion[]>();
   streamConnections = 0;
+  /** Watchdog response returned by getRunStates(); tests set it explicitly. */
+  runStatesSnapshot: ApiRunStatesSnapshot = { at: 0, bots: [] };
+  runStatesError: unknown = null;
   connections: ApiConnection[] = [
     {
       id: "ai_gateway",
@@ -3145,6 +3150,13 @@ export class FakeLiveServer implements LiveTransport {
     return { batch: undone, kept: batch.changes.filter((change) => !change.current).length };
   }
 
+  async getRunStates(): Promise<ApiRunStatesSnapshot> {
+    this.record("getRunStates");
+    this.requireAuth();
+    if (this.runStatesError) throw this.runStatesError;
+    return structuredClone(this.runStatesSnapshot);
+  }
+
   async listWorks(botId: string): Promise<ApiWorkListResponse> {
     this.record("listWorks", botId);
     this.requireAuth();
@@ -3513,6 +3525,12 @@ export class FakeLiveServer implements LiveTransport {
   }
 
   /** Replays app state and the events the client missed, as the real socket does. */
+  simulateCaughtUp(frame: ApiAppStreamCaughtUp): void {
+    for (const listener of this.listeners) {
+      if (listener.connected) listener.handlers.onCaughtUp?.(frame);
+    }
+  }
+
   simulateReconnect(_botId?: string): void {
     for (const listener of this.listeners) {
       listener.connected = true;

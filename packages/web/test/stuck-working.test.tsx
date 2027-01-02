@@ -172,7 +172,7 @@ describe("stuck Working / card ready state", () => {
     expect(sendButton().hasAttribute("disabled")).toBe(false);
   });
 
-  it("reconciles a missed finish after reconnecting by refreshing open chat history", async () => {
+  it("reconciles a missed finish through the lightweight watchdog after reconnecting", async () => {
     const { view, server, runId, session } = await startRun();
     server.simulateDisconnect();
 
@@ -182,8 +182,15 @@ describe("stuck Working / card ready state", () => {
     server.activeRuns.delete("sess_1");
     const saved = assistantMessage(runId);
     server.messages.set("sess_1", [...(server.messages.get("sess_1") ?? []), saved]);
+    server.runStatesSnapshot = {
+      at: 1,
+      bots: [{ botId: "bot_1", activeRuns: [], worksVersion: "1:aa" }],
+    };
 
     server.simulateReconnect();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Returning to the visible page confirms a still-displayed run once.
+    document.dispatchEvent(new Event("visibilitychange"));
     await waitFor(() => expect(session().run).toBeNull());
     expectCleared(view.container, session);
     expect(screen.getByText("Here is the card.")).toBeTruthy();

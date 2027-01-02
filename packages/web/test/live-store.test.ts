@@ -1737,3 +1737,281 @@ describe("chat archiving", () => {
     expect(store.getState().sessions[0]?.id).toBe(session.id);
   });
 });
+
+describe("P0-1 lightweight pulling", () => {
+  function visibilityControl(initial: DocumentVisibilityState) {
+    let visibility = initial;
+    const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    return {
+      set(next: DocumentVisibilityState) {
+        visibility = next;
+      },
+      restore() {
+        if (original) Object.defineProperty(document, "visibilityState", original);
+      },
+    };
+  }
+
+  function count(server: FakeLiveServer, method: string, sessionId?: string): number {
+    return server.calls.filter(
+      (call) =>
+        call.method === method &&
+        (sessionId === undefined || call.args[0] === sessionId || call.args[1] === sessionId),
+    ).length;
+  }
+
+  it("normal reconnect replays missed durable events with zero history reloads", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const store = await liveStore(server);
+    const before = count(server, "getHistory");
+    expect(before).toBe(1);
+
+    server.simulateDisconnect();
+    await waitFor(() => store.getState().reconnecting === true);
+    server.emit(
+      "bot_1",
+      {
+        type: "session.message",
+        sessionId: session.id,
+        message: {
+          id: "msg_while_away",
+          sessionId: session.id,
+          role: "assistant",
+          text: "Arrived while away",
+          createdAt: 2,
+        },
+      },
+      false,
+    );
+    server.simulateReconnect();
+    await waitFor(() => store.getState().reconnecting === false);
+    await waitFor(() =>
+      store.getState().sessions[0]?.messages.some((message) => message.id === "msg_while_away") === true,
+    );
+    // Let the post-reconnect emit/watchdog tick settle: still no history.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(count(server, "getHistory")).toBe(before);
+  });
+
+  it("watchdog is lightweight while running, pulls only on mismatch, and stops when hidden or offline", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const store = createAppStore({
+      transport: server,
+      storage: memoryStorage(),
+      runWatchdogIntervalMs: 12,
+    });
+    stores.push(store);
+    await waitFor(() => store.getState().auth === "ready");
+    Object.assign(server, {
+      getAgentActivity: vi.fn(async () => ({ activity: [] })),
+    });
+    // Initial refresh already happened before the mock was attached; count from here.
+    await waitFor(() => count(server, "listWorks") >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const historyBefore = count(server, "getHistory");
+    const activityBefore = count(server, "getAgentActivity");
+    const worksBefore = count(server, "listWorks");
+
+    store.sendMessage("Long task", session.id);
+    await waitFor(() => Boolean(store.getState().sessions[0]?.run));
+    const runId = store.getState().sessions[0]!.run!.id;
+    server.runStatesSnapshot = {
+      at: 1,
+      bots: [{ botId: "bot_1", activeRuns: [{ sessionId: session.id, runId }], worksVersion: "1:aa" }],
+    };
+    await waitFor(() => count(server, "getRunStates") >= 1);
+    const checksBefore = count(server, "getRunStates");
+    await waitFor(() => count(server, "getRunStates") >= checksBefore + 3);
+    // Consistent active run + unchanged Works: no /messages, no full activity.
+    expect(count(server, "getHistory")).toBe(historyBefore);
+    expect(count(server, "getAgentActivity")).toBe(activityBefore);
+    expect(count(server, "listWorks")).toBe(worksBefore);
+
+    // Terminal event was lost: server says settled and Works fingerprint moved.
+    server.activeRuns.delete(session.id);
+    server.runStatesSnapshot = {
+      at: 2,
+      bots: [{ botId: "bot_1", activeRuns: [], worksVersion: "2:bb" }],
+    };
+    await waitFor(() => store.getState().sessions[0]?.run == null, 1000);
+    expect(count(server, "getHistory")).toBe(historyBefore + 1);
+    expect(count(server, "getAgentActivity")).toBe(activityBefore);
+    await waitFor(() => count(server, "listWorks") > worksBefore);
+    // Settled: watchdog stops issuing new checks.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const settledChecks = count(server, "getRunStates");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(count(server, "getRunStates")).toBe(settledChecks);
+  });
+
+  it("watchdog pauses while hidden and while the socket is closed, and checks once on return", async () => {
+    const visibility = visibilityControl("visible");
+    try {
+      const { server, session } = serverWithBot();
+      server.config.autoReply = false;
+      const store = createAppStore({
+        transport: server,
+        storage: memoryStorage(),
+        runWatchdogIntervalMs: 15,
+      });
+      stores.push(store);
+      await waitFor(() => store.getState().auth === "ready");
+      store.sendMessage("Long task", session.id);
+      await waitFor(() => Boolean(store.getState().sessions[0]?.run));
+      const runId = store.getState().sessions[0]!.run!.id;
+      server.runStatesSnapshot = {
+        at: 1,
+        bots: [{ botId: "bot_1", activeRuns: [{ sessionId: session.id, runId }], worksVersion: "1:aa" }],
+      };
+      await waitFor(() => count(server, "getRunStates") >= 2);
+
+      visibility.set("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const hiddenChecks = count(server, "getRunStates");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(count(server, "getRunStates")).toBe(hiddenChecks);
+
+      // Returning to a still-running visible chat checks immediately once.
+      visibility.set("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await waitFor(() => count(server, "getRunStates") >= hiddenChecks + 1);
+      await waitFor(() => count(server, "getRunStates") >= hiddenChecks + 2);
+
+      // Socket drops: no watchdog while disconnected.
+      server.simulateDisconnect();
+      await waitFor(() => store.getState().reconnecting === true);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const offlineChecks = count(server, "getRunStates");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(count(server, "getRunStates")).toBe(offlineChecks);
+      server.simulateReconnect();
+      await waitFor(() => store.getState().reconnecting === false);
+      await waitFor(() => count(server, "getRunStates") >= offlineChecks + 1);
+    } finally {
+      visibility.restore();
+    }
+  });
+
+  it("first screen loads history and activity only for the active bot; other bots are lazy", async () => {
+    const { server } = serverWithBot();
+    server.bots.push({
+      ...server.bots[0]!,
+      id: "bot_2",
+      name: "Mochi",
+    });
+    const secondSession = {
+      id: "sess_b2",
+      botId: "bot_2",
+      title: "Second bot chat",
+      lastOpenedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    server.sessions.set("bot_2", [secondSession]);
+    server.messages.set("sess_b2", []);
+    const activityCalls: string[] = [];
+    Object.assign(server, {
+      getAgentActivity: vi.fn(async (botId: string) => {
+        activityCalls.push(botId);
+        return { activity: [] };
+      }),
+    });
+    const store = await liveStore(server);
+    const histories = server.calls.filter((call) => call.method === "getHistory");
+    expect(histories.map((call) => call.args[0])).toEqual(["bot_1"]);
+    expect(activityCalls).toEqual(["bot_1"]);
+    // Lightweight metadata still covers every bot for run badges.
+    expect(server.calls.filter((call) => call.method === "getSessions").map((call) => call.args[0]).sort()).toEqual([
+      "bot_1",
+      "bot_2",
+    ]);
+    expect(store.getState().sessions.map((session) => session.id).sort()).toEqual(["sess_1", "sess_b2"]);
+    expect(store.getState().sessions.find((session) => session.id === "sess_b2")?.loaded).toBe(false);
+
+    store.selectSession("sess_b2");
+    await waitFor(() => store.getState().sessions.find((session) => session.id === "sess_b2")?.loaded === true);
+    expect(server.calls.filter((call) => call.method === "getHistory").map((call) => call.args[0])).toEqual([
+      "bot_1",
+      "bot_2",
+    ]);
+    await waitFor(() => activityCalls.includes("bot_2"));
+  });
+
+  it("caught_up reset clears cursors, refreshes the open chat once per generation, and defers others until opened", async () => {
+    const { server } = serverWithBot();
+    const second = {
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Older chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    server.sessions.get("bot_1")!.push(second);
+    server.messages.set("sess_2", []);
+    const store = await liveStore(server);
+    store.selectSession("sess_2");
+    await waitFor(() => store.getState().sessions.find((item) => item.id === "sess_2")?.loaded === true);
+    store.selectSession("sess_1");
+    await waitFor(() => store.getState().sessions.find((item) => item.id === "sess_1")?.loaded === true);
+    const before1 = count(server, "getHistory", "sess_1");
+    const before2 = count(server, "getHistory", "sess_2");
+
+    // Normal caught_up is not a reset: nothing reloads.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 99,
+      resetRequired: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(count(server, "getHistory", "sess_1")).toBe(before1);
+    expect(count(server, "getHistory", "sess_2")).toBe(before2);
+
+    // Reset: only the active/open chat is refreshed, duplicate frames in the
+    // same generation are deduped, and the other loaded chat is merely stale.
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 5,
+      resetRequired: true,
+      reason: "replay_limit_events",
+    });
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: 5,
+      resetRequired: true,
+      reason: "replay_limit_events",
+    });
+    await waitFor(() => count(server, "getHistory", "sess_1") === before1 + 1);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(count(server, "getHistory", "sess_1")).toBe(before1 + 1);
+    expect(count(server, "getHistory", "sess_2")).toBe(before2);
+
+    // Opening the stale chat fetches its authoritative history exactly once.
+    store.selectSession("sess_2");
+    await waitFor(() => count(server, "getHistory", "sess_2") === before2 + 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(count(server, "getHistory", "sess_2")).toBe(before2 + 1);
+
+    // A null latestSeq (catch_up_unavailable) clears the cursor without a
+    // blind numeric advance and still refreshes the open chat.
+    const beforeNull = count(server, "getHistory", "sess_2");
+    server.simulateCaughtUp({
+      type: "caught_up",
+      botId: "bot_1",
+      latestSeq: null,
+      resetRequired: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(count(server, "getHistory", "sess_2")).toBe(beforeNull);
+  });
+});

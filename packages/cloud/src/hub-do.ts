@@ -104,8 +104,10 @@ import {
 import type {
   ApiAppEvent,
   ApiAppStreamCaughtUp,
+  ApiBotRunStates,
   ApiChatGptDeviceLogin,
   ApiEvent,
+  ApiRunStatesSnapshot,
   ApiWatchEventsResult,
   ApiInboxPage,
   ApiInboxUnknown,
@@ -3990,6 +3992,30 @@ export class HubDO extends DurableObject<Env> {
       ...(report ? { agents: report.agents } : {}),
       ...(report?.stats ? { systemStats: report.stats } : {}),
     };
+  }
+
+  /**
+   * Aggregated read-only watchdog snapshot for every bot. Each Bot DO returns
+   * only active run ids and a Works fingerprint; failed bots are omitted so a
+   * transient RPC error never looks like a settled run.
+   */
+  async getRunStates(): Promise<ApiRunStatesSnapshot> {
+    const bots = this.store.listBots();
+    const settled = await Promise.allSettled(
+      bots.map(async (bot) => {
+        const stub = this.env.BOT.get(this.env.BOT.idFromName(bot.id)) as unknown as {
+          getRunStates(botId: string): Promise<ApiBotRunStates>;
+        };
+        return await stub.getRunStates(bot.id);
+      }),
+    );
+    const states: ApiBotRunStates[] = [];
+    for (const entry of settled) {
+      if (entry.status === "fulfilled" && entry.value && entry.value.botId) {
+        states.push(entry.value);
+      }
+    }
+    return { at: this.now(), bots: states };
   }
 
   /** Live read of running Works across all bots except `excludeBotId` (avoids DO re-entry). */

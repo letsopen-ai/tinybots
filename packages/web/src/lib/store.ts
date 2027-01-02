@@ -144,6 +144,8 @@ export interface CreateAppStoreOptions {
   scheduler?: Scheduler;
   snapshot?: AppSnapshot;
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
+  /** Watchdog interval (ms) while a visible chat still shows a running run. */
+  runWatchdogIntervalMs?: number;
 }
 
 const DEFAULT_TIMING: TaskTiming = { step1: 1500, step2: 40000, step3: 6000 };
@@ -743,6 +745,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     return createLiveStore(options.transport, {
       now: options.now,
       storage: options.storage,
+      runWatchdogIntervalMs: options.runWatchdogIntervalMs,
     });
   }
   const useDemo =
@@ -755,6 +758,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
     return createLiveStore(new LiveClient(), {
       now: options.now,
       storage: options.storage,
+      runWatchdogIntervalMs: options.runWatchdogIntervalMs,
     });
   }
   const api = options.api ?? createApiAdapter();

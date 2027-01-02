@@ -161,6 +161,7 @@ interface BotRpc {
   recordMemoryUndo(botId: string, batch: MemoryBatchRecord): Promise<void>;
   getActiveRun(botId: string): Promise<ApiRun | null>;
   getActiveRuns(botId: string): Promise<ApiRun[]>;
+  getRunStates(botId: string): Promise<import("@tinybots/protocol").ApiBotRunStates>;
   setSessionPresence(
     botId: string,
     sessionId: string,
@@ -873,6 +874,14 @@ export async function handleApi(
       const headers = new Headers(request.headers);
       headers.set("x-tinybot-device-id", auth.deviceId);
       return hub.fetch(new Request(request, { headers }));
+    }
+
+    // /api/run-states — one aggregated, read-only watchdog snapshot for the app.
+    if (parts[1] === "run-states" && parts.length === 2) {
+      if (method !== "GET") {
+        return json(errorBody("method_not_allowed", "method not allowed"), 405);
+      }
+      return json(await hub.getRunStates());
     }
 
     const pushResponse = await handlePushApi(request, env, parts, method, auth, url);
