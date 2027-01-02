@@ -52,6 +52,7 @@ import {
   type ApiPasskeyStep,
   type ApiPasskeyUndo,
   type ApiRoutineOutcome,
+  type ApiRoutineRunIn,
   type ApiRoutineSchedule,
   type ApprovalWindowChoice,
   type ApprovalWindowMinutes,
@@ -168,6 +169,7 @@ export type HubErrorCode =
   | "memory_limit"
   | "routine_not_found"
   | "routine_invalid"
+  | "scheduled_tasks_bound"
   | "connector_not_found"
   | "connector_invalid"
   | "connector_tool_not_found"
@@ -716,6 +718,7 @@ export interface RoutineRecord {
   id: string;
   botId: string;
   sessionId: string | null;
+  runIn: ApiRoutineRunIn;
   name: string;
   scheduleCron: string;
   schedule: ApiRoutineSchedule | null;
@@ -732,6 +735,18 @@ export interface RoutineRecord {
   missedAt: number | null;
   /** Who wrote the current prompt. Null when it is from before this was recorded. */
   promptAuthor: "bot" | "owner" | null;
+}
+
+export function formatBoundScheduledTasksError(routines: readonly Pick<RoutineRecord, "name">[]): string {
+  const names = routines.map((routine) => `"${routine.name}"`).join(", ");
+  const noun = routines.length === 1 ? "task" : "tasks";
+  const pronoun = routines.length === 1 ? "it" : "them";
+  return `This chat has ${routines.length} active scheduled ${noun} (${names}). Confirm archiving to delete ${pronoun}.`;
+}
+
+export interface ArchiveSessionResult {
+  session: SessionRecord;
+  deletedRoutines: RoutineRecord[];
 }
 
 export type RoutineOccurrenceStatus =
@@ -1174,6 +1189,7 @@ type RoutineRow = {
   id: string;
   bot_id: string;
   session_id: string | null;
+  run_in: string | null;
   name: string;
   schedule_cron: string;
   schedule_json: string | null;
@@ -1757,6 +1773,7 @@ function rowToRoutine(row: RoutineRow): RoutineRecord {
     id: row.id,
     botId: row.bot_id,
     sessionId: row.session_id,
+    runIn: row.run_in === "origin-chat" ? "origin-chat" : "own-chat",
     name: row.name,
     scheduleCron: row.schedule_cron,
     schedule:
@@ -2414,23 +2431,67 @@ export class HubStore {
       .map(rowToSession);
   }
 
-  archiveSession(sessionId: string, at?: number): SessionRecord {
-    const current = this.getSession(sessionId);
-    if (!current) {
-      throw new HubError("session_not_found", `session ${sessionId} does not exist`);
-    }
-    if (current.kind !== "chat") {
-      throw new HubError("invalid_session_kind", "only chat sessions can be archived");
-    }
-    if (current.archivedAt !== null) return current;
-    const timestamp = at ?? this.now();
-    this.sql.exec(
-      "UPDATE sessions SET archived_at = ?, updated_at = ? WHERE id = ?",
-      timestamp,
-      timestamp,
-      sessionId,
-    );
-    return this.getSession(sessionId)!;
+  listActiveBoundRoutinesForSession(sessionId: string): RoutineRecord[] {
+    return this.sql
+      .exec<RoutineRow>(
+        `SELECT * FROM routines
+         WHERE run_in = 'origin-chat'
+           AND session_id = ?
+           AND cancelled_at IS NULL
+           AND enabled = 1
+           AND next_run_at IS NOT NULL
+         ORDER BY created_at ASC, rowid ASC`,
+        sessionId,
+      )
+      .toArray()
+      .map(rowToRoutine);
+  }
+
+  archiveSession(
+    sessionId: string,
+    options?: {
+      at?: number;
+      confirmDeleteScheduledTasks?: boolean;
+      confirmedRoutineIds?: readonly string[];
+    },
+  ): ArchiveSessionResult {
+    return this.tx(() => {
+      const current = this.getSession(sessionId);
+      if (!current) {
+        throw new HubError("session_not_found", `session ${sessionId} does not exist`);
+      }
+      if (current.kind !== "chat") {
+        throw new HubError("invalid_session_kind", "only chat sessions can be archived");
+      }
+      if (current.archivedAt !== null) {
+        return { session: current, deletedRoutines: [] };
+      }
+      const bound = this.listActiveBoundRoutinesForSession(sessionId);
+      if (bound.length > 0) {
+        const confirmedIds = new Set(options?.confirmedRoutineIds ?? []);
+        const allConfirmed =
+          options?.confirmDeleteScheduledTasks === true &&
+          bound.every((routine) => confirmedIds.has(routine.id));
+        if (!allConfirmed) {
+          throw new HubError(
+            "scheduled_tasks_bound",
+            formatBoundScheduledTasksError(bound),
+          );
+        }
+      }
+      for (const routine of bound) {
+        this.sql.exec("DELETE FROM routine_occurrences WHERE routine_id = ?", routine.id);
+        this.sql.exec("DELETE FROM routines WHERE id = ?", routine.id);
+      }
+      const timestamp = options?.at ?? this.now();
+      this.sql.exec(
+        "UPDATE sessions SET archived_at = ?, updated_at = ? WHERE id = ?",
+        timestamp,
+        timestamp,
+        sessionId,
+      );
+      return { session: this.getSession(sessionId)!, deletedRoutines: bound };
+    });
   }
 
   restoreSession(sessionId: string, at?: number): SessionRecord {
@@ -2512,15 +2573,39 @@ export class HubStore {
     return this.getSession(sessionId)!;
   }
 
+  deleteSessionWithCleanup(sessionId: string): {
+    deleted: boolean;
+    deletedRoutines: RoutineRecord[];
+  } {
+    return this.tx(() => {
+      const current = this.getSession(sessionId);
+      if (!current) {
+        throw new HubError("session_not_found", `session ${sessionId} does not exist`);
+      }
+      const boundRows = this.sql
+        .exec<RoutineRow>(
+          `SELECT * FROM routines
+           WHERE run_in = 'origin-chat' AND session_id = ?
+           ORDER BY created_at ASC, rowid ASC`,
+          sessionId,
+        )
+        .toArray();
+      const deletedRoutines = boundRows
+        .filter((row) => row.cancelled_at === null)
+        .map(rowToRoutine);
+      for (const row of boundRows) {
+        this.sql.exec("DELETE FROM routine_occurrences WHERE routine_id = ?", row.id);
+        this.sql.exec("DELETE FROM routines WHERE id = ?", row.id);
+      }
+      this.sql.exec("DELETE FROM credential_requests WHERE session_id = ?", sessionId);
+      this.sql.exec("DELETE FROM unknown_results WHERE session_id = ?", sessionId);
+      this.sql.exec("DELETE FROM sessions WHERE id = ?", sessionId);
+      return { deleted: true, deletedRoutines };
+    });
+  }
+
   deleteSession(sessionId: string): boolean {
-    const current = this.getSession(sessionId);
-    if (!current) {
-      throw new HubError("session_not_found", `session ${sessionId} does not exist`);
-    }
-    this.sql.exec("DELETE FROM credential_requests WHERE session_id = ?", sessionId);
-    this.sql.exec("DELETE FROM unknown_results WHERE session_id = ?", sessionId);
-    this.sql.exec("DELETE FROM sessions WHERE id = ?", sessionId);
-    return true;
+    return this.deleteSessionWithCleanup(sessionId).deleted;
   }
 
   // -------------------------------------------------------------------------
@@ -6948,10 +7033,40 @@ export class HubStore {
     return timezone;
   }
 
+  private validateRoutineRunIn(value: unknown): ApiRoutineRunIn {
+    if (value === "own-chat" || value === "origin-chat") return value;
+    throw new HubError("routine_invalid", "runIn must be 'own-chat' or 'origin-chat'");
+  }
+
+  private validateOriginChatSession(botId: string, sessionId: unknown): SessionRecord {
+    const id = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!id) {
+      throw new HubError("routine_invalid", "origin-chat routines require an existing chat sessionId");
+    }
+    const session = this.getSession(id);
+    if (!session || session.botId !== botId) {
+      throw new HubError("routine_invalid", "selected chat does not exist for this bot");
+    }
+    if (session.kind !== "chat") {
+      throw new HubError(
+        "routine_invalid",
+        "origin-chat routines must bind to a regular chat, not a Work thread",
+      );
+    }
+    if (session.archivedAt !== null) {
+      throw new HubError(
+        "routine_invalid",
+        "cannot bind or enable a scheduled task on an archived chat",
+      );
+    }
+    return session;
+  }
+
   createRoutine(input: {
     id?: string;
     botId: string;
     sessionId?: string | null;
+    runIn?: ApiRoutineRunIn;
     name: string;
     scheduleCron?: string;
     schedule?: unknown;
@@ -6975,6 +7090,12 @@ export class HubStore {
         `bot already has ${MAX_ROUTINES_PER_BOT} routines`,
       );
     }
+    const runIn =
+      input.runIn === undefined ? "own-chat" : this.validateRoutineRunIn(input.runIn);
+    const sessionId =
+      runIn === "origin-chat"
+        ? this.validateOriginChatSession(input.botId, input.sessionId).id
+        : (input.sessionId ?? null);
     const name = input.name.trim();
     const prompt = input.prompt.trim();
     const timezone =
@@ -7014,13 +7135,14 @@ export class HubStore {
     const createdAt = input.createdAt ?? createdNow;
     this.sql.exec(
       `INSERT INTO routines
-         (id, bot_id, session_id, name, schedule_cron, schedule_json, timezone,
+         (id, bot_id, session_id, run_in, name, schedule_cron, schedule_json, timezone,
           prompt, enabled, next_run_at, last_run_at, last_status, last_outcome,
           last_reason, created_at, prompt_author)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)`,
       id,
       input.botId,
-      input.sessionId ?? null,
+      sessionId,
+      runIn,
       name,
       scheduleCron,
       schedule ? JSON.stringify(schedule) : null,
@@ -7068,6 +7190,7 @@ export class HubStore {
       promptAuthor?: "bot" | "owner";
       enabled?: boolean;
       nextRunAt?: number | null;
+      runIn?: ApiRoutineRunIn;
       sessionId?: string | null;
       lastOutcome?: ApiRoutineOutcome | null;
       lastReason?: string | null;
@@ -7080,6 +7203,8 @@ export class HubStore {
     if (current.cancelledAt !== null) {
       throw new HubError("routine_invalid", "this task is cancelled; bring it back first");
     }
+    const runIn =
+      patch.runIn === undefined ? current.runIn : this.validateRoutineRunIn(patch.runIn);
     const name = patch.name === undefined ? current.name : patch.name.trim();
     const timezone =
       patch.timezone === undefined ? current.timezone : this.validateRoutineTimezone(patch.timezone);
@@ -7117,6 +7242,42 @@ export class HubStore {
       // Switching it on again would leave a task that never runs and says nothing.
       throw new HubError("routine_invalid", "the time for this task has passed; pick a new time");
     }
+    let sessionId: string | null;
+    if (runIn === "own-chat") {
+      // Switching back from origin-chat clears the binding so the scheduler creates a fresh own chat.
+      sessionId =
+        current.runIn === "origin-chat"
+          ? null
+          : patch.sessionId === undefined
+            ? current.sessionId
+            : patch.sessionId;
+    } else if (current.runIn !== "origin-chat") {
+      // Switching from own-chat to origin-chat must name the target chat explicitly;
+      // never silently reuse current.sessionId, which may be the routine's own dedicated chat.
+      const explicitSessionId = typeof patch.sessionId === "string" ? patch.sessionId.trim() : "";
+      if (!explicitSessionId) {
+        throw new HubError(
+          "routine_invalid",
+          "switching to origin-chat requires an explicit existing chat sessionId",
+        );
+      }
+      sessionId = this.validateOriginChatSession(current.botId, explicitSessionId).id;
+    } else {
+      const candidateSessionId =
+        patch.sessionId !== undefined ? patch.sessionId : current.sessionId;
+      const mustValidateBinding =
+        patch.runIn !== undefined ||
+        patch.sessionId !== undefined ||
+        patch.enabled === true ||
+        (enabled &&
+          (patch.schedule !== undefined ||
+            patch.scheduleCron !== undefined ||
+            patch.timezone !== undefined ||
+            (patch.nextRunAt !== undefined && patch.nextRunAt !== null)));
+      sessionId = mustValidateBinding
+        ? this.validateOriginChatSession(current.botId, candidateSessionId).id
+        : candidateSessionId;
+    }
     let nextRunAt: number | null;
     if (patch.nextRunAt !== undefined) {
       nextRunAt = patch.nextRunAt;
@@ -7129,11 +7290,10 @@ export class HubStore {
     }
     const lastOutcome = patch.lastOutcome === undefined ? current.lastOutcome : patch.lastOutcome;
     const lastReason = patch.lastReason === undefined ? current.lastReason : patch.lastReason;
-    const sessionId = patch.sessionId === undefined ? current.sessionId : patch.sessionId;
     this.sql.exec(
       `UPDATE routines
          SET name = ?, schedule_cron = ?, schedule_json = ?, timezone = ?, prompt = ?,
-             enabled = ?, next_run_at = ?, session_id = ?, last_outcome = ?, last_reason = ?,
+             enabled = ?, next_run_at = ?, run_in = ?, session_id = ?, last_outcome = ?, last_reason = ?,
              missed_at = CASE WHEN ? THEN NULL ELSE missed_at END, prompt_author = ?
        WHERE id = ?`,
       name,
@@ -7143,6 +7303,7 @@ export class HubStore {
       prompt,
       enabled ? 1 : 0,
       nextRunAt,
+      runIn,
       sessionId,
       lastOutcome,
       lastReason,
@@ -7250,6 +7411,9 @@ export class HubStore {
       const waiting = enabled && current.missedAt === null;
       if (waiting && (at === null || at <= this.now())) {
         throw new HubError("routine_invalid", "the time for this task has passed");
+      }
+      if (current.runIn === "origin-chat" && enabled) {
+        this.validateOriginChatSession(current.botId, current.sessionId);
       }
       this.sql.exec(
         `UPDATE routines
@@ -7491,14 +7655,18 @@ export class HubStore {
     schedule: unknown;
     timeZone?: string;
     prompt: string;
+    runIn?: ApiRoutineRunIn;
   }): RoutineToolWriteResult {
     return this.tx(() => {
+      const runIn =
+        input.runIn === undefined ? "own-chat" : this.validateRoutineRunIn(input.runIn);
       const requestKey = JSON.stringify({
         action: "create",
         name: input.name.trim(),
         schedule: input.schedule,
         timeZone: input.timeZone ?? null,
         prompt: input.prompt.trim(),
+        ...(runIn === "origin-chat" ? { runIn, sessionId: input.sessionId } : {}),
       });
       const existing = this.readRoutineToolCall(
         input.runId,
@@ -7517,8 +7685,11 @@ export class HubStore {
         promptAuthor: "bot",
         schedule,
         timezone,
+        runIn,
+        ...(runIn === "origin-chat" ? { sessionId: input.sessionId } : {}),
       });
-      const outcomeText = `Created ${schedule.kind === "once" ? "one-time task" : "routine"} "${routine.name}" (id ${routine.id}). ${describeRoutineSchedule(routine.schedule, routine.timezone)}. Next run: ${describeNextRun(routine.nextRunAt, routine.timezone)}.`;
+      const where = runIn === "origin-chat" ? "to run in this chat" : "in its own chat";
+      const outcomeText = `Created ${schedule.kind === "once" ? "one-time task" : "routine"} "${routine.name}" (id ${routine.id}) ${where}. ${describeRoutineSchedule(routine.schedule, routine.timezone)}. Next run: ${describeNextRun(routine.nextRunAt, routine.timezone)}.`;
       this.insertRoutineToolCall({
         callId: input.callId,
         runId: input.runId,

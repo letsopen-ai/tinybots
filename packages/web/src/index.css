@@ -3921,6 +3921,28 @@ ol.mdList {
 .session[aria-current="true"] .routineMark {
   background: var(--frost);
 }
+.sessionScheduledBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--frost);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.selected .sessionScheduledBadge {
+  background: color-mix(in srgb, var(--bot-accent) 65%, white);
+  color: var(--ink);
+}
+.session[aria-current="true"] .sessionScheduledBadge {
+  background: var(--frost);
+  color: var(--ink);
+}
 .usageNotices {
   display: flex;
   flex-direction: column;
@@ -3985,14 +4007,107 @@ ol.mdList {
   background: color-mix(in srgb, var(--accent) 24%, var(--paper));
   color: var(--ink);
 }
-.routineState.paused {
+.routineState.paused,
+.routineState.cancelled,
+.routineState.inactive {
   background: var(--frost);
   color: var(--ink);
 }
+.routineState.missed {
+  background: color-mix(in srgb, var(--danger) 16%, var(--paper));
+  color: var(--danger);
+}
 .routineSchedule,
+.routineRunIn,
 .routineNext,
 .routineLast {
   margin-top: 5px;
+}
+.routineRunIn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink);
+  font-weight: 650;
+}
+.routineRunIn.isInactive {
+  color: var(--secondary);
+  font-weight: 500;
+}
+.routineStatusBanner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: var(--frost);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.routineScheduledBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.routineRunInChoices {
+  margin-top: 6px;
+}
+.routineRunInHint {
+  display: block;
+  margin-top: 6px;
+  color: var(--secondary);
+}
+.routineChatPicker {
+  margin-top: 10px;
+}
+.routineChatPicker select {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--frost);
+  color: var(--ink);
+  font: inherit;
+}
+.archiveConfirmOverlay {
+  z-index: 60;
+}
+.archiveConfirmBody p {
+  margin: 0 0 10px;
+}
+.archiveConfirmList {
+  margin: 0 0 16px;
+  padding: 10px 12px 10px 26px;
+  border-radius: 14px;
+  background: var(--frost);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.archiveConfirmList li b {
+  display: block;
+  font-size: 14px;
+}
+.archiveConfirmList li small {
+  display: block;
+  color: var(--secondary);
+  font-size: 12px;
+}
+.archiveConfirmActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.archiveConfirmActions .pill {
+  margin-top: 0;
 }
 .routineActions {
   flex-wrap: wrap;
@@ -5619,8 +5734,13 @@ html:where([data-scheme="dark"]),
 }
 
 :where([data-scheme="dark"]) .selected .session .sessionWaiting,
-:where([data-scheme="dark"]) .selected .session .sessionRunStatus {
+:where([data-scheme="dark"]) .selected .session .sessionRunStatus,
+:where([data-scheme="dark"]) .selected .session .sessionScheduledBadge {
   background: var(--paper);
+  color: var(--ink);
+}
+:where([data-scheme="dark"]) .sessionScheduledBadge {
+  background: var(--frost);
   color: var(--ink);
 }
 
@@ -5671,6 +5791,7 @@ html:where([data-scheme="dark"]),
 :where([data-scheme="dark"]) .signInCard input:not([type="checkbox"]),
 :where([data-scheme="dark"]) .content label input:not([type="checkbox"]),
 :where([data-scheme="dark"]) .content label textarea,
+:where([data-scheme="dark"]) .content label select,
 :where([data-scheme="dark"]) .content > input:not([type="checkbox"]),
 :where([data-scheme="dark"]) textarea,
 :where([data-scheme="dark"]) #shortname {

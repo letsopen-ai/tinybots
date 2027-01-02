@@ -32,6 +32,7 @@ export function toApiRoutine(record: RoutineRecord): ApiRoutine {
     scheduleText: describeRoutineSchedule(record.schedule, record.timezone),
     timeZone: record.timezone,
     prompt: record.prompt,
+    runIn: record.runIn,
     enabled,
     nextRunAt: enabled ? record.nextRunAt : null,
     lastRunAt: record.lastRunAt,
@@ -54,13 +55,14 @@ function routineLastOutcomeText(record: RoutineRecord): string {
 
 export function routineToolText(record: RoutineRecord): string {
   const scheduleText = describeRoutineSchedule(record.schedule, record.timezone);
+  const where = record.runIn === "origin-chat" ? " Runs in bound chat." : "";
   const next = record.enabled
     ? `Next run: ${describeNextRun(record.nextRunAt, record.timezone)}.`
     : "Paused.";
   const last = record.lastRunAt
     ? ` Last run: ${describeNextRun(record.lastRunAt, record.timezone)} (${routineLastOutcomeText(record)}).`
     : "";
-  return `${record.name} (id ${record.id}): ${scheduleText}. ${next}${last}`;
+  return `${record.name} (id ${record.id}): ${scheduleText}.${where} ${next}${last}`;
 }
 
 export function isRoutineOutcome(value: unknown): value is ApiRoutineOutcome {

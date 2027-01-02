@@ -134,6 +134,7 @@ export function createDemoDecks(
       Partial<ApiRoutine>,
   ): ApiRoutine => ({
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    runIn: "own-chat",
     enabled: true,
     nextRunAt: null,
     lastRunAt: null,

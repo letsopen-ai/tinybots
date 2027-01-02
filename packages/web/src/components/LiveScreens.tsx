@@ -32,6 +32,7 @@ import { Identity, Wordmark } from "./Brand";
 import { Icon } from "./Icon";
 import { CopyButton } from "./CopyButton";
 import { CodexModelPicker } from "./CodexModelPicker";
+import { ArchiveChatConfirmDialog, useArchiveChat } from "./ArchiveChatConfirm";
 import { codeForClipboard, formatCountdown } from "@/lib/clipboard";
 import { ModelWindowForm } from "./ModelWindowForm";
 import { ProviderKeyBody } from "./ProviderConnectionForm";
@@ -300,6 +301,11 @@ export function SessionScreen() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const archive = useArchiveChat({
+    session,
+    onArchived: () => store.closeModal(),
+    onError: (msg) => setError(msg),
+  });
 
   useEffect(() => {
     setTitle(session.title);
@@ -316,14 +322,6 @@ export function SessionScreen() {
       setError("");
       setMessage("Saved in the Hub.");
     }
-  }
-
-  async function archive(): Promise<void> {
-    setBusy(true);
-    const ok = await store.archiveSession(session.id);
-    setBusy(false);
-    if (ok) store.closeModal();
-    else setError(store.getState().toast ?? "Could not archive this chat.");
   }
 
   return (
@@ -344,16 +342,32 @@ export function SessionScreen() {
       ) : message ? (
         <p role="status">{message}</p>
       ) : null}
-      <Button className="pill primary wide" onPress={() => void save()} isDisabled={busy}>
+      <Button
+        className="pill primary wide"
+        onPress={() => void save()}
+        isDisabled={busy || archive.busy}
+      >
         Save name
       </Button>
-      <Button className="pill wide" onPress={() => void archive()} isDisabled={busy}>
+      <Button
+        className="pill wide"
+        onPress={() => archive.requestArchive()}
+        isDisabled={busy || archive.busy}
+      >
         Archive chat
       </Button>
       <p>
         Archiving stops any running task. Restore or permanently delete this chat in
         Settings → Archived chats.
       </p>
+      <ArchiveChatConfirmDialog
+        isOpen={archive.confirmOpen}
+        sessionTitle={session.title}
+        tasks={archive.boundTasks}
+        busy={archive.busy}
+        onCancel={archive.cancelArchive}
+        onConfirm={archive.confirmArchive}
+      />
     </>
   );
 }

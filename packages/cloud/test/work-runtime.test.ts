@@ -228,11 +228,11 @@ describe("Hub Work schema (v31/v44) and always-on Work API", () => {
     expect(sessions.map((item) => item.id)).toEqual([s.sessionId]);
   });
 
-  it("upgrades cleanly from v30 through v44, drops bots.work_enabled, preserves bots, and enforces session kind CHECK", async () => {
+  it("upgrades cleanly from v30 through v45, drops bots.work_enabled, preserves bots, and enforces session kind CHECK", async () => {
     const hub = hubStub("hub-v30-upgrade");
     await runInDurableObject(hub as never, (_instance, state) => {
       const sql = state.storage.sql;
-      expect(getSchemaVersion(sql)).toBe(44);
+      expect(getSchemaVersion(sql)).toBe(45);
 
       // Simulate pre-v31 tables without sessions.kind and bots.work_enabled.
       sql.exec(`
@@ -262,7 +262,7 @@ describe("Hub Work schema (v31/v44) and always-on Work API", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(upgraded.appliedVersions).toEqual([31, 42, 44]);
-      expect(upgraded.version).toBe(44);
+      expect(upgraded.version).toBe(45);
 
       const botColumns = sql
         .exec<{ name: string }>("PRAGMA table_info(bots)")
@@ -306,7 +306,7 @@ describe("Hub Work schema (v31/v44) and always-on Work API", () => {
         transactionSync: (fn) => state.storage.transactionSync(fn),
       });
       expect(upgraded.appliedVersions).toEqual([44]);
-      expect(upgraded.version).toBe(44);
+      expect(upgraded.version).toBe(45);
       const cols = sql
         .exec<{ name: string }>("PRAGMA table_info(bots)")
         .toArray()

@@ -369,6 +369,12 @@
   background: var(--dk-warn-bg);
   color: var(--dk-warn-ink);
 }
+.dkTag.isOrigin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
 .dkRow .workingDot.isWarn {
   background: var(--dk-warn-ink);
 }
@@ -747,6 +753,20 @@
   justify-content: center;
   flex: none;
   color: var(--secondary);
+}
+.dkChatScheduled {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--frost);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 /* Work Thread Drawer */

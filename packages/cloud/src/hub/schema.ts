@@ -2017,6 +2017,19 @@ export function initializeSchema(
     });
   }
 
+  // v45: allow scheduled tasks (routines) to run in their bound existing chat
+  // ('origin-chat') or in their own dedicated chat ('own-chat', the default).
+  if (!applied.has(45)) {
+    transaction(() => {
+      sql.exec(`ALTER TABLE routines ADD COLUMN run_in TEXT NOT NULL DEFAULT 'own-chat'
+        CHECK (run_in IN ('own-chat', 'origin-chat'))`);
+      sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_routines_session ON routines (session_id) WHERE session_id IS NOT NULL",
+      );
+      recordMigration(45, "routine_run_in");
+    });
+  }
+
   const version = getSchemaVersion(sql);
   return {
     version,

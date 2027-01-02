@@ -7,6 +7,7 @@ import {
   START_RETRY_MS,
   type HubStore,
   type RoutineRecord,
+  type SessionRecord,
 } from "../hub/store";
 import {
   describeDelay,
@@ -136,6 +137,35 @@ export class RoutineScheduler {
       title: routine.name,
     });
     return this.#store.updateRoutine(routine.id, { sessionId: session.id });
+  }
+
+  #resolveSession(
+    routine: RoutineRecord,
+  ):
+    | { ok: true; routine: RoutineRecord; session: SessionRecord }
+    | { ok: false; status: "skipped" | "failed"; reason: string } {
+    if (routine.runIn === "origin-chat") {
+      if (!routine.sessionId) {
+        return { ok: false, status: "skipped", reason: "its chat no longer exists" };
+      }
+      const existing = this.#store.getSession(routine.sessionId);
+      if (!existing || existing.botId !== routine.botId) {
+        return { ok: false, status: "skipped", reason: "its chat no longer exists" };
+      }
+      if (existing.kind !== "chat") {
+        return { ok: false, status: "skipped", reason: "its bound session is not a chat" };
+      }
+      if (existing.archivedAt !== null) {
+        return { ok: false, status: "skipped", reason: "its chat is archived" };
+      }
+      return { ok: true, routine, session: existing };
+    }
+    const updated = this.#ensureSession(routine);
+    const session = updated.sessionId ? this.#store.getSession(updated.sessionId) : null;
+    if (!session) {
+      return { ok: false, status: "failed", reason: "routine session could not be created" };
+    }
+    return { ok: true, routine: updated, session };
   }
 
   #nextRunAt(routine: RoutineRecord, scheduledFor: number, now: number): number | null {
@@ -336,21 +366,22 @@ export class RoutineScheduler {
     }
 
     const lateMs = now - scheduledFor >= LATE_MS ? now - scheduledFor : 0;
+    const resolved = this.#resolveSession(routine);
+    if (!resolved.ok) {
+      await this.#settle(
+        routine,
+        occurrenceKey,
+        scheduledFor,
+        resolved.status,
+        resolved.reason,
+        now,
+      );
+      return;
+    }
+    routine = resolved.routine;
+    const session = resolved.session;
     let result: RoutineStartResult;
     try {
-      routine = this.#ensureSession(routine);
-      const session = routine.sessionId ? this.#store.getSession(routine.sessionId) : null;
-      if (!session) {
-        await this.#settle(
-          routine,
-          occurrenceKey,
-          scheduledFor,
-          "failed",
-          "routine session could not be created",
-          now,
-        );
-        return;
-      }
       result = await this.#botStub(routine.botId).startRoutineRun({
         botId: routine.botId,
         routineId: routine.id,
@@ -578,6 +609,13 @@ export class RoutineScheduler {
       this.#store.deleteRoutine(routine.id);
       throw new HubError("routine_not_found", `routine ${routineId} does not exist`);
     }
+    if (routine.runIn === "origin-chat") {
+      const check = this.#resolveSession(routine);
+      if (!check.ok) {
+        this.#setWaitingRunNow(routineId, null);
+        return { started: false, routine, reason: check.reason };
+      }
+    }
     // Running a waiting one-time task early uses up its one occurrence: the bot
     // accepts an occurrence key once, so the scheduled time can not run it again.
     const early = routine.schedule?.kind === "once" && routine.nextRunAt !== null;
@@ -630,9 +668,10 @@ export class RoutineScheduler {
       }
     };
     try {
-      routine = this.#ensureSession(routine);
-      const session = routine.sessionId ? this.#store.getSession(routine.sessionId) : null;
-      if (!session) throw new Error("routine session could not be created");
+      const resolved = this.#resolveSession(routine);
+      if (!resolved.ok) throw new Error(resolved.reason);
+      routine = resolved.routine;
+      const session = resolved.session;
       const result = await this.#botStub(routine.botId).startRoutineRun({
         botId: routine.botId,
         routineId: routine.id,

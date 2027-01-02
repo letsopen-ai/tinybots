@@ -3,6 +3,7 @@ import {
   type ApiStepRule,
   type ApiChatGptDeviceLogin,
   type ApiCodexModelCatalog,
+  type ApiArchiveSessionRequest,
   type ApiCreateRoutineRequest,
   type ApiGatewayList,
   type ApiGatewayModelCatalog,
@@ -258,7 +259,7 @@ export interface AppActions {
   ): boolean | Promise<boolean>;
   createSession(botId: string, title?: string): void;
   renameSession(sessionId: string, title: string): string | null | Promise<string | null>;
-  archiveSession(sessionId: string): Promise<boolean>;
+  archiveSession(sessionId: string, options?: ApiArchiveSessionRequest): Promise<boolean>;
   restoreSession(sessionId: string): Promise<boolean>;
   deleteSession(sessionId: string): Promise<boolean>;
   loadArchivedSessions(): Promise<string | null>;
@@ -1997,7 +1998,7 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
       return "Live chats are not connected in the demo.";
     },
 
-    async archiveSession() {
+    async archiveSession(_sessionId, _options) {
       actions.setToast("Archiving chats is available in the live app.");
       return false;
     },

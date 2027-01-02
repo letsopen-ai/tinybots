@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { sessionAwaitingSecret } from "@/lib/api";
 import { sessionAwaitingApproval } from "@/lib/approvals";
@@ -13,6 +13,7 @@ import {
   workStallText,
   workStateLabel,
 } from "./deck/work-format";
+import { ArchiveChatConfirmDialog, useArchiveChat } from "./ArchiveChatConfirm";
 import { Icon } from "./Icon";
 
 export function MobileChatMenu({ onClose }: { onClose: () => void }) {
@@ -20,7 +21,7 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
   const store = useAppStore();
   const bot = getActiveBot(state);
   const session = getActiveSession(state);
-  const [archiving, setArchiving] = useState(false);
+  const archive = useArchiveChat({ session, onArchived: onClose });
   const works = selectWorksV2(state, bot.id);
   const outputs = selectOutputs(state, bot.id);
   const active = works.active.filter((work) => work.originSessionId === session.id);
@@ -40,12 +41,6 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     if (!works.loaded) void store.loadWorks(bot.id);
   }, [store, bot.id, works.loaded]);
-
-  async function archive() {
-    setArchiving(true);
-    if (await store.archiveSession(session.id)) onClose();
-    else setArchiving(false);
-  }
 
   return (
     <section id="mobile-chat-menu" aria-label="Current chat" className="mh-menu">
@@ -149,10 +144,23 @@ export function MobileChatMenu({ onClose }: { onClose: () => void }) {
         >
           <Icon name="edit" size={18} /> Rename
         </button>
-        <button type="button" className="mh-archive" disabled={archiving} onClick={archive}>
+        <button
+          type="button"
+          className="mh-archive"
+          disabled={archive.busy}
+          onClick={() => archive.requestArchive()}
+        >
           <Icon name="archive" size={18} /> Archive
         </button>
       </div>
+      <ArchiveChatConfirmDialog
+        isOpen={archive.confirmOpen}
+        sessionTitle={session.title}
+        tasks={archive.boundTasks}
+        busy={archive.busy}
+        onCancel={archive.cancelArchive}
+        onConfirm={archive.confirmArchive}
+      />
     </section>
   );
 }

@@ -37,6 +37,7 @@ import {
   type ApiSendToWorkResult,
   type ApiSession,
   type ApiRoutineAction,
+  type ApiRoutineRunIn,
   type ApiWorkControlAction,
   type ApiWorkControlResult,
   type ApiWorkJob,
@@ -60,7 +61,13 @@ import type {
   RoutineRecord,
   SessionRecord,
 } from "../hub/store";
-import { HubError, MEMORY_SUPPRESSED_MESSAGE, normalizeArchiveRetention, type HubStore } from "../hub/store";
+import {
+  HubError,
+  MEMORY_SUPPRESSED_MESSAGE,
+  formatBoundScheduledTasksError,
+  normalizeArchiveRetention,
+  type HubStore,
+} from "../hub/store";
 import { toApiMemory, toApiMemoryBatch } from "../memory";
 import { toApiBot } from "../api-shapes";
 import { toApiRoutine } from "../routines/api";
@@ -362,12 +369,25 @@ async function getRoutineOrThrow(hub: HubStub, routineId: string): Promise<Routi
   return routine;
 }
 
+function parseRoutineRunIn(value: unknown): ApiRoutineRunIn {
+  if (value === "own-chat" || value === "origin-chat") return value;
+  throw new HubError("routine_invalid", "runIn must be 'own-chat' or 'origin-chat'");
+}
+
+function parseRoutineSessionId(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value === "string") return value;
+  throw new HubError("routine_invalid", "sessionId must be a string or null");
+}
+
 function routineTimestamps(input: Record<string, unknown>): {
   name?: string;
   prompt?: string;
   schedule?: unknown;
   timezone?: string;
   enabled?: boolean;
+  runIn?: ApiRoutineRunIn;
+  sessionId?: string | null;
 } {
   const patch: {
     name?: string;
@@ -375,6 +395,8 @@ function routineTimestamps(input: Record<string, unknown>): {
     schedule?: unknown;
     timezone?: string;
     enabled?: boolean;
+    runIn?: ApiRoutineRunIn;
+    sessionId?: string | null;
   } = {};
   if (Object.hasOwn(input, "name")) patch.name = typeof input.name === "string" ? input.name : "";
   if (Object.hasOwn(input, "prompt")) patch.prompt = typeof input.prompt === "string" ? input.prompt : "";
@@ -387,6 +409,12 @@ function routineTimestamps(input: Record<string, unknown>): {
       throw new HubError("routine_invalid", "enabled must be a boolean");
     }
     patch.enabled = input.enabled;
+  }
+  if (Object.hasOwn(input, "runIn") && input.runIn !== undefined) {
+    patch.runIn = parseRoutineRunIn(input.runIn);
+  }
+  if (Object.hasOwn(input, "sessionId") && input.sessionId !== undefined) {
+    patch.sessionId = parseRoutineSessionId(input.sessionId);
   }
   return patch;
 }
@@ -501,6 +529,7 @@ function codeStatus(code: string): number {
   if (code.endsWith("_not_found")) return 404;
   if (
     code === "session_archived" ||
+    code === "scheduled_tasks_bound" ||
     code === "memory_duplicate" ||
     code === "memory_suppressed" ||
     code === "soul_stale" ||
@@ -606,6 +635,19 @@ export function hubErrorFrom(error: unknown): HubErrorLike | null {
   }
   if (/retentionDays must be|must be valid JSON/i.test(message)) {
     return { code: "invalid_setting", message, status: 400 };
+  }
+  if (/active scheduled tasks? \(/i.test(message)) {
+    return { code: "scheduled_tasks_bound", message, status: 409 };
+  }
+  if (/routine .* does not exist/i.test(message)) {
+    return { code: "routine_not_found", message, status: 404 };
+  }
+  if (
+    /runIn must be|origin-chat routines|switching to origin-chat|selected chat does not exist|cannot bind or enable a scheduled task|routine requires name|once schedule must be in the future|timeZone must be a valid|the time for this task has passed|already has \d+ routines|only a one-time task|this task is cancelled|sessionId must be/i.test(
+      message,
+    )
+  ) {
+    return { code: "routine_invalid", message, status: 400 };
   }
   return null;
 }
@@ -1108,11 +1150,21 @@ export async function handleApi(
         const botId = stringField(body.botId);
         if (!botId) return json(errorBody("bot_not_found", "botId is required"), 404);
         await getBotOrThrow(hub, botId);
+        const runIn =
+          Object.hasOwn(body, "runIn") && body.runIn !== undefined
+            ? parseRoutineRunIn(body.runIn)
+            : "own-chat";
+        const sessionId =
+          runIn === "origin-chat" && Object.hasOwn(body, "sessionId") && body.sessionId !== undefined
+            ? parseRoutineSessionId(body.sessionId)
+            : undefined;
         const created = await hub.createRoutine({
           botId,
           name: typeof body.name === "string" ? body.name : "",
           prompt: typeof body.prompt === "string" ? body.prompt : "",
           schedule: body.schedule,
+          runIn,
+          ...(runIn === "origin-chat" ? { sessionId: sessionId ?? null } : {}),
           ...(Object.hasOwn(body, "timeZone")
             ? {
                 timezone:
@@ -1136,11 +1188,21 @@ export async function handleApi(
       }
       if (method === "POST") {
         const body = await readJson<Record<string, unknown>>(request);
+        const runIn =
+          Object.hasOwn(body, "runIn") && body.runIn !== undefined
+            ? parseRoutineRunIn(body.runIn)
+            : "own-chat";
+        const sessionId =
+          runIn === "origin-chat" && Object.hasOwn(body, "sessionId") && body.sessionId !== undefined
+            ? parseRoutineSessionId(body.sessionId)
+            : undefined;
         const created = await hub.createRoutine({
           botId,
           name: typeof body.name === "string" ? body.name : "",
           prompt: typeof body.prompt === "string" ? body.prompt : "",
           schedule: body.schedule,
+          runIn,
+          ...(runIn === "origin-chat" ? { sessionId: sessionId ?? null } : {}),
           ...(Object.hasOwn(body, "timeZone")
             ? {
                 timezone:
@@ -1231,6 +1293,10 @@ export async function handleApi(
       if (method === "PATCH" || method === "PUT") {
         const body = await readJson<Record<string, unknown>>(request);
         const patch = routineTimestamps(body);
+        const effectiveRunIn = patch.runIn ?? existing.runIn;
+        if (effectiveRunIn === "own-chat") {
+          delete patch.sessionId;
+        }
         const updated = await hub.updateRoutine(routineId, patch);
         await emitRoutineChanged(
           env,
@@ -1799,10 +1865,62 @@ export async function handleApi(
         if (session.kind !== "chat") {
           return json(errorBody("invalid_session_kind", "only chat sessions can be archived"), 400);
         }
+        const optional = await readOptionalJsonBody(request);
+        if (optional.present && !optional.body) {
+          return json(errorBody("invalid_setting", "request body must be valid JSON"), 400);
+        }
+        const body = optional.body ?? {};
+        if (
+          Object.hasOwn(body, "confirmDeleteScheduledTasks") &&
+          typeof body.confirmDeleteScheduledTasks !== "boolean"
+        ) {
+          return json(
+            errorBody("invalid_setting", "confirmDeleteScheduledTasks must be a boolean"),
+            400,
+          );
+        }
+        if (
+          Object.hasOwn(body, "confirmedRoutineIds") &&
+          (!Array.isArray(body.confirmedRoutineIds) ||
+            !body.confirmedRoutineIds.every((item) => typeof item === "string"))
+        ) {
+          return json(
+            errorBody("invalid_setting", "confirmedRoutineIds must be an array of strings"),
+            400,
+          );
+        }
+        const confirmDeleteScheduledTasks = body.confirmDeleteScheduledTasks === true;
+        const confirmedRoutineIds = Array.isArray(body.confirmedRoutineIds)
+          ? (body.confirmedRoutineIds as string[])
+          : undefined;
+        if (session.archivedAt === null) {
+          const bound = await hub.listActiveBoundRoutinesForSession(sessionId);
+          if (bound.length > 0) {
+            const confirmedSet = new Set(confirmedRoutineIds ?? []);
+            const allConfirmed =
+              confirmDeleteScheduledTasks &&
+              bound.every((routine) => confirmedSet.has(routine.id));
+            if (!allConfirmed) {
+              return json(
+                errorBody("scheduled_tasks_bound", formatBoundScheduledTasksError(bound)),
+                409,
+              );
+            }
+          }
+        }
         if (!(await stub.stopAndWait(botId, sessionId, "user"))) {
           return json(errorBody("session_busy", "the task in this chat is still stopping"), 409);
         }
-        return json({ session: toApiSession(await hub.archiveSession(sessionId)) });
+        const archived = await hub.archiveSession(sessionId, {
+          confirmDeleteScheduledTasks,
+          ...(confirmedRoutineIds !== undefined ? { confirmedRoutineIds } : {}),
+        });
+        return json({
+          session: toApiSession(archived.session),
+          ...(archived.deletedRoutines.length > 0
+            ? { deletedRoutineIds: archived.deletedRoutines.map((routine) => routine.id) }
+            : {}),
+        });
       }
       if (session.archivedAt !== null) {
         return json(errorBody("session_archived", "this chat is archived; restore it first"), 409);

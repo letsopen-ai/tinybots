@@ -769,6 +769,7 @@ describe("live store", () => {
       scheduleText: "every day at 09:00 (UTC)",
       timeZone: "UTC",
       prompt: "Say it",
+      runIn: "own-chat",
       enabled: true,
       nextRunAt: now + 3_600_000,
       lastRunAt: null,
