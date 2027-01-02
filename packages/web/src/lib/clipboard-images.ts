@@ -206,35 +206,56 @@ interface ReconcileCandidate {
   index: number;
   entry: ClipboardFileEntry;
   eligible: boolean;
+  /** Beyond the first six: only an identical File reference may pair it. */
+  identityOnly: boolean;
 }
 
 /** Mirrors the per-file checks the attachment validator will run later. */
-function isEligibleClipboardImage(file: File): boolean {
-  return attachmentProblem(file, { count: 0, bytes: 0 }) === null;
+function isEligibleClipboardImage(entry: ClipboardFileEntry): boolean {
+  const mime = effectiveImageMime(entry.file, entry.hintType);
+  return (
+    attachmentProblem(
+      { name: entry.file.name, type: mime || entry.file.type, size: entry.file.size },
+      { count: 0, bytes: 0 },
+    ) === null
+  );
 }
 
 /**
  * Pick up to six individually eligible images (the per-message accepted
- * limit) plus a bounded number of rejected entries for identity dedupe. Only
- * eligible entries may trigger byte reads; rejected entries are still kept in
- * the full list so the normal validator can report them.
+ * limit), a bounded number of rejected entries for identity dedupe, and a
+ * bounded number of later eligible entries whose File reference also appears
+ * in the other list. Extra identity-only candidates never trigger byte reads.
+ * Rejected entries stay in the full list so the normal validator reports them.
  */
-function reconcileCandidates(entries: readonly ClipboardFileEntry[]): ReconcileCandidate[] {
-  const candidates: ReconcileCandidate[] = [];
+function reconcileCandidates(
+  entries: readonly ClipboardFileEntry[],
+  otherFiles: ReadonlySet<File>,
+): ReconcileCandidate[] {
+  const eligibleFlags = entries.map(isEligibleClipboardImage);
+  const selected = new Map<number, { eligible: boolean; identityOnly: boolean }>();
   let eligible = 0;
   let rejected = 0;
-  entries.forEach((entry, index) => {
-    if (isEligibleClipboardImage(entry.file)) {
+  entries.forEach((_entry, index) => {
+    if (eligibleFlags[index]) {
       if (eligible >= MAX_RECONCILED_IMAGES) return;
       eligible += 1;
-      candidates.push({ index, entry, eligible: true });
-    } else {
-      if (rejected >= MAX_RECONCILED_IMAGES) return;
+      selected.set(index, { eligible: true, identityOnly: false });
+    } else if (rejected < MAX_RECONCILED_IMAGES) {
       rejected += 1;
-      candidates.push({ index, entry, eligible: false });
+      selected.set(index, { eligible: false, identityOnly: false });
     }
   });
-  return candidates;
+  let extras = 0;
+  entries.forEach((entry, index) => {
+    if (selected.has(index) || !eligibleFlags[index] || extras >= MAX_RECONCILED_IMAGES) return;
+    if (!otherFiles.has(entry.file)) return;
+    extras += 1;
+    selected.set(index, { eligible: true, identityOnly: true });
+  });
+  return [...selected.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([index, flags]) => ({ index, entry: entries[index]!, ...flags }));
 }
 
 /**
@@ -401,8 +422,14 @@ export async function clipboardImageFiles(
       bytesCache.set(file, bytes);
       return bytes;
     };
-    const fileCandidates = reconcileCandidates(fileEntries);
-    const itemCandidates = reconcileCandidates(itemEntries);
+    const fileCandidates = reconcileCandidates(
+      fileEntries,
+      new Set(itemEntries.map((entry) => entry.file)),
+    );
+    const itemCandidates = reconcileCandidates(
+      itemEntries,
+      new Set(fileEntries.map((entry) => entry.file)),
+    );
     const equivalent = await Promise.all(
       fileCandidates.map(async (fileCandidate) => {
         const fileEntry = fileCandidate.entry;
@@ -411,6 +438,7 @@ export async function clipboardImageFiles(
           itemCandidates.map(async (itemCandidate) => {
             const itemEntry = itemCandidate.entry;
             if (fileEntry.file === itemEntry.file) return true;
+            if (fileCandidate.identityOnly || itemCandidate.identityOnly) return false;
             if (!fileCandidate.eligible || !itemCandidate.eligible) return false;
             if (fileKey !== fingerprint(itemEntry.file, itemEntry.hintType)) return false;
             const leftPromise = bytesFor(fileEntry.file);

@@ -351,6 +351,47 @@ describe("clipboardImageFiles", () => {
     }
   });
 
+  it("uses the effective MIME when choosing eligible images for reconciliation", async () => {
+    const bitmaps = [0, 1, 2, 3, 4, 5].map((index) =>
+      fileOf([0, index], `scan-${index}.bmp`, "application/octet-stream"),
+    );
+    const tiny = png("tiny.png", [9]);
+    const entries = [...bitmaps, tiny];
+    const result = await clipboardImageFiles({
+      items: entries.map((file) => item(file, "image/bmp")),
+      files: entries,
+    });
+    expect(result.map((file) => file.name)).toEqual([
+      "scan-0.bmp",
+      "scan-1.bmp",
+      "scan-2.bmp",
+      "scan-3.bmp",
+      "scan-4.bmp",
+      "scan-5.bmp",
+      "tiny.png",
+    ]);
+    for (const file of result.slice(0, 6)) expect(file.type).toBe("image/bmp");
+    expect(result[6]).toBe(tiny);
+  });
+
+  it("reconciles identical File references after the six-image window", async () => {
+    const largeSize = 5 * 1024 * 1024;
+    const large = [1, 2, 3, 4, 5, 6].map((index) => {
+      const file = png(`large-${index}.png`, [index]);
+      Object.defineProperty(file, "size", { value: largeSize });
+      return file;
+    });
+    const tiny = png("tiny.png", [7]);
+    const entries = [...large, tiny];
+    const result = await clipboardImageFiles({
+      items: entries.map((file) => item(file)),
+      files: entries,
+    });
+    expect(result).toHaveLength(7);
+    expect(result).toEqual(entries);
+    for (const [index, file] of entries.entries()) expect(result[index]).toBe(file);
+  });
+
   it("uses the complete item order when items cover every listed file", async () => {
     const a = png("same.png", [3, 4]);
     const b = png("same.png", [5, 6]);
