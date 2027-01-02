@@ -214,6 +214,14 @@ export interface CacheHistoryInput {
   truncated?: boolean;
   archivedAt?: number | null;
   /**
+   * Opt-in: only an authoritative latest snapshot (initial/full refresh, or a
+   * latest history read known not to lag live state) may start a new
+   * local-cache generation when its snapshot watermark is lower than the
+   * stored record's `coveredSeq` (e.g. after a server rollback while the page
+   * was closed). Ignored for older (`before`) pages.
+   */
+  authoritativeSnapshot?: boolean;
+  /**
    * Present for an authoritative paged response: `messages` are only the
    * messages of this window and are merged into the stored copy by replacing
    * the covered interval. Absent for a complete canonical list (legacy full
@@ -1328,11 +1336,27 @@ async function putHistoryInTx(
     // older read's global high watermark.
     return "skipped";
   }
-  const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
-  // Stale-write guard: an older high watermark never overwrites a newer copy.
+  const incomingCovered = Number.isFinite(input.coveredSeq)
+    ? Math.max(0, Math.floor(input.coveredSeq))
+    : 0;
+  const rawSnapshot = input.snapshotSeq ?? incomingCovered;
+  const incomingSnapshot = Number.isFinite(rawSnapshot)
+    ? Math.max(0, Math.floor(rawSnapshot))
+    : incomingCovered;
+  const rebaseGeneration =
+    !isOlderWindow &&
+    input.authoritativeSnapshot === true &&
+    existing !== undefined &&
+    incomingSnapshot < existing.coveredSeq;
+  // Stale-write guard: an older high watermark never overwrites a newer copy,
+  // unless an authoritative latest snapshot signals a new local-cache
+  // generation (e.g. server rollback while the page was closed).
   // Older (`before`) pages preserve `existing.coveredSeq` instead of competing
   // on the global high watermark (`botHistoryEpoch` still guards resets).
-  if (!isOlderWindow && existing && incomingCovered < existing.coveredSeq) return "stale";
+  if (!isOlderWindow && !rebaseGeneration && existing && incomingCovered < existing.coveredSeq) {
+    return "stale";
+  }
+  const mergeBase = rebaseGeneration ? undefined : existing;
   const budgets = cacheBudgets();
   const incomingMessages = normaliseCachedMessages(input.messages);
   let merged: CachedMessage[];
@@ -1342,11 +1366,12 @@ async function putHistoryInTx(
     // Older stored messages survive, flagged unverified; a stored message the
     // server no longer returns inside the window is deleted. On an older
     // (`before`) page, newer cached messages stay untouched; on an
-    // authoritative latest page (`coverage !== "older"`), `incomingCovered` is
-    // already `>= existing.coveredSeq`, so any cached message newer than the
-    // window is stale/rolled-back and must be dropped rather than resurrected.
+    // authoritative latest page (`coverage !== "older"`), any cached message
+    // newer than the window is stale/rolled-back and must be dropped rather
+    // than resurrected. When rebasing to a new generation, `mergeBase` is
+    // absent so old-generation messages and windows are discarded outright.
     merged = mergeHistoryWindow<CachedMessage>({
-      existing: existing?.messages ?? [],
+      existing: mergeBase?.messages ?? [],
       incoming: incomingMessages,
       oldestCursor: windowInput.oldestCursor,
       newestCursor: windowInput.newestCursor,
@@ -1356,33 +1381,34 @@ async function putHistoryInTx(
     windows =
       windowInput.oldestCursor && windowInput.newestCursor
         ? addVerifiedWindow(
-            existing?.windows ?? [],
+            mergeBase?.windows ?? [],
             {
               oldestCursor: windowInput.oldestCursor,
               newestCursor: windowInput.newestCursor,
-              snapshotSeq: input.snapshotSeq ?? incomingCovered,
+              snapshotSeq: incomingSnapshot,
             },
             { dropNewer: !isOlderWindow },
           )
         : !isOlderWindow && windowInput.hasOlder === false && incomingMessages.length === 0
           ? []
-          : [...(existing?.windows ?? [])];
+          : [...(mergeBase?.windows ?? [])];
   } else {
     // Complete canonical list (legacy full snapshot or live-confirmed state):
-    // replaces the stored messages; window metadata is carried forward.
+    // replaces the stored messages; window metadata is carried forward unless
+    // rebasing to a new generation.
     merged = incomingMessages;
-    windows = [...(existing?.windows ?? [])];
+    windows = [...(mergeBase?.windows ?? [])];
   }
   const trimmed = trimMessagesForBudget(merged, Math.max(1024, budgets.sessionBytes - 512));
   const snapshotSeq =
     isOlderWindow && existing
       ? existing.snapshotSeq
-      : existing
+      : mergeBase
         ? Math.max(
-            existing.snapshotSeq ?? 0,
-            input.snapshotSeq ?? (windowInput ? incomingCovered : existing.snapshotSeq ?? 0),
+            mergeBase.snapshotSeq ?? 0,
+            input.snapshotSeq ?? (windowInput ? incomingCovered : mergeBase.snapshotSeq ?? 0),
           )
-        : input.snapshotSeq ?? incomingCovered;
+        : incomingSnapshot;
   const coveredSeq = isOlderWindow && existing ? existing.coveredSeq : incomingCovered;
   const record: CachedHistory = {
     sessionId: input.sessionId,

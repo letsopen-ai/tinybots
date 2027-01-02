@@ -97,7 +97,9 @@ async function writeLatestWindow(options: {
   newestCursor: string | null;
   hasOlder: boolean;
   coveredSeq: number;
+  snapshotSeq?: number;
   coverage?: "latest" | "older";
+  authoritativeSnapshot?: boolean;
 }): Promise<"written" | "skipped" | "stale" | "error"> {
   return await writeCachedHistory({
     botId: "bot_1",
@@ -105,7 +107,10 @@ async function writeLatestWindow(options: {
     title: "Long chat",
     lastOpenedAt: 5,
     coveredSeq: options.coveredSeq,
-    snapshotSeq: options.coveredSeq,
+    snapshotSeq: options.snapshotSeq ?? options.coveredSeq,
+    ...(options.authoritativeSnapshot !== undefined
+      ? { authoritativeSnapshot: options.authoritativeSnapshot }
+      : {}),
     window: {
       oldestCursor: options.oldestCursor,
       newestCursor: options.newestCursor,
@@ -570,5 +575,137 @@ describe("P1-3 local cache: windowed history merge", () => {
     stored = await readCachedHistory("sess_1");
     expect(stored!.messages).toEqual([]);
     expect(stored!.windows).toEqual([]);
+  });
+
+  it("issue #375: authoritativeSnapshot with lower watermark rebases the record outright, while non-authoritative and older pages do not", async () => {
+    // Seed sess_1 at coveredSeq/snapshotSeq 100 with m001..m010 (m001..m004 unverified,
+    // verified window [m005..m010]), plus an unrelated session sess_other.
+    await seedFullHistory(10, 90);
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(5, 10),
+        oldestCursor: cursor(5),
+        newestCursor: cursor(10),
+        hasOlder: true,
+        coveredSeq: 100,
+        coverage: "latest",
+      }),
+    ).toBe("written");
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_other",
+        title: "Other chat",
+        lastOpenedAt: 4,
+        coveredSeq: 100,
+        snapshotSeq: 100,
+        messages: cachedRange(1, 3),
+      }),
+    ).toBe("written");
+
+    // 1) Lower write WITHOUT authoritativeSnapshot is still rejected as stale
+    // and leaves the stored record completely unchanged.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(3, 8),
+        oldestCursor: cursor(3),
+        newestCursor: cursor(8),
+        hasOlder: true,
+        coveredSeq: 10,
+        coverage: "latest",
+      }),
+    ).toBe("stale");
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(100);
+    expect(stored!.snapshotSeq).toBe(100);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 10).map((message) => message.id),
+    );
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(5), newestCursor: cursor(10), snapshotSeq: 100 },
+    ]);
+
+    // 2) An older (`before`) page with lower watermark NEVER rebases, even if
+    // authoritativeSnapshot is accidentally set: coveredSeq/snapshotSeq stay 100.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(1, 4),
+        oldestCursor: cursor(1),
+        newestCursor: cursor(4),
+        hasOlder: false,
+        coveredSeq: 10,
+        coverage: "older",
+        authoritativeSnapshot: true,
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(100);
+    expect(stored!.snapshotSeq).toBe(100);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 10).map((message) => message.id),
+    );
+    expect(stored!.windows).toHaveLength(2);
+
+    // 3) Authoritative latest window with lower watermark (seq 10 < 100) starts
+    // a new generation: drops m009/m010, drops old-generation older messages
+    // m001/m002 (no unverified survivors), replaces windows with only the new
+    // window, and lowers both snapshotSeq and coveredSeq to 10.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(3, 8),
+        oldestCursor: cursor(3),
+        newestCursor: cursor(8),
+        hasOlder: true,
+        coveredSeq: 10,
+        coverage: "latest",
+        authoritativeSnapshot: true,
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(10);
+    expect(stored!.snapshotSeq).toBe(10);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(3, 8).map((message) => message.id),
+    );
+    expect(stored!.messages.some((message) => message.unverified === true)).toBe(false);
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(3), newestCursor: cursor(8), snapshotSeq: 10 },
+    ]);
+    // Other sessions' records are untouched (record-level generation reset).
+    expect((await readCachedHistory("sess_other"))?.coveredSeq).toBe(100);
+
+    // 4) writeRefreshSnapshot with authoritativeSnapshot: true also rebases
+    // full (non-windowed) snapshots to a lower generation and drops old windows.
+    writeCacheScopeHint("dev_scope");
+    expect(
+      await writeRefreshSnapshot({
+        scopeKey: "dev_scope",
+        activeBotId: "bot_1",
+        openSessionByBot: { bot_1: "sess_1" },
+        bots: [BOT],
+        sessions: [
+          SESSION,
+          { ...SESSION, id: "sess_other", title: "Other chat", lastOpenedAt: 4 },
+        ],
+        activeHistory: {
+          botId: "bot_1",
+          sessionId: "sess_1",
+          title: "Long chat",
+          lastOpenedAt: 5,
+          coveredSeq: 4,
+          snapshotSeq: 4,
+          authoritativeSnapshot: true,
+          messages: cachedRange(1, 5),
+        },
+      }),
+    ).toBe(true);
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.coveredSeq).toBe(4);
+    expect(stored!.snapshotSeq).toBe(4);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 5).map((message) => message.id),
+    );
+    expect(stored!.windows).toEqual([]);
+    expect((await readCachedHistory("sess_other"))?.coveredSeq).toBe(100);
   });
 });
