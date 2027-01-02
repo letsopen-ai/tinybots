@@ -15,7 +15,7 @@ const STEPS = [
 type Internals = Record<(typeof STEPS)[number], () => void> & {
   alarm(): Promise<void>;
   setTestNow(now: number | null): void;
-  refreshAlarm(): Promise<void>;
+  refreshAlarm(overdueAt?: number | null): Promise<void>;
   routines: { tick(): Promise<void>; nextAlarmAt(): number | null };
   chatGptDevice: { alarm(): Promise<void> };
   screenLeases: { nextAlarmAt(): number | null; listDueWakeups(limit: number): unknown[] };
@@ -145,6 +145,136 @@ describe("one owner for the Hub alarm", () => {
       };
       await expect(hub.alarm()).rejects.toThrow("unreadable");
       hub.routines.nextAlarmAt = original;
+    });
+  });
+
+  it("T8 skips setAlarm and deleteAlarm when the computed alarm matches current", async () => {
+    await at("alarm-t8", async (hub, state) => {
+      const now = Date.now();
+      hub.setTestNow(now);
+      const next = now + 60 * MIN;
+      hub.routines.nextAlarmAt = () => next;
+      await hub.refreshAlarm();
+      expect(await state.storage.getAlarm()).toBe(next);
+
+      let setCalls = 0;
+      let deleteCalls = 0;
+      const origSet = state.storage.setAlarm.bind(state.storage);
+      const origDelete = state.storage.deleteAlarm.bind(state.storage);
+      state.storage.setAlarm = async (when) => {
+        setCalls += 1;
+        await origSet(when);
+      };
+      state.storage.deleteAlarm = async () => {
+        deleteCalls += 1;
+        await origDelete();
+      };
+
+      await hub.refreshAlarm();
+      await hub.alarm();
+      expect(setCalls).toBe(0);
+      expect(deleteCalls).toBe(0);
+      expect(await state.storage.getAlarm()).toBe(next);
+    });
+  });
+
+  it("T9 skips deleteAlarm when no alarm exists and nothing is due", async () => {
+    await at("alarm-t9", async (hub, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+      let setCalls = 0;
+      let deleteCalls = 0;
+      const origSet = state.storage.setAlarm.bind(state.storage);
+      const origDelete = state.storage.deleteAlarm.bind(state.storage);
+      state.storage.setAlarm = async (when) => {
+        setCalls += 1;
+        await origSet(when);
+      };
+      state.storage.deleteAlarm = async () => {
+        deleteCalls += 1;
+        await origDelete();
+      };
+
+      await hub.refreshAlarm();
+      expect(setCalls).toBe(0);
+      expect(deleteCalls).toBe(0);
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("T10 deletes an existing alarm once when candidates become empty", async () => {
+    await at("alarm-t10", async (hub, state) => {
+      const now = Date.now();
+      hub.setTestNow(now);
+      hub.routines.nextAlarmAt = () => now + 60 * MIN;
+      await hub.refreshAlarm();
+      expect(await state.storage.getAlarm()).toBe(now + 60 * MIN);
+
+      hub.routines.nextAlarmAt = () => null;
+      let setCalls = 0;
+      let deleteCalls = 0;
+      const origSet = state.storage.setAlarm.bind(state.storage);
+      const origDelete = state.storage.deleteAlarm.bind(state.storage);
+      state.storage.setAlarm = async (when) => {
+        setCalls += 1;
+        await origSet(when);
+      };
+      state.storage.deleteAlarm = async () => {
+        deleteCalls += 1;
+        await origDelete();
+      };
+
+      await hub.refreshAlarm();
+      expect(deleteCalls).toBe(1);
+      expect(setCalls).toBe(0);
+      expect(await state.storage.getAlarm()).toBeNull();
+
+      // Calling again while already alarm-free does not issue another delete.
+      await hub.refreshAlarm();
+      expect(deleteCalls).toBe(1);
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+  });
+
+  it("T11 overwrites an expired alarm with a later failure-backoff deadline", async () => {
+    await at("alarm-t11", async (hub, state) => {
+      // Pin hub.now() ahead of wall clock so workerd stores the exact `now - MIN`
+      // timestamp without clamping it to real Date.now() while hub still sees it as overdue.
+      const now = Date.now() + 10 * MIN;
+      hub.setTestNow(now);
+      hub.routines.nextAlarmAt = () => now - MIN;
+
+      // Write an already-expired candidate first (no overdueAt).
+      await hub.refreshAlarm();
+      expect(await state.storage.getAlarm()).toBe(now - MIN);
+
+      const writes: number[] = [];
+      const origSet = state.storage.setAlarm.bind(state.storage);
+      state.storage.setAlarm = async (when) => {
+        writes.push(when instanceof Date ? when.getTime() : when);
+        await origSet(when);
+      };
+
+      // A later failure-backoff overdueAt must overwrite the older expired alarm.
+      await hub.refreshAlarm(now + 30_000);
+      expect(writes).toEqual([now + 30_000]);
+      expect(await state.storage.getAlarm()).toBe(now + 30_000);
+
+      // Reset to expired alarm and drive real failing alarm() backoff repeatedly
+      // so later backoff deadlines keep replacing earlier ones without looping tightly.
+      writes.length = 0;
+      await hub.refreshAlarm();
+      expect(await state.storage.getAlarm()).toBe(now - MIN);
+      writes.length = 0;
+      hub.routines.tick = boom;
+      const seen: number[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        await hub.alarm();
+        const scheduled = await state.storage.getAlarm();
+        expect(scheduled).not.toBeNull();
+        seen.push((scheduled ?? 0) - now);
+      }
+      expect(seen).toEqual([30_000, 60_000, 120_000, 240_000]);
+      expect(writes).toEqual([now + 30_000, now + 60_000, now + 120_000, now + 240_000]);
     });
   });
 });

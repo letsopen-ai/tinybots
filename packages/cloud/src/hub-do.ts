@@ -1008,8 +1008,9 @@ export class HubDO extends DurableObject<Env> {
       this.dueIntents.nextDueAt(),
       await this.nextArchiveSweepAt(),
     ].filter((value): value is number => value !== null);
+    const current = await this.ctx.storage.getAlarm();
     if (candidates.length === 0) {
-      await this.ctx.storage.deleteAlarm();
+      if (current !== null) await this.ctx.storage.deleteAlarm();
       return;
     }
     const now = this.now();
@@ -1017,7 +1018,8 @@ export class HubDO extends DurableObject<Env> {
       overdueAt === null
         ? candidates
         : candidates.map((value) => (value <= now ? overdueAt : value));
-    await this.ctx.storage.setAlarm(Math.min(...adjusted));
+    const next = Math.min(...adjusted);
+    if (next !== current) await this.ctx.storage.setAlarm(next);
   }
 
   /**
