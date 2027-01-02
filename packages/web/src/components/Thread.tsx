@@ -39,6 +39,10 @@ import { AgentActivityCard } from "./AgentActivityCard";
 import { MessageMetadata } from "./MessageMetadata";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { hasMessageMetadata } from "@/lib/message-meta";
+import {
+  runIdsWithVisibleAssistantReply,
+  visibleMessageOutcome,
+} from "@/lib/chat-outcome";
 
 function MemoryReceiptStrip({ receipt }: { receipt: MemoryReceipt }) {
   const state = useAppState();
@@ -124,6 +128,7 @@ function outcomeCanRetry(outcome: ApiMessageOutcome): boolean {
 
 function MessageEntry({
   message,
+  displayOutcome,
   botId,
   botName,
   isLast,
@@ -137,6 +142,7 @@ function MessageEntry({
   streaming,
 }: {
   message: Message;
+  displayOutcome?: ApiMessageOutcome | undefined;
   botId: string;
   botName: string;
   isLast: boolean;
@@ -160,7 +166,7 @@ function MessageEntry({
 }) {
   const store = useAppStore();
   const [suggestDraft] = useState(createDraftSuggester);
-  const action = message.outcome?.status === "notice" ? message.outcome.action : undefined;
+  const action = displayOutcome?.status === "notice" ? displayOutcome.action : undefined;
   const mine = message.role === "user";
   const imageOnly =
     !mine &&
@@ -271,10 +277,10 @@ function MessageEntry({
           </button>
         </div>
       ) : null}
-      {message.outcome ? (
-        <div className={`outcome ${message.outcome.status}`} role="status">
-          <Icon name={outcomeIcon(message.outcome.status)} size={14} />
-          <span>{message.outcome.text}</span>
+      {displayOutcome ? (
+        <div className={`outcome ${displayOutcome.status}`} role="status">
+          <Icon name={outcomeIcon(displayOutcome.status)} size={14} />
+          <span>{displayOutcome.text}</span>
           {action ? (
             <button
               type="button"
@@ -283,7 +289,7 @@ function MessageEntry({
             >
               {action.label}
             </button>
-          ) : outcomeCanRetry(message.outcome) ? (
+          ) : outcomeCanRetry(displayOutcome) ? (
             <button
               type="button"
               className="metaAction retry"
@@ -607,6 +613,16 @@ export function Thread() {
     if (connection) store.openScreen({ name: "cloud", connectionId: connection });
   }
 
+  const runsWithVisibleReply = useMemo(
+    () => runIdsWithVisibleAssistantReply(session),
+    [
+      session.messages,
+      session.streamRunId,
+      session.streamText,
+      session.streamSpec,
+      session.liveImages,
+    ],
+  );
   // A run's stored reply takes the key its stream was drawn under, so React
   // keeps the same cards on screen instead of building them again.
   const replyKeys = new Map<string, string>();
@@ -672,6 +688,7 @@ export function Thread() {
               <MessageEntry
                 key={replyKeys.get(message.id) ?? message.id}
                 message={message}
+                displayOutcome={visibleMessageOutcome(message, runsWithVisibleReply)}
                 botId={bot.id}
                 botName={bot.name}
                 isLast={index === lastMessageIndex}

@@ -2199,17 +2199,210 @@ describe("Cloud Worker MCP exposure (#313) and delegation / tool-call budget (#3
     expect(toolEvents.some((e) => e.type === "run.tool" && e.toolUse?.used === 1 && e.toolUse.limit === 2)).toBe(true);
     expect(toolEvents.some((e) => e.type === "run.tool" && e.toolUse?.used === 2 && e.toolUse.limit === 2)).toBe(true);
     const finished = events.find((e) => e.type === "run.finished" && e.runId === res.run.id);
+    expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
     expect(finished && finished.type === "run.finished" ? finished.toolUse : null).toEqual({
       used: 2,
       limit: 2,
     });
-    expect(finished && finished.type === "run.finished" ? finished.outcome?.text : "").toContain("工具调用上限（2/2）");
+    expect(finished && finished.type === "run.finished" ? finished.outcome : "missing").toBeUndefined();
+    expect(finished && finished.type === "run.finished" ? finished.text : null).toBe(
+      "Wrapped up after reading 2 files.",
+    );
+    expect(finished && finished.type === "run.finished" ? finished.message?.text : null).toBe(
+      "Wrapped up after reading 2 files.",
+    );
 
     const history = (await s.stub.getHistory(
       s.botId,
       (await s.hub.getSession(s.sessionId))!,
     )) as ApiHistory;
+    const userMsg = history.messages.find((m) => m.role === "user" && m.runId === res.run.id);
+    expect(userMsg?.outcome).toBeUndefined();
     const assistant = history.messages.find((m) => m.role === "assistant" && m.runId === res.run.id);
+    expect(assistant?.text).toBe("Wrapped up after reading 2 files.");
+    expect(assistant?.toolUse).toEqual({ used: 2, limit: 2 });
+    expect(paired.node.calls()).toHaveLength(2);
+  });
+
+  it("shows tool-call limit notice with Continue only when the cap is reached and the final reply is empty", async () => {
+    const s = await setupBot("tool-call-empty-reply");
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
+    const paired = await pairAndConnectNode("mac-tcb-empty.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "fs_read", args: { path: "/1" }, id: "tce_1" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/2" }, id: "tce_2" },
+      { kind: "text", text: "" },
+    ]);
+
+    const res = await sendChat(s, "Read files and stop empty");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
+    });
+
+    const events = await s.stub.listEvents(s.botId);
+    const finished = events.find((e) => e.type === "run.finished" && e.runId === res.run.id);
+    expect(finished).toMatchObject({
+      type: "run.finished",
+      runId: res.run.id,
+      status: "done",
+      toolUse: { used: 2, limit: 2 },
+      outcome: {
+        status: "notice",
+        action: { label: "继续", message: "继续" },
+      },
+    });
+    expect(finished && finished.type === "run.finished" ? finished.outcome?.text : "").toContain(
+      "工具调用上限（2/2）",
+    );
+    expect(finished && finished.type === "run.finished" ? finished.message : "missing").toBeUndefined();
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    expect(history.messages.map((m) => m.role)).toEqual(["user"]);
+    expect(history.messages[0]?.outcome).toMatchObject({
+      status: "notice",
+      action: { label: "继续", message: "继续" },
+    });
+    expect(history.messages[0]?.outcome?.text).toContain("工具调用上限（2/2）");
+    expect(paired.node.calls()).toHaveLength(2);
+  });
+
+  it("suppresses tool-call limit notice when a streamed wrap-up reply produces visible text chunks", async () => {
+    const s = await setupBot("tool-call-stream-wrap", { customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
+    const paired = await pairAndConnectNode("mac-tcb-stream.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    let step = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      step += 1;
+      if (step === 1) {
+        return sseToolCalls([{ id: "tcs_1", name: "fs_read", args: JSON.stringify({ path: "/1" }) }]);
+      }
+      if (step === 2) {
+        return sseToolCalls([{ id: "tcs_2", name: "fs_read", args: JSON.stringify({ path: "/2" }) }]);
+      }
+      return new Response(new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "已记录为 #359 " })));
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "并已保存。" })));
+          controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "stop")));
+          controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      }), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Check files and summarize");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
+    });
+
+    const events = await s.stub.listEvents(s.botId);
+    const finished = events.find((e) => e.type === "run.finished" && e.runId === res.run.id);
+    expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
+    expect(finished && finished.type === "run.finished" ? finished.outcome : "missing").toBeUndefined();
+    expect(finished && finished.type === "run.finished" ? finished.text : null).toBe("已记录为 #359 并已保存。");
+    expect(finished && finished.type === "run.finished" ? finished.toolUse : null).toEqual({
+      used: 2,
+      limit: 2,
+    });
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    const userMsg = history.messages.find((m) => m.role === "user" && m.runId === res.run.id);
+    const assistant = history.messages.find((m) => m.role === "assistant" && m.runId === res.run.id);
+    expect(userMsg?.outcome).toBeUndefined();
+    expect(assistant?.text).toBe("已记录为 #359 并已保存。");
+    expect(assistant?.toolUse).toEqual({ used: 2, limit: 2 });
+    expect(paired.node.calls()).toHaveLength(2);
+  });
+
+  it("suppresses tool-call limit notice when visible prose was emitted before the cap even if the final wrap-up is empty", async () => {
+    const s = await setupBot("tool-call-earlier-prose", { customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 2 });
+    const paired = await pairAndConnectNode(
+      "mac-tcb-earlier.local",
+      [makeTool("fs_read", "fs", true, "Read a file.")],
+      async (frame, node) => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        node.ok(frame.id, "Contents", 60);
+      },
+    );
+
+    let step = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      step += 1;
+      if (step === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ role: "assistant" })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({ content: "先读取第一个文件。" })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({
+              tool_calls: [{
+                index: 0,
+                id: "tcep_1",
+                type: "function",
+                function: { name: "fs_read", arguments: JSON.stringify({ path: "/1" }) },
+              }],
+            })));
+            controller.enqueue(SSE_ENCODER.encode(sseChunk({}, "tool_calls")));
+            controller.enqueue(SSE_ENCODER.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (step === 2) {
+        return sseToolCalls([{ id: "tcep_2", name: "fs_read", args: JSON.stringify({ path: "/2" }) }]);
+      }
+      return sseText("");
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Read two files with early note");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((e) => e.type === "run.finished" && e.runId === res.run.id);
+    });
+
+    const events = await s.stub.listEvents(s.botId);
+    const finished = events.find((e) => e.type === "run.finished" && e.runId === res.run.id);
+    expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
+    expect(finished && finished.type === "run.finished" ? finished.outcome : "missing").toBeUndefined();
+    expect(finished && finished.type === "run.finished" ? finished.text : null).toBe("先读取第一个文件。");
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    const userMsg = history.messages.find((m) => m.role === "user" && m.runId === res.run.id);
+    const assistant = history.messages.find((m) => m.role === "assistant" && m.runId === res.run.id);
+    expect(userMsg?.outcome).toBeUndefined();
+    expect(assistant?.text).toBe("先读取第一个文件。");
     expect(assistant?.toolUse).toEqual({ used: 2, limit: 2 });
     expect(paired.node.calls()).toHaveLength(2);
   });

@@ -10077,13 +10077,6 @@ export class BotDO extends DurableObject<Env> {
     }
     const boundary = !stoppedEarly && budget?.outcome;
     const finalToolUse = this.#runToolUse(runId);
-    const outcome: ApiMessageOutcome | undefined = boundary === "wrapped" ? {
-      status: "notice",
-      text: budget?.reason === "toolCalls" && budget.maxToolCalls !== null
-        ? `这次对话已达到工具调用上限（${budget.toolCallsUsed}/${budget.maxToolCalls}），任务可能尚未完成。`
-        : "这次对话已达到时间上限，任务可能尚未完成。",
-      action: { label: "继续", message: "继续" },
-    } : undefined;
     if (boundary) {
       console.log({ event: "main_chat_budget_wrapup", runId, outcome: boundary, reason: budget?.reason,
         externalMs: budget?.externalMs, activeMs: budget?.activeMs, rounds: budget?.externalRounds });
@@ -10132,16 +10125,31 @@ export class BotDO extends DurableObject<Env> {
     let status = provisionalStatus;
     let saveFailed = false;
     let doneReply: { validated: ReturnType<typeof validateReply>; streamed: string } | null = null;
+    let outcome: ApiMessageOutcome | undefined;
     let runToolRounds = 0;
     let runEntries: readonly EntryRecord[] = [];
     const isWorkThread = Boolean(run.work_id) || this.#isWorkSession(run.session_id);
     if (boundary) {
       const titles = this.#budgetWorks(runId).map(work => "「" + work.title + "」");
+      const wrappedText =
+        boundary === "wrapped" ? (this.#storedStream("run.delta", runId)?.text ?? "") : "";
       const text = boundary === "handoff"
         ? "已转到后台 Work：" + titles.join("、") + "。可以继续在这里聊天，完成后会通知你。"
-        : this.#storedStream("run.delta", runId)?.text ?? "";
+        : wrappedText;
       if (text.trim()) {
         doneReply = { validated: { text, prose: text, artifacts: [], errors: [] }, streamed: text };
+      }
+      if (boundary === "wrapped") {
+        const isToolCallCap = budget?.reason === "toolCalls";
+        if (!isToolCallCap || !wrappedText.trim()) {
+          outcome = {
+            status: "notice",
+            text: isToolCallCap && budget.maxToolCalls !== null
+              ? `这次对话已达到工具调用上限（${budget.toolCallsUsed}/${budget.maxToolCalls}），任务可能尚未完成。`
+              : "这次对话已达到时间上限，任务可能尚未完成。",
+            action: { label: "继续", message: "继续" },
+          };
+        }
       }
     } else if (status === "done") {
       try {
