@@ -29,18 +29,29 @@ function pastDay(at: number, now: number): string {
   return dayFormat.format(at);
 }
 
+/** Returns a positive finite epoch timestamp, or null when missing/invalid. */
+export function validTimestamp(at: number | null | undefined): number | null {
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? at : null;
+}
+
 /** "Just now", "20m ago", "2h ago", "Yesterday", "Monday", "Dec 18". */
 export function agoLabel(at: number, now: number): string {
-  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  const validAt = validTimestamp(at);
+  const validNow = validTimestamp(now);
+  if (validAt === null || validNow === null) return "";
+  const minutes = Math.floor(Math.max(0, validNow - validAt) / 60_000);
   if (minutes < 1) return "Just now";
   if (minutes < 60) return `${minutes}m ago`;
-  if (daysAway(at, now) === 0) return `${Math.floor(minutes / 60)}h ago`;
-  return pastDay(at, now);
+  if (daysAway(validAt, validNow) === 0) return `${Math.floor(minutes / 60)}h ago`;
+  return pastDay(validAt, validNow);
 }
 
 /** "9:00 AM" today, then "Yesterday", "Monday", "Dec 18". */
 export function finishedLabel(at: number, now: number): string {
-  return daysAway(at, now) >= 0 ? clock(at) : pastDay(at, now);
+  const validAt = validTimestamp(at);
+  const validNow = validTimestamp(now);
+  if (validAt === null || validNow === null) return "";
+  return daysAway(validAt, validNow) >= 0 ? clock(validAt) : pastDay(validAt, validNow);
 }
 
 /** "Today at 4:00 PM", "Tomorrow at …", "Monday at …", "Jan 4 at …". */

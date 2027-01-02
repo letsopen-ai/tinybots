@@ -22,6 +22,7 @@ import {
   selectWork,
   selectWorksV2,
 } from "../src/lib/deck";
+import { workDurationLabel } from "../src/components/deck/work-format";
 import { LiveApiError } from "../src/lib/live";
 import { createAppStore, type AppStore } from "../src/lib/store";
 import { FakeLiveServer } from "./fake-live";
@@ -737,6 +738,48 @@ describe("Works read while they change", () => {
       { id: "w_1", state: "running", needs: null },
     ]);
     expect(store.getState().decks?.bot_1?.workMessages.w_1).toEqual([]);
+  });
+
+  it("orders finished Works newest completion first with deterministic fallback for missing/invalid timestamps", () => {
+    const state = {
+      decks: {
+        bot_1: {
+          ...emptyDeck(),
+          loaded: { ...emptyDeck().loaded, works: true },
+          works: [
+            workV2("w_zero_a", { state: "done", createdAt: Number.NaN, finishedAt: null }),
+            workV2("w_zero_b", { state: "failed", createdAt: -5, finishedAt: Number.POSITIVE_INFINITY }),
+            workV2("w_neg_fallback", { state: "stopped", createdAt: 200, finishedAt: -100 }),
+            workV2("w_nan_fallback", { state: "done", createdAt: 300, finishedAt: Number.NaN }),
+            workV2("w_inf_fallback", { state: "done", createdAt: 150, finishedAt: Number.POSITIVE_INFINITY }),
+            workV2("w_valid_older", { state: "done", createdAt: 900, finishedAt: 250 }),
+            workV2("w_tie_a", { state: "done", createdAt: 50, finishedAt: 500 }),
+            workV2("w_tie_b", { state: "failed", createdAt: 50, finishedAt: 500 }),
+            workV2("w_newest", { state: "done", createdAt: 10, finishedAt: 800 }),
+          ],
+        },
+      },
+    } as unknown as AppState;
+
+    expect(selectWorksV2(state, "bot_1").finished.map((work) => work.id)).toEqual([
+      "w_newest",
+      "w_tie_b",
+      "w_tie_a",
+      "w_nan_fallback",
+      "w_valid_older",
+      "w_neg_fallback",
+      "w_inf_fallback",
+      "w_zero_b",
+      "w_zero_a",
+    ]);
+
+    expect(workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: 5_000 }, 9_000)).toBe("0:04");
+    expect(workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: Number.NaN }, 9_000)).toBeNull();
+    expect(
+      workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: Number.POSITIVE_INFINITY }, 9_000),
+    ).toBeNull();
+    expect(workDurationLabel({ state: "done", startedAt: 1_000, finishedAt: -50 }, 9_000)).toBeNull();
+    expect(workDurationLabel({ state: "done", startedAt: Number.NaN, finishedAt: 5_000 }, 9_000)).toBeNull();
   });
 });
 

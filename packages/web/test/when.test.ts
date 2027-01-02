@@ -18,6 +18,10 @@ describe("Deck times", () => {
     expect(agoLabel(at(10, 9), now)).toBe("Dec 10");
     expect(finishedLabel(at(23, 9), now)).toBe("9:00 AM");
     expect(finishedLabel(at(22, 9), now)).toBe("Yesterday");
+    for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 0]) {
+      expect(finishedLabel(invalid, now)).toBe("");
+      expect(agoLabel(invalid, now)).toBe("");
+    }
   });
 
   it("names a coming or missed moment", () => {

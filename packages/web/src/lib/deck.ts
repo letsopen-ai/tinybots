@@ -24,6 +24,7 @@ import {
 } from "@tinybots/protocol";
 import type { AppState, Bot, Session, TaskRun } from "./api";
 import { sessionsAwaitingApproval } from "./approvals";
+import { validTimestamp } from "./when";
 
 /** A learned item. `forgotten` hides it here while Undo can still bring it back. */
 export type DeckLearnedItem = ApiLearnedItem & { forgotten?: boolean };
@@ -384,16 +385,16 @@ export function selectWorksV2(state: AppState, botId: string): WorksV2View {
       (a, b) =>
         ACTIVE_WORK_STATE_ORDER[a.state] - ACTIVE_WORK_STATE_ORDER[b.state] ||
         newestFirst(
-          { at: a.startedAt ?? a.createdAt, id: a.id },
-          { at: b.startedAt ?? b.createdAt, id: b.id },
+          { at: validTimestamp(a.startedAt) ?? validTimestamp(a.createdAt) ?? 0, id: a.id },
+          { at: validTimestamp(b.startedAt) ?? validTimestamp(b.createdAt) ?? 0, id: b.id },
         ),
     );
   const finished = all
     .filter((item) => isTerminalWorkState(item.state))
     .sort((a, b) =>
       newestFirst(
-        { at: a.finishedAt ?? a.createdAt, id: a.id },
-        { at: b.finishedAt ?? b.createdAt, id: b.id },
+        { at: validTimestamp(a.finishedAt) ?? validTimestamp(a.createdAt) ?? 0, id: a.id },
+        { at: validTimestamp(b.finishedAt) ?? validTimestamp(b.createdAt) ?? 0, id: b.id },
       ),
     );
   return {

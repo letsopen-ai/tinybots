@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ApiWorkV2 } from "@tinybots/protocol";
 import { addBusyDemo, addWorkDemo } from "../src/lib/demo-deck";
 import App from "../src/App";
 import { createAppStore, getActiveSession, type AppStore } from "../src/lib/store";
 import { avatarForTheme, BOT_THEMES } from "../src/lib/theme";
+import { finishedLabel } from "../src/lib/when";
+import { FakeLiveServer } from "./fake-live";
 import { CURRENT_TIMING_LARGE } from "./test-helpers";
 
 const stores: AppStore[] = [];
@@ -31,6 +34,7 @@ function mockViewport(mobile: boolean): void {
 beforeEach(() => mockViewport(true));
 
 afterEach(() => {
+  vi.useRealTimers();
   for (const store of stores.splice(0)) store.destroy();
   Object.defineProperty(window, "matchMedia", {
     writable: true,
@@ -148,23 +152,254 @@ describe("mobile chat header", () => {
     expect(deck).not.toHaveBeenCalled();
   });
 
-  it("shows active work from this chat with statuses and opens its thread", async () => {
+  it("shows active and completed works from this chat newest-completed first and opens threads", async () => {
+    const now = new Date(2026, 11, 23, 15, 30).getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
     const { store, user } = setup((store) => {
-      addWorkDemo(store.getState(), Date.now());
+      addWorkDemo(store.getState(), now);
       const works = store.getState().decks!.sunny!.works;
-      works.push({ ...works[0]!, id: "other", title: "Elsewhere", originSessionId: "kyoto" });
+      const doneDemo = works.find((work) => work.id === "work_demo_hotels")!;
+      works.push(
+        { ...works[0]!, id: "other-active", title: "Elsewhere active", originSessionId: "kyoto" },
+        {
+          ...doneDemo,
+          id: "other-done",
+          title: "Elsewhere done",
+          originSessionId: "kyoto",
+          finishedAt: now - 30_000,
+        },
+        {
+          ...doneDemo,
+          id: "work_failed_newest",
+          title: "Check JR Pass blackout dates",
+          state: "failed",
+          createdAt: now - 5 * 60_000,
+          startedAt: now - 3 * 60_000 - 30_000,
+          finishedAt: now - 2 * 60_000,
+        },
+        {
+          ...doneDemo,
+          id: "work_stopped_older",
+          title: "Export calendar invites",
+          state: "stopped",
+          createdAt: now - 26 * 3_600_000,
+          startedAt: now - 25 * 3_600_000 - 45_000,
+          finishedAt: now - 25 * 3_600_000,
+        },
+        {
+          ...doneDemo,
+          id: "work_done_invalid_ts",
+          title: "Check luggage policy",
+          state: "done",
+          createdAt: now - 60 * 60_000,
+          startedAt: now - 60 * 60_000,
+          finishedAt: Number.NaN,
+        },
+      );
     });
     const open = vi.spyOn(store, "openWorkThread").mockImplementation(() => {});
     await user.click(toggle());
     const menu = within(screen.getByRole("region", { name: "Current chat" }));
-    expect(menu.getByText("Work in this chat")).toBeTruthy();
-    const row = menu.getByRole("button", { name: /Compare nonstop flights.*Running.*2:1/ });
-    expect(row.querySelector(".workingDot")).toBeTruthy();
-    expect(menu.getByRole("button", { name: /File travel budget ticket.*Needs secret/ })).toBeTruthy();
-    expect(menu.queryByText(/Elsewhere|Shortlist Kyoto Station hotels/)).toBeNull();
-    await user.click(row);
+    const section = menu.getByText("Work in this chat").closest("section")!;
+    const rows = within(section).getAllByRole("button");
+    expect(rows).toHaveLength(6);
+    expect(rows.map((row) => row.querySelector(".mh-title")?.textContent)).toEqual([
+      "Compare nonstop flights & rail pass",
+      "File travel budget ticket",
+      "Check JR Pass blackout dates",
+      "Shortlist Kyoto Station hotels",
+      "Check luggage policy",
+      "Export calendar invites",
+    ]);
+
+    expect(rows[0]!.textContent).toMatch(/Compare nonstop flights & rail pass.*Running.*2:15/);
+    expect(rows[0]!.querySelector(".workingDot")).toBeTruthy();
+    expect(rows[1]!.textContent).toMatch(/File travel budget ticket.*Needs secret/);
+    expect(rows[2]!.textContent).toContain("Failed");
+    expect(rows[2]!.textContent).toContain(finishedLabel(now - 2 * 60_000, now));
+    expect(rows[2]!.textContent).toContain("1:30");
+    expect(rows[3]!.textContent).toContain("Done");
+    expect(rows[3]!.textContent).toContain(finishedLabel(now - 9 * 60_000, now));
+    expect(rows[3]!.textContent).toContain("4:00");
+    expect(rows[4]!.textContent).toContain("Done");
+    expect(rows[4]!.textContent).not.toMatch(/NaN|Invalid Date/);
+    expect(rows[5]!.textContent).toContain("Stopped");
+    expect(rows[5]!.textContent).toContain("Yesterday");
+    expect(rows[5]!.textContent).toContain("0:45");
+    expect(menu.queryByText(/Elsewhere active|Elsewhere done/)).toBeNull();
+
+    await user.click(rows[3]!);
+    expect(open).toHaveBeenCalledWith("sunny", "work_demo_hotels");
+    expect(toggle().getAttribute("aria-expanded")).toBe("false");
+
+    await user.click(toggle());
+    const activeRow = within(screen.getByRole("region", { name: "Current chat" })).getByRole("button", {
+      name: /Compare nonstop flights.*Running/,
+    });
+    await user.click(activeRow);
     expect(open).toHaveBeenCalledWith("sunny", "work_demo_audit");
     expect(toggle().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("shows Work in this chat when only completed works exist and hides it when none belong here", async () => {
+    const now = new Date(2026, 11, 23, 15, 30).getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    const { store, user } = setup((store) => {
+      addWorkDemo(store.getState(), now);
+      const sunnyDeck = store.getState().decks!.sunny!;
+      sunnyDeck.works = sunnyDeck.works.filter((work) => work.id === "work_demo_hotels");
+    });
+    await user.click(toggle());
+    const menu = within(screen.getByRole("region", { name: "Current chat" }));
+    expect(menu.getByText("Work in this chat")).toBeTruthy();
+    expect(menu.getByRole("button", { name: /Shortlist Kyoto Station hotels.*Done/ })).toBeTruthy();
+
+    act(() => store.selectSession("kyoto"));
+    await user.click(toggle());
+    const kyotoMenu = within(screen.getByRole("region", { name: "Current chat" }));
+    expect(kyotoMenu.queryByText("Work in this chat")).toBeNull();
+  });
+
+  it("updates an open menu live when a running work completes", async () => {
+    const now = new Date(2026, 11, 23, 15, 30).getTime();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+
+    const server = new FakeLiveServer();
+    server.connections[0] = {
+      ...server.connections[0]!,
+      status: "ready",
+      config: { gatewayId: "gw", modelId: "gpt-5" },
+    };
+    server.bots.push({
+      id: "bot_1",
+      name: "Sunny",
+      themeColor: "apricot",
+      personality: "Warm.",
+      soul: "Be crisp.",
+      modelConnectionId: "ai_gateway",
+      modelId: "gpt-5",
+      autoMemory: true,
+      computerMode: "auto",
+      pinnedMachineId: null,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    server.sessions.set("bot_1", [
+      { id: "s_a", botId: "bot_1", title: "Tokyo flight", lastOpenedAt: 20, createdAt: 1, updatedAt: 20 },
+    ]);
+    server.messages.set("s_a", []);
+
+    const makeWork = (id: string, overrides: Partial<ApiWorkV2>): ApiWorkV2 => ({
+      id,
+      botId: "bot_1",
+      title: id,
+      brief: "",
+      source: "chat",
+      originSessionId: "s_a",
+      originRunId: null,
+      originCallId: null,
+      originMessageId: null,
+      routineId: null,
+      occurrenceKey: null,
+      threadSessionId: `wt_${id}`,
+      state: "running",
+      needs: null,
+      whenDone: "continue",
+      executor: "codex",
+      executorLocked: false,
+      targetMachineId: null,
+      targetCwd: null,
+      currentRunId: `run_${id}`,
+      resultSummary: null,
+      resultMessageId: null,
+      toolRounds: 2,
+      chainDepth: 0,
+      reportedAt: null,
+      createdAt: now - 300_000,
+      startedAt: now - 90_000,
+      finishedAt: null,
+      ...overrides,
+    });
+
+    const finishing = makeWork("w_finishing", {
+      title: "Verify gate info",
+      startedAt: now - 90_000,
+    });
+    const stillRunning = makeWork("w_running", {
+      title: "Track baggage rules",
+      startedAt: now - 120_000,
+    });
+    const earlierDone = makeWork("w_earlier", {
+      title: "Check hotel confirmation",
+      state: "done",
+      currentRunId: null,
+      startedAt: now - 600_000,
+      finishedAt: now - 300_000,
+    });
+    server.works = [finishing, stillRunning, earlierDone];
+
+    const store = createAppStore({ transport: server, storage: null });
+    stores.push(store);
+    const user = userEvent.setup();
+    render(<App store={store} />);
+    await screen.findByRole("log", { name: "Tokyo flight with Sunny" });
+
+    await user.click(toggle());
+    const menu = screen.getByRole("region", { name: "Current chat" });
+    const titles = () =>
+      within(within(menu).getByText("Work in this chat").closest("section")!)
+        .getAllByRole("button")
+        .map((row) => row.querySelector(".mh-title")?.textContent);
+
+    await waitFor(() =>
+      expect(titles()).toEqual(["Verify gate info", "Track baggage rules", "Check hotel confirmation"]),
+    );
+
+    const finishedAt = now - 10_000;
+    const completedWork: ApiWorkV2 = {
+      ...finishing,
+      state: "done",
+      currentRunId: null,
+      finishedAt,
+    };
+    act(() => {
+      server.emit("bot_1", {
+        type: "work.changed",
+        sessionId: completedWork.threadSessionId,
+        runId: "run_w_finishing",
+        item: {
+          runId: "run_w_finishing",
+          botId: "bot_1",
+          sessionId: completedWork.threadSessionId,
+          sessionTitle: "Work: Verify gate info",
+          origin: "chat",
+          state: "done",
+          waitingOn: null,
+          startedAt: completedWork.startedAt!,
+          activeMs: 80_000,
+          clockStartedAt: null,
+          action: null,
+          computer: null,
+          finishedAt,
+          result: "Confirmed gate 42.",
+          offlineComputers: [],
+        },
+        workId: completedWork.id,
+        work: completedWork,
+      });
+    });
+
+    await waitFor(() =>
+      expect(titles()).toEqual(["Track baggage rules", "Verify gate info", "Check hotel confirmation"]),
+    );
+    const updatedRow = within(menu).getByRole("button", { name: /Verify gate info/ });
+    expect(updatedRow.querySelector(".workingDot")).toBeNull();
+    expect(updatedRow.textContent).toContain("Done");
+    expect(updatedRow.textContent).toContain(finishedLabel(finishedAt, now));
+    expect(updatedRow.textContent).toContain("1:20");
   });
 
   it("lists only this chat's artifacts newest first and jumps to the source message", async () => {
