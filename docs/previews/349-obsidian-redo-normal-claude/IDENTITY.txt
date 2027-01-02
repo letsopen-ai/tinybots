@@ -1,0 +1,5 @@
+idle      rest master vs canonical avatar (512): identical  96.40% of character px; ears/forehead y<190 changed px 0; alpha changed px 0; change bbox (137, 203, 379, 249); vs idle rest changed px 0
+working   rest master vs canonical avatar (512): identical  67.05% of character px; ears/forehead y<190 changed px 0; alpha changed px 0; change bbox (92, 203, 416, 511); vs idle rest changed px 61454
+searching rest master vs canonical avatar (512): identical  84.32% of character px; ears/forehead y<190 changed px 0; alpha changed px 6507; change bbox (137, 195, 469, 511); vs idle rest changed px 28263
+waiting   rest master vs canonical avatar (512): identical  88.79% of character px; ears/forehead y<190 changed px 0; alpha changed px 0; change bbox (137, 203, 447, 511); vs idle rest changed px 15859
+done      rest master vs canonical avatar (512): identical  87.70% of character px; ears/forehead y<190 changed px 0; alpha changed px 0; change bbox (137, 203, 379, 511); vs idle rest changed px 17648

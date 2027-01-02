@@ -1,0 +1,294 @@
+{
+ "pack": "obsidian-normal",
+ "issue": 349,
+ "baseline": "packages/web/public/assets/avatars/obsidian-black.webp",
+ "ai_image_or_video_models": [],
+ "tools": [
+  "Blender 5.3.1 Cycles",
+  "Python OpenCV/NumPy/Pillow",
+  "img2webp",
+  "cwebp"
+ ],
+ "files": [
+  {
+   "file": "done.webp",
+   "bytes": 156490,
+   "sha256": "39b8882c3b8ac038f9aaf6ff48f44b09a70de24da951aefab0d9c08755ebd9d7",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 21,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.58,
+   "ms": 5000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11393,
+   "alpha_constant": true,
+   "seam_px_gt8": 7,
+   "seam_mad": 0.168
+  },
+  {
+   "file": "done-static.webp",
+   "bytes": 107848,
+   "sha256": "92920ca1ef0d04aa7dbab90621bc1a9c2fac6433819288ef33b6d1f95772e7ef",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 1,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6
+  },
+  {
+   "file": "done-v2.webp",
+   "bytes": 168500,
+   "sha256": "a2220e323743d57c01d4789996894faab3d8a47edb1bb267082d99a9110cc42a",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 30,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.58,
+   "ms": 5600,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11393,
+   "alpha_constant": true,
+   "seam_px_gt8": 7,
+   "seam_mad": 0.168
+  },
+  {
+   "file": "idle.webp",
+   "bytes": 135682,
+   "sha256": "8dbf891be2f317bac3489aae30b2ce489e9a73b06912e110bae48eb29c2f5a21",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 10,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.56,
+   "ms": 4400,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11376,
+   "alpha_constant": true,
+   "seam_px_gt8": 1,
+   "seam_mad": 0.107
+  },
+  {
+   "file": "idle-static.webp",
+   "bytes": 107908,
+   "sha256": "171962f7f51c635d4cf7a4a4d8c6a41c33890d6dde43a1d898c115ecf7c7cf7e",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 1,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.58
+  },
+  {
+   "file": "idle-v2.webp",
+   "bytes": 177448,
+   "sha256": "86404049d7ace20608d70fea7b46a7eb335a616e46be00f57a7b8e7a7e855863",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 23,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.56,
+   "ms": 6000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11672,
+   "alpha_constant": true,
+   "seam_px_gt8": 3,
+   "seam_mad": 0.157
+  },
+  {
+   "file": "searching.webp",
+   "bytes": 176858,
+   "sha256": "1837535c7f41ffa049d95ccb475a59662e2b6a514118721dc9ee6409f6e5f4db",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 20,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 6000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 12405,
+   "alpha_constant": true,
+   "seam_px_gt8": 18,
+   "seam_mad": 0.188
+  },
+  {
+   "file": "searching-static.webp",
+   "bytes": 109844,
+   "sha256": "673fd0895944b4aa09cdd7cd64a28fefb4c30a411255b40e866e89cc64cb2239",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 1,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.62
+  },
+  {
+   "file": "searching-v2.webp",
+   "bytes": 178620,
+   "sha256": "7a3e36085639722d96e3545fcb6f0a09bd1570cf82bd14f9efc3a3930850d3b3",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 22,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 6400,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 12405,
+   "alpha_constant": true,
+   "seam_px_gt8": 18,
+   "seam_mad": 0.188
+  },
+  {
+   "file": "waiting.webp",
+   "bytes": 349734,
+   "sha256": "e75f8596b51457326db12cad102f0806c3a66ccc9b0ccedbd33886a939efdf85",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 125,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 60000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 12325,
+   "alpha_constant": true,
+   "seam_px_gt8": 280,
+   "seam_mad": 0.257
+  },
+  {
+   "file": "waiting-static.webp",
+   "bytes": 108772,
+   "sha256": "d1c35529606699bef30ba7a601e260f94fd67dc45945fd56be19b4e508fe4c34",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 1,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.61
+  },
+  {
+   "file": "waiting-v2.webp",
+   "bytes": 363344,
+   "sha256": "55d3f08a1d5eca11f81168ca98e333a5fc2a5fd442f90e4e1d222576071fb79c",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 132,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 60000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 12307,
+   "alpha_constant": true,
+   "seam_px_gt8": 280,
+   "seam_mad": 0.257
+  },
+  {
+   "file": "working.webp",
+   "bytes": 191938,
+   "sha256": "40c6ca7655ac132fd14f0870ce859b6d1426c6f401f68061fe3837d856b2c857",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 31,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 6000,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11240,
+   "alpha_constant": true,
+   "seam_px_gt8": 9,
+   "seam_mad": 0.253
+  },
+  {
+   "file": "working-static.webp",
+   "bytes": 101400,
+   "sha256": "bd6449eccb5bfae60d6d9793cf256467b14e0fff261bfac0fcac9b571fd094ca",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 1,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.61
+  },
+  {
+   "file": "working-v2.webp",
+   "bytes": 202030,
+   "sha256": "cd673062bbd5730878002f720b3f2f81f3d2112eefd669cc56b56c76530e8b2e",
+   "size": [
+    512,
+    512
+   ],
+   "frames": 31,
+   "ok": true,
+   "transparent_px": 59070,
+   "corner_alpha": 0,
+   "mad_vs_master": 0.6,
+   "ms": 6400,
+   "loop": 0,
+   "outside_region_max_diff": 0,
+   "peak_px_gt8": 11330,
+   "alpha_constant": true,
+   "seam_px_gt8": 30,
+   "seam_mad": 0.324
+  }
+ ]
+}
