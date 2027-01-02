@@ -1,4 +1,5 @@
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE } from "@tinybots/protocol";
+import { attachmentProblem } from "./attachments";
 
 /**
  * Extracts image files from a paste event's clipboard data.
@@ -201,6 +202,41 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
+interface ReconcileCandidate {
+  index: number;
+  entry: ClipboardFileEntry;
+  eligible: boolean;
+}
+
+/** Mirrors the per-file checks the attachment validator will run later. */
+function isEligibleClipboardImage(file: File): boolean {
+  return attachmentProblem(file, { count: 0, bytes: 0 }) === null;
+}
+
+/**
+ * Pick up to six individually eligible images (the per-message accepted
+ * limit) plus a bounded number of rejected entries for identity dedupe. Only
+ * eligible entries may trigger byte reads; rejected entries are still kept in
+ * the full list so the normal validator can report them.
+ */
+function reconcileCandidates(entries: readonly ClipboardFileEntry[]): ReconcileCandidate[] {
+  const candidates: ReconcileCandidate[] = [];
+  let eligible = 0;
+  let rejected = 0;
+  entries.forEach((entry, index) => {
+    if (isEligibleClipboardImage(entry.file)) {
+      if (eligible >= MAX_RECONCILED_IMAGES) return;
+      eligible += 1;
+      candidates.push({ index, entry, eligible: true });
+    } else {
+      if (rejected >= MAX_RECONCILED_IMAGES) return;
+      rejected += 1;
+      candidates.push({ index, entry, eligible: false });
+    }
+  });
+  return candidates;
+}
+
 /**
  * Pairs entries from the two lists in clipboard order (an order-preserving
  * maximum matching). Object identity is preferred over content equality so
@@ -365,14 +401,17 @@ export async function clipboardImageFiles(
       bytesCache.set(file, bytes);
       return bytes;
     };
-    const reconcileFiles = fileEntries.slice(0, MAX_RECONCILED_IMAGES);
-    const reconcileItems = itemEntries.slice(0, MAX_RECONCILED_IMAGES);
+    const fileCandidates = reconcileCandidates(fileEntries);
+    const itemCandidates = reconcileCandidates(itemEntries);
     const equivalent = await Promise.all(
-      reconcileFiles.map(async (fileEntry) => {
+      fileCandidates.map(async (fileCandidate) => {
+        const fileEntry = fileCandidate.entry;
         const fileKey = fingerprint(fileEntry.file, fileEntry.hintType);
         return Promise.all(
-          reconcileItems.map(async (itemEntry) => {
+          itemCandidates.map(async (itemCandidate) => {
+            const itemEntry = itemCandidate.entry;
             if (fileEntry.file === itemEntry.file) return true;
+            if (!fileCandidate.eligible || !itemCandidate.eligible) return false;
             if (fileKey !== fingerprint(itemEntry.file, itemEntry.hintType)) return false;
             const leftPromise = bytesFor(fileEntry.file);
             const rightPromise = bytesFor(itemEntry.file);
@@ -383,7 +422,16 @@ export async function clipboardImageFiles(
         );
       }),
     );
-    const pairs = matchClipboardEntries(reconcileFiles, reconcileItems, equivalent);
+    const candidatePairs = matchClipboardEntries(
+      fileCandidates.map((candidate) => candidate.entry),
+      itemCandidates.map((candidate) => candidate.entry),
+      equivalent,
+    );
+    const pairs: MatchedClipboardPair[] = candidatePairs.map((pair) => ({
+      targetIndex: fileCandidates[pair.targetIndex]!.index,
+      sourceIndex: itemCandidates[pair.sourceIndex]!.index,
+      source: pair.source,
+    }));
     selected = mergeClipboardEntries(fileEntries, itemSlots, itemSlotForEntry, pairs);
   }
 

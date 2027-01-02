@@ -113,6 +113,7 @@ import {
 } from "./local-cache";
 import { historySnapshotSeq, isWindowedHistory, mergeHistoryWindow } from "./history-window";
 import { getTopSessionForBot } from "./selectors";
+import { pendingClipboardPastes } from "./paste-queue";
 import {
   attachmentKindForFile,
   attachmentProblem,
@@ -5994,6 +5995,9 @@ export function createLiveStore(
         ? state.sessions.find((candidate) => candidate.id === explicitSessionId)
         : state.sessions.find((candidate) => candidate.id === state.openSessionByBot[bot.id]);
       if (!session) return;
+      // Clipboard image extraction/byte comparison is asynchronous; never send
+      // the draft from another path (e.g. recovery buttons) while it is pending.
+      if (pendingClipboardPastes(session.id) > 0) return;
       const pending = session.pendingAttachments ?? [];
       const notReady = pending.filter((item) => item.status !== "uploaded" || !item.attachment);
       if (notReady.length > 0) {

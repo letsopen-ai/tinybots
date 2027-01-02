@@ -323,6 +323,34 @@ describe("clipboardImageFiles", () => {
     expect(result).toHaveLength(6 + 94 + 94);
   });
 
+  it("keeps rejected entries for validation without letting them crowd out eligible images", async () => {
+    const bmp = fileOf([0, 1], "scan.bmp", "image/bmp");
+    const a = png("a.png", [1]);
+    const b = png("b.png", [2]);
+    const c = png("c.png", [3]);
+    const d = png("d.png", [4]);
+    const e = png("e.png", [5]);
+    const f = png("f.png", [6]);
+    const files = [bmp, a, b, c, d, e, f];
+    const itemsFull = files.map((file) => item(file));
+    const itemsWithoutE = [bmp, a, b, c, d, f].map((file) => item(file));
+
+    const fromFullItems = await clipboardImageFiles({ items: itemsFull, files });
+    expect(fromFullItems).toEqual([bmp, a, b, c, d, e, f]);
+    for (const [index, file] of [bmp, a, b, c, d, e, f].entries()) {
+      expect(fromFullItems[index]).toBe(file);
+    }
+
+    const fromPartialItems = await clipboardImageFiles({
+      items: itemsWithoutE,
+      files,
+    });
+    expect(fromPartialItems).toEqual([bmp, a, b, c, d, e, f]);
+    for (const [index, file] of [bmp, a, b, c, d, e, f].entries()) {
+      expect(fromPartialItems[index]).toBe(file);
+    }
+  });
+
   it("uses the complete item order when items cover every listed file", async () => {
     const a = png("same.png", [3, 4]);
     const b = png("same.png", [5, 6]);

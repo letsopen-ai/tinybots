@@ -402,6 +402,8 @@ describe("pasting clipboard images into the chat composer", () => {
     const send = screen.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
     expect(send.disabled).toBe(true);
     fireEvent.keyDown(input, { key: "Enter" });
+    // Other send paths (such as a Thread recovery button) share this guard.
+    act(() => store!.sendMessage("Recovery send", store!.getState().sessions[0]!.id));
     await act(async () => {
       await Promise.resolve();
     });
