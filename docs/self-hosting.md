@@ -605,18 +605,24 @@ or from **Settings → Routines**. If you have more than one bot, choose its tab
 
 1. Click **New routine for \<bot\>**.
 2. Enter **Routine name** and **Prompt**.
-3. Choose a schedule: **Once**, **Every day**, **Chosen weekdays**, **Day of
+3. Under **Where it runs**, new routines default to **An existing chat** with
+   the bot's open or most recent active chat preselected in **Chat**; pick
+   another active chat from **Chat** if you prefer, or choose **Its own new
+   chat** for a dedicated chat. If the bot has no active chats yet, create a
+   chat first or choose **Its own new chat**.
+4. Choose a schedule: **Once**, **Every day**, **Chosen weekdays**, **Day of
    month**, or **Every N minutes or hours**. Fill in the date/time, weekday
    buttons or interval. The shortest interval is 5 minutes.
-4. **Time zone** defaults to this browser's time zone. Keep it or enter an IANA
+5. **Time zone** defaults to this browser's time zone. Keep it or enter an IANA
    name such as `Europe/Berlin`.
-5. Click **Create routine**. Use **Edit** and **Save routine** to change it.
+6. Click **Create routine**. Use **Edit** and **Save routine** to change it.
 
-Each routine has its own chat. The list shows **Active**, **Paused**, or
-**Done** (for a finished one-off), its schedule in words, its next run, and
-**Last result** with a reason when one exists. Use **Open chat**, **Run now**,
-**Pause**/**Resume**, **Edit**, or **Delete** (then **Delete routine**; its
-chat stays in the Hub).
+By default a new routine runs in place in its chosen existing chat; routines
+set to **Its own new chat** create and reuse their own dedicated chat. The list
+shows **Active**, **Paused**, or **Done** (for a finished one-off), its schedule
+in words, its next run, and **Last result** with a reason when one exists. Use
+**Open chat**, **Run now**, **Pause**/**Resume**, **Edit**, or **Delete** (then
+**Delete routine**; the chat stays in the Hub).
 
 Limits and behaviour:
 

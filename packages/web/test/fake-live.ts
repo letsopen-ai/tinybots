@@ -1,5 +1,6 @@
 import {
   DEFAULT_ARCHIVE_RETENTION_DAYS,
+  DEFAULT_ROUTINE_RUN_IN,
   MAX_ARCHIVE_RETENTION_DAYS,
   MIN_ARCHIVE_RETENTION_DAYS,
   isShorterApprovalWindow,
@@ -3007,7 +3008,41 @@ export class FakeLiveServer implements LiveTransport {
           ? schedule.at
           : null
         : now + 3_600_000;
-    const runIn = input.runIn === "origin-chat" ? "origin-chat" : "own-chat";
+    const runIn = input.runIn ?? DEFAULT_ROUTINE_RUN_IN;
+    let sessionId: string | null = null;
+    if (runIn === "origin-chat") {
+      const candidate = typeof input.sessionId === "string" ? input.sessionId.trim() : "";
+      if (!candidate) {
+        throw new LiveApiError(
+          400,
+          "routine_invalid",
+          "origin-chat routines require an existing chat sessionId",
+        );
+      }
+      const target = (this.sessions.get(botId) ?? []).find((session) => session.id === candidate);
+      if (!target) {
+        throw new LiveApiError(
+          400,
+          "routine_invalid",
+          "selected chat does not exist for this bot",
+        );
+      }
+      if (target.kind === "work") {
+        throw new LiveApiError(
+          400,
+          "routine_invalid",
+          "origin-chat routines must bind to a regular chat, not a Work thread",
+        );
+      }
+      if (target.archivedAt != null) {
+        throw new LiveApiError(
+          400,
+          "routine_invalid",
+          "cannot bind or enable a scheduled task on an archived chat",
+        );
+      }
+      sessionId = target.id;
+    }
     const routine: ApiRoutine = {
       id: this.id("rt"),
       botId,
@@ -3022,7 +3057,7 @@ export class FakeLiveServer implements LiveTransport {
       lastRunAt: null,
       lastOutcome: null,
       lastReason: null,
-      sessionId: runIn === "origin-chat" ? (input.sessionId ?? null) : null,
+      sessionId,
       createdAt: now,
     };
     this.routines.push(routine);

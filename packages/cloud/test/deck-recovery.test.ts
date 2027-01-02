@@ -484,6 +484,7 @@ describe("one-time tasks", () => {
       prompt: "p",
       schedule: { kind: "once", at },
       timezone: "UTC",
+      runIn: "own-chat",
     });
 
   it("undoing the cancel of a paused task keeps it paused", async () => {

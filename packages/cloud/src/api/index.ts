@@ -2,6 +2,7 @@ import {
   API_BOT_AVATARS,
   API_COMPUTER_MODES,
   API_RECOMMENDED_MODELS,
+  DEFAULT_ROUTINE_RUN_IN,
   HISTORY_PAGE_DEFAULT,
   HISTORY_PAGE_MAX,
   MEMORY_RANDOM_TEXT_MESSAGE,
@@ -1153,7 +1154,7 @@ export async function handleApi(
         const runIn =
           Object.hasOwn(body, "runIn") && body.runIn !== undefined
             ? parseRoutineRunIn(body.runIn)
-            : "own-chat";
+            : DEFAULT_ROUTINE_RUN_IN;
         const sessionId =
           runIn === "origin-chat" && Object.hasOwn(body, "sessionId") && body.sessionId !== undefined
             ? parseRoutineSessionId(body.sessionId)
@@ -1191,7 +1192,7 @@ export async function handleApi(
         const runIn =
           Object.hasOwn(body, "runIn") && body.runIn !== undefined
             ? parseRoutineRunIn(body.runIn)
-            : "own-chat";
+            : DEFAULT_ROUTINE_RUN_IN;
         const sessionId =
           runIn === "origin-chat" && Object.hasOwn(body, "sessionId") && body.sessionId !== undefined
             ? parseRoutineSessionId(body.sessionId)

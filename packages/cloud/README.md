@@ -79,9 +79,9 @@ All bodies are JSON. Errors are `{ "error": { "code", "message" } }`.
 | `POST /api/memories/:id/restore` | Restore a soft-deleted memory |
 | `GET /api/routines` | List all routines, or one bot's with `?botId=` |
 | `GET /api/bots/:botId/routines` | List one bot's routines |
-| `POST /api/bots/:botId/routines` | Create a routine (`name`, `schedule`, `prompt`, optional `timeZone`); `201` |
+| `POST /api/bots/:botId/routines` | Create a routine (`name`, `schedule`, `prompt`, optional `timeZone`, optional `runIn` defaulting to `origin-chat` with required `sessionId`, or explicit `runIn: "own-chat"`); `201` |
 | `GET /api/routines/:routineId` | Read one routine |
-| `PATCH /api/routines/:routineId` | Update name, schedule, prompt, time zone, or `enabled` |
+| `PATCH /api/routines/:routineId` | Update name, schedule, prompt, time zone, `enabled`, or `runIn`/`sessionId` (omitting `runIn` keeps the stored mode) |
 | `DELETE /api/routines/:routineId` | Delete a routine |
 | `POST /api/routines/:routineId/pause` | Pause a routine and clear its next run |
 | `POST /api/routines/:routineId/resume` | Resume a routine and compute its next run |
@@ -369,20 +369,27 @@ one-off routines do not count toward the limit, while paused routines do.
 Occurrence and routine tool-call bookkeeping older than 30 days is purged with
 old soft-deleted memories on Hub startup.
 
-Routines support two run modes via `runIn`:
+Routines support two run modes via `runIn` (existing tasks always keep their
+stored mode, and omitting `runIn` on `PATCH` preserves it):
 
-- **`own-chat` (default)** — the first run creates a dedicated Hub session and
-  Pi session titled with the routine's name, and later runs reuse it (creating a
-  fresh dedicated chat if the previous one was archived or removed).
-- **`origin-chat`** — binds the routine to an existing, non-archived regular
-  chat (`kind: "chat"`, never a Work thread) belonging to the same bot via
-  `sessionId`, and runs every occurrence in that bound chat. Switching from
-  `own-chat` to `origin-chat` requires an explicit `sessionId`; switching back
-  to `own-chat` clears the binding. `origin-chat` routines never create a
-  replacement chat: if the bound chat is archived or no longer exists when a run
-  is due or manually triggered, the run is skipped (`409` on `/run`) with a
-  clear reason, and resuming or enabling a routine bound to an archived or
-  missing chat is rejected with `400 routine_invalid`.
+- **`origin-chat` (default for new tasks)** — binds the routine to an existing,
+  non-archived regular chat (`kind: "chat"`, never a Work thread) belonging to
+  the same bot via `sessionId`, and runs every occurrence in that bound chat.
+  HTTP create (`POST /api/bots/:botId/routines` and `POST /api/routines`)
+  defaults to `origin-chat` when `runIn` is omitted and therefore requires a
+  valid `sessionId`; `routine_create` from chat defaults to `origin-chat` bound
+  to the current chat. Switching from `own-chat` to `origin-chat` requires an
+  explicit `sessionId`; switching back to `own-chat` clears the binding.
+  `origin-chat` routines never create a replacement chat: if the bound chat is
+  archived or no longer exists when a run is due or manually triggered, the run
+  is skipped (`409` on `/run`) with a clear reason, and resuming or enabling a
+  routine bound to an archived or missing chat is rejected with
+  `400 routine_invalid`.
+- **`own-chat` (explicit)** — pass `runIn: "own-chat"` to give the task its own
+  dedicated chat (any supplied `sessionId` is ignored). The first run creates a
+  dedicated Hub session and Pi session titled with the routine's name, and later
+  runs reuse it (creating a fresh dedicated chat if the previous one was
+  archived or removed).
 
 Archiving a chat (`POST /api/bots/:botId/sessions/:sessionId/archive`) that has
 active (enabled, uncancelled, with a scheduled next run) `origin-chat` tasks
@@ -405,8 +412,8 @@ that nobody is watching, to finish the task, not ask questions, and reply with
 only the useful result. Routine runs cannot create or change routines.
 
 The owner can also manage routines from chat with `routine_create` (accepting
-optional `runIn: "own-chat" | "origin-chat"`, defaulting to `own-chat` and
-binding `origin-chat` to the current chat),
+optional `runIn: "origin-chat" | "own-chat"`, defaulting to `origin-chat` bound
+to the current chat, or creating a dedicated chat when `own-chat` is requested),
 `routine_list`, `routine_update` (including `enabled: true/false` to resume or
 pause) and `routine_delete`. Tools only see that bot's routines, return the
 schedule in plain words plus the next run in the owner's time zone, and record

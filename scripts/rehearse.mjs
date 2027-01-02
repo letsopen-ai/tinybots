@@ -1683,6 +1683,9 @@ async function main() {
     await page.fillByAria("Routine name", "Rehearsal morning");
     await page.fillByAria("Routine prompt", "Report the rehearsal status.");
     await page.fillByAria("Time zone", "UTC");
+    // New routines default to an existing chat; this rehearsal checks the
+    // dedicated own-chat path (new sidebar chat, title clamp and clock mark).
+    await page.clickByText("Its own new chat", { exact: true });
     await page.clickByText("Create routine", { exact: true });
     await page.waitFor("document.body.innerText.includes('Rehearsal morning')", {
       label: "routine listed",

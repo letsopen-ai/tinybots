@@ -348,6 +348,7 @@ describe("provenance in a running bot", () => {
         prompt: "Tidy up the notes.",
         schedule: { kind: "once", at: Date.now() + 3_600_000 },
         timezone: "UTC",
+        runIn: "own-chat",
         ...(author === "bot" ? { promptAuthor: "bot" as const } : {}),
       });
       expect((await s.hub.runRoutineNow(routine.id)).started).toBe(true);

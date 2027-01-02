@@ -2018,7 +2018,9 @@ export function initializeSchema(
   }
 
   // v45: allow scheduled tasks (routines) to run in their bound existing chat
-  // ('origin-chat') or in their own dedicated chat ('own-chat', the default).
+  // ('origin-chat') or in their own dedicated chat ('own-chat'). The column
+  // default only backfills rows that existed before this migration; new tasks
+  // default to origin-chat in HubStore.createRoutine.
   if (!applied.has(45)) {
     transaction(() => {
       sql.exec(`ALTER TABLE routines ADD COLUMN run_in TEXT NOT NULL DEFAULT 'own-chat'

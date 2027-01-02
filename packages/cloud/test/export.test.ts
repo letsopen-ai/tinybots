@@ -146,6 +146,7 @@ describe("owner data export", () => {
       prompt: "Export routine prompt marker",
       schedule: { kind: "monthly", day: 15, time: "09:30" },
       timezone: "Europe/Berlin",
+      runIn: "own-chat",
     });
     const session = await hub.createSession({
       id: "sess_export",

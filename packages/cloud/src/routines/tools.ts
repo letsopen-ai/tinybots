@@ -194,7 +194,7 @@ export function createRoutineTools(
   const routineCreate = defineTool({
     name: "routine_create",
     description:
-      "Schedule work for this bot. The bot runs the prompt at that time without the owner present. For something to do one time ('do this at 4 PM', 'remind me tomorrow') use kind once: it runs a single time and then leaves the schedule. Use the repeating kinds only when the owner asks for a repeat ('every morning'). For relative times like 'in 10 minutes', call current_time first to get the current time before computing the schedule. Schedule kinds: once {kind:'once',at:'YYYY-MM-DDTHH:MM'} in the routine's time zone or with an offset, daily {kind:'daily',time:'HH:MM'}, weekdays {kind:'weekdays',days:[0..6],time:'HH:MM'} (0=Sunday), monthly {kind:'monthly',day:1..31,time:'HH:MM'}, or every {kind:'every',minutes:>=5} (or hours). timeZone defaults to the owner's time zone. runIn controls where it runs: 'own-chat' (default) gives the task its own dedicated new chat; 'origin-chat' runs the task in this current chat and reuses it on every run.",
+      "Schedule work for this bot. The bot runs the prompt at that time without the owner present. For something to do one time ('do this at 4 PM', 'remind me tomorrow') use kind once: it runs a single time and then leaves the schedule. Use the repeating kinds only when the owner asks for a repeat ('every morning'). For relative times like 'in 10 minutes', call current_time first to get the current time before computing the schedule. Schedule kinds: once {kind:'once',at:'YYYY-MM-DDTHH:MM'} in the routine's time zone or with an offset, daily {kind:'daily',time:'HH:MM'}, weekdays {kind:'weekdays',days:[0..6],time:'HH:MM'} (0=Sunday), monthly {kind:'monthly',day:1..31,time:'HH:MM'}, or every {kind:'every',minutes:>=5} (or hours). timeZone defaults to the owner's time zone. runIn controls where it runs: 'origin-chat' (default) runs the task in this current chat and reuses it on every run; 'own-chat' gives the task its own dedicated new chat (choose 'own-chat' only when the owner wants a separate dedicated chat).",
     replay: "safe",
     parameters: obj({
       name: str(),
@@ -204,7 +204,7 @@ export function createRoutineTools(
       runIn: opt(
         oneOf(API_ROUTINE_RUN_INS, {
           description:
-            "'own-chat' (default): task runs in its own dedicated chat. 'origin-chat': task runs in this current chat.",
+            "'origin-chat' (default): task runs in this current chat and reuses it on every run. 'own-chat': task runs in its own dedicated new chat (choose only when the owner wants a separate dedicated chat).",
         }),
       ),
     }),

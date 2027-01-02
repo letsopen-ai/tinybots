@@ -344,6 +344,8 @@ describe("live routines screen", () => {
       prompt: "Write the weekly report.",
       schedule: { kind: "weekdays", days: [1, 3], time: "09:30" },
       timeZone: browserZone,
+      runIn: "origin-chat",
+      sessionId: "sess_1",
     });
     await screen.findByText("Weekly report");
 
