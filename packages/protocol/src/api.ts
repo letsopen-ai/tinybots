@@ -475,6 +475,67 @@ export interface ApiHistory {
   pendingPartial?: boolean;
   /** Messages queued behind an active run in this session, in FIFO order. */
   queuedMessages?: ApiQueuedMessage[];
+  /**
+   * Windowed reads only (P1-3): true when messages older than `messages[0]`
+   * still exist on the server. Absent on the legacy full-history response,
+   * which remains the shape for requests without `limit`/`before`/`after`.
+   */
+  hasOlder?: boolean;
+  /**
+   * Windowed reads only: true when messages newer than `messages[last]` exist
+   * on the server. A forward `after` read returns `hasNewer: true` while more
+   * new messages remain to be paged.
+   */
+  hasNewer?: boolean;
+  /** Windowed reads only: opaque keyset cursor of `messages[0]`, or null when empty. Pass as `before=` for the previous page. */
+  oldestCursor?: string | null;
+  /** Windowed reads only: opaque keyset cursor of `messages[last]`, or null when empty. */
+  newestCursor?: string | null;
+}
+
+/** Default page size for a windowed history read (`GET .../messages?limit=`). */
+export const HISTORY_PAGE_DEFAULT = 50;
+/** Largest page a windowed history read returns; larger limits are clamped to it. */
+export const HISTORY_PAGE_MAX = 100;
+
+/**
+ * Keyset cursor of a stored chat message. Messages are ordered by
+ * `(createdAt, id)` ascending: `createdAt` is server time and ids break ties
+ * inside one millisecond. Clients treat the string as opaque.
+ */
+export function encodeHistoryCursor(createdAt: number, id: string): string {
+  return `${Math.floor(createdAt)}:${encodeURIComponent(id)}`;
+}
+
+/** Parse a cursor produced by `encodeHistoryCursor`; null when malformed. */
+export function decodeHistoryCursor(
+  cursor: string,
+): { createdAt: number; id: string } | null {
+  if (typeof cursor !== "string" || cursor.length > 512) return null;
+  const separator = cursor.indexOf(":");
+  if (separator <= 0 || separator > 16) return null;
+  const rawTime = cursor.slice(0, separator);
+  if (!/^\d+$/.test(rawTime)) return null;
+  const createdAt = Number(rawTime);
+  if (!Number.isSafeInteger(createdAt) || createdAt < 0) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(cursor.slice(separator + 1));
+  } catch {
+    return null;
+  }
+  if (!id || id.length > 256) return null;
+  return { createdAt, id };
+}
+
+/** Order two message keys the way history windows are ordered. */
+export function compareHistoryKeys(
+  a: { createdAt: number; id: string },
+  b: { createdAt: number; id: string },
+): number {
+  if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
 }
 
 export interface ApiSendAccepted {
@@ -1085,4 +1146,10 @@ export interface AgentActivitySnapshot {
   machineId: string;
   updatedAt?: number;
   events: AgentActivityEvent[];
+  /**
+   * True when the replay keeps only the newest events that fit the per-call
+   * event/byte limits; older events were omitted. Full replay entries never
+   * set it.
+   */
+  truncated?: boolean;
 }

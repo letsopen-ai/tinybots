@@ -366,6 +366,71 @@ describe("custom OpenAI-compatible connection", () => {
     );
   });
 
+  it("P1-3: paged history carries streamed deltas once and the final message on the latest page", async () => {
+    const { fetchImpl, gates } = gatedFetch([{ chunks: ["Let me ", "check."] }]);
+    setModelFetchForTests(fetchImpl);
+    const s = await setupCustom("paged-stream");
+    const sent = await send(s, "Check");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted) return;
+    const runId = sent.run.id;
+    type PagedStub = BotRpc & {
+      getHistoryPage(
+        botId: string,
+        session: unknown,
+        query?: { limit?: number; before?: string },
+      ): Promise<ApiHistory>;
+    };
+    const pagedStub = s.stub as unknown as PagedStub;
+    const deltasForRun = async () =>
+      (await events(s)).filter(
+        (event): event is Extract<ApiEvent, { type: "run.delta" }> =>
+          event.type === "run.delta" && event.runId === runId,
+      );
+    await waitUntil(async () => (await deltasForRun()).some((event) => event.text.includes("Let me ")));
+    const session = (await s.hub.getSession(s.sessionId))!;
+
+    // Mid-run: the windowed read flushes buffered deltas and rebuilds the
+    // active run's streamed text from the same rows legacy history uses.
+    const mid = await pagedStub.getHistoryPage(s.botId, session, { limit: 50 });
+    expect(mid.activeRun?.streamText).toBe("Let me check.");
+    expect(mid.hasOlder).toBe(false);
+    const deltasAtMid = await deltasForRun();
+    expect(deltasAtMid.map((event) => event.text).join("")).toBe("Let me check.");
+    // Everything flushed is inside the snapshot boundary, so a cursor replay
+    // from snapshotSeq cannot deliver "Let me check." a second time.
+    expect(Math.max(...deltasAtMid.map((event) => event.seq))).toBeLessThanOrEqual(mid.snapshotSeq!);
+
+    // Reading again right away flushes nothing new: no duplicated delta rows,
+    // no duplicated streamed text.
+    const again = await pagedStub.getHistoryPage(s.botId, session, { limit: 50 });
+    expect(again.activeRun?.streamText).toBe("Let me check.");
+    const deltasAfter = await deltasForRun();
+    expect(deltasAfter).toHaveLength(deltasAtMid.length);
+    expect(deltasAfter.map((event) => event.text).join("")).toBe("Let me check.");
+
+    // Finish the run: the terminal assistant message lands on the latest page
+    // exactly once and the stream rows are gone.
+    gates[0]!();
+    await waitUntil(async () =>
+      (await events(s)).some((event) => event.type === "run.finished" && event.runId === runId),
+    );
+    const final = await pagedStub.getHistoryPage(s.botId, session, { limit: 50 });
+    expect(final.activeRun).toBeNull();
+    const assistants = final.messages.filter((message) => message.role === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]!.text).toBe("Let me check.");
+    expect(assistants[0]!.text.match(/Let me check\./g)).toHaveLength(1);
+    expect(final.messages.map((message) => message.role)).toEqual(["user", "assistant"]);
+    expect(final.snapshotSeq).toBeGreaterThanOrEqual(mid.snapshotSeq!);
+    expect(await deltasForRun()).toHaveLength(0);
+    const legacy = await s.stub.getHistory(s.botId, session);
+    expect(legacy.messages.map((message) => message.text)).toEqual(
+      final.messages.map((message) => message.text),
+    );
+    expect(legacy.snapshotSeq).toBeGreaterThanOrEqual(final.snapshotSeq!);
+  });
+
   it("continues streaming from stored deltas after a restart without repeating text", async () => {
     setModelFetchForTests(mockFetch);
     scenario = { kind: "tool", prefix: "Let me check. ", afterTool: "It is time." };

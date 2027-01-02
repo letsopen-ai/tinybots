@@ -676,6 +676,23 @@ export function Thread() {
       <div className="today" hidden={blank}>
         Today
       </div>
+      {!blank && session.hasOlder ? (
+        <div className="threadEarlier">
+          <Button
+            size="sm"
+            variant="surface"
+            isDisabled={session.loadingOlder === true}
+            onPress={() => store.loadOlderHistory(session.id)}
+          >
+            {session.loadingOlder === true ? "Loading earlier messages…" : "Load earlier messages"}
+          </Button>
+        </div>
+      ) : null}
+      {!blank && session.messages.some((message) => message.unverified) ? (
+        <div className="threadUnverifiedNotice" role="note" data-testid="unverified-history-note">
+          Earlier messages from this device&apos;s cache haven&apos;t been confirmed with the cloud yet.
+        </div>
+      ) : null}
       {welcome ? <WelcomeThread bot={bot} /> : null}
       {loading ? <LoadingThread bot={bot} /> : null}
       {state.mode === "live" && (state.online === false || state.reconnecting) ? (

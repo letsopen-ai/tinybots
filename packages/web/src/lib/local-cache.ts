@@ -16,15 +16,24 @@ import {
   type ArtifactKind,
   type SessionKind,
 } from "@tinybots/protocol";
+import {
+  addVerifiedWindow,
+  mergeHistoryWindow,
+  type CachedHistoryWindow,
+} from "./history-window";
 
 export const CACHE_DB_NAME = "tinybots-cache-v1";
 const CACHE_DB_VERSION = 1;
+/** Schema version of the meta.scope record. */
 const CACHE_SCHEMA_VERSION = 1;
 /**
- * Bumped to 2 after F363-1 removed `blocks[].raw` from cached messages so
- * pre-fix v1 history records are rejected and actively purged from IndexedDB.
+ * History record schema version. v3 (P1-3 paging) adds verified windows and
+ * per-message `unverified` flags on top of the v2 whitelist projection
+ * (F363-1 removed `blocks[].raw`). Older records — pre-fix v1 snapshots that
+ * may still contain raw block text, and v2 records without windows — are
+ * rejected by validation and actively purged from IndexedDB.
  */
-export const CACHE_HISTORY_SCHEMA_VERSION = 2;
+export const CACHE_HISTORY_SCHEMA_VERSION = 3;
 const META_SCOPE = "scope";
 const META_STATUS = "status";
 const UI_KEY = "ui";
@@ -101,6 +110,8 @@ export interface CachedMessage {
   usage?: ApiMessage["usage"];
   toolUse?: ApiMessage["toolUse"];
   outcome?: ApiMessage["outcome"];
+  /** Retained from an earlier copy; not confirmed by an authoritative window. */
+  unverified?: true;
 }
 
 export interface CachedHistory {
@@ -109,12 +120,24 @@ export interface CachedHistory {
   schemaVersion: typeof CACHE_HISTORY_SCHEMA_VERSION;
   title: string;
   lastOpenedAt: number;
+  /** Snapshot of the newest authoritative window reconciled into this record. */
   snapshotSeq: number;
+  /**
+   * Highest persistent event high watermark this record has been reconciled
+   * against (a window response or a confirmed live update). Used to order
+   * writes, not as a claim that every message is current.
+   */
   coveredSeq: number;
   cachedAt: number;
   truncated: boolean;
   approxBytes: number;
   messages: CachedMessage[];
+  /**
+   * Authoritative windows that confirmed the messages currently inside them,
+   * oldest first. Messages outside every window are kept cache copies that
+   * were not verified (and carry `unverified: true` when they must be marked).
+   */
+  windows: CachedHistoryWindow[];
 }
 
 interface CacheScopeMeta {
@@ -190,6 +213,18 @@ export interface CacheHistoryInput {
   cachedAt?: number;
   truncated?: boolean;
   archivedAt?: number | null;
+  /**
+   * Present for an authoritative paged response: `messages` are only the
+   * messages of this window and are merged into the stored copy by replacing
+   * the covered interval. Absent for a complete canonical list (legacy full
+   * snapshot or live-confirmed state), which replaces the stored messages.
+   */
+  window?: {
+    oldestCursor: string | null;
+    newestCursor: string | null;
+    /** Server's hasOlder: false proves nothing older exists, so stale older copies are dropped. */
+    hasOlder?: boolean;
+  } | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +785,7 @@ function projectCachedBlocks(blocks: unknown): CachedReplyBlock[] | undefined {
  * via `validateReplyPayload`, and drops `formRef`, `richFallback`, memory/task/soul
  * receipts, approvals, secret requests, delivery, and retry data.
  */
-export function projectCachedMessage(message: ApiMessage): CachedMessage {
+export function projectCachedMessage(message: ApiMessage & { unverified?: true }): CachedMessage {
   const projected: CachedMessage = {
     id: message.id,
     role: message.role,
@@ -775,6 +810,10 @@ export function projectCachedMessage(message: ApiMessage): CachedMessage {
       ...(typeof message.outcome.text === "string" ? { text: message.outcome.text } : {}),
     }) as ApiMessage["outcome"];
   }
+  // Local verification state only: messages kept from an older copy that the
+  // server did not re-confirm stay marked, so a reload never passes them off
+  // as freshly verified.
+  if (message.unverified === true) projected.unverified = true;
   return projected;
 }
 
@@ -807,6 +846,18 @@ function validCachedSession(value: unknown): value is CachedSession {
   );
 }
 
+function validCachedWindow(value: unknown): value is CachedHistoryWindow {
+  const window = value as CachedHistoryWindow;
+  return Boolean(
+    window &&
+      typeof window === "object" &&
+      (window.oldestCursor === null || typeof window.oldestCursor === "string") &&
+      (window.newestCursor === null || typeof window.newestCursor === "string") &&
+      typeof window.snapshotSeq === "number" &&
+      Number.isFinite(window.snapshotSeq),
+  );
+}
+
 function validCachedHistory(value: unknown): value is CachedHistory {
   const history = value as CachedHistory;
   return Boolean(
@@ -817,6 +868,8 @@ function validCachedHistory(value: unknown): value is CachedHistory {
       typeof history.botId === "string" &&
       typeof history.coveredSeq === "number" &&
       Array.isArray(history.messages) &&
+      Array.isArray(history.windows) &&
+      history.windows.every(validCachedWindow) &&
       history.messages.every(
         (message) =>
           message &&
@@ -1247,33 +1300,74 @@ async function putHistoryInTx(
   epoch: number,
   now: number,
   scopeKey?: string,
-): Promise<void> {
+): Promise<"written" | "skipped" | "stale"> {
   if (!canWrite(epoch)) throw new Error("stale_epoch");
-  if (input.archivedAt !== null && input.archivedAt !== undefined) return;
+  if (input.archivedAt !== null && input.archivedAt !== undefined) return "skipped";
   const historyStore = tx.objectStore("histories");
-  const rawExisting = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
-  const existing = validCachedHistory(rawExisting) ? rawExisting : undefined;
-  if (scopeKey && existing && existing.botId !== input.botId) return;
+  const rawExisting = (await idbRequest(historyStore.get(input.sessionId))) as unknown;
+  const rawBotId =
+    rawExisting && typeof rawExisting === "object" && typeof (rawExisting as { botId?: unknown }).botId === "string"
+      ? (rawExisting as { botId: string }).botId
+      : null;
+  if (scopeKey && rawBotId !== null && rawBotId !== input.botId) return "skipped";
+  // A record of another schema version (a v1 full snapshot) is never treated
+  // as a paged cache: it is discarded and rebuilt from this write.
+  const existing =
+    validCachedHistory(rawExisting) && rawExisting.botId === input.botId ? rawExisting : undefined;
   const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
-  if (existing && incomingCovered < existing.coveredSeq && !input.snapshotSeq) return;
-  if (existing && input.snapshotSeq !== undefined && incomingCovered < existing.coveredSeq) return;
+  // Stale-write guard: an older high watermark never overwrites a newer copy.
+  if (existing && incomingCovered < existing.coveredSeq) return "stale";
   const budgets = cacheBudgets();
-  const normalised = normaliseCachedMessages(input.messages);
-  const trimmed = trimMessagesForBudget(normalised, Math.max(1024, budgets.sessionBytes - 512));
+  const incomingMessages = normaliseCachedMessages(input.messages);
+  const windowInput = input.window ?? null;
+  let merged: CachedMessage[];
+  let windows: CachedHistoryWindow[];
+  if (windowInput) {
+    // Windowed authoritative response: replace only the covered interval.
+    // Older stored messages survive, flagged unverified; a stored message the
+    // server no longer returns inside the window is deleted; newer local
+    // messages stay. This is the same merge the live session uses in memory.
+    merged = mergeHistoryWindow<CachedMessage>({
+      existing: existing?.messages ?? [],
+      incoming: incomingMessages,
+      oldestCursor: windowInput.oldestCursor,
+      newestCursor: windowInput.newestCursor,
+      hasOlder: windowInput.hasOlder,
+    });
+    windows =
+      windowInput.oldestCursor && windowInput.newestCursor
+        ? addVerifiedWindow(existing?.windows ?? [], {
+            oldestCursor: windowInput.oldestCursor,
+            newestCursor: windowInput.newestCursor,
+            snapshotSeq: input.snapshotSeq ?? incomingCovered,
+          })
+        : [...(existing?.windows ?? [])];
+  } else {
+    // Complete canonical list (legacy full snapshot or live-confirmed state):
+    // replaces the stored messages; window metadata is carried forward.
+    merged = incomingMessages;
+    windows = [...(existing?.windows ?? [])];
+  }
+  const trimmed = trimMessagesForBudget(merged, Math.max(1024, budgets.sessionBytes - 512));
+  const snapshotSeq = existing
+    ? Math.max(
+        existing.snapshotSeq ?? 0,
+        input.snapshotSeq ?? (windowInput ? incomingCovered : existing.snapshotSeq ?? 0),
+      )
+    : input.snapshotSeq ?? incomingCovered;
   const record: CachedHistory = {
     sessionId: input.sessionId,
     botId: input.botId,
     schemaVersion: CACHE_HISTORY_SCHEMA_VERSION,
     title: input.title,
     lastOpenedAt: input.lastOpenedAt,
-    snapshotSeq: existing
-      ? Math.max(existing.snapshotSeq ?? 0, input.snapshotSeq ?? existing.snapshotSeq ?? 0)
-      : input.snapshotSeq ?? incomingCovered,
+    snapshotSeq,
     coveredSeq: incomingCovered,
     cachedAt: input.cachedAt ?? now,
     truncated: Boolean(input.truncated) || trimmed.truncated,
     approxBytes: 0,
     messages: trimmed.messages,
+    windows,
   };
   record.approxBytes = approxSize(record);
   // A single history record is smaller than the global budget by construction;
@@ -1283,9 +1377,10 @@ async function putHistoryInTx(
     record.truncated = true;
     record.approxBytes = approxSize(record);
   }
-  if (record.approxBytes > budgets.globalBytes) return;
+  if (record.approxBytes > budgets.globalBytes) return "skipped";
   await idbRequest(historyStore.put(record));
   await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
+  return "written";
 }
 
 async function evictHistoriesInTx(tx: IDBTransaction, budget: number, protectSessionId: string): Promise<void> {
@@ -1392,15 +1487,19 @@ export async function writeCachedHistory(input: CacheHistoryInput): Promise<"wri
   const botEpoch = botHistoryEpoch.get(input.botId) ?? 0;
   const now = input.cachedAt ?? Date.now();
   const canProceed = () => canWrite(epoch) && (botHistoryEpoch.get(input.botId) ?? 0) === botEpoch;
-  const attempt = async (): Promise<"written"> => {
+  const attempt = async (): Promise<"written" | "skipped" | "stale"> => {
+    let outcome: "written" | "skipped" | "stale" = "written";
     await withTx("histories", "readwrite", async (tx) => {
       if (!canProceed()) throw new Error("stale_epoch");
-      await putHistoryInTx(tx, input, epoch, now);
+      outcome = await putHistoryInTx(tx, input, epoch, now);
+      if (outcome !== "written") return;
       const budgets = cacheBudgets();
       await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
     }, WRITE_TIMEOUT_MS);
-    await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
-    return "written";
+    if (outcome === "written") {
+      await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
+    }
+    return outcome;
   };
   try {
     return await serialWrite(() =>

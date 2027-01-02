@@ -157,6 +157,8 @@ const DEFAULT_SCHEDULER: Scheduler = {
 
 export interface AppActions {
   selectSession(sessionId: string): void;
+  /** Load the next older page of a windowed chat history (no-op otherwise). */
+  loadOlderHistory(sessionId: string): void;
   selectBotTopSession(botId: string): void;
   setDraft(sessionId: string, draft: string): void;
   toggleSessions(botId: string): void;
@@ -1168,6 +1170,11 @@ export function createAppStore(options: CreateAppStoreOptions = {}): AppStore {
         const top = draft.modalStack.at(-1);
         if (top?.name === "bots") draft.modalStack = [];
       });
+    },
+
+    loadOlderHistory(sessionId) {
+      // The demo store keeps complete histories in memory; nothing to page in.
+      void sessionId;
     },
 
     selectBotTopSession(botId) {

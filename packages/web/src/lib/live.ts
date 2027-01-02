@@ -221,6 +221,15 @@ export interface LivePageQuery {
   limit?: number;
 }
 
+/** Query of a windowed history read (P1-3). Omit for the legacy full history. */
+export interface HistoryRequestOptions {
+  limit?: number;
+  /** Older page: the `limit` messages right before this opaque cursor. */
+  before?: string | null;
+  /** Forward tail: up to `limit` messages strictly newer than this cursor. */
+  after?: string | null;
+}
+
 export interface LiveTransport {
   readonly baseUrl?: string;
   getBots(): Promise<{ bots: ApiBot[] }>;
@@ -268,7 +277,7 @@ export interface LiveTransport {
   getArchiveRetention(): Promise<{ settings: ApiArchiveRetentionSettings }>;
   saveArchiveRetention(retentionDays: number | null): Promise<{ settings: ApiArchiveRetentionSettings }>;
   deleteSession(botId: string, sessionId: string): Promise<{ deleted: boolean }>;
-  getHistory(botId: string, sessionId: string): Promise<ApiHistory>;
+  getHistory(botId: string, sessionId: string, options?: HistoryRequestOptions): Promise<ApiHistory>;
   sendMessage(
     botId: string,
     sessionId: string,
@@ -323,7 +332,10 @@ export interface LiveTransport {
     body: ApiFormSubmitRequest,
   ): Promise<ApiSendResult>;
   stop(botId: string, sessionId: string): Promise<{ stopped: boolean; runId?: string }>;
-  getAgentActivity?(botId: string): Promise<{ activity: AgentActivitySnapshot[] }>;
+  getAgentActivity?(
+    botId: string,
+    options?: { updatedSince?: number },
+  ): Promise<{ activity: AgentActivitySnapshot[] }>;
   /** Aggregated read-only watchdog: active run ids + Works fingerprints only. */
   getRunStates?(): Promise<ApiRunStatesSnapshot>;
   agentControl?(
@@ -786,9 +798,18 @@ export class LiveClient implements LiveTransport {
     });
   }
 
-  getHistory(botId: string, sessionId: string): Promise<ApiHistory> {
+  getHistory(
+    botId: string,
+    sessionId: string,
+    options: HistoryRequestOptions = {},
+  ): Promise<ApiHistory> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.before) query.set("before", options.before);
+    if (options.after) query.set("after", options.after);
+    const suffix = query.toString();
     return this.request(
-      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages`,
+      `/api/bots/${encodeURIComponent(botId)}/sessions/${encodeURIComponent(sessionId)}/messages${suffix ? `?${suffix}` : ""}`,
     );
   }
 
@@ -942,8 +963,18 @@ export class LiveClient implements LiveTransport {
     );
   }
 
-  getAgentActivity(botId: string): Promise<{ activity: AgentActivitySnapshot[] }> {
-    return this.request(`/api/bots/${encodeURIComponent(botId)}/agent-activity`);
+  getAgentActivity(
+    botId: string,
+    options: { updatedSince?: number } = {},
+  ): Promise<{ activity: AgentActivitySnapshot[] }> {
+    const query = new URLSearchParams();
+    if (options.updatedSince !== undefined && Number.isFinite(options.updatedSince)) {
+      query.set("updatedSince", String(Math.max(0, Math.floor(options.updatedSince))));
+    }
+    const suffix = query.toString();
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/agent-activity${suffix ? `?${suffix}` : ""}`,
+    );
   }
 
   getRunStates(): Promise<ApiRunStatesSnapshot> {

@@ -1,0 +1,378 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ApiMessage } from "@tinybots/protocol";
+import { encodeHistoryCursor } from "@tinybots/protocol";
+import { FakeIndexedDB } from "./fake-indexeddb";
+import {
+  CACHE_DB_NAME,
+  clearCacheScopeHint,
+  hydrateCache,
+  projectCachedMessage,
+  readCachedHistory,
+  resetLocalCacheForTests,
+  writeCachedHistory,
+  writeCacheScopeHint,
+  writeRefreshSnapshot,
+  type CachedMessage,
+} from "../src/lib/local-cache";
+
+let fake: FakeIndexedDB;
+let originalIndexedDB: PropertyDescriptor | undefined;
+
+const BOT = {
+  id: "bot_1",
+  name: "Sunny",
+  role: "Assistant",
+  personality: "Warm",
+  glyph: "sun",
+  theme: "apricot",
+};
+const SESSION = {
+  id: "sess_1",
+  botId: "bot_1",
+  title: "Long chat",
+  lastOpenedAt: 5,
+  createdAt: 1,
+  updatedAt: 2,
+};
+
+beforeEach(() => {
+  originalIndexedDB = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  fake = new FakeIndexedDB();
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: fake,
+  });
+  localStorage.clear();
+  clearCacheScopeHint();
+  resetLocalCacheForTests();
+});
+
+afterEach(() => {
+  resetLocalCacheForTests();
+  localStorage.clear();
+  clearCacheScopeHint();
+  if (originalIndexedDB) Object.defineProperty(globalThis, "indexedDB", originalIndexedDB);
+  else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+});
+
+function apiMessage(index: number, text = `text ${index}`): ApiMessage {
+  return {
+    id: `m${String(index).padStart(3, "0")}`,
+    sessionId: "sess_1",
+    role: index % 2 === 0 ? "assistant" : "user",
+    text,
+    createdAt: index,
+  };
+}
+
+function cachedRange(from: number, to: number): CachedMessage[] {
+  const out: CachedMessage[] = [];
+  for (let index = from; index <= to; index += 1) out.push(projectCachedMessage(apiMessage(index)));
+  return out;
+}
+
+function cursor(index: number): string {
+  return encodeHistoryCursor(index, `m${String(index).padStart(3, "0")}`);
+}
+
+/** Seed the full v2 cache record: merged snapshot mode, 200 messages. */
+async function seedFullHistory(count = 200, coveredSeq = 300): Promise<void> {
+  const result = await writeCachedHistory({
+    botId: "bot_1",
+    sessionId: "sess_1",
+    title: "Long chat",
+    lastOpenedAt: 5,
+    coveredSeq,
+    snapshotSeq: coveredSeq,
+    messages: cachedRange(1, count),
+  });
+  expect(result).toBe("written");
+}
+
+async function writeLatestWindow(options: {
+  messages: CachedMessage[];
+  oldestCursor: string | null;
+  newestCursor: string | null;
+  hasOlder: boolean;
+  coveredSeq: number;
+}): Promise<"written" | "skipped" | "stale" | "error"> {
+  return await writeCachedHistory({
+    botId: "bot_1",
+    sessionId: "sess_1",
+    title: "Long chat",
+    lastOpenedAt: 5,
+    coveredSeq: options.coveredSeq,
+    snapshotSeq: options.coveredSeq,
+    window: {
+      oldestCursor: options.oldestCursor,
+      newestCursor: options.newestCursor,
+      hasOlder: options.hasOlder,
+    },
+    messages: options.messages,
+  });
+}
+
+describe("P1-3 local cache: windowed history merge", () => {
+  it("replaces only the covered interval: 200 cached, cloud latest 50 consistent → old 150 kept and marked unverified", async () => {
+    await seedFullHistory(200, 300);
+    const latest = cachedRange(151, 200).map((message) =>
+      message.id === "m160" ? { ...message, text: "edited in cloud" } : message,
+    );
+    expect(
+      await writeLatestWindow({
+        messages: latest,
+        oldestCursor: cursor(151),
+        newestCursor: cursor(200),
+        hasOlder: true,
+        coveredSeq: 310,
+      }),
+    ).toBe("written");
+
+    const stored = await readCachedHistory("sess_1");
+    expect(stored).not.toBeNull();
+    expect(stored!.schemaVersion).toBe(2);
+    expect(stored!.messages).toHaveLength(200);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 200).map((message) => message.id),
+    );
+    // Retained old 150: kept, flagged, never passed off as verified.
+    const old = stored!.messages.slice(0, 150);
+    expect(old.every((message) => message.unverified === true)).toBe(true);
+    expect(old[0]!.text).toBe("text 1");
+    // Latest 50: replaced by the server copies, flags cleared.
+    const tail = stored!.messages.slice(150);
+    expect(tail.every((message) => message.unverified === undefined)).toBe(true);
+    expect(tail.find((message) => message.id === "m160")!.text).toBe("edited in cloud");
+    // Coverage is recorded as an explicit verified window, not as "everything".
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(151), newestCursor: cursor(200), snapshotSeq: 310 },
+    ]);
+    expect(stored!.snapshotSeq).toBe(310);
+    expect(stored!.coveredSeq).toBe(310);
+  });
+
+  it("removes a message deleted inside the covered window, and hasOlder:false drops older copies the server no longer has", async () => {
+    await seedFullHistory(200, 300);
+    const withDeletion = cachedRange(151, 200).filter((message) => message.id !== "m175");
+    expect(
+      await writeLatestWindow({
+        messages: withDeletion,
+        oldestCursor: cursor(151),
+        newestCursor: cursor(200),
+        hasOlder: true,
+        coveredSeq: 310,
+      }),
+    ).toBe("written");
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.map((message) => message.id)).not.toContain("m175");
+    expect(stored!.messages).toHaveLength(199);
+    expect(stored!.messages.filter((message) => message.id !== "m175")).toHaveLength(199);
+    // The deletion is scoped: messages outside the window are untouched.
+    expect(stored!.messages.find((message) => message.id === "m001")!.unverified).toBe(true);
+    expect(stored!.messages.find((message) => message.id === "m199")!.unverified).toBeUndefined();
+
+    // Now the server reports that nothing older than m151 exists at all
+    // (the older 150 were deleted there): hasOlder=false proves the cached
+    // copies are gone, so they are dropped instead of kept as unverified.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(151, 200),
+        oldestCursor: cursor(151),
+        newestCursor: cursor(200),
+        hasOlder: false,
+        coveredSeq: 320,
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(151, 200).map((message) => message.id),
+    );
+    expect(stored!.messages.some((message) => message.unverified === true)).toBe(false);
+    // Overlapping older window metadata was superseded by the new window.
+    expect(stored!.windows).toEqual([
+      { oldestCursor: cursor(151), newestCursor: cursor(200), snapshotSeq: 320 },
+    ]);
+  });
+
+  it("merges an older before page: verified windows grow, retained older pages stay unverified, per-message flags survive reload", async () => {
+    await seedFullHistory(200, 300);
+    await writeLatestWindow({
+      messages: cachedRange(151, 200),
+      oldestCursor: cursor(151),
+      newestCursor: cursor(200),
+      hasOlder: true,
+      coveredSeq: 310,
+    });
+    // Page 2 (before the oldest cursor): messages 101..150, one edited in place.
+    const page2 = cachedRange(101, 150).map((message) =>
+      message.id === "m120" ? { ...message, outcome: { status: "failed" as const, text: "stopped" } } : message,
+    );
+    expect(
+      await writeLatestWindow({
+        messages: page2,
+        oldestCursor: cursor(101),
+        newestCursor: cursor(150),
+        hasOlder: true,
+        coveredSeq: 320,
+      }),
+    ).toBe("written");
+    let stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(1, 200).map((message) => message.id),
+    );
+    const unverified = stored!.messages.filter((message) => message.unverified === true).map((m) => m.id);
+    expect(unverified).toEqual(cachedRange(1, 100).map((message) => message.id));
+    expect(stored!.messages.find((message) => message.id === "m120")!.outcome).toEqual({
+      status: "failed",
+      text: "stopped",
+    });
+    expect(stored!.windows.map((window) => [window.oldestCursor, window.newestCursor, window.snapshotSeq])).toEqual([
+      [cursor(101), cursor(150), 320],
+      [cursor(151), cursor(200), 310],
+    ]);
+    expect(stored!.snapshotSeq).toBe(320);
+
+    // Simulate a reload: the record is read straight back from IndexedDB and
+    // still reports which pages are verified and which are not.
+    resetLocalCacheForTests();
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.filter((message) => message.unverified === true)).toHaveLength(100);
+    expect(stored!.windows).toHaveLength(2);
+
+    // Page 3 (the oldest page): everything is verified now, hasOlder=false.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(1, 100),
+        oldestCursor: cursor(1),
+        newestCursor: cursor(100),
+        hasOlder: false,
+        coveredSeq: 330,
+      }),
+    ).toBe("written");
+    stored = await readCachedHistory("sess_1");
+    expect(stored!.messages.some((message) => message.unverified === true)).toBe(false);
+    expect(stored!.messages).toHaveLength(200);
+    expect(stored!.windows.map((window) => window.oldestCursor)).toEqual([
+      cursor(1),
+      cursor(101),
+      cursor(151),
+    ]);
+  });
+
+  it("rejects stale window writes and lets a full canonical write replace messages while keeping window metadata", async () => {
+    await seedFullHistory(200, 300);
+    await writeLatestWindow({
+      messages: cachedRange(151, 200),
+      oldestCursor: cursor(151),
+      newestCursor: cursor(200),
+      hasOlder: true,
+      coveredSeq: 310,
+    });
+    // A late response from an older high watermark must not roll the record back.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(151, 199),
+        oldestCursor: cursor(151),
+        newestCursor: cursor(199),
+        hasOlder: true,
+        coveredSeq: 305,
+      }),
+    ).toBe("stale");
+    const afterStale = await readCachedHistory("sess_1");
+    expect(afterStale!.coveredSeq).toBe(310);
+    expect(afterStale!.messages).toHaveLength(200);
+
+    // Live-confirmed canonical state write (no window): replaces the message
+    // list (including flags the live session carries) and keeps the windows.
+    const liveState: CachedMessage[] = [
+      { ...projectCachedMessage(apiMessage(140)), unverified: true as const },
+      projectCachedMessage(apiMessage(199)),
+      projectCachedMessage(apiMessage(201, "arrived live")),
+    ];
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_1",
+        title: "Long chat",
+        lastOpenedAt: 5,
+        coveredSeq: 312,
+        messages: liveState,
+      }),
+    ).toBe("written");
+    const afterFull = await readCachedHistory("sess_1");
+    expect(afterFull!.messages.map((message) => message.id)).toEqual(["m140", "m199", "m201"]);
+    expect(afterFull!.messages[0]!.unverified).toBe(true);
+    expect(afterFull!.messages[1]!.unverified).toBeUndefined();
+    expect(afterFull!.windows).toHaveLength(1);
+    expect(afterFull!.snapshotSeq).toBe(310);
+    expect(afterFull!.coveredSeq).toBe(312);
+  });
+
+  it("never reads or merges a legacy v1 history record as a paged window: it is ignored on hydration and replaced on write", async () => {
+    writeCacheScopeHint("dev_scope");
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [BOT],
+      sessions: [SESSION],
+    });
+    // Inject a record in the P0 shape (schemaVersion 1, no windows, full 200).
+    const db = fake.databases.get(CACHE_DB_NAME)!;
+    const store = db.stores.get("histories")!;
+    const v1 = {
+      sessionId: "sess_1",
+      botId: "bot_1",
+      schemaVersion: 1,
+      title: "Long chat",
+      lastOpenedAt: 5,
+      snapshotSeq: 300,
+      coveredSeq: 300,
+      cachedAt: Date.now(),
+      truncated: false,
+      approxBytes: 123,
+      messages: cachedRange(1, 200),
+    };
+    store.data.set("sess_1", v1);
+
+    // Hydration ignores the legacy record entirely (no preview messages).
+    const preview = await hydrateCache("dev_scope");
+    expect(preview).not.toBeNull();
+    expect(preview!.activeHistory).toBeNull();
+    expect(await readCachedHistory("sess_1")).toBeNull();
+
+    // The first windowed write replaces it outright: it is NOT merged with the
+    // v1 snapshot's 200 messages, so old rows cannot masquerade as verified or
+    // even unverified pages of a v2 record.
+    expect(
+      await writeLatestWindow({
+        messages: cachedRange(151, 200),
+        oldestCursor: cursor(151),
+        newestCursor: cursor(200),
+        hasOlder: true,
+        coveredSeq: 10,
+      }),
+    ).toBe("written");
+    const stored = await readCachedHistory("sess_1");
+    expect(stored!.schemaVersion).toBe(2);
+    expect(stored!.messages.map((message) => message.id)).toEqual(
+      cachedRange(151, 200).map((message) => message.id),
+    );
+    expect(stored!.messages.some((message) => message.unverified === true)).toBe(false);
+    expect(stored!.coveredSeq).toBe(10);
+
+    // A refresh snapshot also sweeps legacy records it finds lying around.
+    store.data.set("sess_stale", { ...v1, sessionId: "sess_stale" });
+    await writeRefreshSnapshot({
+      scopeKey: "dev_scope",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_1" },
+      bots: [BOT],
+      sessions: [SESSION],
+    });
+    expect(store.data.has("sess_stale")).toBe(false);
+    // The valid v2 record survives the sweep.
+    expect(store.data.has("sess_1")).toBe(true);
+  });
+});

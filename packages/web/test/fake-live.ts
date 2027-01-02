@@ -99,6 +99,8 @@ import type {
 import {
   MEMORY_RANDOM_TEXT_MESSAGE,
   choiceMessage,
+  decodeHistoryCursor,
+  encodeHistoryCursor,
   filterMemoryText,
   mismatchedKeyProvider,
 } from "@tinybots/protocol";
@@ -557,6 +559,9 @@ export class FakeLiveServer implements LiveTransport {
   /** Runs before getHistory takes its snapshot, for ordering tests. */
   beforeHistory: ((botId: string, sessionId: string) => void) | null = null;
 
+  /** Simulated persistent event high watermark for windowed history snapshots. */
+  historyHighWater = 0;
+
   private id(prefix: string): string {
     this.counter += 1;
     return `${prefix}_${this.counter}`;
@@ -859,13 +864,66 @@ export class FakeLiveServer implements LiveTransport {
     return { deleted: true };
   }
 
-  async getHistory(botId: string, sessionId: string): Promise<ApiHistory> {
-    this.record("getHistory", botId, sessionId);
+  async getHistory(
+    botId: string,
+    sessionId: string,
+    options: { limit?: number; before?: string | null; after?: string | null } = {},
+  ): Promise<ApiHistory> {
+    this.record("getHistory", botId, sessionId, options);
     this.requireAuth();
     this.beforeHistory?.(botId, sessionId);
     const session = (this.sessions.get(botId) ?? []).find((item) => item.id === sessionId);
     if (!session) throw new LiveApiError(404, "session_not_found", "session not found");
     const activeRun = this.activeRuns.get(sessionId) ?? null;
+    // P1-3 windowed history: mirrors the Worker's keyset rules. Requests without
+    // limit/before/after keep the legacy full-history shape.
+    const allMessages = this.messages.get(sessionId) ?? [];
+    const windowed = options.limit !== undefined || options.before || options.after;
+    let windowMessages = allMessages.slice();
+    let windowFields: Partial<ApiHistory> = {};
+    if (windowed) {
+      const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 50)));
+      // The stored array is the server's authoritative order. Tests seed it in
+      // (createdAt, id) order; a few seed a phone-clock message out of key order
+      // on purpose, so windows slice the array and only use keys for cursors.
+      const sorted = allMessages.slice();
+      const isAfter = (message: ApiMessage, key: { createdAt: number; id: string }) =>
+        message.createdAt > key.createdAt ||
+        (message.createdAt === key.createdAt && message.id > key.id);
+      const isBefore = (message: ApiMessage, key: { createdAt: number; id: string }) =>
+        message.createdAt < key.createdAt ||
+        (message.createdAt === key.createdAt && message.id < key.id);
+      let hasOlder = false;
+      let hasNewer = false;
+      if (options.after) {
+        const key = decodeHistoryCursor(options.after);
+        if (!key) throw new LiveApiError(400, "invalid_request", "invalid cursor");
+        const newer = sorted.filter((message) => isAfter(message, key));
+        windowMessages = newer.slice(0, limit);
+        hasNewer = newer.length > limit;
+        hasOlder = sorted.some((message) => isBefore(message, key));
+      } else if (options.before) {
+        const key = decodeHistoryCursor(options.before);
+        if (!key) throw new LiveApiError(400, "invalid_request", "invalid cursor");
+        const older = sorted.filter((message) => isBefore(message, key));
+        const from = Math.max(0, older.length - limit);
+        windowMessages = older.slice(from);
+        hasOlder = from > 0;
+        hasNewer = sorted.some((message) => isAfter(message, key));
+      } else {
+        const from = Math.max(0, sorted.length - limit);
+        windowMessages = sorted.slice(from);
+        hasOlder = from > 0;
+      }
+      const oldest = windowMessages[0];
+      const newest = windowMessages[windowMessages.length - 1];
+      windowFields = {
+        hasOlder,
+        hasNewer,
+        oldestCursor: oldest ? encodeHistoryCursor(oldest.createdAt, oldest.id) : null,
+        newestCursor: newest ? encodeHistoryCursor(newest.createdAt, newest.id) : null,
+      };
+    }
     const receipts = (this.events.get(botId) ?? [])
       .filter(
         (event): event is Extract<ApiEvent, { type: "memory.changed" }> =>
@@ -882,7 +940,16 @@ export class FakeLiveServer implements LiveTransport {
       }));
     const history: ApiHistory = {
       session,
-      messages: (this.messages.get(sessionId) ?? []).slice(),
+      messages: windowMessages,
+      ...(windowed
+        ? {
+            // The persistent event high watermark: at least the newest stored
+            // event seq, and tests may raise it to simulate a server whose
+            // watermark is already above a cached copy's snapshotSeq.
+            snapshotSeq: Math.max((this.events.get(botId) ?? []).at(-1)?.seq ?? 0, this.historyHighWater),
+          }
+        : {}),
+      ...windowFields,
       activeRun: activeRun
         ? {
             ...activeRun,
