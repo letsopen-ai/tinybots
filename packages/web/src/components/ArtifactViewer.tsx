@@ -71,12 +71,15 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
   const rootRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const fullButtonRef = useRef<HTMLButtonElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const wasFullRef = useRef(false);
   const [run, setRun] = useState<{ src: string; attempt: number } | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [height, setHeight] = useState(block.height ?? START_HEIGHT[block.kind]);
   const [full, setFull] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [suggested, setSuggested] = useState(false);
+  const canFullscreen = !(run && status === "failed");
 
   const base = `/api/bots/${encodeURIComponent(host.botId)}/artifacts/${encodeURIComponent(block.artifactId)}`;
   const start = () => {
@@ -158,13 +161,25 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
   // from where it already is, even inside a transformed or clipped parent.
   useLayoutEffect(() => {
     const element = rootRef.current;
-    if (!element || !full) return;
+    if (!element) return;
+    if (!full) {
+      if (wasFullRef.current) {
+        wasFullRef.current = false;
+        fullButtonRef.current?.focus();
+      }
+      return;
+    }
+    wasFullRef.current = true;
     if (typeof element.showPopover === "function") {
       element.setAttribute("popover", "manual");
       element.showPopover();
     }
+    closeButtonRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFull(false);
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setFull(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     const previousOverflow = document.body.style.overflow;
@@ -173,7 +188,6 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
       window.removeEventListener("keydown", onKey);
       document.body.style.overflow = previousOverflow;
       element.removeAttribute("popover");
-      fullButtonRef.current?.focus();
     };
   }, [full]);
 
@@ -182,18 +196,87 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
       ref={rootRef}
       className={`artifactViewer${full ? " full" : ""}`}
       aria-labelledby={titleId}
-      {...(full ? { role: "dialog" } : {})}
+      {...(full ? { role: "dialog", "aria-modal": true } : {})}
       data-kind={block.kind}
     >
-      <div className="artifactHeader">
-        <div className="artifactHeading">
-          <span className="artifactMaker">Made by {host.botName}</span>
-          <span className="artifactTitle" id={titleId}>
+      {full ? (
+        <div className="resourceFullscreenBar">
+          <span className="resourceFullscreenTitle" id={titleId}>
             {block.title}
           </span>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            className="resourceFullscreenClose"
+            aria-label={`Close ${block.title} preview`}
+            title="Close"
+            onClick={() => setFull(false)}
+          >
+            <Icon name="x" size={21} />
+          </button>
         </div>
-        <span className="artifactBadge">{diagram ? "Diagram" : "Interactive"}</span>
-      </div>
+      ) : (
+        <div className="artifactHeader">
+          <div className="artifactHeading">
+            <div className="artifactMeta">
+              <span className="artifactMaker">Made by {host.botName}</span>
+              <span className="artifactBadge">{diagram ? "Diagram" : "Interactive"}</span>
+            </div>
+            <span className="artifactTitle" id={titleId}>
+              {block.title}
+            </span>
+          </div>
+          <div className="artifactActions">
+            {!diagram ? (
+              run ? (
+                <button
+                  type="button"
+                  className="artifactIconBtn"
+                  aria-label={`Stop ${block.title}`}
+                  title="Stop"
+                  onClick={stop}
+                >
+                  <Icon name="stop" size={15} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="artifactIconBtn"
+                  aria-label={`Run ${block.title}`}
+                  title="Run"
+                  onClick={start}
+                >
+                  <Icon name="play" size={15} />
+                </button>
+              )
+            ) : null}
+            <button
+              type="button"
+              className={`artifactIconBtn${showSource ? " isActive" : ""}`}
+              aria-label={showSource ? "Hide source" : "View source"}
+              title={showSource ? "Hide source" : "View source"}
+              aria-expanded={showSource}
+              onClick={() => setShowSource((value) => !value)}
+            >
+              <Icon name="code" size={16} />
+            </button>
+            {canFullscreen ? (
+              <button
+                ref={fullButtonRef}
+                type="button"
+                className="artifactIconBtn"
+                aria-label={`Fullscreen preview: ${block.title}`}
+                aria-haspopup="dialog"
+                aria-expanded={full}
+                title="Fullscreen preview"
+                onClick={() => setFull(true)}
+              >
+                <Icon name="expand" size={16} />
+              </button>
+            ) : null}
+          </div>
+        </div>
+      )}
 
       <div className="artifactStage">
         {run && status !== "failed" ? (
@@ -228,38 +311,13 @@ export function ArtifactViewer({ block, host }: { block: ArtifactBlock; host: Ar
         )}
       </div>
 
-      {run && !diagram && startsItself ? <p className="artifactNote">{SAFETY_NOTE}</p> : null}
+      {!full && run && !diagram && startsItself ? <p className="artifactNote">{SAFETY_NOTE}</p> : null}
       {suggested ? (
         <p className="artifactNote" role="status">
           Added to your message box. Nothing is sent until you send it.
         </p>
       ) : null}
-      {showSource ? <ArtifactSource url={`${base}/source`} /> : null}
-
-      <div className="artifactTools">
-        {run && !diagram ? (
-          <button type="button" className="artifactTool" aria-label={`Stop ${block.title}`} onClick={stop}>
-            <Icon name="stop" size={14} />
-            Stop
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="artifactTool"
-          aria-expanded={showSource}
-          onClick={() => setShowSource((value) => !value)}
-        >
-          {showSource ? "Hide source" : "View source"}
-        </button>
-        <button
-          ref={fullButtonRef}
-          type="button"
-          className="artifactTool"
-          onClick={() => setFull((value) => !value)}
-        >
-          {full ? "Close full screen" : "Full screen"}
-        </button>
-      </div>
+      {!full && showSource ? <ArtifactSource url={`${base}/source`} /> : null}
     </section>
   );
 }

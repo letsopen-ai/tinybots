@@ -25,9 +25,9 @@
 }
 .artifactHeader {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 11px 14px;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
   background: var(--accent);
   color: var(--on-accent);
 }
@@ -35,6 +35,14 @@
   display: flex;
   flex: 1;
   flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.artifactMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
   min-width: 0;
 }
 .artifactMaker {
@@ -50,12 +58,47 @@
 }
 .artifactBadge {
   flex: none;
-  padding: 3px 10px;
+  padding: 1px 8px;
   border-radius: 100px;
   background: var(--on-accent);
   color: var(--accent);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 750;
+  line-height: 1.4;
+}
+.artifactActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.artifactIconBtn {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--on-accent) 24%, var(--accent));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--on-accent) 14%, var(--accent));
+  color: var(--on-accent);
+  cursor: pointer;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s,
+    transform 0.12s;
+}
+@media (hover: hover) {
+  .artifactIconBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--on-accent) 22%, var(--accent));
+    filter: none;
+  }
+}
+.artifactIconBtn.isActive {
+  background: var(--on-accent);
+  border-color: var(--on-accent);
+  color: var(--accent);
 }
 .artifactStage {
   min-height: 0;
@@ -119,33 +162,15 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.artifactTools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px;
-  border-top: 1px solid var(--line);
-}
-.artifactTool {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 36px;
-  padding: 0 12px;
-  border: 0;
-  border-radius: 100px;
-  background: var(--frost);
-  color: var(--ink);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 700;
-  cursor: pointer;
+.artifactRun:focus-visible,
+.artifactIconBtn:focus-visible,
+.artifactSource:focus-visible {
+  outline: 2px solid var(--on-accent);
+  outline-offset: 2px;
 }
 .artifactRun:focus-visible,
-.artifactTool:focus-visible,
 .artifactSource:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
+  outline-color: var(--ink);
 }
 .replyBlocks > .artifactViewer.full {
   margin: 0;
@@ -162,24 +187,33 @@
     env(safe-area-inset-left);
   border: 0;
   border-radius: 0;
+  background: #0b0e11;
+  color: white;
 }
 .artifactViewer.full .artifactStage {
   display: flex;
   flex: 1;
+  min-height: 0;
 }
 .artifactViewer.full .artifactFrame,
 .artifactViewer.full .artifactStart {
   flex: 1;
   height: 100%;
 }
-.artifactViewer.full .artifactSource {
-  max-height: 40%;
+.artifactViewer.full .artifactNote {
+  border-top-color: rgb(255 255 255 / 12%);
+  background: #0b0e11;
+  color: rgb(255 255 255 / 86%);
 }
 @media (max-width: 800px) {
   .bubble:has(.artifactViewer) {
     padding: 11px;
   }
-  .artifactTool {
-    min-height: 40px;
+  .artifactHeader {
+    gap: 8px;
+    padding: 10px 10px 10px 12px;
+  }
+  .artifactActions {
+    gap: 3px;
   }
 }
