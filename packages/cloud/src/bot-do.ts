@@ -29,6 +29,7 @@ import type {
   ApiDreamRefusals,
   ApiDreamStatus,
   ApiEvent,
+  ApiWatchEventsResult,
   ApiFormRef,
   ApiMemory,
   ApiMemoryAction,
@@ -950,6 +951,11 @@ const BOT_DELETED_ERROR = "This bot was deleted.";
 const ERASE_STOP_WAIT_MS = 5_000;
 
 class AttachmentClaimError extends Error {}
+
+/** v2 catch-up replay caps: 500 events or 1 MiB of encoded JSON, first hit wins. */
+const APP_CATCHUP_MAX_EVENTS = 500;
+const APP_CATCHUP_MAX_BYTES = 1024 * 1024;
+const APP_EVENT_ENCODER = new TextEncoder();
 
 export class BotDO extends DurableObject<Env> {
   readonly botId: string;
@@ -2860,17 +2866,26 @@ export class BotDO extends DurableObject<Env> {
     return event;
   }
 
-  #listEventRows(after: number): ApiEvent[] {
-    return this.ctx.storage.sql
-      .exec<EventRow & { created_at: number }>(
-        "SELECT seq, data_json, created_at FROM bot_events WHERE seq > ? ORDER BY seq ASC",
-        after,
-      )
-      .toArray()
-      .map((row) => {
-        const data = JSON.parse(row.data_json) as Record<string, unknown>;
-        return { seq: row.seq, botId: this.botId, at: row.created_at, ...data } as unknown as ApiEvent;
-      });
+  #listEventRows(after: number, limit?: number): ApiEvent[] {
+    const rows =
+      limit === undefined
+        ? this.ctx.storage.sql
+            .exec<EventRow & { created_at: number }>(
+              "SELECT seq, data_json, created_at FROM bot_events WHERE seq > ? ORDER BY seq ASC",
+              after,
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<EventRow & { created_at: number }>(
+              "SELECT seq, data_json, created_at FROM bot_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+              after,
+              limit,
+            )
+            .toArray();
+    return rows.map((row) => {
+      const data = JSON.parse(row.data_json) as Record<string, unknown>;
+      return { seq: row.seq, botId: this.botId, at: row.created_at, ...data } as unknown as ApiEvent;
+    });
   }
 
   /**
@@ -3089,11 +3104,22 @@ export class BotDO extends DurableObject<Env> {
   }
 
   /**
-   * Hub catch-up for one app connection. Enabling the watch and reading the
-   * rows happens synchronously, so an event appended after this snapshot is
-   * forwarded to the Hub live without a replay/live gap.
+   * Hub catch-up for one app connection. Enabling the watch and taking the
+   * snapshot happen synchronously, so an event appended after this snapshot
+   * is forwarded to the Hub live without a replay/live gap.
+   *
+   * `after = null` is the v2 tail-only form: no old rows are replayed, and the
+   * caller starts from the returned persistent high watermark. The structured
+   * result never carries a truncated increment: when the backlog exceeds 500
+   * rows or 1 MiB of encoded events the whole replay is replaced by
+   * `resetRequired` so the client re-syncs from an authoritative snapshot.
+   *
+   * `legacyUnbounded` preserves the exact v1 behaviour for old clients.
    */
-  async watchEventsAfter(after: number): Promise<ApiEvent[]> {
+  async watchEventsAfter(
+    after: number | null,
+    options?: { legacyUnbounded?: boolean },
+  ): Promise<ApiWatchEventsResult> {
     await this.#ensureReady();
     const remainingFailures = Number(this.#getKv("test_app_watch_fail") ?? "0");
     if (Number.isFinite(remainingFailures) && remainingFailures > 0) {
@@ -3102,21 +3128,53 @@ export class BotDO extends DurableObject<Env> {
     }
     const wasWatching = this.#getKv("app_watch") === "1";
     this.#setKv("app_watch", "1");
+    const latestSeq = this.#lastSeq();
     if (!wasWatching) {
       this.#hubPendingEvents = [];
-      const row = this.ctx.storage.sql
-        .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM bot_events")
-        .toArray()[0];
-      this.#setKv("hub_forward_seq", String(typeof row?.seq === "number" ? row.seq : 0));
+      // Baseline the durable outbox at the persistent high watermark: rows
+      // deleted before the watch started are not re-forwarded, and the next
+      // appended event (latestSeq + 1 or higher) is forwarded normally.
+      this.#setKv("hub_forward_seq", String(latestSeq));
     }
-    const events = this.#listEventRows(Math.max(0, Math.floor(after)));
+    let result: ApiWatchEventsResult;
+    if (options?.legacyUnbounded) {
+      const cursor = Math.max(0, Math.floor(typeof after === "number" ? after : 0));
+      result = {
+        events: this.#listEventRows(cursor),
+        latestSeq,
+        resetRequired: false,
+      };
+    } else if (after === null) {
+      result = { events: [], latestSeq, resetRequired: false };
+    } else {
+      const cursor = Math.max(0, Math.floor(after));
+      if (cursor > latestSeq) {
+        result = { events: [], latestSeq, resetRequired: true, reason: "cursor_ahead" };
+      } else {
+        // LIMIT cap+1: one extra row is enough to know the cap is exceeded.
+        const rows = this.#listEventRows(cursor, APP_CATCHUP_MAX_EVENTS + 1);
+        if (rows.length > APP_CATCHUP_MAX_EVENTS) {
+          result = { events: [], latestSeq, resetRequired: true, reason: "replay_limit_events" };
+        } else {
+          let bytes = 0;
+          for (const event of rows) {
+            bytes += APP_EVENT_ENCODER.encode(JSON.stringify(event)).byteLength;
+            if (bytes > APP_CATCHUP_MAX_BYTES) break;
+          }
+          result =
+            bytes > APP_CATCHUP_MAX_BYTES
+              ? { events: [], latestSeq, resetRequired: true, reason: "replay_limit_bytes" }
+              : { events: rows, latestSeq, resetRequired: false };
+        }
+      }
+    }
     const delay = Number(this.#getKv("test_app_watch_delay_ms") ?? "0");
     if (Number.isFinite(delay) && delay > 0) {
       // Test hook: lets a live event race the catch-up response.
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
     this.#scheduleHubFlush();
-    return events;
+    return result;
   }
 
   setAppWatchDelayForTests(ms: number | null): void {
@@ -9976,12 +10034,20 @@ export class BotDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Persistent event high watermark. `bot_events.seq` is AUTOINCREMENT, so
+   * sqlite_sequence keeps the greatest allocated seq even after the highest
+   * rows are deleted (stream rows and agent activity are deleted routinely).
+   * It lives in the same SQLite database as the events, so it rolls back and
+   * is persisted with object storage exactly like the rows. MAX(seq) must not
+   * be used here: it moves backwards when the top row is removed and would
+   * make reset detection report false gaps.
+   */
   #lastSeq(): number {
-    return (
-      this.ctx.storage.sql
-        .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM bot_events")
-        .toArray()[0]?.seq ?? 0
-    );
+    const row = this.ctx.storage.sql
+      .exec<{ seq: number | null }>("SELECT seq FROM sqlite_sequence WHERE name = 'bot_events'")
+      .toArray()[0];
+    return typeof row?.seq === "number" && Number.isFinite(row.seq) ? row.seq : 0;
   }
 
   #setRunOutcome(runId: string, outcome: ApiMessageOutcome): void {
@@ -10445,8 +10511,12 @@ export class BotDO extends DurableObject<Env> {
     void botId;
     await this.#ensureReady();
     await this.#ensureSession(session.id, session.title).catch(() => undefined);
-    // Flush buffered deltas before taking lastSeq so the returned streamText
-    // matches the event sequence and a reconnect after `lastSeq` never repeats it.
+    // Snapshot boundary: flush buffered deltas and capture messages, the active
+    // run (with its streamed text/spec), the durable memory receipts and the
+    // persistent high watermark in one synchronous segment BEFORE the first
+    // Hub RPC await. Events committed while the RPC is in flight therefore
+    // have seq > lastSeq and are replayed from the cursor instead of being
+    // counted as included but absent from `messages`.
     this.#flushAllDeltas();
     const usageByRun = this.#messageUsageByRun(session.id);
     const messages = this.ctx.storage.sql
@@ -10469,6 +10539,14 @@ export class BotDO extends DurableObject<Env> {
           };
         })()
       : null;
+    const snapshotSeq = this.#lastSeq();
+    const memoryReceipts = this.#memoryReceiptsForSession(session.id);
+    const soulReceipts = this.#soulReceiptsForSession(session.id);
+    const memoryBatches = this.#memoryBatchesForSession(session.id);
+    const memoryUses = this.#memoryUsesForSession(session.id);
+    const queuedMessages = this.#listQueuedMessages(session.id);
+    // Pending approvals/secrets come from the Hub and may lag behind the
+    // snapshot; they never move the event boundary above.
     let pending: SessionPending;
     try {
       pending = await this.#hub().getSessionPending(session.id);
@@ -10479,15 +10557,16 @@ export class BotDO extends DurableObject<Env> {
       session,
       messages,
       activeRun,
-      lastSeq: this.#lastSeq(),
-      memoryReceipts: this.#memoryReceiptsForSession(session.id),
-      soulReceipts: this.#soulReceiptsForSession(session.id),
-      memoryBatches: this.#memoryBatchesForSession(session.id),
-      memoryUses: this.#memoryUsesForSession(session.id),
+      lastSeq: snapshotSeq,
+      snapshotSeq,
+      memoryReceipts,
+      soulReceipts,
+      memoryBatches,
+      memoryUses,
       approvals: pending.approvals.map(toApiApproval),
       secretRequests: pending.secretRequests,
       ...(pending.partial ? { pendingPartial: true } : {}),
-      queuedMessages: this.#listQueuedMessages(session.id),
+      queuedMessages,
     };
   }
 

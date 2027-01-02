@@ -268,7 +268,10 @@ class AppStream {
 
 const openStreams: AppStream[] = [];
 
-async function openAppStream(cursors: Record<string, number> = {}): Promise<AppStream> {
+async function openAppStream(
+  cursors: Record<string, number> = {},
+  options: { v?: 2 } = {},
+): Promise<AppStream> {
   const raw = hubStub() as unknown as { fetch(request: Request): Promise<Response> };
   const response = await raw.fetch(
     new Request("https://hub.test/api/events", {
@@ -278,8 +281,33 @@ async function openAppStream(cursors: Record<string, number> = {}): Promise<AppS
   expect(response.status).toBe(101);
   const stream = new AppStream(response.webSocket!);
   openStreams.push(stream);
-  stream.send({ type: "sync", cursors });
+  stream.send(options.v === 2 ? { type: "sync", v: 2, cursors } : { type: "sync", cursors });
   return stream;
+}
+
+type CaughtUpFrame = {
+  type: "caught_up";
+  botId: string;
+  latestSeq: number | null;
+  resetRequired: boolean;
+  reason?: string;
+};
+
+async function waitForCaughtUp(
+  stream: AppStream,
+  botId: string,
+  predicate: (frame: CaughtUpFrame) => boolean = () => true,
+  timeoutMs = 6000,
+): Promise<CaughtUpFrame> {
+  return stream.waitFor((messages) => {
+    for (const message of messages) {
+      if (typeof message !== "object" || message === null) continue;
+      const frame = message as Partial<CaughtUpFrame>;
+      if (frame.type !== "caught_up" || frame.botId !== botId) continue;
+      if (predicate(frame as CaughtUpFrame)) return frame as CaughtUpFrame;
+    }
+    return null;
+  }, timeoutMs);
 }
 
 async function openAppStreamViaWorker(cookie: string, cursors: Record<string, number> = {}) {
@@ -1374,5 +1402,382 @@ describe("single app event stream", () => {
     expect(deltaText(legacy.botEvents(), bot.id, legacy.botEvents().find((event) => event.type === "run.started")!.run.id)).toBe(
       "Legacy reply.",
     );
+  });
+});
+
+describe("P0-1 catch-up, high watermark and v2 sync", () => {
+  it("keeps the getHistory snapshot boundary when an event commits during the Hub RPC", async () => {
+    const bot = await setupBot("history-boundary", "First reply.");
+    const first = await send(bot, "First message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const hub = hubStub() as unknown as {
+      setSessionPendingDelayForTests(ms: number | null): void;
+    };
+    await hub.setSessionPendingDelayForTests(500);
+    try {
+      const session = (await hubStub().getSession(bot.sessionId))!;
+      const historyPromise = bot.stub.getHistory(bot.botId, session);
+      // Let getHistory reach the delayed Hub RPC after its synchronous snapshot.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      await scriptBot(bot, [{ kind: "text", text: "Reply during history." }]);
+      const during = await send(bot, "During history RPC");
+      expect(during.accepted).toBe(true);
+      if (!during.accepted) return;
+      const history = await historyPromise;
+      expect(history.messages.map((message) => message.text)).not.toContain("During history RPC");
+      expect(history.snapshotSeq).toBe(history.lastSeq);
+      const all = await bot.stub.listEvents(bot.botId, 0);
+      const newUser = all.find(
+        (event) =>
+          event.type === "session.message" &&
+          event.message.role === "user" &&
+          event.message.text === "During history RPC",
+      );
+      expect(newUser).toBeTruthy();
+      // The boundary never includes the event committed after the snapshot.
+      expect(history.lastSeq).toBeLessThan(newUser!.seq);
+      await waitForFinished(bot, during.run.id);
+
+      // A v2 cursor replay from that boundary delivers every later event
+      // (including the new user message) exactly once, then goes live.
+      const stream = await openAppStream({ [bot.botId]: history.lastSeq }, { v: 2 });
+      const caught = await waitForCaughtUp(stream, bot.botId);
+      expect(caught.resetRequired).toBe(false);
+      await waitUntil(async () =>
+        stream
+          .botEvents()
+          .some((event) => event.type === "run.finished" && event.runId === during.run.id),
+      );
+      const events = stream.botEvents().filter((event) => event.botId === bot.botId);
+      expect(events.every((event) => event.seq > history.lastSeq)).toBe(true);
+      expect(new Set(events.map((event) => event.seq)).size).toBe(events.length);
+      const userMessages = events.filter(
+        (event) =>
+          event.type === "session.message" &&
+          event.message.role === "user" &&
+          event.message.text === "During history RPC",
+      );
+      expect(userMessages).toHaveLength(1);
+    } finally {
+      await hub.setSessionPendingDelayForTests(null);
+    }
+  });
+
+  it("keeps the persistent high watermark after the highest event row is deleted", async () => {
+    const bot = await setupBot("high-water", "Reply one.");
+    const sent = await send(bot, "Hello");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted) return;
+    await waitForFinished(bot, sent.run.id);
+    const before = await bot.stub.listEvents(bot.botId, 0);
+    const highest = Math.max(...before.map((event) => event.seq));
+    await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM bot_events WHERE seq = ?", highest);
+    });
+    const afterDelete = await bot.stub.listEvents(bot.botId, 0);
+    expect(Math.max(...afterDelete.map((event) => event.seq))).toBeLessThan(highest);
+
+    const history = await bot.stub.getHistory(
+      bot.botId,
+      (await hubStub().getSession(bot.sessionId))!,
+    );
+    expect(history.lastSeq).toBe(highest);
+    expect(history.snapshotSeq).toBe(highest);
+
+    // Catch-up from the high watermark is not a reset and reports the same
+    // high watermark even though MAX(seq) is lower now.
+    const caught = await runInDurableObject(rawBotStub(bot.botId) as never, (instance) =>
+      (instance as unknown as {
+        watchEventsAfter(after: number | null): Promise<{
+          events: ApiEvent[];
+          latestSeq: number;
+          resetRequired: boolean;
+          reason?: string;
+        }>;
+      }).watchEventsAfter(highest),
+    );
+    expect(caught).toEqual({ events: [], latestSeq: highest, resetRequired: false });
+
+    // The next appended event still gets a higher seq and reaches a v2 tail.
+    const stream = await openAppStream({ [bot.botId]: highest }, { v: 2 });
+    const up = await waitForCaughtUp(stream, bot.botId);
+    expect(up.resetRequired).toBe(false);
+    expect(up.latestSeq).toBe(highest);
+    await scriptBot(bot, [{ kind: "text", text: "Reply two." }]);
+    const second = await send(bot, "After delete");
+    expect(second.accepted).toBe(true);
+    if (!second.accepted) return;
+    await waitUntil(async () =>
+      stream
+        .botEvents()
+        .some(
+          (event) =>
+            event.type === "run.finished" && event.runId === second.run.id && event.status === "done",
+        ),
+    );
+    expect(stream.botEvents().every((event) => event.seq > highest)).toBe(true);
+  });
+
+  it("bounds catch-up replay at 500 events and 1 MiB, returning reset instead of a partial increment", async () => {
+    const bot = await setupBot("replay-caps", "unused");
+    const insert = async (count: number) => {
+      await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        for (let index = 0; index < count; index += 1) {
+          const data = JSON.stringify({ type: "test.tick", at: Date.now() });
+          state.storage.sql.exec(
+            "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+            "test.tick",
+            data,
+            Date.now(),
+          );
+        }
+      });
+    };
+    const watch = (after: number | null, botId = bot.botId) =>
+      runInDurableObject(rawBotStub(botId) as never, (instance) =>
+        (instance as unknown as {
+          watchEventsAfter(after: number | null): Promise<{
+            events: ApiEvent[];
+            latestSeq: number;
+            resetRequired: boolean;
+            reason?: string;
+          }>;
+        }).watchEventsAfter(after),
+      );
+    await insert(500);
+    const atCap = await watch(0);
+    expect(atCap.resetRequired).toBe(false);
+    expect(atCap.events).toHaveLength(500);
+    expect(atCap.latestSeq).toBe(500);
+
+    await insert(1);
+    const overCount = await watch(0);
+    expect(overCount.resetRequired).toBe(true);
+    expect(overCount.reason).toBe("replay_limit_events");
+    expect(overCount.events).toEqual([]);
+    expect(overCount.latestSeq).toBe(501);
+
+    // A fresh bot with few rows but more than 1 MiB of encoded events resets too.
+    const big = await setupBot("replay-bytes", "unused");
+    await runInDurableObject(rawBotStub(big.botId) as never, (_instance, state) => {
+      for (let index = 0; index < 6; index += 1) {
+        const data = JSON.stringify({ type: "test.blob", at: Date.now(), text: "x".repeat(200_000) });
+        state.storage.sql.exec(
+          "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+          "test.blob",
+          data,
+          Date.now(),
+        );
+      }
+    });
+    const overBytes = await watch(0, big.botId);
+    expect(overBytes.resetRequired).toBe(true);
+    expect(overBytes.reason).toBe("replay_limit_bytes");
+    expect(overBytes.events).toEqual([]);
+    expect(overBytes.latestSeq).toBe(6);
+  });
+
+  it("v2: a bot without a cursor tails from the high watermark and still receives new live events", async () => {
+    const bot = await setupBot("v2-tail", "Old reply");
+    const first = await send(bot, "Old message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const high = Math.max(...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq));
+
+    const stream = await openAppStream({}, { v: 2 });
+    const caught = await waitForCaughtUp(stream, bot.botId);
+    expect(caught).toEqual({ type: "caught_up", botId: bot.botId, latestSeq: high, resetRequired: false });
+    // No old rows were replayed for this bot.
+    expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+
+    await scriptBot(bot, [{ kind: "text", text: "New live reply" }]);
+    const second = await send(bot, "New live message");
+    expect(second.accepted).toBe(true);
+    if (!second.accepted) return;
+    await waitUntil(async () =>
+      stream
+        .botEvents()
+        .some(
+          (event) =>
+            event.type === "run.finished" && event.runId === second.run.id && event.status === "done",
+        ),
+    );
+    const live = stream.botEvents().filter((event) => event.botId === bot.botId);
+    expect(live.length).toBeGreaterThan(0);
+    expect(live.every((event) => event.seq > high)).toBe(true);
+    expect(live.some((event) => event.type === "session.message" && event.message.text === "New live reply")).toBe(true);
+  });
+
+  it("v2: explicit cursor replays only seq > cursor with caught_up and tolerates deleted gaps", async () => {
+    const bot = await setupBot("v2-cursor", "Reply A");
+    const first = await send(bot, "Message A");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const all = await bot.stub.listEvents(bot.botId, 0);
+    const middle = all[Math.floor(all.length / 2)]!;
+    await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM bot_events WHERE seq = ?", middle.seq);
+    });
+    const high = Math.max(...all.map((event) => event.seq));
+    const cursor = all[0]!.seq;
+    const stream = await openAppStream({ [bot.botId]: cursor }, { v: 2 });
+    const caught = await waitForCaughtUp(stream, bot.botId);
+    expect(caught.resetRequired).toBe(false);
+    expect(caught.latestSeq).toBe(high);
+    const replayed = stream.botEvents().filter((event) => event.botId === bot.botId);
+    expect(replayed.map((event) => event.seq)).toEqual(
+      all.filter((event) => event.seq > cursor && event.seq !== middle.seq).map((event) => event.seq),
+    );
+    expect(replayed.some((event) => event.seq === middle.seq)).toBe(false);
+
+    // Delete the next row the bot would allocate, then append a live event:
+    // the jump above the cursor is a normal gap in v2 and must be delivered
+    // without any reset frame.
+    await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+      state.storage.sql.exec("DELETE FROM bot_events WHERE seq = ?", high + 1);
+      state.storage.sql.exec(
+        "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+        "test.live",
+        JSON.stringify({ type: "test.live", at: Date.now(), text: "gap-live" }),
+        Date.now(),
+      );
+    });
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) =>
+      (instance as unknown as { setAppWatch(enabled: boolean): Promise<void> }).setAppWatch(true),
+    );
+    await scriptBot(bot, [{ kind: "text", text: "Reply B" }]);
+    const second = await send(bot, "Message B");
+    expect(second.accepted).toBe(true);
+    if (!second.accepted) return;
+    await waitUntil(async () =>
+      stream.botEvents().some((event) => event.type === "run.finished" && event.runId === second.run.id),
+    );
+    const after = stream.botEvents().filter((event) => event.botId === bot.botId);
+    expect(after.some((event) => event.seq === high + 2)).toBe(true);
+    const frames = await stream.waitFor((messages) =>
+      messages.filter(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          (message as { type?: string; botId?: string }).type === "caught_up" &&
+          (message as { botId?: string }).botId === bot.botId,
+      ),
+    );
+    expect(frames.filter((frame) => (frame as CaughtUpFrame).resetRequired)).toEqual([]);
+  });
+
+  it("v1 legacy still replays from zero with no v2 control frames", async () => {
+    const bot = await setupBot("v1-legacy", "Legacy reply");
+    const first = await send(bot, "Legacy message");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const all = await bot.stub.listEvents(bot.botId, 0);
+    const legacy = await openAppStream({}, {});
+    await legacy.waitReady();
+    const legacyEvents = legacy.botEvents().filter((event) => event.botId === bot.botId);
+    expect(legacyEvents.map((event) => event.seq)).toEqual(all.map((event) => event.seq));
+    expect(
+      legacy
+        .appEvents()
+        .some((frame) => (frame as unknown as { type: string }).type === "caught_up"),
+    ).toBe(false);
+  });
+
+  it("v2 reset: cursor ahead of the high watermark emits caught_up reset and then accepts new low-seq events", async () => {
+    const bot = await setupBot("v2-reset-ahead", "After reset reply");
+    const first = await send(bot, "Before reset");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted) return;
+    await waitForFinished(bot, first.run.id);
+    const high = Math.max(...(await bot.stub.listEvents(bot.botId, 0)).map((event) => event.seq));
+    const stream = await openAppStream({ [bot.botId]: high + 50 }, { v: 2 });
+    const caught = await waitForCaughtUp(stream, bot.botId);
+    expect(caught).toEqual({
+      type: "caught_up",
+      botId: bot.botId,
+      latestSeq: high,
+      resetRequired: true,
+      reason: "cursor_ahead",
+    });
+    expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+    await scriptBot(bot, [{ kind: "text", text: "After reset reply" }]);
+    const second = await send(bot, "After reset");
+    expect(second.accepted).toBe(true);
+    if (!second.accepted) return;
+    await waitUntil(async () =>
+      stream
+        .botEvents()
+        .some(
+          (event) =>
+            event.type === "run.finished" && event.runId === second.run.id && event.status === "done",
+        ),
+    );
+    expect(stream.botEvents().every((event) => event.seq > high)).toBe(true);
+  });
+
+  it("v2 reset: replay above 500 rows emits one caught_up reset with the authoritative high watermark", async () => {
+    const bot = await setupBot("v2-reset-limit", "unused");
+    await runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+      for (let index = 0; index < 510; index += 1) {
+        state.storage.sql.exec(
+          "INSERT INTO bot_events (event_type, data_json, created_at) VALUES (?, ?, ?)",
+          "test.tick",
+          JSON.stringify({ type: "test.tick", at: Date.now() }),
+          Date.now(),
+        );
+      }
+    });
+    const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+    const caught = await waitForCaughtUp(stream, bot.botId);
+    expect(caught).toEqual({
+      type: "caught_up",
+      botId: bot.botId,
+      latestSeq: 510,
+      resetRequired: true,
+      reason: "replay_limit_events",
+    });
+    expect(stream.botEvents().filter((event) => event.botId === bot.botId)).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const resets = stream
+      .appEvents()
+      .filter((frame) => (frame as unknown as { type: string }).type === "caught_up" && (frame as unknown as { botId: string }).botId === bot.botId);
+    expect(resets).toHaveLength(1);
+  });
+
+  it("v2: per-bot catch-up retries stop after 3 retries and report catch_up_unavailable", async () => {
+    const bot = await setupBot("v2-exhaust", "unused");
+    await runInDurableObject(rawBotStub(bot.botId) as never, (instance) => {
+      (instance as unknown as { failAppWatchTimesForTests(count: number): void }).failAppWatchTimesForTests(99);
+    });
+    const hub = hubStub() as unknown as {
+      setAppRetryDelayForTests(ms: number | null): void;
+    };
+    await hub.setAppRetryDelayForTests(15);
+    const remaining = async () =>
+      runInDurableObject(rawBotStub(bot.botId) as never, (_instance, state) => {
+        const row = state.storage.sql
+          .exec<{ v: string }>("SELECT v FROM bot_kv WHERE k = ?", "test_app_watch_fail")
+          .toArray()[0];
+        return Number(row?.v ?? "0");
+      });
+    try {
+      const stream = await openAppStream({ [bot.botId]: 0 }, { v: 2 });
+      await stream.waitReady();
+      const caught = await waitForCaughtUp(stream, bot.botId);
+      expect(caught.resetRequired).toBe(true);
+      expect(caught.reason).toBe("catch_up_unavailable");
+      expect(caught.latestSeq).toBeNull();
+      // Initial attempt + at most 3 retries = 4 calls, then the socket stops.
+      expect(await remaining()).toBe(95);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(await remaining()).toBe(95);
+    } finally {
+      await hub.setAppRetryDelayForTests(null);
+    }
   });
 });

@@ -103,8 +103,10 @@ import {
 } from "./models/chatgpt-device";
 import type {
   ApiAppEvent,
+  ApiAppStreamCaughtUp,
   ApiChatGptDeviceLogin,
   ApiEvent,
+  ApiWatchEventsResult,
   ApiInboxPage,
   ApiInboxUnknown,
   ApiLearnedPage,
@@ -327,8 +329,10 @@ interface AppSocketState {
   connectionId: string;
   syncStarted: boolean;
   closed: boolean;
-  /** Last event sequence sent per bot. Missing entries default to 0. */
+  /** Last event sequence sent per bot. Missing entries default to 0 (v1). */
   cursors: Map<string, number>;
+  /** True when the client explicitly synced with protocol v2. */
+  v2: boolean;
   /** Bots whose initial catch-up is still in flight; live events buffer. */
   pendingBots: Set<string>;
   pending: Map<string, Map<number, ApiEvent>>;
@@ -346,6 +350,8 @@ interface AppSocketState {
 const APP_CATCHUP_TIMEOUT_MS = 2_000;
 const APP_CATCHUP_CONCURRENCY = 8;
 const APP_PENDING_PER_BOT_LIMIT = 1_000;
+/** v2: automatic retries for one bot's failed/timed-out catch-up. */
+const APP_CATCHUP_MAX_RETRIES = 3;
 
 interface PendingCall {
   callId: string;
@@ -2644,6 +2650,10 @@ export class HubDO extends DurableObject<Env> {
    * other side is still returned.
    */
   async getSessionPending(sessionId: string): Promise<SessionPending> {
+    if (this.sessionPendingDelayMs > 0) {
+      // Test hook: lets an event commit while getHistory awaits this RPC.
+      await new Promise((resolve) => setTimeout(resolve, this.sessionPendingDelayMs));
+    }
     let partial = false;
     let approvals: ApprovalRecord[] = [];
     try {
@@ -5287,11 +5297,17 @@ export class HubDO extends DurableObject<Env> {
   // ---- Single app event stream ----
 
   private botEventStub(botId: string): {
-    watchEventsAfter(after: number): Promise<ApiEvent[]>;
+    watchEventsAfter(
+      after: number | null,
+      options?: { legacyUnbounded?: boolean },
+    ): Promise<ApiWatchEventsResult>;
     setAppWatch(enabled: boolean): Promise<void>;
   } {
     return this.env.BOT.get(this.env.BOT.idFromName(botId)) as unknown as {
-      watchEventsAfter(after: number): Promise<ApiEvent[]>;
+      watchEventsAfter(
+        after: number | null,
+        options?: { legacyUnbounded?: boolean },
+      ): Promise<ApiWatchEventsResult>;
       setAppWatch(enabled: boolean): Promise<void>;
     };
   }
@@ -5321,8 +5337,14 @@ export class HubDO extends DurableObject<Env> {
     this.ctx.waitUntil(run.catch(() => undefined));
   }
 
+  private sessionPendingDelayMs = 0;
+
   setAppRetryDelayForTests(ms: number | null): void {
     this.appRetryBaseMs = ms === null ? 200 : Math.max(1, Math.floor(ms));
+  }
+
+  setSessionPendingDelayForTests(ms: number | null): void {
+    this.sessionPendingDelayMs = ms === null ? 0 : Math.max(0, Math.floor(ms));
   }
 
   setAppWatchRpcDelayForTests(ms: number | null): void {
@@ -5394,6 +5416,7 @@ export class HubDO extends DurableObject<Env> {
         syncStarted: att.synced,
         closed: false,
         cursors: new Map(),
+        v2: false,
         pendingBots: new Set(),
         pending: new Map(),
         catchUps: new Set(),
@@ -5461,12 +5484,45 @@ export class HubDO extends DurableObject<Env> {
       return;
     }
     if (event.seq <= cursor) return;
-    if (event.seq > cursor + 1) {
+    if (!state.v2 && event.seq > cursor + 1) {
+      // v1 only: a gap triggers recovery. In v2 seq gaps are normal because
+      // stream/activity rows are deleted; the cursor is an explicit "applied
+      // through" declaration and later rows are simply applied in order.
       this.bufferBotEvent(state, event);
       this.requestBotCatchUp(state, event.botId);
       return;
     }
     this.sendBotEvent(state, event);
+  }
+
+  /** Flush live events buffered during a v2 catch-up, in seq order. */
+  private flushBufferedV2(state: AppSocketState, botId: string): void {
+    const buffered = state.pending.get(botId);
+    state.pending.delete(botId);
+    if (!buffered) return;
+    const ordered = [...buffered.values()].sort((a, b) => a.seq - b.seq);
+    for (const event of ordered) {
+      if (state.closed) return;
+      this.deliverBotEventToState(state, event);
+    }
+  }
+
+  private sendCaughtUp(
+    state: AppSocketState,
+    botId: string,
+    latestSeq: number | null,
+    resetRequired: boolean,
+    reason?: string,
+  ): void {
+    if (state.closed) return;
+    const frame: ApiAppStreamCaughtUp = {
+      type: "caught_up",
+      botId,
+      latestSeq,
+      resetRequired,
+      ...(reason ? { reason } : {}),
+    };
+    this.sendJson(state.ws, frame);
   }
 
   private clearBotRetry(state: AppSocketState, botId: string): void {
@@ -5521,25 +5577,37 @@ export class HubDO extends DurableObject<Env> {
     let succeeded = false;
     let deleted = false;
     try {
-      const cursor = state.cursors.get(botId) ?? 0;
-      let events: ApiEvent[] | null = null;
+      const v2 = state.v2;
+      const explicit = state.cursors.get(botId);
+      const legacyCursor = explicit ?? 0;
+      let result: ApiWatchEventsResult | null = null;
       try {
-        events = await this.withAppTimeout(
-          this.botEventStub(botId).watchEventsAfter(cursor),
-          APP_CATCHUP_TIMEOUT_MS,
-        );
+        const stub = this.botEventStub(botId);
+        const raw = v2
+          ? await this.withAppTimeout(
+              stub.watchEventsAfter(explicit === undefined ? null : explicit),
+              APP_CATCHUP_TIMEOUT_MS,
+            )
+          : await this.withAppTimeout(
+              stub.watchEventsAfter(legacyCursor, { legacyUnbounded: true }),
+              APP_CATCHUP_TIMEOUT_MS,
+            );
+        if (raw && Array.isArray(raw.events) && typeof raw.latestSeq === "number") {
+          result = raw;
+        }
       } catch {
-        events = null;
+        result = null;
       }
       if (state.closed) return;
       if (this.store.getBot(botId) === null) {
         deleted = true;
         return;
       }
-      if (events) {
-        succeeded = true;
-        this.clearBotRetry(state, botId);
-        for (const event of events) {
+      if (!result) return;
+      succeeded = true;
+      this.clearBotRetry(state, botId);
+      if (!v2) {
+        for (const event of result.events) {
           if (event.botId !== botId) continue;
           if (event.seq <= (state.cursors.get(botId) ?? 0)) continue;
           this.sendBotEvent(state, event);
@@ -5554,7 +5622,50 @@ export class HubDO extends DurableObject<Env> {
             this.deliverBotEventToState(state, event);
           }
         }
+        return;
       }
+      const latestSeq = Math.max(0, Math.floor(result.latestSeq));
+      if (result.resetRequired) {
+        // Authoritative reset: the server cursor may move DOWN to latestSeq.
+        // Drop everything at or below it from the live buffer, keep newer
+        // events, and tell the client before any of them are delivered.
+        state.cursors.set(botId, latestSeq);
+        const buffered = state.pending.get(botId);
+        if (buffered) {
+          for (const seq of [...buffered.keys()]) {
+            if (seq <= latestSeq) buffered.delete(seq);
+          }
+          if (buffered.size === 0) state.pending.delete(botId);
+        }
+        state.pendingBots.delete(botId);
+        this.sendCaughtUp(
+          state,
+          botId,
+          latestSeq,
+          true,
+          result.reason ?? "reset_required",
+        );
+        this.flushBufferedV2(state, botId);
+        return;
+      }
+      if (explicit === undefined) {
+        // v2 tail-only: no old rows are replayed; start live after the high
+        // watermark captured atomically with enabling forwarding.
+        state.cursors.set(botId, latestSeq);
+      } else {
+        for (const event of result.events) {
+          if (event.botId !== botId) continue;
+          if (event.seq <= (state.cursors.get(botId) ?? 0)) continue;
+          this.sendBotEvent(state, event);
+        }
+        state.cursors.set(
+          botId,
+          Math.max(state.cursors.get(botId) ?? explicit, latestSeq),
+        );
+      }
+      state.pendingBots.delete(botId);
+      this.sendCaughtUp(state, botId, latestSeq, false);
+      this.flushBufferedV2(state, botId);
     } finally {
       state.catchUps.delete(botId);
       if (deleted) {
@@ -5562,10 +5673,12 @@ export class HubDO extends DurableObject<Env> {
       } else if (!state.closed && !succeeded) {
         // Keep pendingBots and the live buffer intact; the retry replays the
         // missed rows and then flushes buffered events in order.
-        this.scheduleBotRetry(state, botId);
+        if (state.v2) this.retryOrExhaustCatchUp(state, botId);
+        else this.scheduleBotRetry(state, botId);
       } else if (
         !state.closed &&
         succeeded &&
+        !state.v2 &&
         (state.pending.get(botId)?.size ?? 0) > 0
       ) {
         // Flushing the buffer hit another gap; fetch it without waiting for a
@@ -5574,6 +5687,29 @@ export class HubDO extends DurableObject<Env> {
       }
     }
   }
+
+  /** v2 bounded retries; after APP_CATCHUP_MAX_RETRIES failures reset without a value. */
+  private retryOrExhaustCatchUp(state: AppSocketState, botId: string): void {
+    const used = state.retryAttempts.get(botId) ?? 0;
+    if (used >= APP_CATCHUP_MAX_RETRIES) {
+      this.exhaustCatchUpV2(state, botId);
+      return;
+    }
+    this.scheduleBotRetry(state, botId);
+  }
+
+  private exhaustCatchUpV2(state: AppSocketState, botId: string): void {
+    // No authoritative latestSeq is available. Do NOT advance or lower the
+    // numeric cursor blindly: clear it so the bot restarts as tail-only from
+    // the next live event, which is an observed authoritative seq. Buffered
+    // live events are real rows and continue in order.
+    this.clearBotRetry(state, botId);
+    state.cursors.delete(botId);
+    state.pendingBots.delete(botId);
+    this.sendCaughtUp(state, botId, null, true, "catch_up_unavailable");
+    this.flushBufferedV2(state, botId);
+  }
+
   private async runAppSync(state: AppSocketState, botIds: string[]): Promise<void> {
     const queue = [...botIds];
     const workerCount = Math.min(APP_CATCHUP_CONCURRENCY, Math.max(1, queue.length));
@@ -5633,15 +5769,30 @@ export class HubDO extends DurableObject<Env> {
       rawCursors && typeof rawCursors === "object" && !Array.isArray(rawCursors)
         ? (rawCursors as Record<string, unknown>)
         : {};
+    // Explicit capability negotiation: only `v: 2` opts into the new replay /
+    // tail semantics. Everything else keeps the legacy v1 behaviour exactly.
+    const v2 = (parsed as { v?: unknown }).v === 2;
+    state.v2 = v2;
     state.syncStarted = true;
     const bots = this.store.listBots();
     const botIds: string[] = [];
     for (const bot of bots) {
       botIds.push(bot.id);
       const raw = cursors[bot.id];
-      const seq =
-        typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
-      state.cursors.set(bot.id, seq);
+      if (v2) {
+        // `cursors` is an explicit "already applied through this seq"
+        // declaration. Only a valid non-negative number counts; an absent or
+        // malformed value means tail-only from the persistent high watermark.
+        if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+          state.cursors.set(bot.id, Math.floor(raw));
+        } else {
+          state.cursors.delete(bot.id);
+        }
+      } else {
+        const seq =
+          typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+        state.cursors.set(bot.id, seq);
+      }
       state.pendingBots.add(bot.id);
     }
     const appState: ApiAppEvent = {
