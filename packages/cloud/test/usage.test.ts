@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
-import type { ApiEvent, ApiUsageSummary } from "@tinybots/protocol";
+import type { ApiEvent, ApiHistory, ApiMessage, ApiUsageSummary } from "@tinybots/protocol";
 import type { BotDO } from "../src/bot-do";
 import { setModelFetchForTests } from "../src/models/connections";
 import { expectHubError, hubStub } from "./helpers";
@@ -20,6 +20,13 @@ interface BotRpc {
   setHoldTool(runId: string | null, hold: boolean): Promise<void>;
   stop(botId: string, sessionId: string): Promise<unknown>;
   failNextUsageSaves(count: number): Promise<void>;
+  getHistory(botId: string, session: unknown): Promise<ApiHistory>;
+  getMessagesPage(
+    botId: string,
+    sessionId: string,
+    offset: number,
+    limit: number,
+  ): Promise<ApiMessage[]>;
 }
 
 const encoder = new TextEncoder();
@@ -1086,5 +1093,137 @@ describe("daily soft-limit notices", () => {
     });
     summary = await hub.getUsageSummary({ timeZone: "UTC", now: at + 1000 });
     expect(summary.notices.map((notice) => notice.level)).toEqual(["80", "100"]);
+  });
+});
+
+
+describe("per-message usage metadata", () => {
+  it("returns the run's tokens and duration on history, page and live replies", async () => {
+    setModelFetchForTests(mockFetch);
+    scenario = {
+      kind: "text",
+      chunks: ["Timed reply."],
+      promptTokens: 120,
+      completionTokens: 30,
+      cachedTokens: 20,
+    };
+    const setup = await setupCustomBot("bot_meta_usage", "sess_meta_usage");
+    const sent = await setup.stub.sendMessage({
+      botId: "bot_meta_usage",
+      sessionId: "sess_meta_usage",
+      sessionTitle: "Chat",
+      text: "Time this reply",
+    });
+    expect(sent.accepted).toBe(true);
+    const runId = sent.run.id as string;
+    await waitUntil(async () =>
+      (await setup.stub.listEvents("bot_meta_usage", 0)).some(
+        (event) => event.type === "run.finished" && event.status === "done",
+      ),
+    );
+    const events = await setup.stub.listEvents("bot_meta_usage", 0);
+    const finished = events.find(
+      (event): event is Extract<ApiEvent, { type: "run.finished" }> =>
+        event.type === "run.finished" && event.status === "done",
+    )!;
+    const liveUsage = finished.message!.usage!;
+    // prompt 120 includes the 20 cached prompt tokens the provider reported.
+    expect(liveUsage).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 30,
+      cachedTokens: 20,
+      totalTokens: 150,
+    });
+    expect(liveUsage.durationMs).toBeGreaterThanOrEqual(0);
+    expect(liveUsage.activeMs).toBe(liveUsage.durationMs);
+    // The stored session.message event carries the same figures as run.finished.
+    const stored = events.find(
+      (event): event is Extract<ApiEvent, { type: "session.message" }> =>
+        event.type === "session.message" && event.message.role === "assistant",
+    )!;
+    expect(stored.message.usage).toEqual(liveUsage);
+
+    const row = (await runInDurableObject(setup.raw as never, (_instance, state) =>
+      state.storage.sql
+        .exec(
+          "SELECT started_at, finished_at, active_ms, clock_started_at, usage_record_json FROM bot_runs WHERE id = ?",
+          runId,
+        )
+        .toArray()[0],
+    )) as {
+      started_at: number;
+      finished_at: number;
+      active_ms: number;
+      clock_started_at: number | null;
+      usage_record_json: string;
+    };
+    expect(liveUsage.durationMs).toBe(row.finished_at - row.started_at);
+    expect(liveUsage.activeMs).toBe(row.active_ms);
+    expect(row.clock_started_at).toBeNull();
+    expect(JSON.parse(row.usage_record_json)).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 30,
+      cachedTokens: 20,
+      finishedAt: row.finished_at,
+    });
+
+    const session = (await setup.hub.getSession("sess_meta_usage"))!;
+    const history = await setup.stub.getHistory("bot_meta_usage", session);
+    const assistant = history.messages.find((message) => message.role === "assistant")!;
+    const user = history.messages.find((message) => message.role === "user")!;
+    expect(assistant.runId).toBe(runId);
+    expect(assistant.usage).toEqual(liveUsage);
+    expect(user.usage).toBeUndefined();
+
+    const page = await setup.stub.getMessagesPage("bot_meta_usage", "sess_meta_usage", 0, 50);
+    expect(page.find((message) => message.role === "assistant")!.usage).toEqual(liveUsage);
+  });
+
+  it("keeps duration for runs without a usage snapshot and leaves old messages quiet", async () => {
+    setModelFetchForTests(mockFetch);
+    scenario = { kind: "text", chunks: ["Old reply."] };
+    const setup = await setupCustomBot("bot_meta_old", "sess_meta_old");
+    const sent = await setup.stub.sendMessage({
+      botId: "bot_meta_old",
+      sessionId: "sess_meta_old",
+      sessionTitle: "Chat",
+      text: "Older data",
+    });
+    const runId = sent.run.id as string;
+    await waitUntil(async () =>
+      (await setup.stub.listEvents("bot_meta_old", 0)).some(
+        (event) => event.type === "run.finished" && event.status === "done",
+      ),
+    );
+
+    // Simulate an old run: no usage snapshot, a pause banked, and a minute of wall time.
+    await runInDurableObject(setup.raw as never, (_instance, state) => {
+      const finishedAt = (state.storage.sql
+        .exec("SELECT finished_at FROM bot_runs WHERE id = ?", runId)
+        .toArray()[0] as { finished_at: number }).finished_at;
+      state.storage.sql.exec(
+        "UPDATE bot_runs SET usage_record_json = NULL, started_at = ?, active_ms = 5000, finished_at = ?, clock_started_at = NULL WHERE id = ?",
+        finishedAt - 60_000,
+        finishedAt,
+        runId,
+      );
+    });
+    // A message from before runs carried ids at all.
+    await runInDurableObject(setup.raw as never, (_instance, state) => {
+      state.storage.sql.exec(
+        "INSERT INTO bot_messages (id, session_id, role, text, created_at) VALUES ('legacy_msg', 'sess_meta_old', 'assistant', 'Legacy reply', ?)",
+        Date.now() + 5,
+      );
+    });
+
+    const session = (await setup.hub.getSession("sess_meta_old"))!;
+    const history = await setup.stub.getHistory("bot_meta_old", session);
+    const assistant = history.messages.find((message) => message.role === "assistant" && message.runId === runId)!;
+    expect(assistant.usage).toEqual({ durationMs: 60_000, activeMs: 5000 });
+    expect(assistant.usage).not.toHaveProperty("inputTokens");
+    expect(assistant.usage).not.toHaveProperty("totalTokens");
+    const legacy = history.messages.find((message) => message.id === "legacy_msg")!;
+    expect(legacy.text).toBe("Legacy reply");
+    expect(legacy.usage).toBeUndefined();
   });
 });

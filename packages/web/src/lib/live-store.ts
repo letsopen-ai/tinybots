@@ -425,6 +425,7 @@ function mapApiMessage(message: ApiMessage): Message {
     ...(message.attachments !== undefined ? { attachments: message.attachments } : {}),
     ...(message.outcome ? { outcome: message.outcome } : {}),
     ...(message.toolUse ? { toolUse: message.toolUse } : {}),
+    ...(message.usage ? { usage: message.usage } : {}),
     ...(message.runId ? { runId: message.runId } : {}),
     createdAt: message.createdAt,
   };
