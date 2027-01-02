@@ -616,8 +616,9 @@ header {
   margin-bottom: 20px;
 }
 .entry {
+  --entry-gap: 11px;
   align-items: start;
-  gap: 11px;
+  gap: var(--entry-gap);
 }
 .entry + .entry {
   margin-top: 18px;
@@ -3230,7 +3231,9 @@ body {
   flex-wrap: wrap;
   gap: 3px 8px;
   max-width: 80%;
-  margin-top: 5px;
+  /* Hug the bubble: the entry gap above already separates this row, so pull
+     it back up to leave only 4px between the bubble and the meta line. */
+  margin-top: calc(4px - var(--entry-gap, 11px));
   padding: 0 5px;
   color: var(--secondary);
   font-size: 12px;
