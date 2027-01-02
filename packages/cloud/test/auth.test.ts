@@ -580,4 +580,111 @@ describe("Worker static assets, setup page and security headers", () => {
     );
     expect(postRoot.status).toBe(401);
   });
+
+  it("returns 404 without SPA index fallback for scanner probe paths", async () => {
+    const testEnv = makeEnv();
+    const probePaths = [
+      // Hidden dotfiles / dot-directories (any depth, query string, encoded, malformed encoding)
+      "/.env",
+      "/.env?x=1",
+      "/.env.local",
+      "/.ENV",
+      "/%2eenv",
+      "/%E0%A4%A/.env",
+      "/.git",
+      "/.git/config",
+      "/nested/.git/HEAD",
+      "/.aws/credentials",
+      "/.docker/config.json",
+      "/.netrc",
+      "/.pypirc",
+      "/.htaccess",
+      "/.DS_Store",
+      "/.svn/entries",
+      "/.well-known/.env",
+      // PHP-family probes
+      "/index.php",
+      "/INDEX.PHP",
+      "/xmlrpc.php",
+      "/wp-login.php",
+      "/foo.php.bak",
+      "/shell.phtml",
+      // SQL dump / database probes
+      "/dump.sql",
+      "/db.sql.gz",
+      "/backup.sql.bak",
+      "/app.sqlite",
+      "/app.sqlite3",
+      // WordPress probes (case-insensitive)
+      "/wp-admin",
+      "/WP-ADMIN/setup-config.php",
+      "/wp-content/plugins/akismet/akismet.php",
+      "/wp-json/wp/v2/users",
+      // Backup probes
+      "/backup",
+      "/backup.zip",
+      "/backup.sql",
+      "/backups/site.tar.gz",
+      // Other obvious scanner targets
+      "/cgi-bin/test",
+      "/login.aspx",
+      "/shell.jsp",
+    ];
+
+    for (const path of probePaths) {
+      const response = await call(testEnv, makeRequest(path));
+      expect(response.status, `expected 404 for ${path}`).toBe(404);
+      const body = await response.text();
+      expect(body, `expected no SPA index body for ${path}`).not.toContain(
+        "tinybot-test-index",
+      );
+    }
+
+    const validSpaRoutes = [
+      "/bots/some/deep/route",
+      "/settings/profile",
+      "/bots/some.v2/route",
+      "/.well-known/security.txt",
+    ];
+
+    for (const path of validSpaRoutes) {
+      const response = await call(testEnv, makeRequest(path));
+      expect(response.status, `expected 200 SPA fallback for ${path}`).toBe(200);
+      expect(await response.text(), `expected SPA index body for ${path}`).toContain(
+        "tinybot-test-index",
+      );
+    }
+  });
+
+  it("keeps API 401 and /api/auth/* routing unaffected by the SPA probe blacklist", async () => {
+    const code = "bootstrap-api-probe-check";
+    const testEnv = makeEnv({ BOOTSTRAP_CODE_HASH: await sha256Hex(code) });
+
+    // Unauthenticated API requests still return 401 JSON unauthorized (never 404 or index).
+    const unauthBots = await call(testEnv, makeRequest("/api/bots"));
+    expect(unauthBots.status).toBe(401);
+    await expect(unauthBots.json()).resolves.toEqual({ error: "unauthorized" });
+
+    const unauthApiProbe = await call(testEnv, makeRequest("/api/.env"));
+    expect(unauthApiProbe.status).toBe(401);
+    await expect(unauthApiProbe.json()).resolves.toEqual({ error: "unauthorized" });
+
+    // Unauthenticated unknown /api/auth/* paths still reach handleAuthRequest -> 401 JSON.
+    const unauthAuthUnknown = await call(testEnv, makeRequest("/api/auth/unknown"));
+    expect(unauthAuthUnknown.status).toBe(401);
+    await expect(unauthAuthUnknown.json()).resolves.toEqual({ error: "unauthorized" });
+
+    const unauthAuthProbe = await call(testEnv, makeRequest("/api/auth/wp-login.php"));
+    expect(unauthAuthProbe.status).toBe(401);
+    await expect(unauthAuthProbe.json()).resolves.toEqual({ error: "unauthorized" });
+
+    // Authenticated unknown /api/auth/* paths still return JSON 404 { error: "not_found" }.
+    const signedIn = await signInWithBootstrap(testEnv, code, "Phone");
+    const authUnknown = await call(
+      testEnv,
+      makeRequest("/api/auth/unknown", { cookie: signedIn.cookie }),
+    );
+    expect(authUnknown.status).toBe(404);
+    await expect(authUnknown.json()).resolves.toEqual({ error: "not_found" });
+  });
 });

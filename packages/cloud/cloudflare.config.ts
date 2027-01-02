@@ -25,6 +25,8 @@ export default defineConfig(({ mode }) => {
 			entrypoint,
 			workersDev: false,
 			domains: publicHost ? [publicHost] : undefined,
+			// Log sampling is intentionally unchanged in P2-5 (headSamplingRate: 1).
+			// Monitor Workers Logs ingestion quota separately before adjusting it.
 			observability: {
 				logs: {
 					enabled: true,

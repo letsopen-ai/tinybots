@@ -59,6 +59,56 @@ function isAuthPath(pathname: string): boolean {
   return pathname === "/api/auth" || pathname.startsWith("/api/auth/");
 }
 
+const SQL_PROBE_SEGMENT = /\.sql(?:ite\d?)?(?:$|\.)/;
+const LEGACY_SERVER_SCRIPT_SEGMENT = /\.(?:asp|aspx|jsp|jspx|cgi)(?:$|\.)/;
+
+function decodePathname(pathname: string): string {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return pathname;
+  }
+}
+
+/**
+ * Identifies obvious vulnerability-scanner probe paths so `serveWebAsset`
+ * returns a direct 404 instead of falling back to `/index.html`.
+ */
+export function isScannerProbePath(pathname: string): boolean {
+  const normalized = decodePathname(pathname).toLowerCase();
+  if (normalized === "/xmlrpc.php") {
+    return true;
+  }
+  if (normalized.includes(".php") || normalized.includes(".phtml")) {
+    return true;
+  }
+  const segments = normalized.split("/").filter(Boolean);
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i]!;
+    // Hidden dotfiles/dot-directories at any depth (e.g. /.env, /.git/config,
+    // /.aws/credentials), except the RFC 8615 root /.well-known/ namespace.
+    if (segment.startsWith(".") && !(i === 0 && segment === ".well-known")) {
+      return true;
+    }
+    // WordPress, backup, and CGI scanner paths.
+    if (
+      segment.startsWith("wp-") ||
+      segment.startsWith("backup") ||
+      segment === "cgi-bin"
+    ) {
+      return true;
+    }
+    // SQL dumps/databases and legacy server-side script probes.
+    if (
+      SQL_PROBE_SEGMENT.test(segment) ||
+      LEGACY_SERVER_SCRIPT_SEGMENT.test(segment)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function serveWebAsset(request: Request, env: Env): Promise<Response> {
   if (!env.ASSETS) {
     return new Response("Not Found", { status: 404 });
@@ -69,11 +119,20 @@ async function serveWebAsset(request: Request, env: Env): Promise<Response> {
       headers: { allow: "GET, HEAD" },
     });
   }
+  // Check before env.ASSETS.fetch(): with `notFoundHandling: "single-page-application"`
+  // configured on ASSETS, Cloudflare's asset worker itself returns 200 /index.html
+  // for missing paths rather than 404.
+  const url = new URL(request.url);
+  if (isScannerProbePath(url.pathname)) {
+    return new Response(request.method === "HEAD" ? null : "Not Found", {
+      status: 404,
+    });
+  }
   const assetResponse = await env.ASSETS.fetch(request);
   if (assetResponse.status !== 404) {
     return assetResponse;
   }
-  const indexUrl = new URL(request.url);
+  const indexUrl = new URL(url);
   indexUrl.pathname = "/index.html";
   indexUrl.search = "";
   const fallback = await env.ASSETS.fetch(
