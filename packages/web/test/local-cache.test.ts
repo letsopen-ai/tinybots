@@ -5,6 +5,7 @@ import {
   CACHE_DB_NAME,
   CACHE_DRAFTS_KEY,
   cacheBudgets,
+  cacheSuspendedReason,
   clearCacheScopeHint,
   clearLocalCacheData,
   getCacheEpoch,
@@ -582,5 +583,212 @@ describe("local cache storage", () => {
     const status = await getLocalCacheStatus();
     expect(status.available).toBe(false);
     expect(cacheBudgets().globalBytes).toBeGreaterThan(0);
+  });
+});
+
+describe("QuotaExceeded fault injection (F363-6)", () => {
+  function quotaError(): DOMException {
+    return new DOMException("Storage quota exceeded", "QuotaExceededError");
+  }
+
+  async function seedFiveHistories(): Promise<void> {
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: `sess_${i}`,
+        title: `Chat ${i}`,
+        lastOpenedAt: i,
+        coveredSeq: i,
+        snapshotSeq: i,
+        cachedAt: i * 100,
+        messages: [projectCachedMessage(message(`m_${i}`, `history ${i}`))],
+      });
+      expect(res).toBe("written");
+    }
+  }
+
+  it("writeCachedHistory evicts oldest ~20% on QuotaExceededError and succeeds on retry without suspending", async () => {
+    await seedFiveHistories();
+    let injected = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "histories" && key === "sess_6" && injected === 0) {
+        injected += 1;
+        throw quotaError();
+      }
+    };
+
+    const result = await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_6",
+      title: "Chat 6",
+      lastOpenedAt: 6,
+      coveredSeq: 6,
+      snapshotSeq: 6,
+      cachedAt: 600,
+      messages: [projectCachedMessage(message("m_6", "recovered history"))],
+    });
+    fake.beforePut = undefined;
+
+    expect(injected).toBe(1);
+    expect(result).toBe("written");
+    expect(cacheSuspendedReason()).toBeNull();
+    // Oldest 20% of 5 (= 1) evicted: sess_1 gone, sess_2..5 and sess_6 present.
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    for (const id of ["sess_2", "sess_3", "sess_4", "sess_5", "sess_6"]) {
+      expect(await readCachedHistory(id)).not.toBeNull();
+    }
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(false);
+    expect(status.reason).toBeNull();
+    expect(status.lastError).toBeNull();
+    expect(status.histories).toBe(5);
+  });
+
+  it("writeCachedHistory suspends with reason quota when the retry also fails with QuotaExceededError", async () => {
+    await seedFiveHistories();
+    const controlEvents: CacheControlMessage[] = [];
+    const off = onCacheControl((msg) => controlEvents.push(msg));
+    let attempts = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "histories" && key === "sess_6") {
+        attempts += 1;
+        throw quotaError();
+      }
+    };
+
+    const result = await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_6",
+      title: "Chat 6",
+      lastOpenedAt: 6,
+      coveredSeq: 6,
+      snapshotSeq: 6,
+      cachedAt: 600,
+      messages: [projectCachedMessage(message("m_6", "still fails"))],
+    });
+    fake.beforePut = undefined;
+    off();
+
+    expect(attempts).toBe(2); // Initial attempt + exactly 1 retry.
+    expect(result).toBe("error");
+    expect(await readCachedHistory("sess_1")).toBeNull(); // Eviction happened before retry.
+    expect(await readCachedHistory("sess_6")).toBeNull();
+    expect(cacheSuspendedReason()).toBe("quota");
+    expect(controlEvents).toContainEqual({ type: "suspended", reason: "quota" });
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(true);
+    expect(status.reason).toBe("quota");
+    // Further writes are skipped once suspended.
+    expect(
+      await writeCachedHistory({
+        botId: "bot_1",
+        sessionId: "sess_7",
+        title: "Skipped",
+        lastOpenedAt: 7,
+        coveredSeq: 7,
+        messages: [],
+      }),
+    ).toBe("skipped");
+  });
+
+  it("writeRefreshSnapshot evicts oldest ~20% on QuotaExceededError and succeeds on retry without suspending", async () => {
+    await seedFiveHistories();
+    const sessions = [1, 2, 3, 4, 5, 6].map((i) => ({
+      ...session,
+      id: `sess_${i}`,
+      title: `Chat ${i}`,
+      lastOpenedAt: i,
+    }));
+    let injected = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "meta" && key === "scope" && injected === 0) {
+        injected += 1;
+        throw quotaError();
+      }
+    };
+
+    const ok = await writeRefreshSnapshot({
+      scopeKey: "dev_scope_quota_ok",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_6" },
+      bots: [bot],
+      sessions,
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_6",
+        title: "Chat 6",
+        lastOpenedAt: 6,
+        coveredSeq: 6,
+        snapshotSeq: 6,
+        cachedAt: 600,
+        messages: [projectCachedMessage(message("m_6", "snapshot recovered"))],
+      },
+    });
+    fake.beforePut = undefined;
+
+    expect(injected).toBe(1);
+    expect(ok).toBe(true);
+    expect(cacheSuspendedReason()).toBeNull();
+    // Oldest 20% of 5 (= 1) evicted: sess_1 gone, sess_2..5 and sess_6 present.
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    for (const id of ["sess_2", "sess_3", "sess_4", "sess_5", "sess_6"]) {
+      expect(await readCachedHistory(id)).not.toBeNull();
+    }
+    const preview = await hydrateCache("dev_scope_quota_ok");
+    expect(preview?.activeHistory?.sessionId).toBe("sess_6");
+    expect(preview?.activeHistory?.messages.map((m) => m.id)).toEqual(["m_6"]);
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(false);
+    expect(status.reason).toBeNull();
+    expect(status.lastError).toBeNull();
+  });
+
+  it("writeRefreshSnapshot suspends with reason quota when the retry also fails with QuotaExceededError", async () => {
+    await seedFiveHistories();
+    const controlEvents: CacheControlMessage[] = [];
+    const off = onCacheControl((msg) => controlEvents.push(msg));
+    const sessions = [1, 2, 3, 4, 5, 6].map((i) => ({
+      ...session,
+      id: `sess_${i}`,
+      title: `Chat ${i}`,
+      lastOpenedAt: i,
+    }));
+    let attempts = 0;
+    fake.beforePut = ({ store, key }) => {
+      if (store === "meta" && key === "scope") {
+        attempts += 1;
+        throw quotaError();
+      }
+    };
+
+    const ok = await writeRefreshSnapshot({
+      scopeKey: "dev_scope_quota_fail",
+      activeBotId: "bot_1",
+      openSessionByBot: { bot_1: "sess_6" },
+      bots: [bot],
+      sessions,
+      activeHistory: {
+        botId: "bot_1",
+        sessionId: "sess_6",
+        title: "Chat 6",
+        lastOpenedAt: 6,
+        coveredSeq: 6,
+        snapshotSeq: 6,
+        cachedAt: 600,
+        messages: [projectCachedMessage(message("m_6", "snapshot fails twice"))],
+      },
+    });
+    fake.beforePut = undefined;
+    off();
+
+    expect(attempts).toBe(2); // Initial attempt + exactly 1 retry.
+    expect(ok).toBe(false);
+    expect(await readCachedHistory("sess_1")).toBeNull(); // Eviction ran before retry.
+    expect(await readCachedHistory("sess_6")).toBeNull();
+    expect(cacheSuspendedReason()).toBe("quota");
+    expect(controlEvents).toContainEqual({ type: "suspended", reason: "quota" });
+    const status = await getLocalCacheStatus();
+    expect(status.suspended).toBe(true);
+    expect(status.reason).toBe("quota");
   });
 });

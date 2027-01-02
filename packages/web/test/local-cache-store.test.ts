@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ApiMessage } from "@tinybots/protocol";
 import { createAppStore, type AppStore } from "../src/lib/store";
+import {
+  createPreviewActionGuard,
+  PREVIEW_ACTION_POLICY,
+  PREVIEW_READONLY_MESSAGE,
+  PreviewReadOnlyError,
+} from "../src/lib/live-store";
 import { FakeIndexedDB } from "./fake-indexeddb";
 import { FakeLiveServer, serverWithBot } from "./fake-live";
 import {
@@ -11,6 +17,10 @@ import {
   readCacheScopeHint,
   readCachedHistory,
   resetLocalCacheForTests,
+  setCacheBudgetsForTests,
+  setLocalCacheEnabled,
+  writeCachedHistory,
+  projectCachedMessage,
 } from "../src/lib/local-cache";
 
 const SCOPE = "dev_scope_cache";
@@ -71,6 +81,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setCacheBudgetsForTests(null);
   for (const store of stores.splice(0)) store.destroy();
   resetLocalCacheForTests();
   localStorage.clear();
@@ -133,7 +144,7 @@ describe("local cache in the live store", () => {
     store.togglePin("bot_1", "mac_1");
     store.setAutoMemory("bot_1", true);
     expect(store.selectModel("bot_1", "chatgpt")).toBe(false);
-    expect(await store.archiveSession("sess_1")).toBe("本机副本为只读，联网更新完成后才能操作。");
+    expect(await store.archiveSession("sess_1")).toBe(false);
     expect(await store.decideApproval("bot_1", "approval_x", { decision: "approve" } as never)).toMatch(/只读/);
     expect(cloud.calls.some((call) => ["sendMessage", "stop", "pause", "updateBot", "archiveSession", "resolveApproval"].includes(call.method))).toBe(false);
     expect(cloud.presence).toEqual([]);
@@ -641,5 +652,295 @@ describe("local cache in the live store", () => {
     expect(JSON.parse(localStorage.getItem(CACHE_DRAFTS_KEY) ?? "{}")).toEqual({
       sess_1: "After peer broadcast",
     });
+  });
+
+  it("runtime enable after starting disabled sets scope hint, writes snapshot/history and enables subsequent live writes without reload (F363-5)", async () => {
+    setLocalCacheEnabled(false);
+    const server = cachedServer({
+      title: "Started disabled",
+      messages: [cloudMessage("m1", "user", "Hi", 1), cloudMessage("m2", "assistant", "Hello", 2)],
+    });
+    server.config.autoReply = false;
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+    expect(store.getState().cacheView).toBe("none");
+    expect(readCacheScopeHint()).toBeNull();
+    expect(await readCachedHistory("sess_1")).toBeNull();
+
+    // Enable local cache at runtime without reloading the page.
+    store.setLocalCacheEnabled(true);
+    expect(store.getState().cacheView).toBe("live");
+    expect(store.getState().cacheSuspended).toBe(false);
+    expect(store.getState().hydratedScope).toBe(SCOPE);
+    expect(readCacheScopeHint()).toBe(SCOPE);
+
+    await waitFor(async () => {
+      const cached = await readCachedHistory("sess_1");
+      return cached?.messages.map((m) => m.id).join(",") === "m1,m2";
+    });
+    const status = await getLocalCacheStatus();
+    expect(status.enabled).toBe(true);
+    expect(status.suspended).toBe(false);
+    expect(status.histories).toBe(1);
+    expect(status.messages).toBe(2);
+
+    // Subsequent confirmed WS messages also write to IDB.
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_after_enable",
+      status: "done",
+      text: "After enable",
+      message: cloudMessage("m3", "assistant", "After enable", 3),
+    } as never);
+    await waitFor(async () => (await readCachedHistory("sess_1"))?.messages.some((m) => m.id === "m3") === true);
+
+    // Disabling at runtime still suspends and stops further writes.
+    store.setLocalCacheEnabled(false);
+    expect(store.getState().cacheSuspended).toBe(true);
+    expect(store.getState().cacheView).toBe("none");
+    server.emit("bot_1", {
+      type: "run.finished",
+      sessionId: "sess_1",
+      runId: "run_after_disable",
+      status: "done",
+      text: "After disable",
+      message: cloudMessage("m4", "assistant", "After disable", 4),
+    } as never);
+    await waitFor(() => store.getState().sessions[0]!.messages.some((m) => m.id === "m4"));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(await readCachedHistory("sess_1")).toBeNull();
+    const rawDump = JSON.stringify(fake.allRecords());
+    expect(rawDump).toContain("After enable");
+    expect(rawDump).not.toContain("After disable");
+  });
+
+  it("runtime enable triggers refresh when approvalDevice id is not yet available (F363-5)", async () => {
+    setLocalCacheEnabled(false);
+    const server = cachedServer({
+      title: "Deferred device",
+      messages: [cloudMessage("m1", "assistant", "Ready", 1)],
+    });
+    // Start without an approvalDevice id, then provide one on the subsequent refresh.
+    server.approvalDevice = null;
+    const store = track(createAppStore({ transport: server, storage: localStorage }));
+    await waitFor(() => store.getState().auth === "ready");
+    expect(store.getState().approvalDevice).toBeNull();
+    expect(readCacheScopeHint()).toBeNull();
+
+    server.approvalDevice = { id: SCOPE, approvalWindowMinutes: 5 };
+    store.setLocalCacheEnabled(true);
+    await waitFor(() => store.getState().cacheView === "live" && readCacheScopeHint() === SCOPE);
+    await waitFor(async () => (await readCachedHistory("sess_1"))?.messages.map((m) => m.id).join(",") === "m1");
+  });
+
+  it("populates cacheTruncated on preview and on-demand cached session load, and clears it on authoritative load (F363-7)", async () => {
+    setCacheBudgetsForTests({ globalBytes: 100_000, sessionBytes: 2200 });
+    const bigMessages: ApiMessage[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      bigMessages.push(cloudMessage(`m_${i}`, "assistant", `${i}:${"x".repeat(900)}`, i + 1));
+    }
+    const seedServer = cachedServer({ title: "Truncated chat", messages: bigMessages });
+    seedServer.sessions.get("bot_1")!.push({
+      id: "sess_2",
+      botId: "bot_1",
+      title: "Second truncated chat",
+      lastOpenedAt: 0,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    seedServer.messages.set("sess_2", []);
+    await seedCache(seedServer);
+    // Also cache a truncated history for sess_2 to test on-demand preview switching.
+    await writeCachedHistory({
+      botId: "bot_1",
+      sessionId: "sess_2",
+      title: "Second truncated chat",
+      lastOpenedAt: 0,
+      coveredSeq: 2,
+      snapshotSeq: 2,
+      truncated: true,
+      messages: [projectCachedMessage({ id: "s2_m1", sessionId: "sess_2", role: "assistant", text: "Recent only", createdAt: 2 })],
+    });
+    expect((await readCachedHistory("sess_1"))?.truncated).toBe(true);
+    reloadPage();
+
+    const cloud = cachedServer({
+      title: "Truncated chat",
+      messages: [cloudMessage("m_full", "assistant", "Full online history", 10)],
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getBots = cloud.getBots.bind(cloud);
+    cloud.getBots = async () => {
+      await gate;
+      return getBots();
+    };
+    const store = track(createAppStore({ transport: cloud, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.cacheTruncated).toBe(true);
+
+    // Switching to sess_2 in preview loads its cached history on-demand and surfaces cacheTruncated.
+    store.selectSession("sess_2");
+    await waitFor(() => store.getState().sessions.find((s) => s.id === "sess_2")?.loaded === true);
+    expect(store.getState().sessions.find((s) => s.id === "sess_2")?.cacheTruncated).toBe(true);
+
+    // Switch back and release cloud refresh: authoritative history clears cacheTruncated.
+    store.selectSession("sess_1");
+    release();
+    await waitFor(() => store.getState().auth === "ready" && store.getState().cacheView === "live");
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.cacheTruncated).toBeUndefined();
+    expect(store.getState().sessions.find((s) => s.id === "sess_1")?.fromCache).toBeUndefined();
+  });
+
+  it("classifies every store action exhaustively and enforces contract-correct preview refusals + PREVIEW_READONLY rejection (F363-8)", async () => {
+    await seedCache(
+      cachedServer({
+        title: "Readonly check",
+        messages: [cloudMessage("m1", "assistant", "Cached message", 1)],
+      }),
+    );
+    reloadPage();
+
+    const cloud = cachedServer({ title: "Cloud", messages: [] });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const getBots = cloud.getBots.bind(cloud);
+    cloud.getBots = async () => {
+      await gate;
+      return getBots();
+    };
+    const store = track(createAppStore({ transport: cloud, storage: localStorage }));
+    await waitFor(() => store.getState().cacheView === "preview");
+
+    // Exhaustive check: every action key on the store is classified, and every classified key exists.
+    const storeActionKeys = Object.keys(store)
+      .filter((key) => key !== "getState" && key !== "subscribe")
+      .sort();
+    const policyKeys = Object.keys(PREVIEW_ACTION_POLICY).sort();
+    expect(storeActionKeys).toEqual(policyKeys);
+    for (const key of storeActionKeys) {
+      expect(typeof (store as unknown as Record<string, unknown>)[key]).toBe("function");
+      expect(Object.prototype.hasOwnProperty.call(PREVIEW_ACTION_POLICY, key)).toBe(true);
+    }
+
+    // Representative refused actions return contract-correct values (never truthy strings for booleans/voids).
+    expect(store.sendMessage("blocked", "sess_1")).toBeUndefined();
+    expect(store.retryMessage("sess_1", "m1")).toBeUndefined();
+    expect(store.discardFailedMessage("sess_1", "m1")).toBeUndefined();
+    expect(store.clickReply("sess_1", "m1", "el", "click")).toBeUndefined();
+    expect(store.createSession("bot_1")).toBeUndefined();
+    expect(await store.dismissPasskeyNotice("n1")).toBeUndefined();
+    expect(await store.loadDeck("bot_1")).toBeUndefined();
+    expect(await store.acknowledgeUsageNotices(["u1"])).toBeUndefined();
+
+    expect(store.selectModel("bot_1", "chatgpt")).toBe(false);
+    expect(store.simulateCodeEntry()).toBe(false);
+    expect(await store.archiveSession("sess_1")).toBe(false);
+    expect(await store.restoreSession("sess_1")).toBe(false);
+    expect(await store.deleteSession("sess_1")).toBe(false);
+    expect(await store.renameBot("bot_1", "New")).toBe(false);
+    expect(await store.saveSoul("bot_1", { personality: "p", soul: "s" })).toBe(false);
+    expect(await store.editMemory("mem_1", "text")).toBe(false);
+    expect(await store.deleteRoutine("r1")).toBe(false);
+    expect(await store.deleteWork("bot_1", "w1")).toBe(false);
+
+    expect(store.addMachineNote("mac_1", "note")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(store.approveComputer("mac", null)).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.deleteBot("bot_1")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.renameSession("sess_1", "New")).toBe(PREVIEW_READONLY_MESSAGE);
+    expect(await store.decideApproval("bot_1", "a1", "allow_once")).toBe(PREVIEW_READONLY_MESSAGE);
+
+    expect(await store.loadStepRules("bot_1")).toBeNull();
+    expect(await store.loadDreamStatus("bot_1")).toBeNull();
+    expect(await store.loadSoulVersions("bot_1")).toBeNull();
+    expect(await store.loadWorkDetail("bot_1", "w1")).toBeNull();
+
+    expect(await store.agentControl("bot_1", "c1", { action: "cancel" } as never)).toEqual({
+      ok: false,
+      error: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.submitForm("sess_1", "m1", { blockId: "b1", elementId: "e1", values: {} } as never)).toEqual({
+      ok: false,
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.addPasskey("key")).toEqual({
+      status: "failed",
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.logout()).toEqual({
+      ok: false,
+      conflict: false,
+      signedOut: false,
+      message: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.setRequirePasskey(true)).toMatchObject({
+      cancelled: false,
+      failure: PREVIEW_READONLY_MESSAGE,
+    });
+    expect(await store.connectProvider({} as never)).toMatchObject({
+      ok: false,
+      failure: PREVIEW_READONLY_MESSAGE,
+      saved: false,
+    });
+    await expect(store.loadChatGptModels()).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+    await expect(store.loadProviderModels("openrouter")).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+
+    // No server/network mutations or presence occurred during preview.
+    expect(cloud.streamConnections).toBe(0);
+    expect(cloud.presence).toEqual([]);
+    expect(cloud.calls.filter((call) => call.method !== "getBots" && call.method !== "getConnections" && call.method !== "getMachines" && call.method !== "getPasskeys")).toEqual([]);
+
+    // Unlisted / unknown actions are explicitly rejected with PREVIEW_READONLY (sync throws, async rejects).
+    let readOnly = true;
+    let syncRan = false;
+    let asyncRan = false;
+    const guarded = createPreviewActionGuard(
+      {
+        unknownSyncAction() {
+          syncRan = true;
+          return "ok";
+        },
+        async unknownAsyncAction() {
+          asyncRan = true;
+          return "ok";
+        },
+      },
+      () => readOnly,
+    );
+    let syncErr: unknown;
+    try {
+      guarded.unknownSyncAction();
+    } catch (error) {
+      syncErr = error;
+    }
+    expect(syncErr).toBeInstanceOf(PreviewReadOnlyError);
+    expect((syncErr as PreviewReadOnlyError).code).toBe("PREVIEW_READONLY");
+    expect(syncRan).toBe(false);
+
+    await expect(guarded.unknownAsyncAction()).rejects.toMatchObject({
+      name: "PreviewReadOnlyError",
+      code: "PREVIEW_READONLY",
+    });
+    expect(asyncRan).toBe(false);
+
+    readOnly = false;
+    expect(guarded.unknownSyncAction()).toBe("ok");
+    expect(await guarded.unknownAsyncAction()).toBe("ok");
+    expect(syncRan).toBe(true);
+    expect(asyncRan).toBe(true);
+
+    release();
+    await waitFor(() => store.getState().auth === "ready");
   });
 });

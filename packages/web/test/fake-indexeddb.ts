@@ -13,6 +13,7 @@ interface FakeHost {
   latencyMs: number;
   later(callback: () => void): void;
   countWrite(databaseName?: string): void;
+  beforePut?(info: { database: string; store: string; key: string; value: unknown }): void;
 }
 
 const CACHE_DB = "tinybots-cache-v1";
@@ -39,6 +40,7 @@ class FakeObjectStoreData {
     readonly keyPath: string | null,
     private readonly host: FakeHost,
     readonly databaseName = "",
+    readonly storeName = "",
   ) {}
 
   createIndex(name: string, keyPath: string): void {
@@ -58,6 +60,7 @@ class FakeObjectStoreData {
       ? (value as Record<string, unknown>)[this.keyPath]
       : explicitKey;
     if (typeof key !== "string") throw new Error("DataError");
+    this.host.beforePut?.({ database: this.databaseName, store: this.storeName, key, value });
     this.data.set(key, cloneValue(value));
     this.host.countWrite(this.databaseName);
     return key;
@@ -198,7 +201,7 @@ class FakeDatabase {
 
   createObjectStore(name: string, options?: { keyPath?: string }): FakeObjectStoreData {
     if (this.stores.has(name)) throw new Error("ConstraintError");
-    const store = new FakeObjectStoreData(options?.keyPath ?? null, this.host, this.name);
+    const store = new FakeObjectStoreData(options?.keyPath ?? null, this.host, this.name, name);
     this.stores.set(name, store);
     return store;
   }
@@ -229,6 +232,8 @@ export class FakeIndexedDB implements FakeHost {
   latencyMs = 0;
   /** Number of put/delete calls that actually changed stored data. */
   writes = 0;
+  /** Optional fault-injection hook invoked before each objectStore.put(). */
+  beforePut?: (info: { database: string; store: string; key: string; value: unknown }) => void;
 
   later(callback: () => void): void {
     setTimeout(callback, this.latencyMs);

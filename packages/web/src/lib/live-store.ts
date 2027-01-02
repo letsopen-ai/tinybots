@@ -98,6 +98,7 @@ import {
   readCacheScopeHint,
   readCachedHistory,
   removeCachedSession,
+  resumeLocalCache,
   setLocalCacheEnabled as setCacheFeatureEnabled,
   suspendLocalCache,
   writeCacheScopeHint,
@@ -106,6 +107,8 @@ import {
   type CachedBot,
   type CachedMessage,
   type CacheControlMessage,
+  type CacheHistoryInput,
+  type CacheRefreshSession,
 } from "./local-cache";
 import { getTopSessionForBot } from "./selectors";
 import {
@@ -1301,14 +1304,14 @@ export function createLiveStore(
         },
         draftFor(cached.id),
       );
+      const isActiveCached = cached.id === preview.activeHistory?.sessionId;
       mapped.fromCache = true;
-      mapped.loaded = cached.id === preview.activeHistory?.sessionId;
-      mapped.messages =
-        cached.id === preview.activeHistory?.sessionId && !cached.kind
-          ? (preview.activeHistory?.messages ?? []).map(previewMessage)
-          : [];
-      if (cached.id === preview.activeHistory?.sessionId) {
-        mapped.messages = (preview.activeHistory?.messages ?? []).map(previewMessage);
+      mapped.loaded = isActiveCached;
+      mapped.messages = isActiveCached
+        ? (preview.activeHistory?.messages ?? []).map(previewMessage)
+        : [];
+      if (isActiveCached && preview.activeHistory?.truncated) {
+        mapped.cacheTruncated = true;
       }
       if (cached.archivedAt !== null) archivedSessions.push(mapped);
       else sessions.push(mapped);
@@ -1423,6 +1426,8 @@ export function createLiveStore(
       target.messages = cached.messages.map(previewMessage);
       target.loaded = true;
       target.title = cached.title;
+      if (cached.truncated) target.cacheTruncated = true;
+      else delete target.cacheTruncated;
     });
   }
 
@@ -1498,6 +1503,7 @@ export function createLiveStore(
         .map((message) => projectCachedMessage(message as unknown as ApiMessage));
       const covered = Math.max(
         coveredSeqBySession.get(sessionId) ?? 0,
+        includedSeqBySession.get(sessionId) ?? 0,
         lastEventSeqBySession.get(sessionId) ?? 0,
       );
       if (covered <= 0) continue;
@@ -2056,6 +2062,8 @@ export function createLiveStore(
     session.messages = historyMessages;
     session.blocked = false;
     delete session.blockedResult;
+    delete session.fromCache;
+    delete session.cacheTruncated;
     session.loaded = true;
     const pending = pendingSends.get(session.id);
     if (pending) markSending(session, pending);
@@ -7872,9 +7880,8 @@ export function createLiveStore(
       if (!enabled) {
         hydrationGeneration += 1;
         cancelCacheWrites();
-      }
-      setState((draft) => {
-        if (!enabled) {
+        cacheScopeKey = null;
+        setState((draft) => {
           draft.cacheSuspended = true;
           if (
             draft.cacheView === "hydrating" ||
@@ -7890,12 +7897,132 @@ export function createLiveStore(
             draft.hydratedScope = null;
           } else if (draft.auth === "ready") {
             draft.cacheView = "none";
+            draft.hydratedScope = null;
           }
-        } else {
-          draft.cacheView = draft.auth === "ready" ? "live" : "none";
-          draft.cacheSuspended = cacheSuspendedReason() !== null;
+        });
+        return;
+      }
+
+      // Runtime enable: clear this page's suspended/paused flags, derive scope
+      // from current auth state, write the scope hint cookie, and persist a
+      // snapshot immediately (or trigger refresh if the device id is not yet known).
+      resumeLocalCache();
+      const scopeKey = state.approvalDevice?.id ?? null;
+      if (state.auth === "ready") {
+        if (scopeKey) {
+          cacheScopeKey = scopeKey;
+          setState((draft) => {
+            draft.cacheView = "live";
+            draft.hydratedScope = scopeKey;
+            draft.cacheSuspended = false;
+          });
+          const snapshotBots = state.bots
+            .map((bot) => projectCachedBot(bot))
+            .filter((bot): bot is NonNullable<typeof bot> => bot !== null);
+          const snapshotSessions: CacheRefreshSession[] = [
+            ...state.sessions,
+            ...state.archivedSessions,
+          ]
+            .filter((session) => session.kind !== "work" && !session.fromCache)
+            .map((session) => {
+              const firstAt = session.messages[0]?.createdAt ?? session.lastOpenedAt;
+              const lastAt = session.messages.at(-1)?.createdAt ?? session.lastOpenedAt;
+              return {
+                id: session.id,
+                botId: session.botId,
+                title: session.title,
+                ...(session.kind === "chat" ? { kind: "chat" as const } : {}),
+                archivedAt: session.archivedAt,
+                lastOpenedAt: session.lastOpenedAt,
+                createdAt: firstAt,
+                updatedAt: lastAt,
+              };
+            });
+          const activeSessionId = state.openSessionByBot[state.activeBotId];
+          const activeSession = activeSessionId
+            ? state.sessions.find(
+                (session) =>
+                  session.id === activeSessionId && session.botId === state.activeBotId,
+              )
+            : undefined;
+          let activeHistoryInput: CacheHistoryInput | null = null;
+          if (
+            activeSession &&
+            activeSession.kind !== "work" &&
+            activeSession.archivedAt === null &&
+            activeSession.loaded !== false &&
+            !activeSession.fromCache &&
+            !staleAfterReset.has(activeSession.id) &&
+            !closedChats.has(activeSession.id)
+          ) {
+            const covered = Math.max(
+              coveredSeqBySession.get(activeSession.id) ?? 0,
+              includedSeqBySession.get(activeSession.id) ?? 0,
+              lastEventSeqBySession.get(activeSession.id) ?? 0,
+            );
+            rememberCoveredSeq(activeSession.id, covered);
+            activeHistoryInput = {
+              botId: activeSession.botId,
+              sessionId: activeSession.id,
+              title: activeSession.title,
+              lastOpenedAt: activeSession.lastOpenedAt,
+              snapshotSeq: includedSeqBySession.get(activeSession.id) ?? covered,
+              coveredSeq: covered,
+              messages: activeSession.messages
+                .filter((message) => !message.delivery)
+                .map((message) => projectCachedMessage(message as unknown as ApiMessage)),
+              archivedAt: activeSession.archivedAt,
+            };
+          }
+          const commitScope = scopeKey;
+          const openMap = { ...state.openSessionByBot };
+          const activeBotId = state.activeBotId;
+          const priorHint = readCacheScopeHint();
+          if (!priorHint || priorHint === commitScope) {
+            writeCacheScopeHint(commitScope);
+          }
+          void (async () => {
+            try {
+              if (priorHint && priorHint !== commitScope) {
+                await discardUntrustedCache("scope_changed");
+                if (!cacheFeatureEnabled() || cacheScopeKey !== commitScope) return;
+                writeCacheScopeHint(commitScope);
+              }
+              await writeRefreshSnapshot({
+                scopeKey: commitScope,
+                activeBotId,
+                openSessionByBot: openMap,
+                bots: snapshotBots,
+                sessions: snapshotSessions,
+                activeHistory: activeHistoryInput,
+              });
+            } catch {
+              // Cache is rebuildable; network state stays live.
+            }
+          })();
+          return;
         }
+        // Device id is not available yet; trigger a refresh to fetch it and seed cache.
+        cacheScopeKey = null;
+        setState((draft) => {
+          draft.cacheView = "none";
+          draft.hydratedScope = null;
+          draft.cacheSuspended = false;
+        });
+        void refresh().catch(() => undefined);
+        return;
+      }
+
+      setState((draft) => {
+        draft.cacheView = "none";
+        draft.hydratedScope = null;
+        draft.cacheSuspended = false;
       });
+      if (state.auth === "error") {
+        void refresh().catch(() => undefined);
+      } else if (state.auth === "loading") {
+        startCacheHydration();
+      }
     },
   };
 
@@ -7938,78 +8065,10 @@ export function createLiveStore(
   startCacheHydration();
   void refresh();
 
-  const PREVIEW_ALLOWED = new Set<string>([
-    "selectSession",
-    "selectBotTopSession",
-    "setDraft",
-    "toggleSessions",
-    "expandBotsBot",
-    "setToast",
-    "openScreen",
-    "openRoot",
-    "openBots",
-    "openAppSettings",
-    "replaceScreen",
-    "backScreen",
-    "closeModal",
-    "openBotComputers",
-    "openMachineFromComputers",
-    "openMachineFromBot",
-    "dispatch",
-    "destroy",
-    "clearLocalCache",
-    "setLocalCacheEnabled",
-    "refresh",
-  ]);
-  const PREVIEW_VOID_REFUSED = new Set<string>([
-    "sendMessage",
-    "attachFiles",
-    "removePendingAttachment",
-    "retryPendingAttachment",
-    "removeQueuedMessage",
-    "clearQueuedMessages",
-    "dispatchQueuedMessage",
-    "interruptQueuedMessages",
-    "pauseRun",
-    "resumeRun",
-    "stopRun",
-    "togglePin",
-    "chooseComputer",
-    "setTheme",
-    "setAutoMemory",
-    "setSessionPresence",
-    "setDelegateToCodex",
-    "undoMemory",
-    "restoreMemory",
-    "deleteMemory",
-    "createBot",
-    "deleteBot",
-  ]);
-  const PREVIEW_FALSE_REFUSED = new Set<string>(["selectModel", "editMemory"]);
-  /**
-   * Read-only preview/offline enforcement at the action layer: every write or
-   * network action is refused here, not only disabled in the UI. Navigation,
-   * scrolling, local search and draft editing remain available.
-   */
-  const guardedActions = new Proxy(actions, {
-    get(target, property, receiver) {
-      const value = Reflect.get(target, property, receiver);
-      if (typeof value !== "function") return value;
-      return (...args: unknown[]) => {
-        if (
-          typeof property === "string" &&
-          !PREVIEW_ALLOWED.has(property) &&
-          cacheReadOnlyView() &&
-          !state.passkeyStep
-        ) {
-          if (PREVIEW_VOID_REFUSED.has(property)) return undefined;
-          if (PREVIEW_FALSE_REFUSED.has(property)) return false;
-          return Promise.resolve("本机副本为只读，联网更新完成后才能操作。");
-        }
-        return value.apply(receiver, args);
-      };
-    },
-  });
+  const guardedActions = createPreviewActionGuard(
+    actions,
+    () => cacheReadOnlyView() && !state.passkeyStep,
+  );
 
   return {
     ...guardedActions,
@@ -8019,5 +8078,342 @@ export function createLiveStore(
       return () => listeners.delete(listener);
     },
   };
+}
+
+export const PREVIEW_READONLY_MESSAGE = "本机副本为只读，联网更新完成后才能操作。";
+
+export class PreviewReadOnlyError extends Error {
+  readonly code = "PREVIEW_READONLY" as const;
+  readonly action: string;
+
+  constructor(action: string, message = PREVIEW_READONLY_MESSAGE) {
+    super(message);
+    this.name = "PreviewReadOnlyError";
+    this.action = action;
+  }
+}
+
+export type PreviewActionPolicy =
+  | "allow"
+  | "refuse_void"
+  | "refuse_async_void"
+  | "refuse_false"
+  | "refuse_async_false"
+  | "refuse_error_string"
+  | "refuse_async_error_string"
+  | "refuse_async_null"
+  | "refuse_async_ok_error"
+  | "refuse_async_ok_message"
+  | "refuse_async_status_failed"
+  | "refuse_async_removal"
+  | "refuse_async_failure"
+  | "refuse_async_connect_provider"
+  | "refuse_reject_async";
+
+/**
+ * Exhaustive classification of every AppActions method during read-only local
+ * cache preview/offline mode. Typed against `keyof AppActions` so adding a new
+ * action fails typecheck and unit tests until explicitly classified.
+ */
+export const PREVIEW_ACTION_POLICY: Readonly<Record<keyof AppActions, PreviewActionPolicy>> = {
+  // Local readonly navigation, draft editing, cache controls and refresh.
+  selectSession: "allow",
+  selectBotTopSession: "allow",
+  setDraft: "allow",
+  toggleSessions: "allow",
+  expandBotsBot: "allow",
+  setToast: "allow",
+  openScreen: "allow",
+  openRoot: "allow",
+  openBots: "allow",
+  openAppSettings: "allow",
+  replaceScreen: "allow",
+  backScreen: "allow",
+  closeModal: "allow",
+  openBotComputers: "allow",
+  openMachineFromComputers: "allow",
+  openMachineFromBot: "allow",
+  dispatch: "allow",
+  destroy: "allow",
+  clearLocalCache: "allow",
+  setLocalCacheEnabled: "allow",
+  refresh: "allow",
+
+  // Refused sync void actions.
+  sendMessage: "refuse_void",
+  attachFiles: "refuse_void",
+  removePendingAttachment: "refuse_void",
+  retryPendingAttachment: "refuse_void",
+  removeQueuedMessage: "refuse_void",
+  clearQueuedMessages: "refuse_void",
+  dispatchQueuedMessage: "refuse_void",
+  interruptQueuedMessages: "refuse_void",
+  pauseRun: "refuse_void",
+  resumeRun: "refuse_void",
+  stopRun: "refuse_void",
+  togglePin: "refuse_void",
+  chooseComputer: "refuse_void",
+  setTheme: "refuse_void",
+  setAutoMemory: "refuse_void",
+  setSessionPresence: "refuse_void",
+  setDelegateToCodex: "refuse_void",
+  undoMemory: "refuse_void",
+  restoreMemory: "refuse_void",
+  deleteMemory: "refuse_void",
+  saveMachineAccess: "refuse_void",
+  startPairing: "refuse_void",
+  setGatewayBilling: "refuse_void",
+  setGatewayId: "refuse_void",
+  setGatewayModel: "refuse_void",
+  setChatGptState: "refuse_void",
+  setCustomState: "refuse_void",
+  disconnectConnection: "refuse_void",
+  createBot: "refuse_void",
+  createSession: "refuse_void",
+  retryMessage: "refuse_void",
+  discardFailedMessage: "refuse_void",
+  clickReply: "refuse_void",
+  createInvite: "refuse_void",
+  loadPasskeyStatus: "refuse_void",
+  closePasskeyStep: "refuse_void",
+  loadMemories: "refuse_void",
+  loadConnectors: "refuse_void",
+  loadSecrets: "refuse_void",
+  loadRoutines: "refuse_void",
+  openRoutineChat: "refuse_void",
+  openDeck: "refuse_void",
+  closeDeck: "refuse_void",
+  setDeckDraft: "refuse_void",
+  openWorkThread: "refuse_void",
+  loadUsage: "refuse_void",
+  loadPushConfig: "refuse_void",
+  openApprovalTarget: "refuse_void",
+
+  // Refused async Promise<void> actions.
+  dismissPasskeyNotice: "refuse_async_void",
+  loadMachines: "refuse_async_void",
+  cancelChatGptDeviceLogin: "refuse_async_void",
+  setConnectorBotEnabled: "refuse_async_void",
+  allowConnectorReadTools: "refuse_async_void",
+  setConnectorToolPolicy: "refuse_async_void",
+  loadDeck: "refuse_async_void",
+  loadOutputs: "refuse_async_void",
+  loadWorks: "refuse_async_void",
+  loadMoreDeck: "refuse_async_void",
+  acknowledgeUsageNotices: "refuse_async_void",
+
+  // Refused sync boolean actions.
+  selectModel: "refuse_false",
+  simulateCodeEntry: "refuse_false",
+
+  // Refused async Promise<boolean> actions.
+  editMemory: "refuse_async_false",
+  renameBot: "refuse_async_false",
+  saveSoul: "refuse_async_false",
+  archiveSession: "refuse_async_false",
+  restoreSession: "refuse_async_false",
+  deleteSession: "refuse_async_false",
+  loadDevices: "refuse_async_false",
+  loadPasskeys: "refuse_async_false",
+  removeMachine: "refuse_async_false",
+  deleteRoutine: "refuse_async_false",
+  pauseRoutine: "refuse_async_false",
+  resumeRoutine: "refuse_async_false",
+  deleteWork: "refuse_async_false",
+
+  // Refused sync string | null error-returning actions.
+  addMachineNote: "refuse_error_string",
+  approveComputer: "refuse_error_string",
+
+  // Refused async Promise<string | null> or Promise<T | string> error-returning actions.
+  setBotOutlawMode: "refuse_async_error_string",
+  updateBotLimits: "refuse_async_error_string",
+  setRunNotifications: "refuse_async_error_string",
+  deleteBot: "refuse_async_error_string",
+  renameSession: "refuse_async_error_string",
+  loadArchivedSessions: "refuse_async_error_string",
+  loadArchiveRetention: "refuse_async_error_string",
+  saveArchiveRetention: "refuse_async_error_string",
+  exportData: "refuse_async_error_string",
+  checkPasskey: "refuse_async_error_string",
+  setApprovalWindow: "refuse_async_error_string",
+  undoPasskeyNotice: "refuse_async_error_string",
+  signInWithPasskey: "refuse_async_error_string",
+  renameMachine: "refuse_async_error_string",
+  updateMachine: "refuse_async_error_string",
+  resetMachineAgentUsage: "refuse_async_error_string",
+  addMemory: "refuse_async_error_string",
+  saveGatewayConnection: "refuse_async_error_string",
+  saveChatGptConnection: "refuse_async_error_string",
+  refreshChatGptConnection: "refuse_async_error_string",
+  saveChatGptModel: "refuse_async_error_string",
+  saveCustomConnection: "refuse_async_error_string",
+  saveModelWindow: "refuse_async_error_string",
+  deleteConnector: "refuse_async_error_string",
+  testConnector: "refuse_async_error_string",
+  signOutConnector: "refuse_async_error_string",
+  decideApproval: "refuse_async_error_string",
+  cancelSecretRequest: "refuse_async_error_string",
+  deleteSecret: "refuse_async_error_string",
+  createRoutine: "refuse_async_error_string",
+  updateRoutine: "refuse_async_error_string",
+  runRoutine: "refuse_async_error_string",
+  cancelTask: "refuse_async_error_string",
+  restoreTask: "refuse_async_error_string",
+  startChat: "refuse_async_error_string",
+  resolveTask: "refuse_async_error_string",
+  undoSoulChange: "refuse_async_error_string",
+  loadMemoryBatch: "refuse_async_error_string",
+  undoMemoryBatch: "refuse_async_error_string",
+  restoreSoul: "refuse_async_error_string",
+  loadWorkSwitchOptions: "refuse_async_error_string",
+  saveUsageSettings: "refuse_async_error_string",
+  enablePushNotifications: "refuse_async_error_string",
+  disablePushNotifications: "refuse_async_error_string",
+  sendTestPushNotification: "refuse_async_error_string",
+
+  // Refused async Promise<T | null> loaders (null means unavailable).
+  loadStepRules: "refuse_async_null",
+  removeStepRule: "refuse_async_null",
+  loadDreamStatus: "refuse_async_null",
+  loadSoulVersions: "refuse_async_null",
+  loadWorkDetail: "refuse_async_null",
+
+  // Refused async structured result actions.
+  agentControl: "refuse_async_ok_error",
+  sendWorkMessage: "refuse_async_ok_error",
+  controlWork: "refuse_async_ok_error",
+  switchWorkAgent: "refuse_async_ok_error",
+  dismissWorkStall: "refuse_async_ok_error",
+
+  submitForm: "refuse_async_ok_message",
+  saveProviderConnection: "refuse_async_ok_message",
+  fulfilSecretRequest: "refuse_async_ok_message",
+  replaceSecret: "refuse_async_ok_message",
+  resolveUnknown: "refuse_async_ok_message",
+  inboxCallDetails: "refuse_async_ok_message",
+
+  addPasskey: "refuse_async_status_failed",
+  confirmPasskey: "refuse_async_status_failed",
+  startChatGptDeviceLogin: "refuse_async_status_failed",
+  pollChatGptDeviceLogin: "refuse_async_status_failed",
+
+  revokeDevice: "refuse_async_removal",
+  logout: "refuse_async_removal",
+  removePasskey: "refuse_async_removal",
+
+  setRequirePasskey: "refuse_async_failure",
+  createConnector: "refuse_async_failure",
+  updateConnector: "refuse_async_failure",
+  beginConnectorSignIn: "refuse_async_failure",
+
+  connectProvider: "refuse_async_connect_provider",
+
+  // Refused async catalog loaders whose error contract is rejection.
+  loadChatGptModels: "refuse_reject_async",
+  loadGatewayGateways: "refuse_reject_async",
+  loadGatewayModels: "refuse_reject_async",
+  loadProviderModels: "refuse_reject_async",
+};
+
+function isAsyncFunction(fn: unknown): boolean {
+  if (typeof fn !== "function") return false;
+  return (
+    fn.constructor?.name === "AsyncFunction" ||
+    Object.prototype.toString.call(fn) === "[object AsyncFunction]"
+  );
+}
+
+function refusePreviewAction(
+  action: string,
+  policy: PreviewActionPolicy | undefined,
+  original: unknown,
+): unknown {
+  switch (policy) {
+    case "refuse_void":
+      return undefined;
+    case "refuse_async_void":
+      return Promise.resolve(undefined);
+    case "refuse_false":
+      return false;
+    case "refuse_async_false":
+      return Promise.resolve(false);
+    case "refuse_error_string":
+      return PREVIEW_READONLY_MESSAGE;
+    case "refuse_async_error_string":
+      return Promise.resolve(PREVIEW_READONLY_MESSAGE);
+    case "refuse_async_null":
+      return Promise.resolve(null);
+    case "refuse_async_ok_error":
+      return Promise.resolve({ ok: false, error: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_ok_message":
+      return Promise.resolve({ ok: false, message: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_status_failed":
+      return Promise.resolve({ status: "failed" as const, message: PREVIEW_READONLY_MESSAGE });
+    case "refuse_async_removal":
+      return Promise.resolve({
+        ok: false,
+        conflict: false,
+        signedOut: false,
+        message: PREVIEW_READONLY_MESSAGE,
+      });
+    case "refuse_async_failure":
+      return Promise.resolve({
+        cancelled: false,
+        failure: PREVIEW_READONLY_MESSAGE,
+        connector: null,
+      });
+    case "refuse_async_connect_provider":
+      return Promise.resolve({
+        ok: false,
+        failure: PREVIEW_READONLY_MESSAGE,
+        saved: false,
+        needsConfirmation: false,
+        existing: null,
+        connectorId: null,
+        name: null,
+        host: null,
+        toolCount: null,
+        testError: null,
+      });
+    case "refuse_reject_async":
+      return Promise.reject(new PreviewReadOnlyError(action));
+    default: {
+      // Unlisted action: explicitly reject with PREVIEW_READONLY rather than
+      // returning a truthy string that violates sync/boolean/void contracts.
+      const error = new PreviewReadOnlyError(action);
+      if (isAsyncFunction(original)) return Promise.reject(error);
+      throw error;
+    }
+  }
+}
+
+/**
+ * Read-only preview/offline enforcement at the action layer: every write or
+ * network action is explicitly classified and refused here, not only disabled
+ * in the UI. Unlisted actions are explicitly rejected with PREVIEW_READONLY.
+ */
+export function createPreviewActionGuard<T extends object>(
+  targetActions: T,
+  isReadOnly: () => boolean,
+  policyTable: Readonly<Record<string, PreviewActionPolicy>> = PREVIEW_ACTION_POLICY,
+): T {
+  return new Proxy(targetActions, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (typeof property === "string" && isReadOnly()) {
+          const policy = Object.prototype.hasOwnProperty.call(policyTable, property)
+            ? policyTable[property]
+            : undefined;
+          if (policy !== "allow") {
+            return refusePreviewAction(property, policy, value);
+          }
+        }
+        return value.apply(receiver, args);
+      };
+    },
+  });
 }
 

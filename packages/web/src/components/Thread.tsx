@@ -635,6 +635,7 @@ export function Thread() {
     !session.streamText &&
     !session.streamSpec &&
     !session.sending &&
+    !session.cacheTruncated &&
     !run &&
     !blocked;
   // The welcome is for a genuinely empty thread only. A loading session shows
@@ -659,6 +660,11 @@ export function Thread() {
       {state.mode === "live" && (state.online === false || state.reconnecting) ? (
         <div className="offlineNotice" role="status">
           {state.online === false ? "Offline — reconnecting when your connection returns." : "Reconnecting to the live stream…"}
+        </div>
+      ) : null}
+      {session.cacheTruncated ? (
+        <div className="offlineNotice cacheTruncatedNotice" role="status">
+          Showing recent cached messages only — earlier messages can be loaded when online.
         </div>
       ) : null}
       {[

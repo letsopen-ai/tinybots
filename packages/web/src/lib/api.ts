@@ -268,6 +268,8 @@ export interface Session {
   sending?: boolean;
   /** Read-only projection hydrated from this browser's cache. Never written back. */
   fromCache?: boolean;
+  /** True when the cached local copy of this chat was truncated to fit storage limits. */
+  cacheTruncated?: boolean;
 }
 
 export interface TaskRun {
