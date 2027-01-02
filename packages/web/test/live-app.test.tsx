@@ -188,16 +188,11 @@ describe("live app: sign-in, onboarding and chat", () => {
       const { server, session } = serverWithBot();
       server.config.autoReply = false;
       const finalToolUse = { used: 5, limit: 5 };
-      const outcome = {
-        status: "notice",
-        text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
-        action: { label: "继续", message: "继续" },
-      } as const;
       if (path === "history") {
         server.messages.set(session.id, [
           {
             id: "u1", sessionId: session.id, role: "user", runId: "old-run",
-            text: "Do work", createdAt: 1, outcome,
+            text: "Do work", createdAt: 1,
           },
           {
             id: "a1", sessionId: session.id, role: "assistant", runId: "old-run",
@@ -243,7 +238,6 @@ describe("live app: sign-in, onboarding and chat", () => {
           status: "done",
           text: "Wrapped up after checking.",
           toolUse: finalToolUse,
-          outcome,
           message: {
             id: "a_live",
             sessionId: session.id,
@@ -257,7 +251,8 @@ describe("live app: sign-in, onboarding and chat", () => {
         server.activeRuns.delete(session.id);
       }
       await screen.findByText("Wrapped up after checking.");
-      await screen.findByText(outcome.text);
+      expect(screen.queryByText(/工具调用上限/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "继续" })).toBeNull();
       // Final metadata is collapsed: only the count and the spent-budget hint show.
       const toggle = await screen.findByRole("button", {
         name: "5 tools · tool budget used up",
@@ -275,6 +270,197 @@ describe("live app: sign-in, onboarding and chat", () => {
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
     },
   );
+
+  it.each(["live", "history"])(
+    "hides legacy tool-call limit notices when the same run already has a visible assistant reply (%s)",
+    async (path) => {
+      const { server, session } = serverWithBot();
+      server.config.autoReply = false;
+      const finalToolUse = { used: 5, limit: 5 };
+      const outcome = {
+        status: "notice",
+        text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+        action: { label: "继续", message: "继续" },
+      } as const;
+      if (path === "history") {
+        server.messages.set(session.id, [
+          {
+            id: "u_legacy", sessionId: session.id, role: "user", runId: "legacy-run",
+            text: "Log issue", createdAt: 1, outcome,
+          },
+          {
+            id: "a_legacy", sessionId: session.id, role: "assistant", runId: "legacy-run",
+            text: "已记录为 #359。", toolUse: finalToolUse, createdAt: 2,
+          },
+        ]);
+      }
+      const { store } = renderLive(server);
+      await waitReady();
+      if (path === "live") {
+        act(() => store.sendMessage("Log issue", session.id));
+        await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+        const run = server.activeRuns.get(session.id)!;
+        server.emit("bot_1", {
+          type: "run.finished",
+          sessionId: session.id,
+          runId: run.id,
+          status: "done",
+          text: "已记录为 #359。",
+          toolUse: finalToolUse,
+          outcome,
+          message: {
+            id: "a_legacy_live",
+            sessionId: session.id,
+            role: "assistant",
+            text: "已记录为 #359。",
+            runId: run.id,
+            toolUse: finalToolUse,
+            createdAt: Date.now(),
+          },
+        });
+        server.activeRuns.delete(session.id);
+      }
+      await screen.findByText("已记录为 #359。");
+      expect(screen.queryByText(outcome.text)).toBeNull();
+      expect(screen.queryByRole("button", { name: "继续" })).toBeNull();
+      // Server state is not mutated — only rendering suppresses the stale notice.
+      const storedUser = store
+        .getState()
+        .sessions.find((candidate) => candidate.id === session.id)
+        ?.messages.find((candidate) => candidate.role === "user");
+      expect(storedUser?.outcome).toEqual(outcome);
+    },
+  );
+
+  it.each(["live", "history"])(
+    "shows tool-call limit notice with Continue when the run has no visible assistant reply (%s)",
+    async (path) => {
+      const { server, session } = serverWithBot();
+      server.config.autoReply = false;
+      const outcome = {
+        status: "notice",
+        text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+        action: { label: "继续", message: "继续" },
+      } as const;
+      if (path === "history") {
+        server.messages.set(session.id, [
+          {
+            id: "u_empty", sessionId: session.id, role: "user", runId: "empty-run",
+            text: "Keep checking", createdAt: 1, outcome,
+          },
+        ]);
+      }
+      const { store, user } = renderLive(server);
+      await waitReady();
+      if (path === "live") {
+        act(() => store.sendMessage("Keep checking", session.id));
+        await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+        const run = server.activeRuns.get(session.id)!;
+        server.emit("bot_1", {
+          type: "run.finished",
+          sessionId: session.id,
+          runId: run.id,
+          status: "done",
+          toolUse: { used: 5, limit: 5 },
+          outcome,
+        });
+        server.activeRuns.delete(session.id);
+      }
+      await screen.findByText(outcome.text);
+      const continueBtn = screen.getByRole("button", { name: "继续" });
+      await user.click(continueBtn);
+      await waitFor(() => {
+        const sent = server.calls.filter((call) => call.method === "sendMessage").at(-1);
+        expect(sent?.args[1]).toBe(session.id);
+        expect(sent?.args[2]).toMatchObject({ text: "继续" });
+      });
+    },
+  );
+
+  it.each(["live", "history"])(
+    "keeps time-limit notices visible alongside a visible assistant reply (%s)",
+    async (path) => {
+      const { server, session } = serverWithBot();
+      server.config.autoReply = false;
+      const outcome = {
+        status: "notice",
+        text: "这次对话已达到时间上限，任务可能尚未完成。",
+        action: { label: "继续", message: "继续" },
+      } as const;
+      if (path === "history") {
+        server.messages.set(session.id, [
+          {
+            id: "u_time", sessionId: session.id, role: "user", runId: "time-run",
+            text: "Long task", createdAt: 1, outcome,
+          },
+          {
+            id: "a_time", sessionId: session.id, role: "assistant", runId: "time-run",
+            text: "Partial progress before timeout.", createdAt: 2,
+          },
+        ]);
+      }
+      const { store } = renderLive(server);
+      await waitReady();
+      if (path === "live") {
+        act(() => store.sendMessage("Long task", session.id));
+        await waitFor(() => expect(server.activeRuns.has(session.id)).toBe(true));
+        const run = server.activeRuns.get(session.id)!;
+        server.emit("bot_1", {
+          type: "run.finished",
+          sessionId: session.id,
+          runId: run.id,
+          status: "done",
+          text: "Partial progress before timeout.",
+          outcome,
+          message: {
+            id: "a_time_live",
+            sessionId: session.id,
+            role: "assistant",
+            text: "Partial progress before timeout.",
+            runId: run.id,
+            createdAt: Date.now(),
+          },
+        });
+        server.activeRuns.delete(session.id);
+      }
+      await screen.findByText("Partial progress before timeout.");
+      await screen.findByText(outcome.text);
+      expect(screen.getByRole("button", { name: "继续" })).toBeTruthy();
+    },
+  );
+
+  it("deduplicates legacy persisted tool-call limit notices across a flushed batch in history", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    server.messages.set(session.id, [
+      {
+        id: "u_batch_1", sessionId: session.id, role: "user", runId: "batch-empty-run",
+        text: "Queued one", createdAt: 1, outcome,
+      },
+      {
+        id: "u_batch_2", sessionId: session.id, role: "user", runId: "batch-empty-run",
+        text: "Queued two", createdAt: 2, outcome,
+      },
+    ]);
+    const { user } = renderLive(server);
+    await waitReady();
+    await screen.findByText("Queued one");
+    await screen.findByText("Queued two");
+    expect(await screen.findAllByText(outcome.text)).toHaveLength(1);
+    const continueButtons = screen.getAllByRole("button", { name: "继续" });
+    expect(continueButtons).toHaveLength(1);
+    await user.click(continueButtons[0]!);
+    await waitFor(() => {
+      const sent = server.calls.filter((call) => call.method === "sendMessage").at(-1);
+      expect(sent?.args[1]).toBe(session.id);
+      expect(sent?.args[2]).toMatchObject({ text: "继续" });
+    });
+  });
 
   it("renders interactive replies with clicks, failed and stopped outcomes with Try again", async () => {
     const { server, session } = serverWithBot();

@@ -454,6 +454,128 @@ describe("queue-only composer and queue-level Interrupt", () => {
     });
   });
 
+  it("shows only one tool-call limit notice on the last message of a flushed batch when the reply is empty", async () => {
+    const { server, session } = serverWithBot();
+    const { store, user } = renderLive(server);
+    activeStore = store;
+    await waitReady();
+
+    const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    await user.type(input, "Long run");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sessionState(store).run).toBeTruthy());
+    const firstRunId = sessionState(store).run!.id;
+
+    await queueViaEnter(user, input, "Batch one");
+    await queueViaEnter(user, input, "Batch two");
+
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await user.click(
+      within(tray).getAllByRole("button", {
+        name: "Interrupt and send all 2 queued messages",
+      })[0]!,
+    );
+
+    await waitFor(() => {
+      const run = sessionState(store).run;
+      expect(run && run.id !== firstRunId).toBe(true);
+    });
+    const newRunId = sessionState(store).run!.id;
+
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    act(() => {
+      server.emit("bot_1", {
+        type: "run.finished",
+        sessionId: session.id,
+        runId: newRunId,
+        status: "done",
+        toolUse: { used: 5, limit: 5 },
+        outcome,
+      });
+      server.activeRuns.delete(session.id);
+    });
+    await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
+
+    const flushed = sessionState(store).messages.filter((message) => message.runId === newRunId);
+    expect(flushed.map((message) => message.text)).toEqual(["Batch one", "Batch two"]);
+    expect(flushed[0]?.outcome).toBeUndefined();
+    expect(flushed[1]?.outcome).toEqual(outcome);
+    expect(await screen.findAllByText(outcome.text)).toHaveLength(1);
+    const continueButtons = screen.getAllByRole("button", { name: "继续" });
+    expect(continueButtons).toHaveLength(1);
+    await user.click(continueButtons[0]!);
+    await waitFor(() => {
+      const sent = server.calls.filter((call) => call.method === "sendMessage").at(-1);
+      expect(sent?.args[1]).toBe(session.id);
+      expect(sent?.args[2]).toMatchObject({ text: "继续" });
+    });
+  });
+
+  it("suppresses tool-call limit notices across a flushed batch when the batch run produces a visible reply", async () => {
+    const { server, session } = serverWithBot();
+    const { store, user } = renderLive(server);
+    activeStore = store;
+    await waitReady();
+
+    const input = screen.getByLabelText("Message") as HTMLTextAreaElement;
+    await user.type(input, "Long run");
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(sessionState(store).run).toBeTruthy());
+    const firstRunId = sessionState(store).run!.id;
+
+    await queueViaEnter(user, input, "Batch one");
+    await queueViaEnter(user, input, "Batch two");
+
+    const tray = await screen.findByRole("region", { name: "Queued messages" });
+    await user.click(
+      within(tray).getAllByRole("button", {
+        name: "Interrupt and send all 2 queued messages",
+      })[0]!,
+    );
+
+    await waitFor(() => {
+      const run = sessionState(store).run;
+      expect(run && run.id !== firstRunId).toBe(true);
+    });
+    const newRunId = sessionState(store).run!.id;
+
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    act(() => {
+      server.emit("bot_1", {
+        type: "run.finished",
+        sessionId: session.id,
+        runId: newRunId,
+        status: "done",
+        text: "Handled both queued messages.",
+        toolUse: { used: 5, limit: 5 },
+        outcome,
+        message: {
+          id: "a_batch_reply",
+          sessionId: session.id,
+          role: "assistant",
+          text: "Handled both queued messages.",
+          runId: newRunId,
+          toolUse: { used: 5, limit: 5 },
+          createdAt: Date.now(),
+        },
+      });
+      server.activeRuns.delete(session.id);
+    });
+    await waitFor(() => expect(sessionState(store).run ?? null).toBeNull());
+
+    await screen.findByText("Handled both queued messages.");
+    expect(screen.queryByText(outcome.text)).toBeNull();
+    expect(screen.queryByRole("button", { name: "继续" })).toBeNull();
+  });
+
   it("restores the queue and surfaces refusal or network failure, then recovers on retry", async () => {
     const { server, session } = serverWithBot();
     const { store, user } = renderLive(server);
