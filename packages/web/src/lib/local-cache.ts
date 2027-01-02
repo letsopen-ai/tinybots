@@ -1,0 +1,1373 @@
+/**
+ * Rebuildable, read-only chat cache for the web app (desktop + mobile PWA).
+ *
+ * IndexedDB `tinybots-cache-v1` v1 is independent of the approval key store
+ * and never holds credentials, pending actions, run state or live overlays.
+ * Every operation is best-effort: private mode, blocked storage, quota or
+ * corrupt records degrade to a cache miss and the app uses the network path.
+ */
+import type { ApiAttachment, ApiImage, ApiMessage, ApiSession, SessionKind } from "@tinybots/protocol";
+
+export const CACHE_DB_NAME = "tinybots-cache-v1";
+const CACHE_DB_VERSION = 1;
+const CACHE_SCHEMA_VERSION = 1;
+const META_SCOPE = "scope";
+const META_STATUS = "status";
+const UI_KEY = "ui";
+const STORES = ["meta", "ui", "bots", "sessions", "histories"] as const;
+type CacheStoreName = (typeof STORES)[number];
+const IDB_TIMEOUT_MS = 2000;
+const WRITE_TIMEOUT_MS = 4000;
+const SCOPE_COOKIE = "tinybots_cache_scope";
+const EPOCH_KEY = "tinybots.cache.epoch";
+const ENABLED_KEY = "tinybots.cache.enabled";
+const CHANNEL_NAME = "tinybots-cache";
+const DRAFTS_KEY = "tinybot.drafts.v1";
+const MB = 1024 * 1024;
+
+/** Whitelisted bot display fields. Never a full Bot record. */
+export interface CachedBot {
+  id: string;
+  name: string;
+  role: string;
+  personality: string;
+  glyph: string;
+  theme: string;
+}
+
+/** Only ordinary chat session metadata; work sessions are never stored. */
+export interface CachedSession {
+  id: string;
+  botId: string;
+  title: string;
+  kind?: "chat";
+  archivedAt: number | null;
+  lastOpenedAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CachedImage {
+  id: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  caption?: string;
+  source: string;
+  sourceLabel: string;
+  createdAt: number;
+  removed?: true;
+}
+
+export interface CachedMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  blocks?: unknown;
+  rich?: unknown;
+  via?: "button" | "form";
+  images?: CachedImage[];
+  attachments?: ApiAttachment[];
+  createdAt: number;
+  runId?: string;
+  usage?: ApiMessage["usage"];
+  toolUse?: ApiMessage["toolUse"];
+  outcome?: ApiMessage["outcome"];
+}
+
+export interface CachedHistory {
+  sessionId: string;
+  botId: string;
+  schemaVersion: 1;
+  title: string;
+  lastOpenedAt: number;
+  snapshotSeq: number;
+  coveredSeq: number;
+  cachedAt: number;
+  truncated: boolean;
+  approxBytes: number;
+  messages: CachedMessage[];
+}
+
+interface CacheScopeMeta {
+  schemaVersion: 1;
+  scopeKey: string;
+  hintVersion: 1;
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface CacheStatusMeta {
+  lastSyncAt: number | null;
+  lastAttemptAt: number | null;
+  approxBytes: number;
+  lastError: string | null;
+}
+
+interface CacheUiRecord {
+  id: "ui";
+  activeBotId: string;
+  openSessionByBot: Record<string, string>;
+  updatedAt: number;
+}
+
+export interface CachePreview {
+  scopeKey: string;
+  activeBotId: string;
+  openSessionByBot: Record<string, string>;
+  bots: CachedBot[];
+  sessions: CachedSession[];
+  activeHistory: CachedHistory | null;
+}
+
+export interface LocalCacheStatus {
+  enabled: boolean;
+  available: boolean;
+  suspended: boolean;
+  reason: string | null;
+  approxBytes: number;
+  histories: number;
+  messages: number;
+  lastSyncAt: number | null;
+  lastAttemptAt: number | null;
+  lastError: string | null;
+}
+
+export type CacheControlMessage =
+  | { type: "cleared"; reason: string }
+  | { type: "suspended"; reason: string }
+  | { type: "scope-changed"; reason: string };
+
+export interface CacheRefreshBot extends CachedBot {}
+export interface CacheRefreshInput {
+  scopeKey: string;
+  activeBotId: string;
+  openSessionByBot: Record<string, string>;
+  bots: CacheRefreshBot[];
+  sessions: Array<CacheRefreshSession>;
+  activeHistory?: CacheHistoryInput | null;
+  now?: number;
+}
+export interface CacheRefreshSession extends Omit<CachedSession, "archivedAt"> {
+  archivedAt?: number | null;
+}
+export interface CacheHistoryInput {
+  botId: string;
+  sessionId: string;
+  title: string;
+  lastOpenedAt: number;
+  snapshotSeq?: number;
+  coveredSeq: number;
+  messages: CachedMessage[];
+  cachedAt?: number;
+  truncated?: boolean;
+  archivedAt?: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// Small platform helpers
+// ---------------------------------------------------------------------------
+
+function idbFactory(): IDBFactory | null {
+  try {
+    return typeof indexedDB === "undefined" || !indexedDB ? null : indexedDB;
+  } catch {
+    return null;
+  }
+}
+
+function localGet(key: string): string | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function localSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+  } catch {
+    // Storage may be full or blocked; cache degradation covers it.
+  }
+}
+
+function localRemove(key: string): void {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  } catch {
+    // Ignore.
+  }
+}
+
+const encoder = new TextEncoder();
+function approxSize(value: unknown): number {
+  try {
+    return encoder.encode(JSON.stringify(value)).byteLength;
+  } catch {
+    return 0;
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function isMobileClient(): boolean {
+  try {
+    const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
+    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return true;
+    if (typeof matchMedia === "function" && matchMedia("(max-width: 800px)").matches) return true;
+  } catch {
+    // Fall through to the conservative desktop budgets.
+  }
+  return false;
+}
+
+let budgetOverride: { globalBytes: number; sessionBytes: number } | null = null;
+
+export function cacheBudgets(): { globalBytes: number; sessionBytes: number } {
+  if (budgetOverride) return budgetOverride;
+  return isMobileClient()
+    ? { globalBytes: 32 * MB, sessionBytes: 2 * MB }
+    : { globalBytes: 64 * MB, sessionBytes: 4 * MB };
+}
+
+export function setCacheBudgetsForTests(override: { globalBytes: number; sessionBytes: number } | null): void {
+  budgetOverride = override;
+}
+
+// ---------------------------------------------------------------------------
+// Feature switch, epoch, suspension and cross-tab control
+// ---------------------------------------------------------------------------
+
+let memoryEpoch = 0;
+let suspendedReason: string | null = null;
+let unavailableReason: string | null = null;
+const botHistoryEpoch = new Map<string, number>();
+const controlListeners = new Set<(message: CacheControlMessage) => void>();
+let channel: BroadcastChannel | null | undefined;
+
+function controlChannel(): BroadcastChannel | null {
+  if (channel !== undefined) return channel;
+  try {
+    channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(CHANNEL_NAME);
+    if (channel) {
+      channel.onmessage = (event) => {
+        const message = event.data as CacheControlMessage | null;
+        if (!message || typeof message !== "object") return;
+        if (message.type === "cleared" || message.type === "suspended" || message.type === "scope-changed") {
+          if (message.type !== "scope-changed" || message.reason === "miss") {
+            suspendedReason = message.reason || message.type;
+          }
+          for (const listener of controlListeners) {
+            try {
+              listener(message);
+            } catch {
+              // A listener must not break other tabs.
+            }
+          }
+        }
+      };
+    }
+  } catch {
+    channel = null;
+  }
+  return channel;
+ }
+
+function announce(message: CacheControlMessage): void {
+  try {
+    controlChannel()?.postMessage(message);
+  } catch {
+    // Cross-tab notifications are best effort.
+  }
+}
+
+function notifyLocal(message: CacheControlMessage): void {
+  for (const listener of controlListeners) {
+    try {
+      listener(message);
+    } catch {
+      // Ignore listener failures.
+    }
+  }
+}
+
+export function onCacheControl(listener: (message: CacheControlMessage) => void): () => void {
+  controlChannel();
+  controlListeners.add(listener);
+  return () => controlListeners.delete(listener);
+}
+
+export function cacheFeatureEnabled(): boolean {
+  return localGet(ENABLED_KEY) !== "0";
+}
+
+export function setLocalCacheEnabled(enabled: boolean): void {
+  if (enabled) localRemove(ENABLED_KEY);
+  else localSet(ENABLED_KEY, "0");
+}
+
+export function getCacheEpoch(): number {
+  const raw = Number(localGet(EPOCH_KEY) ?? "0");
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : memoryEpoch;
+}
+
+function bumpCacheEpoch(): number {
+  const next = Math.max(getCacheEpoch(), memoryEpoch) + 1;
+  memoryEpoch = next;
+  localSet(EPOCH_KEY, String(next));
+  return next;
+}
+
+export function cacheSuspendedReason(): string | null {
+  return suspendedReason;
+}
+
+export function cacheUnavailableReason(): string | null {
+  return unavailableReason;
+}
+
+export function suspendLocalCache(reason: string): void {
+  if (suspendedReason === null) suspendedReason = reason;
+}
+
+/** Only a fresh page (module instance) may resume after a suspension. */
+export function resumeLocalCacheForTests(): void {
+  suspendedReason = null;
+  unavailableReason = null;
+  memoryEpoch = getCacheEpoch();
+}
+
+export function resetLocalCacheForTests(): void {
+  try {
+    channel?.close();
+  } catch {
+    // Ignore.
+  }
+  channel = undefined;
+  dbPromise = null;
+  suspendedReason = null;
+  unavailableReason = null;
+  budgetOverride = null;
+  botHistoryEpoch.clear();
+  controlListeners.clear();
+  queue = Promise.resolve();
+  memoryEpoch = getCacheEpoch();
+}
+
+function canWrite(epoch: number): boolean {
+  return (
+    cacheFeatureEnabled() &&
+    suspendedReason === null &&
+    unavailableReason === null &&
+    getCacheEpoch() === epoch
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Scope hint cookie (JS-readable, non-secret, host-only)
+// ---------------------------------------------------------------------------
+
+export function readCacheScopeHint(): string | null {
+  try {
+    if (typeof document === "undefined" || !document.cookie) return null;
+    for (const part of document.cookie.split(";")) {
+      const [rawName, ...rest] = part.trim().split("=");
+      if (rawName !== SCOPE_COOKIE) continue;
+      const value = decodeURIComponent(rest.join("="));
+      return value.length > 0 ? value : null;
+    }
+  } catch {
+    // Ignore malformed cookies.
+  }
+  return null;
+}
+
+export function writeCacheScopeHint(scopeKey: string): void {
+  try {
+    if (typeof document === "undefined") return;
+    const secure = typeof location !== "undefined" && location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${SCOPE_COOKIE}=${encodeURIComponent(scopeKey)}; Path=/; Max-Age=2592000${secure}; SameSite=Strict`;
+  } catch {
+    // Ignore.
+  }
+}
+
+export function clearCacheScopeHint(): void {
+  try {
+    if (typeof document === "undefined") return;
+    const secure = typeof location !== "undefined" && location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `${SCOPE_COOKIE}=; Path=/; Max-Age=0${secure}; SameSite=Strict`;
+  } catch {
+    // Ignore.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// IndexedDB plumbing
+// ---------------------------------------------------------------------------
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+
+function openDb(): Promise<IDBDatabase> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const factory = idbFactory();
+    if (!factory) {
+      unavailableReason = "unavailable";
+      reject(new Error("IndexedDB is not available."));
+      return;
+    }
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(CACHE_DB_NAME, CACHE_DB_VERSION);
+    } catch (error) {
+      unavailableReason = "open_failed";
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const finish = (db: IDBDatabase | null, error?: unknown) => {
+      if (settled) {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // Already closed.
+          }
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (db) resolve(db);
+      else {
+        unavailableReason = "open_failed";
+        reject(error instanceof Error ? error : new Error("IndexedDB could not be opened."));
+      }
+    };
+    const timer = setTimeout(() => finish(null), IDB_TIMEOUT_MS);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
+      if (!db.objectStoreNames.contains("ui")) db.createObjectStore("ui");
+      if (!db.objectStoreNames.contains("bots")) db.createObjectStore("bots", { keyPath: "id" });
+      if (!db.objectStoreNames.contains("sessions")) {
+        const sessions = db.createObjectStore("sessions", { keyPath: "id" });
+        try {
+          sessions.createIndex("botId", "botId", { unique: false });
+        } catch {
+          // The fake or an unusual browser may not implement indexes; reads use getAll.
+        }
+      }
+      if (!db.objectStoreNames.contains("histories")) {
+        db.createObjectStore("histories", { keyPath: "sessionId" });
+      }
+    };
+    request.onblocked = () => finish(null);
+    request.onerror = () => finish(null, request.error ?? undefined);
+    request.onsuccess = () => finish(request.result);
+  });
+  dbPromise.catch(() => {
+    dbPromise = null;
+  });
+  return dbPromise;
+}
+
+function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed."));
+  });
+}
+
+function txDone(tx: IDBTransaction): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed."));
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted."));
+  });
+}
+
+async function withTx<T>(
+  stores: CacheStoreName | CacheStoreName[],
+  mode: IDBTransactionMode,
+  work: (tx: IDBTransaction) => Promise<T>,
+  timeoutMs = IDB_TIMEOUT_MS,
+): Promise<T> {
+  const db = await withTimeout(openDb(), IDB_TIMEOUT_MS, "IndexedDB open timeout");
+  const tx = db.transaction(stores as string | string[], mode);
+  const done = txDone(tx);
+  const value = await withTimeout(work(tx), timeoutMs, "IndexedDB timeout");
+  await withTimeout(done, timeoutMs, "IndexedDB commit timeout");
+  return value;
+}
+
+function isQuotaError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const message = (error as { message?: unknown }).message;
+  return (
+    name === "QuotaExceededError" ||
+    name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    (typeof message === "string" && /quota/i.test(message))
+  );
+}
+
+function errorReason(error: unknown): string {
+  if (isQuotaError(error)) return "quota";
+  if (error && typeof error === "object" && typeof (error as { name?: unknown }).name === "string") {
+    return `write_failed:${(error as { name: string }).name}`;
+  }
+  return "write_failed";
+}
+
+// ---------------------------------------------------------------------------
+// Serialization + cross-tab lock
+// ---------------------------------------------------------------------------
+
+let queue: Promise<void> = Promise.resolve();
+function enqueue<T>(task: () => Promise<T>): Promise<T> {
+  const run = queue.then(task, task);
+  queue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function withWebLock<T>(task: () => Promise<T>): Promise<T> {
+  try {
+    const locks = (navigator as unknown as { locks?: LockManager }).locks;
+    if (locks && typeof locks.request === "function" && typeof navigator !== "undefined") {
+      return locks.request("tinybots-cache-write", async () => task()) as Promise<T>;
+    }
+  } catch {
+    // Fall back to the transaction's own serialization.
+  }
+  return task();
+}
+
+function serialWrite<T>(task: () => Promise<T>): Promise<T> {
+  return enqueue(() => withWebLock(task));
+}
+
+// ---------------------------------------------------------------------------
+// Whitelist projections
+// ---------------------------------------------------------------------------
+
+function stringField(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function finiteField(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function projectCachedBot(bot: {
+  id?: unknown;
+  name?: unknown;
+  role?: unknown;
+  personality?: unknown;
+  glyph?: unknown;
+  theme?: unknown;
+}): CachedBot | null {
+  if (typeof bot.id !== "string" || !bot.id) return null;
+  return {
+    id: bot.id,
+    name: stringField(bot.name, "Assistant"),
+    role: stringField(bot.role),
+    personality: stringField(bot.personality),
+    glyph: stringField(bot.glyph, "spark"),
+    theme: stringField(bot.theme, "apricot"),
+  };
+}
+
+export function projectCachedSession(session: ApiSession): CachedSession | null {
+  if (session.kind === "work") return null;
+  if (typeof session.id !== "string" || typeof session.botId !== "string") return null;
+  const kind: SessionKind | undefined = session.kind;
+  if (kind !== undefined && kind !== "chat") return null;
+  return {
+    id: session.id,
+    botId: session.botId,
+    title: stringField(session.title, "Chat"),
+    ...(kind === "chat" ? { kind: "chat" as const } : {}),
+    archivedAt:
+      typeof session.archivedAt === "number" && Number.isFinite(session.archivedAt)
+        ? session.archivedAt
+        : null,
+    lastOpenedAt: finiteField(session.lastOpenedAt),
+    createdAt: finiteField(session.createdAt),
+    updatedAt: finiteField(session.updatedAt),
+  };
+}
+
+function projectImages(images: ApiImage[] | undefined): CachedImage[] | undefined {
+  if (!Array.isArray(images) || images.length === 0) return undefined;
+  return images.map((image) => ({
+    id: image.id,
+    mimeType: image.mimeType,
+    width: image.width,
+    height: image.height,
+    ...(typeof image.caption === "string" ? { caption: image.caption } : {}),
+    source: image.source,
+    sourceLabel: image.sourceLabel,
+    createdAt: image.createdAt,
+    ...(image.removed ? { removed: true as const } : {}),
+  }));
+}
+
+function projectAttachments(attachments: ApiAttachment[] | undefined): ApiAttachment[] | undefined {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined;
+  return attachments.map((attachment) => ({
+    id: attachment.id,
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+    size: attachment.size,
+    kind: attachment.kind,
+    ...(attachment.width !== undefined ? { width: attachment.width } : {}),
+    ...(attachment.height !== undefined ? { height: attachment.height } : {}),
+    createdAt: attachment.createdAt,
+  }));
+}
+
+/** Copies only whitelisted confirmed-message fields; drops form values, fallback raw text, delivery and retry data. */
+export function projectCachedMessage(message: ApiMessage): CachedMessage {
+  const projected: CachedMessage = {
+    id: message.id,
+    role: message.role,
+    text: outputText(message.text),
+    createdAt: finiteField(message.createdAt),
+  };
+  if (message.blocks !== undefined) projected.blocks = cloneJson(message.blocks);
+  if (message.rich !== undefined) projected.rich = cloneJson(message.rich);
+  if (message.via === "button" || message.via === "form") projected.via = message.via;
+  const images = projectImages(message.images);
+  if (images) projected.images = images;
+  const attachments = projectAttachments(message.attachments);
+  if (attachments) projected.attachments = attachments;
+  if (typeof message.runId === "string") projected.runId = message.runId;
+  if (message.usage) projected.usage = cloneJson(message.usage);
+  if (message.toolUse) projected.toolUse = cloneJson(message.toolUse);
+  if (message.outcome) {
+    projected.outcome = cloneJson({
+      status: message.outcome.status,
+      ...(typeof message.outcome.text === "string" ? { text: message.outcome.text } : {}),
+    }) as ApiMessage["outcome"];
+  }
+  return projected;
+}
+
+function outputText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function cloneJson<T>(value: T): T {
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hydration: one read-only transaction
+// ---------------------------------------------------------------------------
+
+function validCachedBot(value: unknown): value is CachedBot {
+  return Boolean(value && typeof value === "object" && typeof (value as CachedBot).id === "string");
+}
+
+function validCachedSession(value: unknown): value is CachedSession {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      typeof (value as CachedSession).id === "string" &&
+      typeof (value as CachedSession).botId === "string",
+  );
+}
+
+function validCachedHistory(value: unknown): value is CachedHistory {
+  const history = value as CachedHistory;
+  return Boolean(
+    history &&
+      typeof history === "object" &&
+      history.schemaVersion === CACHE_SCHEMA_VERSION &&
+      typeof history.sessionId === "string" &&
+      typeof history.botId === "string" &&
+      typeof history.coveredSeq === "number" &&
+      Array.isArray(history.messages) &&
+      history.messages.every(
+        (message) =>
+          message &&
+          typeof message === "object" &&
+          typeof message.id === "string" &&
+          (message.role === "user" || message.role === "assistant") &&
+          typeof message.text === "string" &&
+          typeof message.createdAt === "number",
+      ),
+  );
+}
+
+export async function hydrateCache(scopeKey: string): Promise<CachePreview | null> {
+  if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
+  const factory = idbFactory();
+  if (!factory) {
+    unavailableReason = "unavailable";
+    return null;
+  }
+  try {
+    return await withTimeout(
+      new Promise<CachePreview | null>((resolve) => {
+        let settled = false;
+        const finish = (value: CachePreview | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        openDb().then(
+          (db) => {
+            let tx: IDBTransaction;
+            try {
+              tx = db.transaction(["meta", "ui", "bots", "sessions", "histories"], "readonly");
+            } catch {
+              finish(null);
+              return;
+            }
+            const meta = tx.objectStore("meta");
+            const uiStore = tx.objectStore("ui");
+            const botsStore = tx.objectStore("bots");
+            const sessionsStore = tx.objectStore("sessions");
+            const historiesStore = tx.objectStore("histories");
+            let scope: unknown = null;
+            let ui: unknown = null;
+            let bots: unknown[] = [];
+            let sessions: unknown[] = [];
+            let history: unknown = null;
+            tx.onerror = () => finish(null);
+            tx.onabort = () => finish(null);
+            tx.oncomplete = () => finish(buildPreview(scopeKey, scope, ui, bots, sessions, history));
+            const scopeReq = meta.get(META_SCOPE);
+            scopeReq.onsuccess = () => {
+              scope = scopeReq.result;
+            };
+            const uiReq = uiStore.get(UI_KEY);
+            uiReq.onsuccess = () => {
+              ui = uiReq.result;
+              const openMap = ui && typeof ui === "object" ? (ui as CacheUiRecord).openSessionByBot : null;
+              const activeBot = ui && typeof ui === "object" ? (ui as CacheUiRecord).activeBotId : "";
+              if (typeof activeBot === "string" && openMap && typeof openMap[activeBot] === "string") {
+                try {
+                  const historyReq = historiesStore.get(openMap[activeBot]!);
+                  historyReq.onsuccess = () => {
+                    history = historyReq.result;
+                  };
+                } catch {
+                  history = null;
+                }
+              }
+            };
+            const botsReq = botsStore.getAll();
+            botsReq.onsuccess = () => {
+              bots = Array.isArray(botsReq.result) ? botsReq.result : [];
+            };
+            const sessionsReq = sessionsStore.getAll();
+            sessionsReq.onsuccess = () => {
+              sessions = Array.isArray(sessionsReq.result) ? sessionsReq.result : [];
+            };
+          },
+          () => finish(null),
+        );
+      }),
+      IDB_TIMEOUT_MS + 250,
+      "hydration timeout",
+    );
+  } catch {
+    unavailableReason = unavailableReason ?? "hydration_failed";
+    return null;
+  }
+}
+
+function buildPreview(
+  scopeKey: string,
+  scope: unknown,
+  ui: unknown,
+  bots: unknown[],
+  sessions: unknown[],
+  history: unknown,
+): CachePreview | null {
+  try {
+    const meta = scope as Partial<CacheScopeMeta> | null;
+    if (
+      !meta ||
+      meta.schemaVersion !== CACHE_SCHEMA_VERSION ||
+      meta.hintVersion !== 1 ||
+      meta.scopeKey !== scopeKey
+    ) {
+      return null;
+    }
+    if (!ui || typeof ui !== "object") return null;
+    const uiRecord = ui as Partial<CacheUiRecord>;
+    const cachedBots = bots.filter(validCachedBot);
+    if (cachedBots.length === 0) return null;
+    const botIds = new Set(cachedBots.map((bot) => bot.id));
+    const cachedSessions = sessions
+      .filter(validCachedSession)
+      .filter((session) => botIds.has(session.botId) && session.kind !== ("work" as string));
+    const openSessionByBot: Record<string, string> = {};
+    if (uiRecord.openSessionByBot && typeof uiRecord.openSessionByBot === "object") {
+      for (const [botId, sessionId] of Object.entries(uiRecord.openSessionByBot)) {
+        if (typeof sessionId !== "string" || !botIds.has(botId)) continue;
+        if (cachedSessions.some((session) => session.id === sessionId && session.botId === botId)) {
+          openSessionByBot[botId] = sessionId;
+        }
+      }
+    }
+    let activeBotId =
+      typeof uiRecord.activeBotId === "string" && botIds.has(uiRecord.activeBotId)
+        ? uiRecord.activeBotId
+        : cachedBots[0]!.id;
+    if (!openSessionByBot[activeBotId]) {
+      const top = cachedSessions
+        .filter((session) => session.botId === activeBotId && session.archivedAt === null)
+        .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
+      if (top) openSessionByBot[activeBotId] = top.id;
+    }
+    const activeHistory =
+      validCachedHistory(history) && history.botId === activeBotId && history.sessionId === openSessionByBot[activeBotId]
+        ? history
+        : null;
+    return {
+      scopeKey,
+      activeBotId,
+      openSessionByBot,
+      bots: cachedBots,
+      sessions: cachedSessions,
+      activeHistory,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** On-demand preview read for a session the user switches to (never network). */
+export async function readCachedHistory(sessionId: string): Promise<CachedHistory | null> {
+  if (!cacheFeatureEnabled() || suspendedReason !== null) return null;
+  try {
+    const value = await withTimeout(
+      withTx("histories", "readonly", async (tx) => idbRequest(tx.objectStore("histories").get(sessionId))),
+      IDB_TIMEOUT_MS,
+      "history read timeout",
+    );
+    return validCachedHistory(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Writes: refresh snapshot + debounced histories
+// ---------------------------------------------------------------------------
+
+function normaliseScope(scopeKey: string, now: number): CacheScopeMeta {
+  return {
+    schemaVersion: CACHE_SCHEMA_VERSION,
+    scopeKey,
+    hintVersion: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+async function statusFromTx(tx: IDBTransaction, partial: Partial<CacheStatusMeta>): Promise<CacheStatusMeta> {
+  const meta = tx.objectStore("meta");
+  const current = (await idbRequest(meta.get(META_STATUS))) as Partial<CacheStatusMeta> | undefined;
+  return {
+    lastSyncAt: partial.lastSyncAt !== undefined ? partial.lastSyncAt : current?.lastSyncAt ?? null,
+    lastAttemptAt: partial.lastAttemptAt !== undefined ? partial.lastAttemptAt : current?.lastAttemptAt ?? null,
+    approxBytes: partial.approxBytes !== undefined ? partial.approxBytes : current?.approxBytes ?? 0,
+    lastError: partial.lastError !== undefined ? partial.lastError : current?.lastError ?? null,
+  };
+}
+
+async function sumHistoryBytes(tx: IDBTransaction): Promise<number> {
+  const histories = (await idbRequest(tx.objectStore("histories").getAll())) as CachedHistory[];
+  return histories.reduce((sum, item) => sum + (typeof item.approxBytes === "number" ? item.approxBytes : 0), 0);
+}
+
+/** One refresh commit: scope, UI pointers, bots, session metadata, active history, stale deletes. */
+export async function writeRefreshSnapshot(input: CacheRefreshInput): Promise<boolean> {
+  if (!cacheFeatureEnabled() || suspendedReason !== null || unavailableReason !== null) return false;
+  const epoch = getCacheEpoch();
+  const now = input.now ?? Date.now();
+  const bots = input.bots.filter((bot) => bot && typeof bot.id === "string");
+  const sessions = input.sessions.filter(
+    (session) => session && typeof session.id === "string" && typeof session.botId === "string" && session.kind !== ("work" as string),
+  );
+  try {
+    return await serialWrite(async () => {
+      if (!canWrite(epoch)) return false;
+      await withTx(
+        ["meta", "ui", "bots", "sessions", "histories"],
+        "readwrite",
+        async (tx) => {
+          if (!canWrite(epoch)) throw new Error("stale_epoch");
+          const meta = tx.objectStore("meta");
+          const existingScope = (await idbRequest(meta.get(META_SCOPE))) as CacheScopeMeta | undefined;
+          await idbRequest(
+            meta.put(
+              existingScope && existingScope.scopeKey === input.scopeKey
+                ? { ...existingScope, updatedAt: now }
+                : normaliseScope(input.scopeKey, now),
+              META_SCOPE,
+            ),
+          );
+          await idbRequest(
+            tx
+              .objectStore("ui")
+              .put({ id: UI_KEY, activeBotId: input.activeBotId, openSessionByBot: input.openSessionByBot, updatedAt: now }, UI_KEY),
+          );
+
+          const oldSessions = (await idbRequest(tx.objectStore("sessions").getAll())) as CachedSession[];
+          const archivedKeep = new Map<string, CachedSession>();
+          for (const old of oldSessions) {
+            if (!old || typeof old.id !== "string") continue;
+            if (old.archivedAt !== null && typeof old.archivedAt === "number") archivedKeep.set(old.id, old);
+          }
+          const botStore = tx.objectStore("bots");
+          const sessionStore = tx.objectStore("sessions");
+          const historyStore = tx.objectStore("histories");
+          const oldBots = (await idbRequest(botStore.getAll())) as Array<{ id?: string }>;
+          const botIds = new Set(bots.map((bot) => bot.id));
+          for (const old of oldBots) if (typeof old?.id === "string" && !botIds.has(old.id)) await idbRequest(botStore.delete(old.id));
+          for (const bot of bots) await idbRequest(botStore.put(bot));
+
+          const activeIds = new Set(sessions.filter((s) => (s.archivedAt ?? null) === null).map((s) => s.id));
+          const keepSessionIds = new Set<string>();
+          for (const session of sessions) {
+            const record: CachedSession = {
+              id: session.id,
+              botId: session.botId,
+              title: session.title,
+              ...(session.kind === "chat" ? { kind: "chat" as const } : {}),
+              archivedAt: session.archivedAt ?? null,
+              lastOpenedAt: session.lastOpenedAt,
+              createdAt: session.createdAt,
+              updatedAt: session.updatedAt,
+            };
+            await idbRequest(sessionStore.put(record));
+            keepSessionIds.add(record.id);
+          }
+          for (const old of oldSessions) {
+            if (typeof old?.id !== "string") continue;
+            if (keepSessionIds.has(old.id)) continue;
+            if (archivedKeep.has(old.id) && botIds.has(old.botId)) {
+              // Metadata of an archived chat may stay; its history must not.
+              await idbRequest(sessionStore.put(archivedKeep.get(old.id)));
+              continue;
+            }
+            await idbRequest(sessionStore.delete(old.id));
+          }
+          const histories = (await idbRequest(historyStore.getAll())) as CachedHistory[];
+          for (const history of histories) {
+            if (!history || typeof history.sessionId !== "string") continue;
+            if (!activeIds.has(history.sessionId) || !keepSessionIds.has(history.sessionId)) {
+              await idbRequest(historyStore.delete(history.sessionId));
+            } else {
+              const session = sessions.find((item) => item.id === history.sessionId);
+              if (!session || session.botId !== history.botId) await idbRequest(historyStore.delete(history.sessionId));
+            }
+          }
+          if (input.activeHistory) {
+            await putHistoryInTx(tx, input.activeHistory, epoch, now, input.scopeKey);
+          }
+          const approxBytes = await sumHistoryBytes(tx);
+          const status = await statusFromTx(tx, {
+            lastSyncAt: now,
+            lastAttemptAt: now,
+            approxBytes,
+            lastError: null,
+          });
+          await idbRequest(meta.put(status, META_STATUS));
+        },
+        WRITE_TIMEOUT_MS,
+      );
+      return true;
+    });
+  } catch (error) {
+    handleWriteFailure(error, "refresh");
+    return false;
+  }
+}
+
+function trimMessagesForBudget(messages: CachedMessage[], budget: number): { messages: CachedMessage[]; truncated: boolean; bytes: number } {
+  const keptReversed: CachedMessage[] = [];
+  let bytes = 0;
+  let truncated = false;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    const size = approxSize(message) + 32;
+    if (size > budget) {
+      truncated = true;
+      continue;
+    }
+    if (bytes + size > budget) {
+      truncated = true;
+      break;
+    }
+    keptReversed.push(message);
+    bytes += size;
+  }
+  return { messages: keptReversed.reverse(), truncated: truncated || keptReversed.length < messages.length, bytes };
+}
+
+function normaliseCachedMessages(messages: CachedMessage[]): CachedMessage[] {
+  const seen = new Set<string>();
+  const result: CachedMessage[] = [];
+  for (const message of messages) {
+    if (!message || typeof message.id !== "string" || seen.has(message.id)) continue;
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    seen.add(message.id);
+    result.push(projectCachedMessage(message as unknown as ApiMessage));
+  }
+  return result;
+}
+
+async function putHistoryInTx(
+  tx: IDBTransaction,
+  input: CacheHistoryInput,
+  epoch: number,
+  now: number,
+  scopeKey?: string,
+): Promise<void> {
+  if (!canWrite(epoch)) throw new Error("stale_epoch");
+  if (input.archivedAt !== null && input.archivedAt !== undefined) return;
+  const historyStore = tx.objectStore("histories");
+  const existing = (await idbRequest(historyStore.get(input.sessionId))) as CachedHistory | undefined;
+  if (scopeKey && existing && existing.botId !== input.botId) return;
+  const incomingCovered = Math.max(0, Math.floor(input.coveredSeq));
+  if (existing && incomingCovered < existing.coveredSeq && !input.snapshotSeq) return;
+  if (existing && input.snapshotSeq !== undefined && incomingCovered < existing.coveredSeq) return;
+  const budgets = cacheBudgets();
+  const normalised = normaliseCachedMessages(input.messages);
+  const trimmed = trimMessagesForBudget(normalised, Math.max(1024, budgets.sessionBytes - 512));
+  const record: CachedHistory = {
+    sessionId: input.sessionId,
+    botId: input.botId,
+    schemaVersion: 1,
+    title: input.title,
+    lastOpenedAt: input.lastOpenedAt,
+    snapshotSeq: existing
+      ? Math.max(existing.snapshotSeq ?? 0, input.snapshotSeq ?? existing.snapshotSeq ?? 0)
+      : input.snapshotSeq ?? incomingCovered,
+    coveredSeq: incomingCovered,
+    cachedAt: input.cachedAt ?? now,
+    truncated: Boolean(input.truncated) || trimmed.truncated,
+    approxBytes: 0,
+    messages: trimmed.messages,
+  };
+  record.approxBytes = approxSize(record);
+  // A single history record is smaller than the global budget by construction;
+  // if not (tiny test budget), drop the oldest until it fits.
+  while (record.approxBytes > budgets.globalBytes && record.messages.length > 1) {
+    record.messages = record.messages.slice(1);
+    record.truncated = true;
+    record.approxBytes = approxSize(record);
+  }
+  if (record.approxBytes > budgets.globalBytes) return;
+  await idbRequest(historyStore.put(record));
+  await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
+}
+
+async function evictHistoriesInTx(tx: IDBTransaction, budget: number, protectSessionId: string): Promise<void> {
+  const store = tx.objectStore("histories");
+  const all = (await idbRequest(store.getAll())) as CachedHistory[];
+  let total = all.reduce((sum, item) => sum + (item?.approxBytes ?? 0), 0);
+  if (total <= budget) return;
+  const victims = all
+    .filter((item) => item && typeof item.sessionId === "string" && item.sessionId !== protectSessionId)
+    .sort((a, b) => {
+      // Active/protected last: oldest opened/cached goes first.
+      const aTime = Math.min(a.lastOpenedAt || 0, a.cachedAt || 0);
+      const bTime = Math.min(b.lastOpenedAt || 0, b.cachedAt || 0);
+      return aTime - bTime;
+    });
+  for (const victim of victims) {
+    if (total <= budget) break;
+    await idbRequest(store.delete(victim.sessionId));
+    total -= victim.approxBytes ?? 0;
+  }
+}
+
+function handleWriteFailure(error: unknown, reason: string): void {
+  if (isQuotaError(error)) {
+    unavailableReason = unavailableReason; // keep availability, mark quota
+    if (suspendedReason === null) suspendedReason = "quota";
+    void updateStatus({ lastError: "quota", lastAttemptAt: Date.now() }).catch(() => undefined);
+    notifyLocal({ type: "suspended", reason: "quota" });
+    announce({ type: "suspended", reason: "quota" });
+    return;
+  }
+  const classified = errorReason(error);
+  if (classified === "write_failed:AbortError" || classified === "write_failed:InvalidStateError") {
+    void reason;
+  }
+  void updateStatus({ lastError: classified, lastAttemptAt: Date.now() }).catch(() => undefined);
+}
+
+async function updateStatus(patch: Partial<CacheStatusMeta>): Promise<void> {
+  if (unavailableReason) return;
+  try {
+    await withTx("meta", "readwrite", async (tx) => {
+      const meta = tx.objectStore("meta");
+      const status = await statusFromTx(tx, patch);
+      await idbRequest(meta.put(status, META_STATUS));
+    });
+  } catch {
+    // Status is best-effort.
+  }
+}
+
+/** Evicts the oldest ~20% of history records after a quota error (one retry only). */
+async function evictOldestForQuota(): Promise<void> {
+  await withTx("histories", "readwrite", async (tx) => {
+    const store = tx.objectStore("histories");
+    const all = (await idbRequest(store.getAll())) as CachedHistory[];
+    if (all.length === 0) return;
+    const sorted = all.slice().sort((a, b) => (a.cachedAt || 0) - (b.cachedAt || 0));
+    const removeCount = Math.max(1, Math.ceil(sorted.length * 0.2));
+    for (const item of sorted.slice(0, removeCount)) await idbRequest(store.delete(item.sessionId));
+  });
+}
+
+/** Writes one canonical history (authoritative snapshot or confirmed live update). */
+export async function writeCachedHistory(input: CacheHistoryInput): Promise<"written" | "skipped" | "stale" | "error"> {
+  if (!cacheFeatureEnabled() || suspendedReason !== null || unavailableReason !== null) return "skipped";
+  const epoch = getCacheEpoch();
+  const botEpoch = botHistoryEpoch.get(input.botId) ?? 0;
+  const now = input.cachedAt ?? Date.now();
+  const run = async (): Promise<"written" | "skipped" | "stale"> => {
+    if (!canWrite(epoch) || (botHistoryEpoch.get(input.botId) ?? 0) !== botEpoch) return "stale";
+    const attempt = async (): Promise<"written" | "stale"> => {
+      await withTx("histories", "readwrite", async (tx) => {
+        if (!canWrite(epoch) || (botHistoryEpoch.get(input.botId) ?? 0) !== botEpoch) throw new Error("stale_epoch");
+        await putHistoryInTx(tx, input, epoch, now);
+        const budgets = cacheBudgets();
+        await evictHistoriesInTx(tx, budgets.globalBytes, input.sessionId);
+      }, WRITE_TIMEOUT_MS);
+      return "written";
+    };
+    try {
+      const result = await attempt();
+      await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
+      return result;
+    } catch (error) {
+      if (isQuotaError(error)) {
+        try {
+          await evictOldestForQuota();
+          if (!canWrite(epoch)) return "stale";
+          const result = await attempt();
+          await updateStatus({ approxBytes: await computeApproxBytes(), lastSyncAt: now, lastAttemptAt: now, lastError: null });
+          return result;
+        } catch (retryError) {
+          handleWriteFailure(retryError, "history");
+          return "stale";
+        }
+      }
+      const message = error instanceof Error ? error.message : "";
+      if (message === "stale_epoch" || message.includes("timeout")) {
+        if (message === "stale_epoch") return "stale";
+      }
+      handleWriteFailure(error, "history");
+      return "stale";
+    }
+  };
+  try {
+    return await serialWrite(run);
+  } catch {
+    return "error";
+  }
+}
+
+async function computeApproxBytes(): Promise<number> {
+  try {
+    return await withTx("histories", "readonly", async (tx) => sumHistoryBytes(tx));
+  } catch {
+    return 0;
+  }
+}
+
+/** Deletes one history record (archive/delete/close cleanup). */
+export async function deleteCachedHistory(sessionId: string): Promise<void> {
+  if (unavailableReason || !cacheFeatureEnabled()) return;
+  const epoch = getCacheEpoch();
+  try {
+    await serialWrite(async () => {
+      if (getCacheEpoch() !== epoch) return;
+      await withTx("histories", "readwrite", async (tx) => {
+        await idbRequest(tx.objectStore("histories").delete(sessionId));
+      });
+      await updateStatus({ approxBytes: await computeApproxBytes() });
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
+/** Server reset: invalidate the bot's old generation before deleting its histories. */
+export async function invalidateBotHistories(botId: string): Promise<void> {
+  botHistoryEpoch.set(botId, (botHistoryEpoch.get(botId) ?? 0) + 1);
+  if (unavailableReason || !cacheFeatureEnabled()) return;
+  try {
+    await serialWrite(async () => {
+      await withTx("histories", "readwrite", async (tx) => {
+        const store = tx.objectStore("histories");
+        const all = (await idbRequest(store.getAll())) as CachedHistory[];
+        for (const item of all) {
+          if (item && item.botId === botId) await idbRequest(store.delete(item.sessionId));
+        }
+      });
+      await updateStatus({ approxBytes: await computeApproxBytes() });
+    });
+  } catch {
+    // Best effort; the epoch bump still rejects older writes.
+  }
+}
+
+/** Removes a session from the cache metadata (archived/deleted/closed cleanup). */
+export async function removeCachedSession(sessionId: string): Promise<void> {
+  await deleteCachedHistory(sessionId);
+  if (unavailableReason || !cacheFeatureEnabled()) return;
+  try {
+    await serialWrite(async () => {
+      await withTx(["sessions", "histories"], "readwrite", async (tx) => {
+        await idbRequest(tx.objectStore("histories").delete(sessionId));
+        await idbRequest(tx.objectStore("sessions").delete(sessionId));
+      });
+    });
+  } catch {
+    // Best effort.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Purge / clear
+// ---------------------------------------------------------------------------
+
+async function clearAllStores(): Promise<void> {
+  await withTimeout(
+    withTx(STORES as unknown as CacheStoreName[], "readwrite", async (tx) => {
+      for (const store of STORES) await idbRequest(tx.objectStore(store).clear());
+    }, WRITE_TIMEOUT_MS),
+    WRITE_TIMEOUT_MS + 250,
+    "clear timeout",
+  );
+}
+
+/** Explicit/local purge: suspend this page, bump epoch, clear cookie, broadcast, then clear stores. */
+export async function purgeLocalCache(reason: string): Promise<void> {
+  suspendLocalCache(reason);
+  const epoch = bumpCacheEpoch();
+  clearCacheScopeHint();
+  botHistoryEpoch.clear();
+  announce({ type: "suspended", reason });
+  notifyLocal({ type: "suspended", reason });
+  try {
+    await enqueue(async () => {
+      // Clear regardless of epoch/suspension; it already happened after bump.
+      if (getCacheEpoch() !== epoch) return;
+      await clearAllStores();
+    });
+    announce({ type: "cleared", reason });
+    notifyLocal({ type: "cleared", reason });
+  } catch {
+    // Storage already unusable; best effort.
+  }
+}
+
+/** Startup mismatch/missing hint: clear untrusted data asynchronously without disabling future writes. */
+export async function discardUntrustedCache(reason: string): Promise<void> {
+  const epoch = bumpCacheEpoch();
+  clearCacheScopeHint();
+  botHistoryEpoch.clear();
+  try {
+    await enqueue(async () => {
+      if (getCacheEpoch() !== epoch) return;
+      await clearAllStores();
+    });
+    announce({ type: "cleared", reason });
+  } catch {
+    // Best effort.
+  }
+}
+
+/** Manual clear from settings: optionally also remove unsent drafts. Preserves memory chat on the caller side. */
+export async function clearLocalCacheData(options: { includeDrafts?: boolean } = {}): Promise<void> {
+  await purgeLocalCache("user_clear");
+  if (options.includeDrafts) {
+    localRemove(DRAFTS_KEY);
+  }
+}
+
+export const CACHE_DRAFTS_KEY = DRAFTS_KEY;
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+export async function getLocalCacheStatus(scopeKey?: string | null): Promise<LocalCacheStatus> {
+  const base: LocalCacheStatus = {
+    enabled: cacheFeatureEnabled(),
+    available: Boolean(idbFactory()) && unavailableReason === null,
+    suspended: suspendedReason !== null,
+    reason: suspendedReason ?? unavailableReason,
+    approxBytes: 0,
+    histories: 0,
+    messages: 0,
+    lastSyncAt: null,
+    lastAttemptAt: null,
+    lastError: null,
+  };
+  if (!base.available || !base.enabled) return base;
+  try {
+    return await withTx(["meta", "histories"], "readonly", async (tx) => {
+      const meta = tx.objectStore("meta");
+      const scope = (await idbRequest(meta.get(META_SCOPE))) as CacheScopeMeta | undefined;
+      const status = ((await idbRequest(meta.get(META_STATUS))) as CacheStatusMeta | undefined) ?? null;
+      let histories = 0;
+      let messages = 0;
+      if (!scopeKey || scope?.scopeKey === scopeKey) {
+        const all = (await idbRequest(tx.objectStore("histories").getAll())) as CachedHistory[];
+        histories = all.length;
+        messages = all.reduce((sum, item) => sum + (Array.isArray(item?.messages) ? item.messages.length : 0), 0);
+      }
+      return {
+        ...base,
+        approxBytes: status?.approxBytes ?? 0,
+        histories,
+        messages,
+        lastSyncAt: status?.lastSyncAt ?? null,
+        lastAttemptAt: status?.lastAttemptAt ?? null,
+        lastError: status?.lastError ?? null,
+        reason: base.reason ?? status?.lastError ?? null,
+      };
+    });
+  } catch {
+    return { ...base, available: false, reason: base.reason ?? "unavailable" };
+  }
+}

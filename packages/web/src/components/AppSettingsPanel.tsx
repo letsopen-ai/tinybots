@@ -20,6 +20,7 @@ import { NotificationsScreen } from "./screens/NotificationsScreen";
 import { UsageScreen } from "./screens/UsageScreens";
 import { ArchivedChatsScreen } from "./screens/ArchivedChatsScreen";
 import { ExportScreen } from "./screens/ExportScreens";
+import { LocalCacheScreen } from "./screens/LocalCacheScreen";
 import { SecretsScreen } from "./screens/SecretsScreen";
 
 interface AppSettingsItem {
@@ -54,6 +55,7 @@ export const APP_SETTINGS_GROUPS: ReadonlyArray<{
     items: [
       { page: "usage", label: "Usage & budget", icon: "usage" },
       { page: "archive", label: "Archived chats", icon: "chat" },
+      { page: "cache", label: "Local cache", icon: "files" },
       { page: "export", label: "Data & export", icon: "files" },
     ],
   },
@@ -159,6 +161,8 @@ export function AppSettingsPageBody({ page }: { page: AppSettingsPage }) {
       return <UsageScreen />;
     case "archive":
       return <ArchivedChatsScreen />;
+    case "cache":
+      return <LocalCacheScreen />;
     case "export":
       return <ExportScreen />;
     default:

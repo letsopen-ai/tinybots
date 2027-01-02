@@ -266,6 +266,8 @@ export interface Session {
   queuedRetry?: QueuedRetry;
   loaded?: boolean;
   sending?: boolean;
+  /** Read-only projection hydrated from this browser's cache. Never written back. */
+  fromCache?: boolean;
 }
 
 export interface TaskRun {
@@ -378,6 +380,7 @@ export type AppSettingsPage =
   | "appearance"
   | "usage"
   | "archive"
+  | "cache"
   | "export";
 
 export type Screen =
@@ -492,6 +495,10 @@ export interface AppState {
   mode?: "mock" | "live";
   auth?: "loading" | "signin" | "ready" | "error";
   bootError?: string | null;
+  /** Local read-only cache projection is separate from real authentication. */
+  cacheView?: "none" | "hydrating" | "preview" | "live" | "offline";
+  hydratedScope?: string | null;
+  cacheSuspended?: boolean;
   online?: boolean;
   reconnecting?: boolean;
   memoriesAvailable?: boolean;

@@ -54,6 +54,7 @@ describe("App settings panel", () => {
       "Appearance",
       "Usage & budget",
       "Archived chats",
+      "Local cache",
       "Data & export",
     ]);
     expect(within(rail).getByRole("button", { name: "AI providers" }).getAttribute("aria-current")).toBe(
@@ -77,6 +78,7 @@ describe("App settings panel", () => {
       { label: "Notifications", marker: /not supported in this browser/i },
       { label: "Appearance", marker: /Choose how tinybots looks/ },
       { label: "Usage & budget", marker: /loading usage|today|no usage/i },
+      { label: "Local cache", marker: /rebuildable copy/ },
       { label: "Data & export", marker: /What is in the file/ },
       { label: "AI providers", marker: /Used by/ },
     ];
