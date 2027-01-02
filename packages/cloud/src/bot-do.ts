@@ -9412,10 +9412,12 @@ export class BotDO extends DurableObject<Env> {
         this.#markUnknownNotes(unknownNotes, null);
         const reason = "The run could not start.";
         const finishedAt = this.#now();
+        let workWake = false;
         this.ctx.storage.transactionSync(() => {
           this.#markRunFailed(runId, finishedAt);
           this.#setRunOutcome(runId, { status: "failed", text: reason });
           if (meta.workId) {
+            const work = this.#workRow(meta.workId);
             this.ctx.storage.sql.exec(
               `UPDATE bot_work
                   SET state = 'failed', needs = NULL, current_run_id = NULL,
@@ -9426,6 +9428,9 @@ export class BotDO extends DurableObject<Env> {
               finishedAt,
               meta.workId,
             );
+            if (work) {
+              workWake = this.#noteFinishedWorkForOrigin(work, "failed", reason, finishedAt);
+            }
           }
         });
         this.#runTokens.delete(runId);
@@ -9460,6 +9465,9 @@ export class BotDO extends DurableObject<Env> {
             meta.routine.occurrenceKey,
             runId,
           );
+        }
+        if (workWake) {
+          this.ctx.waitUntil(this.#wakeAllPendingWorkOrigins().catch(() => undefined));
         }
         return {
           accepted: false,
@@ -10297,10 +10305,9 @@ export class BotDO extends DurableObject<Env> {
               work.id,
             );
           } else {
-            const nextWorkState: WorkState =
+            const nextWorkState: "done" | "failed" | "stopped" =
               status === "done" ? "done" : status === "stopped" ? "stopped" : "failed";
             const summary = workResultSummary ?? "";
-            const shouldReport = work.reported_at === null;
             this.ctx.storage.sql.exec(
               `UPDATE bot_work
                   SET state = ?, needs = NULL, current_run_id = NULL,
@@ -10322,26 +10329,10 @@ export class BotDO extends DurableObject<Env> {
                 work.id,
               );
             }
-            if (shouldReport && work.origin_session_id) {
-              // Failed and stopped Works never auto-retry or auto-wake;
-              // completed Works with when_done='continue' wake their chat, which
-              // is told the result instead when it followed up too often already.
-              const needsWake =
-                nextWorkState === "done" && work.when_done === "continue" ? 1 : 0;
-              this.ctx.storage.sql.exec(
-                `INSERT OR REPLACE INTO bot_work_notes
-                   (work_id, origin_session_id, title, state, summary, chain_depth, needs_wake, created_at, delivered_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-                work.id,
-                work.origin_session_id,
-                work.title,
-                nextWorkState,
-                summary,
-                work.chain_depth ?? 0,
-                needsWake,
-                finishedAt,
-              );
-            }
+            // Completed and failed Works with when_done='continue' wake their
+            // chat, which is told the result instead when it followed up too
+            // often already. Stopped Works never auto-retry or auto-wake.
+            this.#noteFinishedWorkForOrigin(work, nextWorkState, summary, finishedAt);
           }
         }
       }
@@ -10920,6 +10911,37 @@ export class BotDO extends DurableObject<Env> {
         originSessionId,
       )
       .toArray();
+  }
+
+  /**
+   * Leaves a finished Work's result for its origin chat. Completed and failed
+   * Works with when_done='continue' wake the chat; record-only notes wait for
+   * the owner's next message. Stopped Works never wake their chat.
+   * Returns whether the note asks for a wake.
+   */
+  #noteFinishedWorkForOrigin(
+    work: WorkRow,
+    state: "done" | "failed" | "stopped",
+    summary: string,
+    finishedAt: number,
+  ): boolean {
+    if (work.reported_at !== null || !work.origin_session_id) return false;
+    const needsWake =
+      (state === "done" || state === "failed") && work.when_done === "continue" ? 1 : 0;
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO bot_work_notes
+         (work_id, origin_session_id, title, state, summary, chain_depth, needs_wake, created_at, delivered_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      work.id,
+      work.origin_session_id,
+      work.title,
+      state,
+      summary,
+      work.chain_depth ?? 0,
+      needsWake,
+      finishedAt,
+    );
+    return needsWake === 1;
   }
 
   #workNotesByIds(workIds: readonly string[]): WorkNoteRow[] {
@@ -12277,8 +12299,9 @@ export class BotDO extends DurableObject<Env> {
         : "The Work could not start.";
     const finishedAt = this.#now();
     let event: ApiEvent | null = null;
+    let workWake = false;
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
+      const updated = this.ctx.storage.sql.exec(
         `UPDATE bot_work
             SET state = 'failed', needs = NULL, current_run_id = NULL,
                 result_summary = ?, finished_at = ?, reported_at = COALESCE(reported_at, ?)
@@ -12288,6 +12311,9 @@ export class BotDO extends DurableObject<Env> {
         finishedAt,
         fresh.id,
       );
+      if (updated.rowsWritten > 0) {
+        workWake = this.#noteFinishedWorkForOrigin(fresh, "failed", reason, finishedAt);
+      }
       event = this.#insertWorkV2Event(fresh.id);
     });
     if (event) this.#publishEvent(event);
@@ -12301,6 +12327,9 @@ export class BotDO extends DurableObject<Env> {
         })
         .catch(() => null);
       if (routine) this.#emitRoutineChangedEvent("updated", routine);
+    }
+    if (workWake) {
+      this.ctx.waitUntil(this.#wakeAllPendingWorkOrigins().catch(() => undefined));
     }
     return { status: "failed", reason };
   }

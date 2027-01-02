@@ -28,6 +28,11 @@ interface BotRpc {
     parkedTools: Array<{ taskId: number; runId: string; callId: string; toolName: string }>;
   }>;
   listWorks(botId: string): Promise<Array<{ id: string; state: string }>>;
+  controlWork(
+    botId: string,
+    workId: string,
+    action: "pause" | "resume" | "stop",
+  ): Promise<{ ok: boolean; work?: { state?: string }; error?: string }>;
 }
 
 interface Setup {
@@ -673,5 +678,139 @@ describe("Work wake delivery", () => {
     expect(notes[0]!.needs_wake).toBe(0);
     const entries = await piMessagesJson(s.botId, s.sessionId);
     expect(entries.match(/Queued work result detail\./g)).toHaveLength(1);
+  });
+
+  it("T10 wakes the origin chat with the failed state and reason when a continue Work fails", async () => {
+    const s = await setupBot("wake-failed-continue");
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Broken deploy", brief: "Deploy the service", when_done: "continue" },
+        id: "t10_start",
+      },
+      { kind: "text", text: "Started the deploy." },
+      { kind: "error", message: "401 invalid api key" },
+      { kind: "text", text: "The deploy Work failed; I will tell the owner." },
+    ]);
+
+    const sent = await sendChat(s, "Start the broken deploy");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => (await workNotes(s.botId)).length === 1, 8000);
+    const initial = (await workNotes(s.botId))[0]!;
+    expect(initial.state).toBe("failed");
+    // The failed note asks for a wake (or has already been delivered by one).
+    expect(initial.needs_wake === 1 || initial.delivered_at !== null).toBe(true);
+
+    await waitUntil(
+      async () =>
+        (await assistantTexts(s.botId, s.sessionId)).includes(
+          "The deploy Work failed; I will tell the owner.",
+        ),
+      8000,
+    );
+    await sleep(120);
+
+    const works = await workRows(s.botId);
+    expect(works[0]!.state).toBe("failed");
+    const notes = await workNotes(s.botId);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.state).toBe("failed");
+    expect(notes[0]!.summary).toContain("rejected the key");
+    expect(notes[0]!.delivered_at).not.toBeNull();
+    expect(notes[0]!.needs_wake).toBe(0);
+
+    const texts = await assistantTexts(s.botId, s.sessionId);
+    expect(
+      texts.filter((text) => text === "The deploy Work failed; I will tell the owner."),
+    ).toHaveLength(1);
+    const entries = await piMessagesJson(s.botId, s.sessionId);
+    expect(entries).toMatch(/Broken deploy[^\n]*— failed/);
+    expect(entries).toContain("The model connection rejected the key.");
+    expect(entries.match(/\[Work update: Broken deploy/g)).toHaveLength(1);
+  });
+
+  it("T11 keeps a failed card-only Work record-only without waking the origin chat", async () => {
+    const s = await setupBot("wake-failed-card");
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Quiet audit", brief: "Audit without waking the chat", when_done: "card" },
+        id: "t11_start",
+      },
+      { kind: "echoLastToolResult", suffix: " started" },
+      { kind: "error", message: "401 invalid api key" },
+      { kind: "text", text: "Should not wake for card." },
+    ]);
+
+    const sent = await sendChat(s, "Start the quiet audit");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => (await workNotes(s.botId)).length === 1, 8000);
+    await sleep(150);
+
+    const works = await workRows(s.botId);
+    expect(works[0]!.state).toBe("failed");
+    const notes = await workNotes(s.botId);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]!.state).toBe("failed");
+    expect(notes[0]!.summary).toContain("rejected the key");
+    expect(notes[0]!.needs_wake).toBe(0);
+    expect(notes[0]!.delivered_at).toBeNull();
+    const texts = await assistantTexts(s.botId, s.sessionId);
+    expect(texts).not.toContain("Should not wake for card.");
+    const entries = await piMessagesJson(s.botId, s.sessionId);
+    expect(entries).not.toContain("[Work update: Quiet audit");
+  });
+
+  it("T12 does not wake the origin chat when a continue Work is stopped", async () => {
+    const s = await setupBot("wake-stopped-continue");
+    await s.stub.setHoldTool(null, true);
+    await s.stub.scriptTurns([
+      {
+        kind: "toolCall",
+        name: "start_work",
+        args: { title: "Stopped task", brief: "Stop while it is running", when_done: "continue" },
+        id: "t12_start",
+      },
+      { kind: "echoLastToolResult", suffix: " started" },
+      { kind: "toolCall", name: "current_time", args: {}, id: "t12_work_hold" },
+      { kind: "text", text: "Should not wake after stop." },
+    ]);
+
+    const sent = await sendChat(s, "Start the stoppable task");
+    expect(sent.accepted).toBe(true);
+    if (!sent.accepted || sent.queued) return;
+
+    await waitUntil(async () => {
+      const works = await workRows(s.botId);
+      const parked = await parkedTools(s.botId);
+      return (
+        works.some((work) => work.state === "running") &&
+        parked.some((tool) => tool.call_id === "t12_work_hold")
+      );
+    }, 8000);
+    const work = (await workRows(s.botId))[0]!;
+    const stopped = await s.stub.controlWork(s.botId, work.id, "stop");
+    expect(stopped.ok).toBe(true);
+
+    await waitUntil(async () => {
+      const works = await workRows(s.botId);
+      const notes = await workNotes(s.botId);
+      return works[0]?.state === "stopped" && notes.length === 1;
+    }, 8000);
+    await sleep(150);
+
+    expect((await workRows(s.botId))[0]!.state).toBe("stopped");
+    const notes = await workNotes(s.botId);
+    expect(notes[0]!.state).toBe("stopped");
+    expect(notes[0]!.needs_wake).toBe(0);
+    expect(notes[0]!.delivered_at).toBeNull();
+    const texts = await assistantTexts(s.botId, s.sessionId);
+    expect(texts).not.toContain("Should not wake after stop.");
   });
 });
