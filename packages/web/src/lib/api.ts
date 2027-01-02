@@ -22,6 +22,7 @@ import type {
   ApiImage,
   ApiAttachment,
   ApiMessageOutcome,
+  ApiMessageUsage,
   ApiPushConfig,
   ApiQueuedMessage,
   ApiReplyFallback,
@@ -210,6 +211,8 @@ export interface Message {
   replyClick?: ReplyClickTarget;
   outcome?: ApiMessageOutcome;
   toolUse?: ApiToolUse;
+  /** Tokens and elapsed time of the run that wrote this assistant reply. */
+  usage?: ApiMessageUsage;
   runId?: string;
 }
 
@@ -875,6 +878,15 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
           role: "assistant",
           text: "You’re flying nonstop to Haneda. Check-in is open.",
           ticket: true,
+          toolUse: { used: 2, limit: 5 },
+          usage: {
+            inputTokens: 1200,
+            outputTokens: 320,
+            cachedTokens: 800,
+            totalTokens: 2320,
+            durationMs: 12_000,
+            activeMs: 4300,
+          },
           createdAt: minutesAgo(now, 1),
         },
       ],
@@ -910,6 +922,14 @@ export function createDemoSnapshot(now: number = Date.now()): AppSnapshot {
           id: "kyoto-a1",
           role: "assistant",
           text: "It’s a ten-minute walk from the central exit. The hotel can hold your bags until check-in at 3 PM.",
+          usage: {
+            inputTokens: 1800,
+            outputTokens: 450,
+            cachedTokens: 900,
+            totalTokens: 3150,
+            durationMs: 72_000,
+            activeMs: 48_000,
+          },
           createdAt: minutesAgo(now, 2),
         },
       ],

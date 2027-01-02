@@ -299,10 +299,14 @@ function MessageEntry({
       {receipts.map((receipt) => (
         <MemoryReceiptStrip key={receipt.id} receipt={receipt} />
       ))}
-      {message.createdAt > 0 || hasMessageMetadata(message.toolUse, memoryUse) ? (
+      {message.createdAt > 0 || hasMessageMetadata(message.toolUse, memoryUse, message.usage) ? (
         <div className="messageInfo">
           {message.createdAt > 0 ? <MessageTimestamp at={message.createdAt} /> : null}
-          <MessageMetadata toolUse={message.toolUse} memoryUse={memoryUse} />
+          <MessageMetadata
+            toolUse={message.toolUse}
+            memoryUse={memoryUse}
+            usage={message.usage}
+          />
         </div>
       ) : null}
     </div>

@@ -1,8 +1,9 @@
-import type { ApiMemoryUse, ApiToolUse } from "@tinybots/protocol";
+import type { ApiMemoryUse, ApiMessageUsage, ApiToolUse } from "@tinybots/protocol";
+import { durationUseText, showsUsage, tokenUseText } from "./message-usage";
 
 /**
- * Message metadata shown under assistant replies. The data is unchanged; these
- * helpers only decide how much of it is spelled out at rest.
+ * Message metadata shown under assistant replies. These helpers decide how
+ * much of it is spelled out at rest; the detailed figures stay expandable.
  */
 
 /** Detailed tool-call usage, shown inside the expanded metadata disclosure. */
@@ -40,10 +41,15 @@ export function memoryUseText(memoryUse: ApiMemoryUse): string {
   return `Used ${memoryUse.used} of ${memoryUse.total} memories`;
 }
 
-/** Summary on the collapsed metadata button: counts only, plus any budget hint. */
+/**
+ * Summary on the collapsed metadata button: counts only, plus any budget hint,
+ * provider-reported tokens and the reply's elapsed time. Missing or zero tokens
+ * and unmeasured time contribute nothing.
+ */
 export function messageMetaSummary(
   toolUse?: ApiToolUse,
   memoryUse?: ApiMemoryUse,
+  usage?: ApiMessageUsage,
 ): string | null {
   const parts: string[] = [];
   if (showsToolUse(toolUse)) {
@@ -51,6 +57,10 @@ export function messageMetaSummary(
     const hint = toolBudgetHint(toolUse);
     parts.push(hint ? `${count} · ${hint}` : count);
   }
+  const tokens = tokenUseText(usage);
+  if (tokens) parts.push(tokens);
+  const duration = durationUseText(usage);
+  if (duration) parts.push(duration);
   if (memoryUse) parts.push(`${memoryUse.used}/${memoryUse.total} memories`);
   return parts.length > 0 ? parts.join(" · ") : null;
 }
@@ -58,6 +68,7 @@ export function messageMetaSummary(
 export function hasMessageMetadata(
   toolUse?: ApiToolUse,
   memoryUse?: ApiMemoryUse,
+  usage?: ApiMessageUsage,
 ): boolean {
-  return showsToolUse(toolUse) || memoryUse !== undefined;
+  return showsToolUse(toolUse) || memoryUse !== undefined || showsUsage(usage);
 }

@@ -8493,14 +8493,21 @@ header .botText {
   align-items: center;
   gap: 3px;
   flex: none;
+  min-width: 0;
+  max-width: 100%;
   padding: 1px 3px;
   border-radius: 6px;
   color: var(--secondary);
   font-size: inherit;
   font-weight: 650;
   line-height: inherit;
-  white-space: nowrap;
+  text-align: left;
+  white-space: normal;
   text-underline-offset: 2px;
+}
+.messageMetaToggle > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .messageMetaToggle:hover:not(:disabled) {
   color: var(--ink);

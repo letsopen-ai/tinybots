@@ -42,6 +42,7 @@ import type {
   ApiAttachmentKind,
   ApiMessage,
   ApiMessageOutcome,
+  ApiMessageUsage,
   ApiApproval,
   ApiApprovalDecision,
   ApiInboxCallDetails,
@@ -710,6 +711,60 @@ function parseUsageSnapshot(raw: string | null): UsageRecordSnapshot | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Active time banked on a run row plus any clock still running at `finishedAt`.
+ * Null when the run predates active-time recording entirely.
+ */
+function storedRunActiveMs(row: {
+  active_ms: number | null;
+  clock_started_at: number | null;
+  finished_at: number | null;
+}): number | null {
+  if (row.active_ms === null && row.clock_started_at === null) return null;
+  const banked = row.active_ms ?? 0;
+  const open =
+    row.clock_started_at !== null && row.finished_at !== null
+      ? Math.max(0, row.finished_at - row.clock_started_at)
+      : 0;
+  return banked + open;
+}
+
+/**
+ * Per-reply usage exposed on `ApiMessage`. Token figures only come from the
+ * model gateway snapshot; elapsed time is measured here. Returns undefined when
+ * neither tokens nor a finished time are known, so old rows stay quiet.
+ */
+function messageUsageFromRun(input: {
+  snapshot: UsageRecordSnapshot | null;
+  startedAt: number;
+  finishedAt: number | null;
+  activeMs: number | null;
+}): ApiMessageUsage | undefined {
+  const usage: ApiMessageUsage = {};
+  const snapshot = input.snapshot;
+  if (snapshot) {
+    usage.inputTokens = snapshot.inputTokens;
+    usage.outputTokens = snapshot.outputTokens;
+    usage.cachedTokens = snapshot.cachedTokens;
+    usage.totalTokens = snapshot.inputTokens + snapshot.outputTokens + snapshot.cachedTokens;
+  }
+  const durationMs =
+    Number.isFinite(input.startedAt) &&
+    input.finishedAt !== null &&
+    Number.isFinite(input.finishedAt) &&
+    input.finishedAt >= input.startedAt
+      ? input.finishedAt - input.startedAt
+      : null;
+  if (durationMs !== null) {
+    usage.durationMs = durationMs;
+    // Active time is a subset of wall time; never let clock skew exceed it.
+    if (input.activeMs !== null && Number.isFinite(input.activeMs) && input.activeMs >= 0) {
+      usage.activeMs = Math.min(durationMs, Math.round(input.activeMs));
+    }
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
 /** Banks the running clock and closes a run. Takes the finish time twice. */
@@ -2679,6 +2734,51 @@ export class BotDO extends DurableObject<Env> {
       ...(row.run_id ? { runId: row.run_id } : {}),
       createdAt: row.created_at,
     };
+  }
+
+  /**
+   * Usage records for every finished run of a chat, keyed by run id. One query
+   * per read keeps history and paging free of per-message lookups.
+   */
+  #messageUsageByRun(sessionId: string): Map<string, ApiMessageUsage> {
+    const usages = new Map<string, ApiMessageUsage>();
+    try {
+      const rows = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          started_at: number;
+          finished_at: number | null;
+          active_ms: number | null;
+          clock_started_at: number | null;
+          usage_record_json: string | null;
+        }>(
+          `SELECT id, started_at, finished_at, active_ms, clock_started_at, usage_record_json
+             FROM bot_runs
+            WHERE session_id = ? AND finished_at IS NOT NULL`,
+          sessionId,
+        )
+        .toArray();
+      for (const row of rows) {
+        const usage = messageUsageFromRun({
+          snapshot: parseUsageSnapshot(row.usage_record_json),
+          startedAt: row.started_at,
+          finishedAt: row.finished_at,
+          activeMs: storedRunActiveMs(row),
+        });
+        if (usage) usages.set(row.id, usage);
+      }
+    } catch {
+      // Usage is optional decoration on a message; never fail history over it.
+    }
+    return usages;
+  }
+
+  /** One stored message plus the usage of the run that wrote it, if any. */
+  #messageWithUsage(row: MessageRow, usages: Map<string, ApiMessageUsage>): ApiMessage {
+    const message = this.#messageRow(row);
+    const usage = row.role === "assistant" && row.run_id ? usages.get(row.run_id) : undefined;
+    if (usage) message.usage = usage;
+    return message;
   }
 
   #insertEventRow(
@@ -10006,6 +10106,19 @@ export class BotDO extends DurableObject<Env> {
       : ceilingReason ?? failureText(failureRaw, providerError);
     const before = parseUsageTotals(run.usage_before_json);
     const usageSnapshot = await this.#readUsageSnapshot(run, before, finishedAt);
+    // The reply message carries the same figures the run row is about to bank.
+    // Re-read the row so a clock change during the awaits above is included.
+    const timingRun = this.#runRow(runId) ?? run;
+    const replyUsage = messageUsageFromRun({
+      snapshot: usageSnapshot,
+      startedAt: timingRun.started_at,
+      finishedAt,
+      activeMs: storedRunActiveMs({
+        active_ms: timingRun.active_ms,
+        clock_started_at: timingRun.clock_started_at,
+        finished_at: finishedAt,
+      }),
+    });
 
     // Commit the terminal row, the stored reply, Work state, and every finish
     // event in one transaction so a restart cannot separate them.
@@ -10064,6 +10177,7 @@ export class BotDO extends DurableObject<Env> {
           ...(finalToolUse ? { toolUse: finalToolUse } : {}),
           runId,
         });
+        if (replyUsage) inserted.usage = replyUsage;
         insertedMessageId = inserted.id;
         workResultSummary = (verified.validated.prose || inserted.text).trim() || null;
         saveArtifacts(this.ctx.storage.sql, {
@@ -10342,13 +10456,14 @@ export class BotDO extends DurableObject<Env> {
     // Flush buffered deltas before taking lastSeq so the returned streamText
     // matches the event sequence and a reconnect after `lastSeq` never repeats it.
     this.#flushAllDeltas();
+    const usageByRun = this.#messageUsageByRun(session.id);
     const messages = this.ctx.storage.sql
       .exec<MessageRow>(
         "SELECT * FROM bot_messages WHERE session_id = ? ORDER BY created_at ASC, id ASC",
         session.id,
       )
       .toArray()
-      .map((row) => this.#messageRow(row));
+      .map((row) => this.#messageWithUsage(row, usageByRun));
     const activeRow = this.#activeRunRowForSession(session.id);
     const activeRun = activeRow
       ? (() => {
@@ -10395,6 +10510,7 @@ export class BotDO extends DurableObject<Env> {
       throw new Error("temporary messages page failure");
     }
     this.#flushAllDeltas();
+    const usageByRun = this.#messageUsageByRun(sessionId);
     return this.ctx.storage.sql
       .exec<MessageRow>(
         `SELECT * FROM bot_messages
@@ -10406,7 +10522,7 @@ export class BotDO extends DurableObject<Env> {
         Math.max(0, Math.floor(offset)),
       )
       .toArray()
-      .map((row) => this.#messageRow(row));
+      .map((row) => this.#messageWithUsage(row, usageByRun));
   }
 
   async clickReply(input: {

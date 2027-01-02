@@ -159,6 +159,51 @@ export interface ApiToolUse {
   limit?: number | null;
 }
 
+/**
+ * Per-reply accounting for the run that wrote an assistant message. Tokens are
+ * what the model provider reported to tinybots' model gateway for the run's own
+ * model calls; local agent CLIs run under the owner's CLI login and are not
+ * included. The server measures time itself. Additive: older Workers and old
+ * runs omit `usage`, and either figure may be absent on its own.
+ */
+export interface ApiMessageUsage {
+  /** Input tokens reported for the run, excluding cached reads. */
+  inputTokens?: number;
+  /** Output tokens reported for the run. */
+  outputTokens?: number;
+  /** Input tokens served from the provider's prompt cache. */
+  cachedTokens?: number;
+  /** inputTokens + outputTokens + cachedTokens. */
+  totalTokens?: number;
+  /**
+   * Wall-clock time from when the run started to when it finished, in ms.
+   * Includes time paused or spent waiting on the owner (for example an
+   * approval) or on a busy computer; this is what the owner waited.
+   */
+  durationMs?: number;
+  /**
+   * Time the run was actively working, in ms: wall clock minus paused time and
+   * wait on the owner or a busy computer. Absent when the run did not record it.
+   */
+  activeMs?: number;
+}
+
+function tokenCount(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
+/**
+ * Total tokens reported for one reply: the sum of input, output and cached
+ * tokens, or the explicit total when it is larger. 0 when nothing was reported.
+ */
+export function messageUsageTotalTokens(usage: ApiMessageUsage | undefined): number {
+  if (!usage) return 0;
+  const sum = tokenCount(usage.inputTokens) + tokenCount(usage.outputTokens) + tokenCount(usage.cachedTokens);
+  return Math.max(tokenCount(usage.totalTokens), sum);
+}
+
 /** A short, trusted record of how a run ended. */
 export interface ApiMessageOutcome {
   /**
@@ -330,6 +375,11 @@ export interface ApiMessage {
   outcome?: ApiMessageOutcome;
   /** Trusted tool-call count for an assistant reply. */
   toolUse?: ApiToolUse;
+  /**
+   * Tokens and elapsed time of the run that wrote this assistant reply.
+   * Absent on older Workers, on user messages and on runs with nothing reported.
+   */
+  usage?: ApiMessageUsage;
   runId?: string;
   createdAt: number;
 }
