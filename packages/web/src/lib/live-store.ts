@@ -81,6 +81,31 @@ import {
   type TaskRun,
   type ThemeId,
 } from "./api";
+import {
+  cacheFeatureEnabled,
+  cacheSuspendedReason,
+  clearLocalCacheData,
+  deleteCachedHistory,
+  discardUntrustedCache,
+  hydrateCache,
+  invalidateBotHistories,
+  onCacheControl,
+  projectCachedBot,
+  projectCachedMessage,
+  projectCachedSession,
+  purgeLocalCache,
+  readCacheScopeHint,
+  readCachedHistory,
+  removeCachedSession,
+  setLocalCacheEnabled as setCacheFeatureEnabled,
+  suspendLocalCache,
+  writeCacheScopeHint,
+  writeCachedHistory,
+  writeRefreshSnapshot,
+  type CachedBot,
+  type CachedMessage,
+  type CacheControlMessage,
+} from "./local-cache";
 import { getTopSessionForBot } from "./selectors";
 import {
   attachmentKindForFile,
@@ -1166,6 +1191,9 @@ export function createLiveStore(
     mode: "live",
     auth: "loading",
     bootError: null,
+    cacheView: "none",
+    hydratedScope: null,
+    cacheSuspended: false,
     online: typeof navigator === "undefined" ? true : navigator.onLine,
     reconnecting: false,
     memoriesAvailable: false,
@@ -1186,6 +1214,288 @@ export function createLiveStore(
     usageAvailable: false,
     usageNotices: [],
   };
+
+  // -------------------------------------------------------------------------
+  // Local cache: read-only preview projection, canonical writes, purge hooks
+  // -------------------------------------------------------------------------
+
+  function previewBot(bot: CachedBot): Bot {
+    return {
+      id: bot.id,
+      name: bot.name || "Assistant",
+      role: bot.role || "Assistant",
+      personality: bot.personality || "",
+      soul: "",
+      glyph: bot.glyph === "cube" ? "cube" : "sun",
+      theme: bot.theme as ThemeId,
+      model: "gateway",
+      autoMemory: false,
+      computerMode: "auto",
+      delegateToCodex: false,
+      pin: null,
+      lastUsed: {},
+      expanded: false,
+      run: null,
+    };
+  }
+
+  function previewMessage(message: CachedMessage): Message {
+    const result: Message = {
+      id: message.id,
+      role: message.role,
+      text: message.text,
+      createdAt: message.createdAt,
+    };
+    if (message.blocks !== undefined) result.blocks = message.blocks as Message["blocks"];
+    if (message.rich !== undefined) result.rich = message.rich;
+    if (message.via) result.via = message.via;
+    if (message.images?.length) result.images = message.images as unknown as Message["images"];
+    if (message.attachments?.length) result.attachments = message.attachments;
+    if (message.runId) result.runId = message.runId;
+    if (message.usage) result.usage = message.usage;
+    if (message.toolUse) result.toolUse = message.toolUse;
+    if (message.outcome) result.outcome = message.outcome;
+    return result;
+  }
+
+  function applyCachePreview(preview: Awaited<ReturnType<typeof hydrateCache>> & {}): void {
+    if (!preview) return;
+    const bots = preview.bots.map(previewBot);
+    const sessions: Session[] = [];
+    const archivedSessions: Session[] = [];
+    for (const cached of preview.sessions) {
+      const mapped = mapApiSession(
+        {
+          id: cached.id,
+          botId: cached.botId,
+          title: cached.title,
+          ...(cached.kind ? { kind: cached.kind } : {}),
+          archivedAt: cached.archivedAt,
+          lastOpenedAt: cached.lastOpenedAt,
+          createdAt: cached.createdAt,
+          updatedAt: cached.updatedAt,
+        },
+        draftFor(cached.id),
+      );
+      mapped.fromCache = true;
+      mapped.loaded = cached.id === preview.activeHistory?.sessionId;
+      mapped.messages =
+        cached.id === preview.activeHistory?.sessionId && !cached.kind
+          ? (preview.activeHistory?.messages ?? []).map(previewMessage)
+          : [];
+      if (cached.id === preview.activeHistory?.sessionId) {
+        mapped.messages = (preview.activeHistory?.messages ?? []).map(previewMessage);
+      }
+      if (cached.archivedAt !== null) archivedSessions.push(mapped);
+      else sessions.push(mapped);
+    }
+    // If the network already failed while hydration was in flight, this late
+    // preview becomes the read-only offline view instead of error/Boot.
+    const offline = state.auth === "error";
+    state = {
+      ...state,
+      bots,
+      sessions,
+      archivedSessions,
+      activeBotId: preview.activeBotId,
+      openSessionByBot: preview.openSessionByBot,
+      cacheView: offline ? "offline" : "preview",
+      hydratedScope: preview.scopeKey,
+      cacheSuspended: false,
+      auth: state.auth === "ready" ? "ready" : "loading",
+      bootError: null,
+    };
+    emitChange();
+  }
+
+  function startCacheHydration(): void {
+    if (!cacheFeatureEnabled()) {
+      state = { ...state, cacheView: "none", hydratedScope: null, cacheSuspended: false };
+      return;
+    }
+    const hint = readCacheScopeHint();
+    if (!hint) {
+      state = { ...state, cacheView: "none", hydratedScope: null };
+      // Old data without a matching hint is untrusted and must not be shown.
+      void discardUntrustedCache("scope_hint_missing");
+      return;
+    }
+    const generation = authoritativeGeneration;
+    state = { ...state, cacheView: "hydrating", hydratedScope: hint, cacheSuspended: false };
+    void hydrateCache(hint)
+      .then((preview) => {
+        if (destroyed || generation !== authoritativeGeneration) return;
+        if (state.auth === "ready" || state.auth === "signin" || state.passkeyStep) return;
+        if (!preview) {
+          state = { ...state, cacheView: "none", hydratedScope: null };
+          void discardUntrustedCache("hydration_miss");
+          return;
+        }
+        applyCachePreview(preview);
+      })
+      .catch(() => {
+        if (destroyed || generation !== authoritativeGeneration) return;
+        state = { ...state, cacheView: "none", hydratedScope: null };
+      });
+  }
+
+  function cacheReadOnlyView(): boolean {
+    return state.cacheView === "preview" || state.cacheView === "offline";
+  }
+
+  async function loadCachedSessionPreview(sessionId: string): Promise<void> {
+    if (!cacheReadOnlyView() || destroyed) return;
+    const cached = await readCachedHistory(sessionId);
+    if (!cached || destroyed || !cacheReadOnlyView()) return;
+    setState((draft) => {
+      const target = draft.sessions.find((session) => session.id === sessionId);
+      if (!target || !target.fromCache) return;
+      target.messages = cached.messages.map(previewMessage);
+      target.loaded = true;
+      target.title = cached.title;
+    });
+  }
+
+  function cacheLiveWritable(): boolean {
+    return (
+      cacheFeatureEnabled() &&
+      cacheSuspendedReason() === null &&
+      state.auth === "ready" &&
+      state.cacheView === "live" &&
+      state.cacheSuspended !== true &&
+      cacheScopeKey !== null
+    );
+  }
+
+  function cancelCacheWrites(): void {
+    if (cacheWriteTimer !== null) {
+      clearTimeout(cacheWriteTimer);
+      cacheWriteTimer = null;
+    }
+    cacheDirtySessions.clear();
+  }
+
+  function rememberCoveredSeq(sessionId: string, seq: number): void {
+    if (!Number.isFinite(seq) || seq < 0) return;
+    coveredSeqBySession.set(sessionId, Math.max(coveredSeqBySession.get(sessionId) ?? 0, Math.floor(seq)));
+  }
+
+  function cacheWritableSession(botId: string, sessionId: string): Session | null {
+    if (!cacheLiveWritable()) return null;
+    const session = state.sessions.find(
+      (candidate) => candidate.id === sessionId && candidate.botId === botId,
+    );
+    if (!session || session.kind === "work" || session.archivedAt !== null || session.loaded === false) {
+      return null;
+    }
+    if (closedChats.has(sessionId)) return null;
+    return session;
+  }
+
+  function scheduleCacheWrite(botId: string, sessionId: string, immediate = false): void {
+    if (!cacheWritableSession(botId, sessionId)) return;
+    const existing = cacheDirtySessions.get(sessionId);
+    cacheDirtySessions.set(sessionId, { botId, immediate: immediate || existing?.immediate === true });
+    if (immediate) {
+      if (cacheWriteTimer !== null) {
+        clearTimeout(cacheWriteTimer);
+        cacheWriteTimer = null;
+      }
+      void flushCacheWrites();
+      return;
+    }
+    if (cacheWriteTimer !== null) return;
+    cacheWriteTimer = setTimeout(() => {
+      cacheWriteTimer = null;
+      void flushCacheWrites();
+    }, 350);
+  }
+
+  async function flushCacheWrites(): Promise<void> {
+    if (!cacheLiveWritable()) {
+      cacheDirtySessions.clear();
+      return;
+    }
+    const entries = [...cacheDirtySessions.entries()];
+    cacheDirtySessions.clear();
+    for (const [sessionId, meta] of entries) {
+      if (!cacheLiveWritable()) return;
+      const session = cacheWritableSession(meta.botId, sessionId);
+      if (!session) continue;
+      const messages = session.messages
+        .filter((message) => !message.delivery)
+        .map((message) => projectCachedMessage(message as unknown as ApiMessage));
+      const covered = Math.max(
+        coveredSeqBySession.get(sessionId) ?? 0,
+        lastEventSeqBySession.get(sessionId) ?? 0,
+      );
+      if (covered <= 0) continue;
+      await writeCachedHistory({
+        botId: session.botId,
+        sessionId,
+        title: session.title,
+        lastOpenedAt: session.lastOpenedAt,
+        coveredSeq: covered,
+        messages,
+        archivedAt: session.archivedAt,
+      });
+    }
+  }
+
+  function cacheWriteAuthoritative(botId: string, history: ApiHistory): void {
+    if (!cacheLiveWritable()) return;
+    if (history.session.kind === "work") return;
+    if (history.session.archivedAt != null) return;
+    const seq =
+      typeof history.snapshotSeq === "number" && Number.isFinite(history.snapshotSeq)
+        ? history.snapshotSeq
+        : history.lastSeq;
+    rememberCoveredSeq(history.session.id, seq);
+    void writeCachedHistory({
+      botId,
+      sessionId: history.session.id,
+      title: history.session.title,
+      lastOpenedAt: history.session.lastOpenedAt,
+      snapshotSeq: seq,
+      coveredSeq: seq,
+      messages: history.messages.map(projectCachedMessage),
+      archivedAt: history.session.archivedAt ?? null,
+    });
+  }
+
+  function handleCacheControl(message: CacheControlMessage): void {
+    if (destroyed) return;
+    suspendLocalCache(message.reason || message.type);
+    cancelCacheWrites();
+    if (message.type === "scope-changed" && message.reason !== "miss") {
+      // treated like suspension below
+    }
+    if (state.cacheView === "preview" || state.cacheView === "offline") {
+      state = {
+        ...state,
+        bots: [],
+        sessions: [],
+        archivedSessions: [],
+        activeBotId: "",
+        openSessionByBot: {},
+        cacheView: "none",
+        hydratedScope: null,
+        cacheSuspended: true,
+      };
+      emitChange();
+      return;
+    }
+    if (state.cacheSuspended !== true) {
+      state = { ...state, cacheSuspended: true };
+      emitChange();
+    }
+  }
+
+  function purgeStoreCache(reason: string): void {
+    cancelCacheWrites();
+    cacheDirtySessions.clear();
+    void purgeLocalCache(reason);
+  }
 
   const onServiceWorkerMessage = (event: MessageEvent): void => {
     const target = parsePushTargetMessage(event.data);
@@ -1227,6 +1537,13 @@ export function createLiveStore(
   const historyRequestIdBySession = new Map<string, number>();
   const RESET_DUPLICATE_WINDOW_MS = 2_000;
   const finishedRunIds = new Set<string>();
+  // Local cache bookkeeping: only canonical confirmed state is ever projected.
+  let authoritativeGeneration = 0;
+  let cacheScopeKey: string | null = null;
+  let cacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
+  let cacheControlUnsubscribe: (() => void) | null = null;
+  const cacheDirtySessions = new Map<string, { botId: string; immediate: boolean }>();
+  const coveredSeqBySession = new Map<string, number>();
   // One in-flight send per session, keyed by session id. The entry keeps the
   // optimistic message visible across a history refresh and rejects a second
   // submit while the first round trip is still open.
@@ -1460,14 +1777,19 @@ export function createLiveStore(
 
   function handleAuthError(error: unknown): boolean {
     if (error instanceof LiveApiError && error.status === 401) {
+      purgeStoreCache("auth_401");
       closeStreams();
       closedChats.clear();
       staleAfterReset.clear();
       resetRefreshInFlightByBot.clear();
       watchdogWorksVersionByBot.clear();
+      coveredSeqBySession.clear();
       forgetPasskeyState();
       setState((draft) => {
         draft.auth = "signin";
+        draft.cacheView = "none";
+        draft.hydratedScope = null;
+        draft.cacheSuspended = true;
         draft.bots = [];
         draft.sessions = [];
         draft.archivedSessions = [];
@@ -2229,6 +2551,16 @@ export function createLiveStore(
     }
     settlePendingPushTarget();
     if (event.type === "run.finished") void loadUsage({ silent: true });
+    // Cache only canonical confirmed state. run.delta/run.spec/run.tool and
+    // agent.activity never write; a persisted session.message or a final
+    // message carried by run.finished does.
+    if (event.type === "session.message" && event.message) {
+      rememberCoveredSeq(event.sessionId, event.seq);
+      scheduleCacheWrite(botId, event.sessionId, false);
+    } else if (event.type === "run.finished") {
+      rememberCoveredSeq(event.sessionId, event.seq);
+      scheduleCacheWrite(botId, event.sessionId, true);
+    }
   }
 
   /**
@@ -2256,8 +2588,14 @@ export function createLiveStore(
     for (const session of botSessions) {
       includedSeqBySession.delete(session.id);
       lastEventSeqBySession.delete(session.id);
+      coveredSeqBySession.delete(session.id);
+      cacheDirtySessions.delete(session.id);
       if (session.loaded !== false) staleAfterReset.add(session.id);
     }
+    // Invalidate the old cache generation before deleting this bot's histories;
+    // newer snapshots are written with the next generation, never seq-compared
+    // against the old one.
+    void invalidateBotHistories(botId);
     const key = `${hasLatest ? Math.floor(frame.latestSeq!) : "null"}:${frame.reason ?? "reset"}`;
     const nowMs = Date.now();
     const previous = lastResetFrameByBot.get(botId);
@@ -3074,10 +3412,18 @@ export function createLiveStore(
       const existingSessions = new Map(state.sessions.map((session) => [session.id, session]));
       const nextSessions = apiSessions.map((apiSession) => {
         const existing = existingSessions.get(apiSession.id);
-        const mapped = mapApiSession(apiSession, draftFor(apiSession.id), existing);
+        // A read-only cache projection is withdrawn, never merged into live state.
+        const mapped = mapApiSession(
+          apiSession,
+          draftFor(apiSession.id),
+          existing?.fromCache ? undefined : existing,
+        );
         mapped.loaded = false;
         return mapped;
       });
+      const scopeKey = state.approvalDevice?.id ?? null;
+      const cacheEnabled = cacheFeatureEnabled();
+      const cacheSuspendedNow = cacheSuspendedReason() !== null || state.cacheSuspended === true;
       const nextState: AppState = {
         ...structuredClone(state),
         bots: nextBots,
@@ -3090,6 +3436,9 @@ export function createLiveStore(
         openSessionByBot,
         auth: "ready",
         bootError: null,
+        cacheView: cacheEnabled ? "live" : "none",
+        hydratedScope: cacheEnabled ? scopeKey : null,
+        cacheSuspended: cacheSuspendedNow,
       };
       cursorByBot.clear();
       includedSeqBySession.clear();
@@ -3130,11 +3479,67 @@ export function createLiveStore(
       closeStreams();
       for (const session of nextSessions) closedChats.delete(session.id);
       state = nextState;
+      authoritativeGeneration += 1;
+      cacheScopeKey = cacheEnabled && scopeKey ? scopeKey : null;
       connectAppStream();
       emitChange();
       deck.reloadAll();
       for (const bot of nextState.bots) {
         void deck.loadWorks(bot.id);
+      }
+      if (cacheEnabled && scopeKey) {
+        const activeHistoryEntry = histories.find(
+          (entry) => entry.botId === nextState.activeBotId,
+        );
+        const activeHistory = activeHistoryEntry?.history ?? null;
+        const snapshotBots = nextState.bots
+          .map((bot) => projectCachedBot(bot))
+          .filter((bot): bot is NonNullable<typeof bot> => bot !== null);
+        const snapshotSessions = apiSessions
+          .map((session) => projectCachedSession(session))
+          .filter((session): session is NonNullable<typeof session> => session !== null);
+        let activeHistoryInput: import("./local-cache").CacheHistoryInput | null = null;
+        if (
+          activeHistory &&
+          activeHistory.session.kind !== "work" &&
+          activeHistory.session.archivedAt == null
+        ) {
+          const seq =
+            typeof activeHistory.snapshotSeq === "number" && Number.isFinite(activeHistory.snapshotSeq)
+              ? activeHistory.snapshotSeq
+              : activeHistory.lastSeq;
+          rememberCoveredSeq(activeHistory.session.id, seq);
+          activeHistoryInput = {
+            botId: activeHistoryEntry!.botId,
+            sessionId: activeHistory.session.id,
+            title: activeHistory.session.title,
+            lastOpenedAt: activeHistory.session.lastOpenedAt,
+            snapshotSeq: seq,
+            coveredSeq: seq,
+            messages: activeHistory.messages.map(projectCachedMessage),
+            archivedAt: activeHistory.session.archivedAt ?? null,
+          };
+        }
+        const commitScope = scopeKey;
+        void (async () => {
+          try {
+            const priorHint = readCacheScopeHint();
+            if (priorHint && priorHint !== commitScope) {
+              await discardUntrustedCache("scope_changed");
+            }
+            writeCacheScopeHint(commitScope);
+            await writeRefreshSnapshot({
+              scopeKey: commitScope,
+              activeBotId: nextState.activeBotId,
+              openSessionByBot,
+              bots: snapshotBots,
+              sessions: snapshotSessions,
+              activeHistory: activeHistoryInput,
+            });
+          } catch {
+            // Cache is rebuildable; network state stays live.
+          }
+        })();
       }
 
       await loadMemories(activeBotId);
@@ -3145,6 +3550,16 @@ export function createLiveStore(
       void loadUsage({ silent: true });
     } catch (error) {
       if (handleAuthError(error)) return;
+      const hasReadOnlyPreview =
+        (state.cacheView === "preview" || state.cacheView === "offline") && state.bots.length > 0;
+      if (hasReadOnlyPreview) {
+        // Pure network failure/timeout/5xx/403 keeps the read-only copy and
+        // offers Retry; it never replaces the preview with an error screen.
+        setState((draft) => {
+          draft.cacheView = "offline";
+        });
+        return;
+      }
       const message =
         error instanceof LiveApiError
           ? error.message
@@ -3162,7 +3577,7 @@ export function createLiveStore(
    * or explicitly refreshed; live updates then arrive as agent.activity events.
    */
   async function loadAgentActivity(botId: string): Promise<void> {
-    if (destroyed || typeof transport.getAgentActivity !== "function") return;
+    if (destroyed || cacheReadOnlyView() || typeof transport.getAgentActivity !== "function") return;
     try {
       const result = await transport.getAgentActivity(botId);
       if (destroyed || !result) return;
@@ -3191,6 +3606,7 @@ export function createLiveStore(
     sessionId: string,
     options: { resetGeneration?: number; reason?: "watchdog" | "reset" | "open" | "reconnect" } = {},
   ): Promise<void> {
+    if (cacheReadOnlyView()) return;
     const requestId = (historyRequestIdBySession.get(sessionId) ?? 0) + 1;
     historyRequestIdBySession.set(sessionId, requestId);
     const liveSeqAtStart = lastEventSeqBySession.get(sessionId) ?? 0;
@@ -3211,6 +3627,7 @@ export function createLiveStore(
         });
       });
       staleAfterReset.delete(sessionId);
+      cacheWriteAuthoritative(botId, history);
       // Activity is intentionally NOT fetched here. Callers opening a chat use
       // loadAgentActivity once instead.
       const targetBot = state.bots.find((candidate) => candidate.id === botId);
@@ -3227,6 +3644,7 @@ export function createLiveStore(
   }
 
   async function loadMemories(botId?: string): Promise<void> {
+    if (cacheReadOnlyView()) return;
     const targetBotId = botId ?? state.activeBotId;
     if (!targetBotId) {
       setState((draft) => {
@@ -3757,11 +4175,16 @@ export function createLiveStore(
       const removed = new Set(choice?.passkeys === "remove" ? (choice.passkeyIds ?? []) : []);
       if (current || removed.size > 0) clearApprovalKey();
       if (current) {
+        purgeStoreCache("device_revoked");
         closeStreams();
         closedChats.clear();
+        coveredSeqBySession.clear();
         forgetPasskeyState();
         setState((draft) => {
           draft.auth = "signin";
+          draft.cacheView = "none";
+          draft.hydratedScope = null;
+          draft.cacheSuspended = true;
           draft.bots = [];
           draft.sessions = [];
           draft.archivedSessions = [];
@@ -3801,6 +4224,7 @@ export function createLiveStore(
 
   /** Clears everything a signed-out browser should not show. */
   function endSession(): void {
+    purgeStoreCache("logout");
     closeStreams();
     closedChats.clear();
     archiveRevision++;
@@ -3808,9 +4232,13 @@ export function createLiveStore(
     cursorByBot.clear();
     includedSeqBySession.clear();
     lastEventSeqBySession.clear();
+    coveredSeqBySession.clear();
     finishedRunIds.clear();
     setState((draft) => {
       draft.auth = "signin";
+      draft.cacheView = "none";
+      draft.hydratedScope = null;
+      draft.cacheSuspended = true;
       draft.bots = [];
       draft.sessions = [];
       draft.archivedSessions = [];
@@ -4948,6 +5376,11 @@ export function createLiveStore(
       // snapshot once after any history; live updates then arrive as
       // agent.activity events.
       const switched = previousActiveBotId !== session.botId || previousOpenId !== session.id;
+      if (cacheReadOnlyView()) {
+        // Preview navigation only reads IDB; no network, activity or presence.
+        if (!session.loaded) void loadCachedSessionPreview(session.id);
+        return;
+      }
       const needsHistory = sessionNeedsFreshHistory(session);
       if (switched) {
         void openSessionData(session.botId, session.id, needsHistory);
@@ -6179,6 +6612,9 @@ export function createLiveStore(
     destroy() {
       destroyed = true;
       releaseApprovalKey();
+      cancelCacheWrites();
+      cacheControlUnsubscribe?.();
+      cacheControlUnsubscribe = null;
       closeStreams();
       if (machineReloadTimer !== null) {
         clearTimeout(machineReloadTimer);
@@ -6387,6 +6823,9 @@ export function createLiveStore(
           if (preferred && (wasOpen || !next)) draft.openSessionByBot[botId] = preferred.id;
         });
         if (wasOpen && next && sessionNeedsFreshHistory(next)) void loadHistory(botId, next.id);
+        coveredSeqBySession.delete(sessionId);
+        cacheDirtySessions.delete(sessionId);
+        void deleteCachedHistory(sessionId);
         updateToast("Chat archived", true);
         return true;
       } catch (error) {
@@ -6427,6 +6866,9 @@ export function createLiveStore(
         if (!deleted) throw new Error("Could not delete this chat.");
         setDraftValue(sessionId, "");
         archiveRevision++;
+        coveredSeqBySession.delete(sessionId);
+        cacheDirtySessions.delete(sessionId);
+        void removeCachedSession(sessionId);
         setState((draft) => {
           draft.archivedSessions = draft.archivedSessions.filter((item) => item.id !== sessionId);
         });
@@ -7247,6 +7689,55 @@ export function createLiveStore(
           return error instanceof Error ? error.message : "Could not save the custom API.";
         });
     },
+
+    async clearLocalCache(options = {}) {
+      cancelCacheWrites();
+      coveredSeqBySession.clear();
+      await clearLocalCacheData({ includeDrafts: options.includeDrafts === true });
+      if (options.includeDrafts === true) {
+        drafts = {};
+        setState((draft) => {
+          delete draft.deckDrafts;
+          for (const session of draft.sessions) session.draft = "";
+        });
+      }
+      setState((draft) => {
+        draft.cacheSuspended = true;
+        if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+          draft.bots = [];
+          draft.sessions = [];
+          draft.archivedSessions = [];
+          draft.activeBotId = "";
+          draft.openSessionByBot = {};
+          draft.cacheView = "none";
+          draft.hydratedScope = null;
+        }
+      });
+    },
+
+    setLocalCacheEnabled(enabled) {
+      setCacheFeatureEnabled(enabled);
+      if (!enabled) cancelCacheWrites();
+      setState((draft) => {
+        if (!enabled) {
+          draft.cacheSuspended = true;
+          if (draft.cacheView === "preview" || draft.cacheView === "offline") {
+            draft.bots = [];
+            draft.sessions = [];
+            draft.archivedSessions = [];
+            draft.activeBotId = "";
+            draft.openSessionByBot = {};
+            draft.cacheView = "none";
+            draft.hydratedScope = null;
+          } else if (draft.auth === "ready") {
+            draft.cacheView = "none";
+          }
+        } else {
+          draft.cacheView = draft.auth === "ready" ? "live" : "none";
+          draft.cacheSuspended = cacheSuspendedReason() !== null;
+        }
+      });
+    },
   };
 
   function clearConnectedPairing(draft: AppState): void {
@@ -7267,6 +7758,7 @@ export function createLiveStore(
       draft.online = true;
     });
     if (pendingPushTarget) void resolvePushTarget(pendingPushTarget);
+    if (state.cacheView === "offline") void refresh();
   }
 
   function onWindowOffline(): void {
@@ -7283,10 +7775,84 @@ export function createLiveStore(
     document.addEventListener("visibilitychange", onRunWatchdogVisibility);
   }
 
+  cacheControlUnsubscribe = onCacheControl(handleCacheControl);
+  startCacheHydration();
   void refresh();
 
+  const PREVIEW_ALLOWED = new Set<string>([
+    "selectSession",
+    "selectBotTopSession",
+    "setDraft",
+    "toggleSessions",
+    "expandBotsBot",
+    "setToast",
+    "openScreen",
+    "openRoot",
+    "openBots",
+    "openAppSettings",
+    "replaceScreen",
+    "backScreen",
+    "closeModal",
+    "openBotComputers",
+    "openMachineFromComputers",
+    "openMachineFromBot",
+    "dispatch",
+    "destroy",
+    "clearLocalCache",
+    "setLocalCacheEnabled",
+    "refresh",
+  ]);
+  const PREVIEW_VOID_REFUSED = new Set<string>([
+    "sendMessage",
+    "attachFiles",
+    "removePendingAttachment",
+    "retryPendingAttachment",
+    "removeQueuedMessage",
+    "clearQueuedMessages",
+    "dispatchQueuedMessage",
+    "interruptQueuedMessages",
+    "pauseRun",
+    "resumeRun",
+    "stopRun",
+    "togglePin",
+    "chooseComputer",
+    "setTheme",
+    "setAutoMemory",
+    "setSessionPresence",
+    "setDelegateToCodex",
+    "undoMemory",
+    "restoreMemory",
+    "deleteMemory",
+    "createBot",
+    "deleteBot",
+  ]);
+  const PREVIEW_FALSE_REFUSED = new Set<string>(["selectModel", "editMemory"]);
+  /**
+   * Read-only preview/offline enforcement at the action layer: every write or
+   * network action is refused here, not only disabled in the UI. Navigation,
+   * scrolling, local search and draft editing remain available.
+   */
+  const guardedActions = new Proxy(actions, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (
+          typeof property === "string" &&
+          !PREVIEW_ALLOWED.has(property) &&
+          cacheReadOnlyView()
+        ) {
+          if (PREVIEW_VOID_REFUSED.has(property)) return undefined;
+          if (PREVIEW_FALSE_REFUSED.has(property)) return false;
+          return Promise.resolve("本机副本为只读，联网更新完成后才能操作。");
+        }
+        return value.apply(receiver, args);
+      };
+    },
+  });
+
   return {
-    ...actions,
+    ...guardedActions,
     getState: () => state,
     subscribe(listener) {
       listeners.add(listener);
