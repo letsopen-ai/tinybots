@@ -1,0 +1,1203 @@
+{
+ "pack_dir": "pack/",
+ "files": [
+  {
+   "file": "idle.webp",
+   "bytes": 47672,
+   "sha256": "fc1860f99c94a7ba63d8d8b993bd730a8390ae281f8f53ad117f27f6e71b660f",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 6,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     77,
+     30,
+     444,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     112674,
+     112674
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     221,
+     219,
+     219,
+     219
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.0,
+    "chain_box_MAE_to_plate_frame0": 3.48,
+    "frame_durations_ms": [
+     40,
+     2040,
+     2200
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.76,
+    "last_vs_first_frame_MAE": 0.12,
+    "seam_step_over_median_step": [
+     0.12,
+     0.72
+    ],
+    "drift_frames_tested": 6,
+    "MAE_to_frame0_whole_max": 1.64,
+    "MAE_to_frame0_outside_moving_regions_max": 0.0,
+    "codec_error_of_frame0_outside": 3.76,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.46,
+    "smirk_box_xyxy": [
+     247,
+     226,
+     299,
+     249
+    ],
+    "smirk_MAE_to_frame0_max": 0.13,
+    "smirk_5x5_mean_change_max": 4.4,
+    "codec_error_of_frame0_smirk": 4.56
+   },
+   "duration_ms": 4400
+  },
+  {
+   "file": "idle-v2.webp",
+   "bytes": 54940,
+   "sha256": "76eea012df22a339b75a7fa54b7977116ffe03a0faeb4de2c44add3a3e1c4cfb",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 11,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     77,
+     30,
+     444,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     112674,
+     112674
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     221,
+     219,
+     219,
+     219
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.0,
+    "chain_box_MAE_to_plate_frame0": 3.48,
+    "frame_durations_ms": [
+     40,
+     160,
+     2320,
+     2400
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.76,
+    "last_vs_first_frame_MAE": 0.12,
+    "seam_step_over_median_step": [
+     0.12,
+     0.73
+    ],
+    "drift_frames_tested": 11,
+    "MAE_to_frame0_whole_max": 1.64,
+    "MAE_to_frame0_outside_moving_regions_max": 0.0,
+    "codec_error_of_frame0_outside": 3.76,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.46,
+    "smirk_box_xyxy": [
+     247,
+     226,
+     299,
+     249
+    ],
+    "smirk_MAE_to_frame0_max": 0.15,
+    "smirk_5x5_mean_change_max": 4.4,
+    "codec_error_of_frame0_smirk": 4.56
+   },
+   "duration_ms": 5200
+  },
+  {
+   "file": "idle-static.webp",
+   "bytes": 47710,
+   "sha256": "9848cd3cae7f8ac2edf04f54349be34989b2ca152de38c826a21545b8e448078",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 1,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "single frame": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     77,
+     30,
+     444,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     112674,
+     112674
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     221,
+     218,
+     218,
+     218
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.25,
+    "chain_box_MAE_to_plate_frame0": 2.95
+   },
+   "duration_ms": null
+  },
+  {
+   "file": "working.webp",
+   "bytes": 502428,
+   "sha256": "7c099c299ef13853ce0f32b4b0f0ef9931c45600259c24578a5dfde0538cc1f0",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 90,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 3,
+    "visible_extent_xyxy": [
+     10,
+     57,
+     504,
+     488
+    ],
+    "opaque_pixels_min_max": [
+     105798,
+     107757
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     145,
+     143,
+     130,
+     146
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.22,
+    "chain_box_MAE_to_plate_frame0": 3.34,
+    "frame_durations_ms": [
+     40,
+     80
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.63,
+    "last_vs_first_frame_MAE": 1.94,
+    "seam_step_over_median_step": [
+     1.94,
+     0.4
+    ],
+    "drift_frames_tested": 66,
+    "MAE_to_frame0_whole_max": 10.16,
+    "MAE_to_frame0_outside_moving_regions_max": 3.4,
+    "codec_error_of_frame0_outside": 3.82,
+    "cap_and_feet_shift_px_max": [
+     0.045,
+     0.031
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 2.67,
+    "codec_error_of_frame0_chain": 3.29,
+    "smirk_box_xyxy": [
+     311,
+     217,
+     352,
+     238
+    ],
+    "smirk_MAE_to_frame0_max": 4.53,
+    "smirk_5x5_mean_change_max": 7.5,
+    "codec_error_of_frame0_smirk": 4.95,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     98,
+     380,
+     142,
+     440
+    ],
+    "effect_step_MAE_min_median_max": [
+     14.36,
+     23.27,
+     101.23
+    ],
+    "effect_pixels_changed_over_10_min": 1191,
+    "effect_renderer_maxchange_min": 98,
+    "longest_time_without_effect_change_ms": 80
+   },
+   "duration_ms": 5200
+  },
+  {
+   "file": "working-v2.webp",
+   "bytes": 410862,
+   "sha256": "4982439b4f7b64c93a635c2f168d530c865daf0e07223a1d0cffa488a83d59ef",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 95,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     2,
+     57,
+     503,
+     488
+    ],
+    "opaque_pixels_min_max": [
+     106286,
+     107326
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     145,
+     143,
+     127,
+     150
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.22,
+    "chain_box_MAE_to_plate_frame0": 3.34,
+    "frame_durations_ms": [
+     40,
+     80
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.63,
+    "last_vs_first_frame_MAE": 1.42,
+    "seam_step_over_median_step": [
+     1.42,
+     0.45
+    ],
+    "drift_frames_tested": 72,
+    "MAE_to_frame0_whole_max": 4.6,
+    "MAE_to_frame0_outside_moving_regions_max": 2.37,
+    "codec_error_of_frame0_outside": 3.82,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.069
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.29,
+    "smirk_box_xyxy": [
+     311,
+     217,
+     352,
+     238
+    ],
+    "smirk_MAE_to_frame0_max": 9.32,
+    "smirk_5x5_mean_change_max": 21.3,
+    "codec_error_of_frame0_smirk": 4.95,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     98,
+     380,
+     142,
+     440
+    ],
+    "effect_step_MAE_min_median_max": [
+     14.71,
+     23.75,
+     75.05
+    ],
+    "effect_pixels_changed_over_10_min": 1158,
+    "effect_renderer_maxchange_min": 121,
+    "longest_time_without_effect_change_ms": 80
+   },
+   "duration_ms": 5400
+  },
+  {
+   "file": "working-static.webp",
+   "bytes": 53474,
+   "sha256": "8ccc6223def3edc52bc04e52898155037c187f4b8822d2196f2e3376b3dcee31",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 1,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "single frame": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     10,
+     57,
+     503,
+     488
+    ],
+    "opaque_pixels_min_max": [
+     106371,
+     106371
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     145,
+     146,
+     146,
+     146
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.41,
+    "chain_box_MAE_to_plate_frame0": 2.82
+   },
+   "duration_ms": null
+  },
+  {
+   "file": "searching.webp",
+   "bytes": 342744,
+   "sha256": "85b4b2d33cde4d590d95f166de774bd6ae84e500eea4be996352b5c395af5f27",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 135,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     53,
+     32,
+     463,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     113644,
+     113644
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     181,
+     175,
+     175,
+     175
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.08,
+    "chain_box_MAE_to_plate_frame0": 3.5,
+    "frame_durations_ms": [
+     40
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.72,
+    "last_vs_first_frame_MAE": 0.39,
+    "seam_step_over_median_step": [
+     0.39,
+     0.13
+    ],
+    "drift_frames_tested": 135,
+    "MAE_to_frame0_whole_max": 1.56,
+    "MAE_to_frame0_outside_moving_regions_max": 0.0,
+    "codec_error_of_frame0_outside": 3.75,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.44,
+    "smirk_box_xyxy": [
+     251,
+     211,
+     296,
+     235
+    ],
+    "smirk_MAE_to_frame0_max": 0.0,
+    "smirk_5x5_mean_change_max": 0.0,
+    "codec_error_of_frame0_smirk": 4.57,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     75,
+     280,
+     135,
+     365
+    ],
+    "effect_step_MAE_min_median_max": [
+     1.79,
+     7.61,
+     16.87
+    ],
+    "effect_pixels_changed_over_10_min": 316,
+    "effect_renderer_maxchange_min": 22,
+    "longest_time_without_effect_change_ms": 40
+   },
+   "duration_ms": 5400
+  },
+  {
+   "file": "searching-v2.webp",
+   "bytes": 487480,
+   "sha256": "330e1cfb779bb9ed318eebfe5df8dbc499b38382c85d90b5e428c1b7faeadb5f",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 140,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     53,
+     32,
+     463,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     113644,
+     113652
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     181,
+     175,
+     175,
+     175
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.08,
+    "chain_box_MAE_to_plate_frame0": 3.5,
+    "frame_durations_ms": [
+     40
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.72,
+    "last_vs_first_frame_MAE": 0.61,
+    "seam_step_over_median_step": [
+     0.61,
+     0.18
+    ],
+    "drift_frames_tested": 140,
+    "MAE_to_frame0_whole_max": 1.87,
+    "MAE_to_frame0_outside_moving_regions_max": 0.0,
+    "codec_error_of_frame0_outside": 3.75,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.44,
+    "smirk_box_xyxy": [
+     251,
+     211,
+     296,
+     235
+    ],
+    "smirk_MAE_to_frame0_max": 0.0,
+    "smirk_5x5_mean_change_max": 0.0,
+    "codec_error_of_frame0_smirk": 4.57,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     75,
+     280,
+     135,
+     365
+    ],
+    "effect_step_MAE_min_median_max": [
+     2.51,
+     9.15,
+     22.72
+    ],
+    "effect_pixels_changed_over_10_min": 529,
+    "effect_renderer_maxchange_min": 30,
+    "longest_time_without_effect_change_ms": 40
+   },
+   "duration_ms": 5600
+  },
+  {
+   "file": "searching-static.webp",
+   "bytes": 57262,
+   "sha256": "fd0291d036a65a64f7d003c771aadbba92d2442fbce8b071a26cdaf86c44bd0a",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 1,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "single frame": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     53,
+     32,
+     463,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     113644,
+     113644
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     181,
+     178,
+     178,
+     178
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.22,
+    "chain_box_MAE_to_plate_frame0": 2.9
+   },
+   "duration_ms": null
+  },
+  {
+   "file": "waiting.webp",
+   "bytes": 298422,
+   "sha256": "5275d4201eba82422957acc66b2929469e29c11965b79ef1939811b2b80c9188",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 137,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     38,
+     36,
+     478,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     116648,
+     116703
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     171,
+     170,
+     163,
+     170
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.2,
+    "chain_box_MAE_to_plate_frame0": 3.55,
+    "frame_durations_ms": [
+     40
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.76,
+    "last_vs_first_frame_MAE": 0.5,
+    "seam_step_over_median_step": [
+     0.5,
+     0.06
+    ],
+    "drift_frames_tested": 137,
+    "MAE_to_frame0_whole_max": 1.78,
+    "MAE_to_frame0_outside_moving_regions_max": 0.96,
+    "codec_error_of_frame0_outside": 3.73,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.59,
+    "smirk_box_xyxy": [
+     271,
+     215,
+     315,
+     239
+    ],
+    "smirk_MAE_to_frame0_max": 6.95,
+    "smirk_5x5_mean_change_max": 17.3,
+    "codec_error_of_frame0_smirk": 4.78,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     104,
+     222,
+     116,
+     280
+    ],
+    "effect_step_MAE_min_median_max": [
+     8.25,
+     12.05,
+     15.52
+    ],
+    "effect_pixels_changed_over_10_min": 137,
+    "effect_renderer_maxchange_min": 79,
+    "longest_time_without_effect_change_ms": 40
+   },
+   "duration_ms": 5480
+  },
+  {
+   "file": "waiting-v2.webp",
+   "bytes": 415270,
+   "sha256": "3f0a12150f58b5574762f04e322b216da11d9f698b1f179c7da831d422606e8f",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 142,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     38,
+     36,
+     478,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     116648,
+     116711
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     171,
+     170,
+     160,
+     170
+    ],
+    "smirk_box_MAE_to_plate_frame0": 4.2,
+    "chain_box_MAE_to_plate_frame0": 3.55,
+    "frame_durations_ms": [
+     40
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.76,
+    "last_vs_first_frame_MAE": 0.66,
+    "seam_step_over_median_step": [
+     0.66,
+     0.07
+    ],
+    "drift_frames_tested": 142,
+    "MAE_to_frame0_whole_max": 1.78,
+    "MAE_to_frame0_outside_moving_regions_max": 0.95,
+    "codec_error_of_frame0_outside": 3.73,
+    "cap_and_feet_shift_px_max": [
+     0.0,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.59,
+    "smirk_box_xyxy": [
+     271,
+     215,
+     315,
+     239
+    ],
+    "smirk_MAE_to_frame0_max": 6.95,
+    "smirk_5x5_mean_change_max": 17.7,
+    "codec_error_of_frame0_smirk": 4.78,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     104,
+     222,
+     116,
+     280
+    ],
+    "effect_step_MAE_min_median_max": [
+     9.89,
+     14.03,
+     16.86
+    ],
+    "effect_pixels_changed_over_10_min": 160,
+    "effect_renderer_maxchange_min": 92,
+    "longest_time_without_effect_change_ms": 40
+   },
+   "duration_ms": 5680
+  },
+  {
+   "file": "waiting-static.webp",
+   "bytes": 59742,
+   "sha256": "bd3e0c5353122136f9f31eed7c6b3186b78b4769c7b65fa6e4264208c19c556a",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 1,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "single frame": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     38,
+     36,
+     478,
+     473
+    ],
+    "opaque_pixels_min_max": [
+     116636,
+     116636
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     171,
+     171,
+     171,
+     171
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.3,
+    "chain_box_MAE_to_plate_frame0": 2.92
+   },
+   "duration_ms": null
+  },
+  {
+   "file": "done.webp",
+   "bytes": 461214,
+   "sha256": "769a553e8e25ac6d9dd4dbd1e158984c94e99e23eac4a3c201cf9799bd74c85f",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 113,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     4,
+     32,
+     449,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     108491,
+     109801
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     163,
+     163,
+     161,
+     163
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.99,
+    "chain_box_MAE_to_plate_frame0": 3.39,
+    "frame_durations_ms": [
+     40,
+     80
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.6,
+    "last_vs_first_frame_MAE": 0.86,
+    "seam_step_over_median_step": [
+     0.86,
+     0.42
+    ],
+    "drift_frames_tested": 113,
+    "MAE_to_frame0_whole_max": 3.01,
+    "MAE_to_frame0_outside_moving_regions_max": 0.31,
+    "codec_error_of_frame0_outside": 3.69,
+    "cap_and_feet_shift_px_max": [
+     0.015,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 0.0,
+    "codec_error_of_frame0_chain": 3.46,
+    "smirk_box_xyxy": [
+     259,
+     207,
+     306,
+     229
+    ],
+    "smirk_MAE_to_frame0_max": 2.12,
+    "smirk_5x5_mean_change_max": 15.6,
+    "codec_error_of_frame0_smirk": 4.46,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     45,
+     75,
+     165,
+     215
+    ],
+    "effect_step_MAE_min_median_max": [
+     4.39,
+     9.7,
+     32.21
+    ],
+    "effect_pixels_changed_over_10_min": 2189,
+    "effect_renderer_maxchange_min": 194,
+    "longest_time_without_effect_change_ms": 80
+   },
+   "duration_ms": 5200
+  },
+  {
+   "file": "done-v2.webp",
+   "bytes": 552198,
+   "sha256": "c1b59923fc2984717d7f6cfff1cb0dddbb8d8e81dd1426d4c04bf28a7b1a1ae0",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 115,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "loop = 0 (endless)": true,
+    "duration as designed": true,
+    "durations on the 40 ms grid": true,
+    "decoded frames = ANMF chunks": true,
+    "alpha complete: opaque area never below 97% of frame 0": true,
+    "poster = frame 0 within codec noise (MAE < 2.5)": true,
+    "outside moving regions: MAE to frame 0 < 2x codec error of frame 0": true,
+    "cap and feet do not move (< 0.15 px)": true,
+    "no new shape outside the poster silhouette": true,
+    "cap chain does not swing, nothing hangs from it: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: MAE to frame 0 < 2x codec error of frame 0": true,
+    "smirk: renderer output identical in all tested frames (<= 1 level)": true,
+    "effect changes on every stored frame (>= 5 px by > 10 levels)": true,
+    "effect never held longer than 80 ms": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     5,
+     32,
+     449,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     108492,
+     109782
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     163,
+     163,
+     163,
+     163
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.99,
+    "chain_box_MAE_to_plate_frame0": 3.39,
+    "frame_durations_ms": [
+     40,
+     80
+    ],
+    "loop_field": 0,
+    "poster_vs_frame0_MAE": 1.6,
+    "last_vs_first_frame_MAE": 1.19,
+    "seam_step_over_median_step": [
+     1.19,
+     0.51
+    ],
+    "drift_frames_tested": 115,
+    "MAE_to_frame0_whole_max": 2.82,
+    "MAE_to_frame0_outside_moving_regions_max": 0.93,
+    "codec_error_of_frame0_outside": 3.69,
+    "cap_and_feet_shift_px_max": [
+     0.07,
+     0.0
+    ],
+    "new_silhouette_pixels_max": 0,
+    "chain_box_MAE_to_frame0_max": 2.7,
+    "codec_error_of_frame0_chain": 3.46,
+    "smirk_box_xyxy": [
+     259,
+     207,
+     306,
+     229
+    ],
+    "smirk_MAE_to_frame0_max": 0.72,
+    "smirk_5x5_mean_change_max": 9.2,
+    "codec_error_of_frame0_smirk": 4.46,
+    "smirk_renderer_maxdiff": 0,
+    "effect_box_xyxy": [
+     45,
+     75,
+     165,
+     215
+    ],
+    "effect_step_MAE_min_median_max": [
+     6.44,
+     11.04,
+     33.41
+    ],
+    "effect_pixels_changed_over_10_min": 2642,
+    "effect_renderer_maxchange_min": 192,
+    "longest_time_without_effect_change_ms": 80
+   },
+   "duration_ms": 5400
+  },
+  {
+   "file": "done-static.webp",
+   "bytes": 52988,
+   "sha256": "8a31ec037d4b1caccb47622e6ff4a70d756f8e4457b0018e3cc4d612210c7cb0",
+   "size": [
+    512,
+    512
+   ],
+   "mode": "RGBA",
+   "frames": 1,
+   "checks": {
+    "512x512 RGBA": true,
+    "all four corners alpha 0": true,
+    "outermost pixel ring alpha <= 4": true,
+    "smirk of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "cap chain area of frame 0 = clean art within codec noise (MAE < 5)": true,
+    "smirk keeps its size in every frame (dark pixels within 15% of the clean art)": true,
+    "single frame": true
+   },
+   "measured": {
+    "max_border_alpha": 0,
+    "visible_extent_xyxy": [
+     43,
+     32,
+     449,
+     472
+    ],
+    "opaque_pixels_min_max": [
+     107859,
+     107859
+    ],
+    "smirk_dark_pixels_plate_frame0_min_max": [
+     163,
+     168,
+     168,
+     168
+    ],
+    "smirk_box_MAE_to_plate_frame0": 3.35,
+    "chain_box_MAE_to_plate_frame0": 2.91
+   },
+   "duration_ms": null
+  }
+ ],
+ "totals": {
+  "files": 15,
+  "animated_bytes": 3573230,
+  "poster_bytes": 271176,
+  "total_bytes": 3844406
+ },
+ "checks_run": 229,
+ "failed": [],
+ "notes": [
+  "working: drift, silhouette, smirk and chain position checks use only the frames where the body is at rest; during the strike the body moves on purpose.",
+  "Drift, smirk and chain limits are 2x the codec error measured on frame 0 of the same file.",
+  "The smirk size check covers every frame, also during the strike.",
+  "That no state has a tail, claws, a second mouth or a loose charm in the posters was judged by eye (previews/closeups); the numbers show that no frame adds anything to the poster.",
+  "Not tested: real-time playback in a browser."
+ ]
+}

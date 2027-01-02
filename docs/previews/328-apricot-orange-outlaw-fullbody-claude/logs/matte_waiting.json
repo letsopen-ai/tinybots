@@ -1,0 +1,32 @@
+{
+ "src": "raw/waiting03.jpg",
+ "bbox": [
+  104,
+  93,
+  938,
+  923
+ ],
+ "height_pct": 81.1,
+ "margins_LTRB": [
+  104,
+  93,
+  86,
+  101
+ ],
+ "opaque_px": 423891,
+ "edge_px": 23278,
+ "components": [
+  446200
+ ],
+ "stray_px_removed": 0,
+ "enclosed_hole_px": 13596,
+ "backdrop": [
+  29.0,
+  34.0,
+  39.9
+ ],
+ "backdrop_noise_sd": 0.53,
+ "recomp_err_all": 0.266,
+ "recomp_err_edge": 5.098,
+ "missed_warm_px": 4352
+}

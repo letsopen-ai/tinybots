@@ -1,0 +1,32 @@
+{
+ "src": "raw/working01.jpg",
+ "bbox": [
+  36,
+  82,
+  990,
+  916
+ ],
+ "height_pct": 81.4,
+ "margins_LTRB": [
+  36,
+  82,
+  34,
+  108
+ ],
+ "opaque_px": 401813,
+ "edge_px": 12434,
+ "components": [
+  413428
+ ],
+ "stray_px_removed": 0,
+ "enclosed_hole_px": 22,
+ "backdrop": [
+  30.5,
+  35.5,
+  41.1
+ ],
+ "backdrop_noise_sd": 0.69,
+ "recomp_err_all": 0.159,
+ "recomp_err_edge": 5.289,
+ "missed_warm_px": 2769
+}

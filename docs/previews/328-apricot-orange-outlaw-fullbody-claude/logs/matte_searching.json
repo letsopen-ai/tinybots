@@ -1,0 +1,32 @@
+{
+ "src": "raw/searching01.jpg",
+ "bbox": [
+  129,
+  81,
+  911,
+  922
+ ],
+ "height_pct": 82.1,
+ "margins_LTRB": [
+  129,
+  81,
+  113,
+  102
+ ],
+ "opaque_px": 417066,
+ "edge_px": 16073,
+ "components": [
+  432057
+ ],
+ "stray_px_removed": 0,
+ "enclosed_hole_px": 5868,
+ "backdrop": [
+  28.7,
+  33.7,
+  39.6
+ ],
+ "backdrop_noise_sd": 0.62,
+ "recomp_err_all": 0.191,
+ "recomp_err_edge": 5.149,
+ "missed_warm_px": 4079
+}

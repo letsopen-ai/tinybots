@@ -1,0 +1,12 @@
+{
+ "bytes": 502428,
+ "frames": 90,
+ "total_ms": 5200,
+ "frames_80ms": 40,
+ "q_first": 82,
+ "q_rest": 36,
+ "q_lean": 28,
+ "q_settle": 82,
+ "alpha_levels": 11,
+ "alpha_cut": 3
+}

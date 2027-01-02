@@ -1,0 +1,32 @@
+{
+ "src": "raw/idle04.jpg",
+ "bbox": [
+  144,
+  48,
+  902,
+  964
+ ],
+ "height_pct": 89.5,
+ "margins_LTRB": [
+  144,
+  48,
+  122,
+  60
+ ],
+ "opaque_px": 481607,
+ "edge_px": 14711,
+ "components": [
+  495311
+ ],
+ "stray_px_removed": 0,
+ "enclosed_hole_px": 91,
+ "backdrop": [
+  31.1,
+  36.1,
+  42.0
+ ],
+ "backdrop_noise_sd": 0.61,
+ "recomp_err_all": 0.189,
+ "recomp_err_edge": 6.377,
+ "missed_warm_px": 4053
+}

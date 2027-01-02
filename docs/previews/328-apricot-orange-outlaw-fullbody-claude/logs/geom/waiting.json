@@ -1,0 +1,83 @@
+{
+ "state": "waiting",
+ "eyes": {
+  "viewer_left": {
+   "centre": [
+    524.7,
+    354.6
+   ],
+   "half_width": 63.9,
+   "depth_below_rim": 66.4,
+   "tilt_deg": 9.46,
+   "rim_poly_lidframe": [
+    -1.589,
+    0.431,
+    -0.708,
+    -2.693,
+    7.628
+   ],
+   "rim_columns_used": 1.0,
+   "corner_overhang": [
+    7.3,
+    3.0
+   ],
+   "pupil_box": [
+    471,
+    351,
+    511,
+    386
+   ],
+   "box": [
+    460,
+    288,
+    590,
+    424
+   ],
+   "rim_seed": [
+    461,
+    348,
+    587,
+    369
+   ]
+  },
+  "viewer_right": {
+   "centre": [
+    681.8,
+    380.8
+   ],
+   "half_width": 70.5,
+   "depth_below_rim": 68.0,
+   "tilt_deg": 11.87,
+   "rim_poly_lidframe": [
+    -3.103,
+    0.791,
+    1.121,
+    -0.113,
+    6.115
+   ],
+   "rim_columns_used": 1.0,
+   "corner_overhang": [
+    8.0,
+    7.5
+   ],
+   "pupil_box": [
+    617,
+    374,
+    739,
+    415
+   ],
+   "box": [
+    611,
+    316,
+    752,
+    451
+   ],
+   "rim_seed": [
+    612,
+    370,
+    750,
+    399
+   ]
+  }
+ }
+}

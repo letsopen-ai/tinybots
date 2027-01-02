@@ -1,0 +1,32 @@
+{
+ "src": "raw/done01.jpg",
+ "bbox": [
+  122,
+  60,
+  897,
+  942
+ ],
+ "height_pct": 86.1,
+ "margins_LTRB": [
+  122,
+  60,
+  127,
+  82
+ ],
+ "opaque_px": 433611,
+ "edge_px": 16315,
+ "components": [
+  448712
+ ],
+ "stray_px_removed": 0,
+ "enclosed_hole_px": 48,
+ "backdrop": [
+  29.5,
+  34.2,
+  40.0
+ ],
+ "backdrop_noise_sd": 0.73,
+ "recomp_err_all": 0.223,
+ "recomp_err_edge": 6.152,
+ "missed_warm_px": 7318
+}
