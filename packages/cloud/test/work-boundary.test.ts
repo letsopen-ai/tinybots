@@ -7,7 +7,9 @@ import {
   type ApiConnector,
   type ApiEvent,
   type ApiHistory,
+  type ApiInterruptQueueResult,
   type ApiSendMessageResult,
+  type ApiSendMode,
   type ApiWorkV2,
   type CallFrame,
   type Frame,
@@ -15,6 +17,7 @@ import {
   type StatusFrame,
   type ToolDescriptor,
 } from "@tinybots/protocol";
+import type { BotDO } from "../src/bot-do";
 import type { Env } from "../src/env";
 import { handleApi } from "../src/api/index";
 import {
@@ -117,9 +120,17 @@ interface BotRpc {
     sessionId: string;
     sessionTitle: string;
     text: string;
+    mode?: ApiSendMode;
     clientId?: string;
     timeZone?: string;
   }): Promise<ApiSendMessageResult>;
+  setHoldTool(runId: string | null, hold: boolean): Promise<void>;
+  interruptQueuedMessages(
+    botId: string,
+    sessionId: string,
+    sessionTitle: string,
+  ): Promise<ApiInterruptQueueResult>;
+  getDebugState(botId: string): Promise<{ parkedTools: unknown[] }>;
   listEvents(botId: string, after?: number): Promise<ApiEvent[]>;
   getHistory(botId: string, session: unknown): Promise<ApiHistory>;
   listWorks(botId: string): Promise<ApiWorkV2[]>;
@@ -2405,5 +2416,161 @@ describe("Cloud Worker MCP exposure (#313) and delegation / tool-call budget (#3
     expect(assistant?.text).toBe("先读取第一个文件。");
     expect(assistant?.toolUse).toEqual({ used: 2, limit: 2 });
     expect(paired.node.calls()).toHaveLength(2);
+  });
+
+  it("persists tool-call limit notice only on the last user message of a flushed queued batch when the reply is empty", async () => {
+    const s = await setupBot("tool-call-batch-notice");
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 1 });
+    await pairAndConnectNode("mac-tcb-batch.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+    await runInDurableObject(s.rawStub as never, async (bot: BotDO) => {
+      await bot.setHoldTool(null, true);
+    });
+    await s.stub.scriptTurns([
+      { kind: "toolCall", name: "current_time", args: {}, id: "held_batch" },
+      { kind: "toolCall", name: "fs_read", args: { path: "/1" }, id: "batch_read" },
+      { kind: "text", text: "" },
+    ]);
+
+    const first = await sendChat(s, "Hold first");
+    expect(first.accepted).toBe(true);
+    if (!first.accepted || first.queued) return;
+    await waitUntil(async () => (await s.stub.getDebugState(s.botId)).parkedTools.length === 1);
+
+    const one = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat tool-call-batch-notice",
+      text: "Queued one",
+      mode: "queue",
+      clientId: "q_tcb_1",
+    });
+    const two = await s.stub.sendMessage({
+      botId: s.botId,
+      sessionId: s.sessionId,
+      sessionTitle: "Chat tool-call-batch-notice",
+      text: "Queued two",
+      mode: "queue",
+      clientId: "q_tcb_2",
+    });
+    expect(one.accepted && one.queued).toBe(true);
+    expect(two.accepted && two.queued).toBe(true);
+
+    await s.stub.setHoldTool(null, false);
+    const flushed = await s.stub.interruptQueuedMessages(
+      s.botId,
+      s.sessionId,
+      "Chat tool-call-batch-notice",
+    );
+    expect(flushed.accepted).toBe(true);
+    if (!flushed.accepted) return;
+    expect(flushed.messages.map((message) => message.text)).toEqual(["Queued one", "Queued two"]);
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((event) => event.type === "run.finished" && event.runId === flushed.run.id);
+    });
+
+    const events = await s.stub.listEvents(s.botId);
+    const finished = events.find(
+      (event) => event.type === "run.finished" && event.runId === flushed.run.id,
+    );
+    expect(finished).toMatchObject({
+      type: "run.finished",
+      runId: flushed.run.id,
+      status: "done",
+      toolUse: { used: 1, limit: 1 },
+      outcome: {
+        status: "notice",
+        action: { label: "继续", message: "继续" },
+      },
+    });
+    expect(finished && finished.type === "run.finished" ? finished.outcome?.text : "").toContain(
+      "工具调用上限（1/1）",
+    );
+    expect(finished && finished.type === "run.finished" ? finished.message : "missing").toBeUndefined();
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    const batchUsers = history.messages.filter(
+      (message) => message.role === "user" && message.runId === flushed.run.id,
+    );
+    expect(batchUsers.map((message) => message.text)).toEqual(["Queued one", "Queued two"]);
+    expect(batchUsers[0]?.outcome).toBeUndefined();
+    expect(batchUsers[1]?.outcome).toMatchObject({
+      status: "notice",
+      action: { label: "继续", message: "继续" },
+    });
+    expect(batchUsers[1]?.outcome?.text).toContain("工具调用上限（1/1）");
+    expect(
+      history.messages.filter(
+        (message) => message.role === "assistant" && message.runId === flushed.run.id,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("preserves a card-only wrap-up reply at the tool-call cap without showing the limit notice", async () => {
+    const s = await setupBot("tool-call-card-only", { customOpenAi: true });
+    await s.stub.setWorkLimitsForTests({ mainChatMaxToolCalls: 1 });
+    const paired = await pairAndConnectNode("mac-tcb-card.local", [
+      makeTool("fs_read", "fs", true, "Read a file."),
+    ]);
+
+    const cardReply = [
+      "```spec",
+      '{"op":"add","path":"/root","value":"card"}',
+      '{"op":"add","path":"/elements/card","value":{"type":"Card","props":{},"children":["text"]}}',
+      '{"op":"add","path":"/elements/text","value":{"type":"Text","props":{"text":"Done at cap"},"children":[]}}',
+      "```",
+    ].join("\n");
+    let step = 0;
+    setModelFetchForTests((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input.clone() : new Request(input, init);
+      if (req.method === "GET") return Response.json({ data: [{ id: "conn-model" }] });
+      step += 1;
+      if (step === 1) {
+        return sseToolCalls([{ id: "tcc_1", name: "fs_read", args: JSON.stringify({ path: "/1" }) }]);
+      }
+      return sseText(cardReply);
+    }) as typeof fetch);
+
+    const res = await sendChat(s, "Read file and show summary card");
+    expect(res.accepted).toBe(true);
+    if (!res.accepted || res.queued) return;
+
+    await waitUntil(async () => {
+      const events = await s.stub.listEvents(s.botId);
+      return events.some((event) => event.type === "run.finished" && event.runId === res.run.id);
+    });
+
+    const events = await s.stub.listEvents(s.botId);
+    const finished = events.find(
+      (event) => event.type === "run.finished" && event.runId === res.run.id,
+    );
+    expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
+    expect(finished && finished.type === "run.finished" ? finished.outcome : "missing").toBeUndefined();
+    expect(finished && finished.type === "run.finished" ? finished.toolUse : null).toEqual({
+      used: 1,
+      limit: 1,
+    });
+    expect(finished && finished.type === "run.finished" ? finished.message?.blocks?.length : 0).toBeGreaterThan(0);
+    expect(JSON.stringify(finished && finished.type === "run.finished" ? finished.message?.blocks : null)).toContain(
+      "Done at cap",
+    );
+
+    const history = (await s.stub.getHistory(
+      s.botId,
+      (await s.hub.getSession(s.sessionId))!,
+    )) as ApiHistory;
+    const userMsg = history.messages.find((message) => message.role === "user" && message.runId === res.run.id);
+    const assistant = history.messages.find((message) => message.role === "assistant" && message.runId === res.run.id);
+    expect(userMsg?.outcome).toBeUndefined();
+    expect(assistant?.toolUse).toEqual({ used: 1, limit: 1 });
+    expect(assistant?.blocks?.length ?? 0).toBeGreaterThan(0);
+    expect(JSON.stringify(assistant?.blocks)).toContain("Done at cap");
+    expect(paired.node.calls()).toHaveLength(1);
   });
 });

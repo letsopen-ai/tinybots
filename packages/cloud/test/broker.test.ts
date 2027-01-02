@@ -3719,6 +3719,36 @@ describe("shown images in chat", () => {
     expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
   });
 
+  it("preserves an image-only reply at the tool-call cap without showing the limit notice", async () => {
+    const s = await setupCustomImageBot("image_only_at_cap");
+    await runInDurableObject(s.rawStub as never, async (bot: BotDO) => {
+      await bot.setWorkLimitsForTests({ mainChatMaxToolCalls: 1 });
+    });
+    const flow = await runShowImageFlow(s, "Only the image at the cap", "");
+    const userMsg = flow.history.messages.find(
+      (message) => message.role === "user" && message.runId === flow.runId,
+    );
+    const assistant = flow.history.messages.find(
+      (message) => message.role === "assistant" && message.runId === flow.runId,
+    );
+    expect(userMsg?.outcome).toBeUndefined();
+    expect(assistant?.text).toBe("");
+    expect(assistant?.images).toHaveLength(1);
+    expect(assistant?.images?.[0]?.caption).toBe("Only the image at the cap");
+    expect(assistant?.toolUse).toEqual({ used: 1, limit: 1 });
+
+    const finished = (await s.stub.listEvents(s.botId, 0)).find(
+      (event) => event.type === "run.finished" && event.runId === flow.runId,
+    );
+    expect(finished && finished.type === "run.finished" ? finished.status : null).toBe("done");
+    expect(finished && finished.type === "run.finished" ? finished.outcome : "missing").toBeUndefined();
+    expect(finished && finished.type === "run.finished" ? finished.toolUse : null).toEqual({
+      used: 1,
+      limit: 1,
+    });
+    expect(finished && finished.type === "run.finished" ? finished.message?.images : null).toHaveLength(1);
+  });
+
   it("handles unknown, evicted and repeated ids and bounds stored images", async () => {
     const s = await setupCustomImageBot("limits");
     const runId = "run_image_limits";

@@ -40,6 +40,7 @@ import { MessageMetadata } from "./MessageMetadata";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { hasMessageMetadata } from "@/lib/message-meta";
 import {
+  latestUserMessageIdsByRun,
   runIdsWithVisibleAssistantReply,
   visibleMessageOutcome,
 } from "@/lib/chat-outcome";
@@ -623,6 +624,10 @@ export function Thread() {
       session.liveImages,
     ],
   );
+  const latestUserMessageIds = useMemo(
+    () => latestUserMessageIdsByRun(session.messages),
+    [session.messages],
+  );
   // A run's stored reply takes the key its stream was drawn under, so React
   // keeps the same cards on screen instead of building them again.
   const replyKeys = new Map<string, string>();
@@ -688,7 +693,11 @@ export function Thread() {
               <MessageEntry
                 key={replyKeys.get(message.id) ?? message.id}
                 message={message}
-                displayOutcome={visibleMessageOutcome(message, runsWithVisibleReply)}
+                displayOutcome={visibleMessageOutcome(
+                  message,
+                  runsWithVisibleReply,
+                  message.runId ? latestUserMessageIds.get(message.runId) : undefined,
+                )}
                 botId={bot.id}
                 botName={bot.name}
                 isLast={index === lastMessageIndex}

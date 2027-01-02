@@ -4,6 +4,7 @@ import type { Message } from "@/lib/api";
 import {
   hasVisibleAssistantContent,
   isToolCallLimitNotice,
+  latestUserMessageIdsByRun,
   runIdsWithVisibleAssistantReply,
   visibleMessageOutcome,
 } from "@/lib/chat-outcome";
@@ -150,5 +151,34 @@ describe("chat-outcome helpers", () => {
       visibleRuns,
     );
     expect(keptTime).toEqual(TIME_LIMIT_NOTICE);
+  });
+
+  it("maps each run to its latest user message and hides earlier batch tool-call notices", () => {
+    const messages: Message[] = [
+      makeMessage({ id: "u1", role: "user", text: "first", runId: "r_batch", outcome: TOOL_CALL_NOTICE }),
+      makeMessage({ id: "u2", role: "user", text: "second", runId: "r_batch", outcome: TOOL_CALL_NOTICE }),
+      makeMessage({ id: "a1", role: "assistant", text: "other", runId: "r_other" }),
+      makeMessage({ id: "u3", role: "user", text: "single", runId: "r_single", outcome: TOOL_CALL_NOTICE }),
+      makeMessage({ id: "u_no_run", role: "user", text: "orphan" }),
+    ];
+    const latest = latestUserMessageIdsByRun(messages);
+    expect([...latest.entries()]).toEqual([
+      ["r_batch", "u2"],
+      ["r_single", "u3"],
+    ]);
+
+    const emptyVisibleRuns = new Set<string>();
+    expect(visibleMessageOutcome(messages[0]!, emptyVisibleRuns, latest.get("r_batch"))).toBeUndefined();
+    expect(visibleMessageOutcome(messages[1]!, emptyVisibleRuns, latest.get("r_batch"))).toEqual(
+      TOOL_CALL_NOTICE,
+    );
+    // Time-limit notices remain visible on earlier batch messages.
+    expect(
+      visibleMessageOutcome(
+        makeMessage({ id: "u1", role: "user", text: "first", runId: "r_batch", outcome: TIME_LIMIT_NOTICE }),
+        emptyVisibleRuns,
+        latest.get("r_batch"),
+      ),
+    ).toEqual(TIME_LIMIT_NOTICE);
   });
 });

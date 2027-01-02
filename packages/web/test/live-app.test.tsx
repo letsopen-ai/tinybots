@@ -429,6 +429,39 @@ describe("live app: sign-in, onboarding and chat", () => {
     },
   );
 
+  it("deduplicates legacy persisted tool-call limit notices across a flushed batch in history", async () => {
+    const { server, session } = serverWithBot();
+    server.config.autoReply = false;
+    const outcome = {
+      status: "notice",
+      text: "这次对话已达到工具调用上限（5/5），任务可能尚未完成。",
+      action: { label: "继续", message: "继续" },
+    } as const;
+    server.messages.set(session.id, [
+      {
+        id: "u_batch_1", sessionId: session.id, role: "user", runId: "batch-empty-run",
+        text: "Queued one", createdAt: 1, outcome,
+      },
+      {
+        id: "u_batch_2", sessionId: session.id, role: "user", runId: "batch-empty-run",
+        text: "Queued two", createdAt: 2, outcome,
+      },
+    ]);
+    const { user } = renderLive(server);
+    await waitReady();
+    await screen.findByText("Queued one");
+    await screen.findByText("Queued two");
+    expect(await screen.findAllByText(outcome.text)).toHaveLength(1);
+    const continueButtons = screen.getAllByRole("button", { name: "继续" });
+    expect(continueButtons).toHaveLength(1);
+    await user.click(continueButtons[0]!);
+    await waitFor(() => {
+      const sent = server.calls.filter((call) => call.method === "sendMessage").at(-1);
+      expect(sent?.args[1]).toBe(session.id);
+      expect(sent?.args[2]).toMatchObject({ text: "继续" });
+    });
+  });
+
   it("renders interactive replies with clicks, failed and stopped outcomes with Try again", async () => {
     const { server, session } = serverWithBot();
     const spec = {

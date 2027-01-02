@@ -6863,6 +6863,16 @@ export class BotDO extends DurableObject<Env> {
       }));
   }
 
+  #hasPendingRunImages(runId: string): boolean {
+    const row = this.ctx.storage.sql
+      .exec<{ present: number }>(
+        "SELECT 1 AS present FROM bot_images WHERE run_id = ? AND message_id IS NULL LIMIT 1",
+        runId,
+      )
+      .toArray()[0];
+    return row !== undefined;
+  }
+
   #claimRunImages(runId: string, messageId: string): ApiImage[] {
     this.ctx.storage.sql.exec(
       "UPDATE bot_images SET message_id = ? WHERE run_id = ? AND message_id IS NULL",
@@ -10051,7 +10061,21 @@ export class BotDO extends DurableObject<Env> {
     return typeof row?.seq === "number" && Number.isFinite(row.seq) ? row.seq : 0;
   }
 
-  #setRunOutcome(runId: string, outcome: ApiMessageOutcome): void {
+  #setRunOutcome(runId: string, outcome: ApiMessageOutcome, lastUserMessageOnly = false): void {
+    if (lastUserMessageOnly) {
+      this.ctx.storage.sql.exec(
+        `UPDATE bot_messages SET outcome_json = ?
+         WHERE id = (
+           SELECT id FROM bot_messages
+           WHERE run_id = ? AND role = 'user'
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
+         )`,
+        JSON.stringify(outcome),
+        runId,
+      );
+      return;
+    }
     this.ctx.storage.sql.exec(
       "UPDATE bot_messages SET outcome_json = ? WHERE run_id = ? AND role = 'user'",
       JSON.stringify(outcome),
@@ -10126,22 +10150,58 @@ export class BotDO extends DurableObject<Env> {
     let saveFailed = false;
     let doneReply: { validated: ReturnType<typeof validateReply>; streamed: string } | null = null;
     let outcome: ApiMessageOutcome | undefined;
+    let outcomeLastUserOnly = false;
     let runToolRounds = 0;
     let runEntries: readonly EntryRecord[] = [];
     const isWorkThread = Boolean(run.work_id) || this.#isWorkSession(run.session_id);
     if (boundary) {
-      const titles = this.#budgetWorks(runId).map(work => "「" + work.title + "」");
-      const wrappedText =
-        boundary === "wrapped" ? (this.#storedStream("run.delta", runId)?.text ?? "") : "";
-      const text = boundary === "handoff"
-        ? "已转到后台 Work：" + titles.join("、") + "。可以继续在这里聊天，完成后会通知你。"
-        : wrappedText;
-      if (text.trim()) {
+      if (boundary === "handoff") {
+        const titles = this.#budgetWorks(runId).map(work => "「" + work.title + "」");
+        const text = "已转到后台 Work：" + titles.join("、") + "。可以继续在这里聊天，完成后会通知你。";
         doneReply = { validated: { text, prose: text, artifacts: [], errors: [] }, streamed: text };
-      }
-      if (boundary === "wrapped") {
+      } else {
+        const wrappedText = this.#storedStream("run.delta", runId)?.text ?? "";
+        if (result.status === "done" || Boolean(this.#storedStream("run.spec", runId)?.done)) {
+          const piSession = this.#piSession(run.session_id);
+          const entries = piSession ? await piSession.messages().catch(() => []) : [];
+          const turns = assistantTurnTexts(entries, run.started_at);
+          if (turns.length > 0) {
+            const validated = validateReply(turns);
+            if (
+              validated.text.trim() ||
+              validated.prose.trim() ||
+              (validated.blocks?.length ?? 0) > 0
+            ) {
+              // Card text is left out of the live stream; a card-only reply streams nothing.
+              const streamed = validated.prose || (validated.blocks ? "" : validated.text);
+              doneReply = { validated, streamed };
+            }
+          }
+        }
+        if (!doneReply && wrappedText.trim()) {
+          doneReply = {
+            validated: { text: wrappedText, prose: wrappedText, artifacts: [], errors: [] },
+            streamed: wrappedText,
+          };
+        }
+        const hasPendingImages = this.#hasPendingRunImages(runId);
+        if (!doneReply && hasPendingImages) {
+          doneReply = {
+            validated: { text: "", prose: "", artifacts: [], errors: [] },
+            streamed: "",
+          };
+        }
+        const hasVisibleReply =
+          hasPendingImages ||
+          Boolean(
+            doneReply &&
+              (doneReply.validated.text.trim() ||
+                doneReply.validated.prose.trim() ||
+                (doneReply.validated.blocks?.length ?? 0) > 0 ||
+                doneReply.streamed.trim()),
+          );
         const isToolCallCap = budget?.reason === "toolCalls";
-        if (!isToolCallCap || !wrappedText.trim()) {
+        if (!isToolCallCap || !hasVisibleReply) {
           outcome = {
             status: "notice",
             text: isToolCallCap && budget.maxToolCalls !== null
@@ -10149,6 +10209,7 @@ export class BotDO extends DurableObject<Env> {
               : "这次对话已达到时间上限，任务可能尚未完成。",
             action: { label: "继续", message: "继续" },
           };
+          outcomeLastUserOnly = isToolCallCap;
         }
       }
     } else if (status === "done") {
@@ -10227,7 +10288,7 @@ export class BotDO extends DurableObject<Env> {
       committed = true;
       let insertedMessageId: string | null = null;
       let workResultSummary: string | null = null;
-      if (outcome) this.#setRunOutcome(runId, outcome);
+      if (outcome) this.#setRunOutcome(runId, outcome, outcomeLastUserOnly);
       if (status === "done" && !doneReply) {
         this.#deleteRunImages(runId);
         this.#deleteRunDeltas(runId);

@@ -49,24 +49,38 @@ export function runIdsWithVisibleAssistantReply(
 }
 
 /**
+ * Maps each runId to the id of the latest user message in that run, following
+ * session message order.
+ */
+export function latestUserMessageIdsByRun(messages: readonly Message[]): Map<string, string> {
+  const latest = new Map<string, string>();
+  for (const message of messages) {
+    if (message.role === "user" && message.runId) {
+      latest.set(message.runId, message.id);
+    }
+  }
+  return latest;
+}
+
+/**
  * Resolves the outcome to display for a message without mutating server data.
  * Legacy/defensive guard: suppresses a tool-call-limit notice when the same run
- * already produced a visible assistant reply. Time-limit notices and empty-reply
- * tool-call notices remain visible.
+ * already produced a visible assistant reply, or on earlier user messages of a
+ * flushed batch run (only the latest user message of the run shows it).
+ * Time-limit notices and empty-reply tool-call notices remain visible.
  */
 export function visibleMessageOutcome(
   message: Message,
   runsWithVisibleReply: ReadonlySet<string>,
+  latestUserMessageId?: string,
 ): ApiMessageOutcome | undefined {
   const { outcome } = message;
   if (!outcome) return undefined;
-  if (
-    message.role === "user" &&
-    message.runId &&
-    runsWithVisibleReply.has(message.runId) &&
-    isToolCallLimitNotice(outcome)
-  ) {
-    return undefined;
+  if (message.role === "user" && message.runId && isToolCallLimitNotice(outcome)) {
+    if (runsWithVisibleReply.has(message.runId)) return undefined;
+    if (latestUserMessageId !== undefined && latestUserMessageId !== message.id) {
+      return undefined;
+    }
   }
   return outcome;
 }

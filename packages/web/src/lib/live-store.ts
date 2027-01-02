@@ -28,6 +28,7 @@ import {
   serverNow,
   setDeckRead,
 } from "./deck";
+import { isToolCallLimitNotice } from "./chat-outcome";
 import { createLiveDeck } from "./live-deck";
 import {
   applyAgentActivityEvent,
@@ -2483,7 +2484,10 @@ export function createLiveStore(
                 .find((candidate) => candidate.role === "user");
               if (fallback) targets.push(fallback);
             }
-            for (const target of targets) {
+            const effectiveTargets = isToolCallLimitNotice(event.outcome)
+              ? targets.slice(-1)
+              : targets;
+            for (const target of effectiveTargets) {
               if (event.outcome) target.outcome = event.outcome;
               // An older Worker sends `stopped` without an outcome: it stays a
               // retryable unexpected stop, never a user interrupt.
