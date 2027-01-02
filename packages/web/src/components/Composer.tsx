@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ClipboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Button as AriaButton,
   Menu,
@@ -9,6 +17,11 @@ import {
 import { findKeyInText } from "@tinybots/protocol";
 import { useAppState, useAppStore } from "@/lib/AppContext";
 import { getActiveBot, getActiveSession } from "@/lib/store";
+import {
+  clipboardImageFiles,
+  snapshotClipboardImageData,
+} from "@/lib/clipboard-images";
+import { enqueueClipboardPaste, pendingClipboardPastes, subscribePasteQueue } from "@/lib/paste-queue";
 import { PASTE_CUT_NOTE, usePasteLimit } from "@/lib/paste-limit";
 import {
   FILE_ACCEPT,
@@ -36,6 +49,7 @@ export function ComposerBox({
   attachments = [],
   attachmentError = null,
   allowAttachments = false,
+  pasteSessionId,
   onAddFiles,
   onRemoveAttachment,
   onRetryAttachment,
@@ -55,6 +69,8 @@ export function ComposerBox({
   attachmentError?: string | null;
   /** Chat composer shows the attachment chooser (Deck omits it). */
   allowAttachments?: boolean;
+  /** Session owning pasted images; pending reads block only this chat's composer. */
+  pasteSessionId?: string;
   onAddFiles?: (files: File[]) => void;
   onRemoveAttachment?: (localId: string) => void;
   onRetryAttachment?: (localId: string) => void;
@@ -71,7 +87,13 @@ export function ComposerBox({
   const hasText = value.trim().length > 0;
   const readyAttachments = hasReadyAttachments(attachments);
   const attachmentsBlocked = attachments.length > 0 && !readyAttachments;
-  const sendDisabled = disabled || attachmentsBlocked;
+  const pasteScope = pasteSessionId ?? "__composer__";
+  const pastePending = useSyncExternalStore(
+    subscribePasteQueue,
+    () => pendingClipboardPastes(pasteScope) > 0,
+    () => false,
+  );
+  const sendDisabled = disabled || attachmentsBlocked || pastePending;
   const hasContent = hasText || readyAttachments;
   const { pasteCut, pasteProps } = usePasteLimit(value);
   const coarsePointer = useMediaQuery(COARSE_POINTER_QUERY);
@@ -111,6 +133,25 @@ export function ComposerBox({
     event.target.value = "";
     if (files.length > 0) onAddFiles?.(files);
     void input;
+  }
+
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
+    // Keep the existing text paste-length accounting first. We never cancel
+    // the event: text in a mixed text+image clipboard still pastes normally.
+    pasteProps.onPaste(event);
+    if (disabled || !allowAttachments || !onAddFiles) return;
+    const addFiles = onAddFiles;
+    // Capture the File references synchronously before the event returns;
+    // extraction runs in the session queue so rapid pastes stay in event order.
+    const snapshot = snapshotClipboardImageData(event.clipboardData);
+    enqueueClipboardPaste(pasteScope, async () => {
+      try {
+        const images = await clipboardImageFiles(snapshot);
+        if (images.length > 0) addFiles(images);
+      } catch {
+        // A failed clipboard read leaves text pasting untouched.
+      }
+    });
   }
 
   return (
@@ -227,6 +268,7 @@ export function ComposerBox({
           id="message"
           rows={1}
           {...pasteProps}
+          onPaste={handlePaste}
           aria-label={label}
           autoComplete="off"
           value={value}
@@ -372,6 +414,7 @@ export function Composer() {
       botId={bot.id}
       botName={bot.name}
       allowAttachments
+      pasteSessionId={session.id}
       attachments={session.pendingAttachments ?? []}
       attachmentError={session.attachmentError ?? null}
       onAddFiles={(files) => store.attachFiles(session.id, files)}

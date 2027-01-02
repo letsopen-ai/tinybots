@@ -241,6 +241,8 @@ export interface Session {
   pendingAttachments?: PendingAttachment[];
   /** Inline composer attachment validation/upload error. */
   attachmentError?: string | null;
+  /** Validation errors from the last picked/pasted batch, kept while accepted files upload. */
+  attachmentValidationError?: string | null;
   blocked: boolean;
   blockedResult?: ApiBlocked;
   sample?: boolean;

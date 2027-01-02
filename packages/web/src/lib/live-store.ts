@@ -113,6 +113,7 @@ import {
 } from "./local-cache";
 import { historySnapshotSeq, isWindowedHistory, mergeHistoryWindow } from "./history-window";
 import { getTopSessionForBot } from "./selectors";
+import { pendingClipboardPastes } from "./paste-queue";
 import {
   attachmentKindForFile,
   attachmentProblem,
@@ -481,6 +482,9 @@ function mapApiSession(session: ApiSession, draft: string, existing?: Session): 
       ? { pendingAttachments: existing.pendingAttachments }
       : {}),
     ...(existing?.attachmentError ? { attachmentError: existing.attachmentError } : {}),
+    ...(existing?.attachmentValidationError
+      ? { attachmentValidationError: existing.attachmentValidationError }
+      : {}),
     ...(existing?.queuedRetry ? { queuedRetry: existing.queuedRetry } : {}),
     blocked: existing?.blocked ?? false,
     ...(existing?.blockedResult ? { blockedResult: existing.blockedResult } : {}),
@@ -5392,6 +5396,16 @@ export function createLiveStore(
     }
   }
 
+  /** Validation errors stay visible while accepted files in the same batch upload. */
+  function syncAttachmentError(session: Session): void {
+    const messages: string[] = [];
+    if (session.attachmentValidationError) messages.push(session.attachmentValidationError);
+    for (const item of session.pendingAttachments ?? []) {
+      if (item.status === "error" && item.error) messages.push(item.error);
+    }
+    session.attachmentError = messages.length > 0 ? messages.join(" ") : null;
+  }
+
   async function uploadPendingAttachment(
     botId: string,
     sessionId: string,
@@ -5410,7 +5424,7 @@ export function createLiveStore(
       if (!session || !item) return;
       item.status = "uploading";
       delete item.error;
-      session.attachmentError = null;
+      syncAttachmentError(session);
     });
     try {
       const data = await blobToBase64(file);
@@ -5429,7 +5443,7 @@ export function createLiveStore(
         item.status = "uploaded";
         item.attachment = result.attachment;
         delete item.error;
-        session.attachmentError = null;
+        syncAttachmentError(session);
       });
     } catch (error) {
       if (handleAuthError(error)) return;
@@ -5442,7 +5456,7 @@ export function createLiveStore(
         if (!session || !item) return;
         item.status = "error";
         item.error = message;
-        session.attachmentError = message;
+        syncAttachmentError(session);
       });
     }
   }
@@ -5489,7 +5503,8 @@ export function createLiveStore(
       const current = draft.sessions.find((candidate) => candidate.id === sessionId);
       if (!current) return;
       current.pendingAttachments = [...(current.pendingAttachments ?? []), ...accepted];
-      current.attachmentError = errors.length > 0 ? errors.join(" ") : null;
+      current.attachmentValidationError = errors.length > 0 ? errors.join(" ") : null;
+      syncAttachmentError(current);
     });
     for (const item of accepted) {
       void uploadPendingAttachment(session.botId, sessionId, item.localId);
@@ -5509,7 +5524,8 @@ export function createLiveStore(
       current.pendingAttachments = (current.pendingAttachments ?? []).filter(
         (candidate) => candidate.localId !== localId,
       );
-      if (current.pendingAttachments.length === 0) current.attachmentError = null;
+      if (current.pendingAttachments.length === 0) current.attachmentValidationError = null;
+      syncAttachmentError(current);
     });
   }
 
@@ -5730,6 +5746,7 @@ export function createLiveStore(
       session.draft = "";
       session.pendingAttachments = [];
       session.attachmentError = null;
+      session.attachmentValidationError = null;
       delete session.queuedRetry;
     });
     for (const item of clearedPending) {
@@ -5834,6 +5851,7 @@ export function createLiveStore(
       session.draft = "";
       session.pendingAttachments = [];
       session.attachmentError = null;
+      session.attachmentValidationError = null;
       if (session.title === "New chat") {
         const title = (text || attachments[0]?.name || "")
           .replace(/\s+/g, " ")
@@ -6141,6 +6159,9 @@ export function createLiveStore(
         ? state.sessions.find((candidate) => candidate.id === explicitSessionId)
         : state.sessions.find((candidate) => candidate.id === state.openSessionByBot[bot.id]);
       if (!session) return;
+      // Clipboard image extraction/byte comparison is asynchronous; never send
+      // the draft from another path (e.g. recovery buttons) while it is pending.
+      if (pendingClipboardPastes(session.id) > 0) return;
       const pending = session.pendingAttachments ?? [];
       const notReady = pending.filter((item) => item.status !== "uploaded" || !item.attachment);
       if (notReady.length > 0) {
@@ -6349,6 +6370,9 @@ export function createLiveStore(
     },
 
     retryMessage(sessionId, messageId) {
+      // Retrying an old message must not clear the draft while a clipboard
+      // image extraction for this session is still pending.
+      if (pendingClipboardPastes(sessionId) > 0) return;
       const session = state.sessions.find((candidate) => candidate.id === sessionId);
       const message = session?.messages.find((candidate) => candidate.id === messageId);
       if (!session || !message || message.role !== "user") return;
